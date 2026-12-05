@@ -367,9 +367,10 @@ export function openMarketStore(path: string) {
         ORDER BY quoted_at, ord`).all(instrumentId, since, asOf, asOf, through) as Record<string, any>[]).map(row => observe(toRate(row)));
     },
 
-    // Saves a candle when it differs from the newest saved version of the same bar, or when that
-    // version was read before the bar ended and this one after: readers tell a finished bar by the
-    // moment it was read. Returns how many versions were added.
+    // Saves a candle when it differs from the newest saved version of the same bar, when that version
+    // was read before the bar ended and this one after (readers tell a finished bar by the moment it
+    // was read), or when that version was read later than this one, as after the clock went back: a
+    // reader at this read's moment cannot see it. Returns how many versions were added.
     putCandles(instrumentId: number, interval: CandleInterval, candles: readonly Candle[], at: string): number {
       return transaction(() => {
         at = iso(at);
@@ -380,7 +381,8 @@ export function openMarketStore(path: string) {
           const last = latestCandle.get(instrumentId, interval, from) as Record<string, any> | undefined;
           const ends = Date.parse(from) + INTERVAL_MS[interval];
           const finishes = last !== undefined && Date.parse(last.fetched_at) < ends && Date.parse(at) >= ends;
-          if (last && !finishes && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
+          const visible = last !== undefined && Date.parse(last.fetched_at) <= Date.parse(at);
+          if (last && visible && !finishes && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
           added += Number(insertCandle.run(instrumentId, interval, from, at, candle.open, candle.high, candle.low, candle.close, candle.volume, ord).changes);
         }
         return added;

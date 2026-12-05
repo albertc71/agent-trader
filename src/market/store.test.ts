@@ -266,6 +266,23 @@ test('Spec replay: after the clock goes back, the flag and bar written last are 
   } finally { cleanup(); }
 });
 
+test('Spec replay: after the clock goes back, a bar read again unchanged is kept, so a snapshot between the two reads sees it and replays the same', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    store.putCandles(1001, 'FiveMinutes', [AAPL_1655], '2026-12-04T16:59:59.000Z');
+    // The clock went back 4 s; this read of the same bar is the only one made by 16:59:57.
+    assert.equal(store.putCandles(1001, 'FiveMinutes', [AAPL_1655], '2026-12-04T16:59:55.000Z'), 1);
+    const at = '2026-12-04T16:59:57.000Z';
+    store.putSnapshot('AAPL', at, () => store.candles(1001, 'FiveMinutes', at));
+    const [saved] = store.snapshots('AAPL');
+    assert.deepEqual(saved.data, [{ ...AAPL_1655, fromDate: '2026-12-04T16:55:00.000Z', fetchedAt: '2026-12-04T16:59:55.000Z' }]);
+    assert.deepEqual(store.readThrough(saved.through, () => store.candles(1001, 'FiveMinutes', saved.at)), saved.data);
+    // Read again at 17:00:10 with the clock right, the bar is finished and later reads see that version.
+    store.putCandles(1001, 'FiveMinutes', [AAPL_1655], '2026-12-04T17:00:10.000Z');
+    assert.deepEqual(store.candles(1001, 'FiveMinutes', '2026-12-04T17:00:10.000Z').map(c => c.fetchedAt), ['2026-12-04T17:00:10.000Z']);
+  } finally { cleanup(); }
+});
+
 // Review of quote choice: the read that arrived last is not always the newest quote.
 test('Spec quotes: the newest valid quote is used even when a later read repeats an older quote or has a broken time or no price', () => {
   const { store, cleanup } = tempStore();
