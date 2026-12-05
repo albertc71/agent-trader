@@ -26,6 +26,8 @@ export interface LossState {
   day: string | null;
   dayStartCents: number | null;
   peakCents: number | null;
+  // The equity of the latest reading markEquity recorded.
+  lastCents: number | null;
   pausedDay: string | null;
   halted: boolean;
 }
@@ -54,6 +56,7 @@ CREATE TABLE IF NOT EXISTS ai_spend (
   purpose TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS intent_costs (intent_id TEXT PRIMARY KEY, cents INTEGER NOT NULL CHECK (cents > 0), at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS buy_reservations (approval INTEGER PRIMARY KEY, day TEXT NOT NULL, instrument_id INTEGER NOT NULL, cents INTEGER NOT NULL CHECK (cents > 0), intent_id TEXT);
 `;
 
 // Thrown when saved safety state is present but not in the shape the engine wrote, so the engine
@@ -98,19 +101,35 @@ export function openRiskStore(path: string) {
   // An approved order shown never to have been sent gives its day's slot back: its row stays in the
   // journal, renamed so it no longer counts.
   function releaseApproval(seq: number) {
-    db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close')").run(seq);
+    transaction(() => {
+      db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close')").run(seq);
+      db.prepare('DELETE FROM buy_reservations WHERE approval = ?').run(seq);
+    });
   }
 
+  // A buy approved to be sent holds its stock and cost here from the moment of approval until the
+  // journal's intent for it carries its cost, so a writer sharing the store counts it even before
+  // the journal shows it. Only today's count: one from an earlier day can no longer be sent.
+  function reserveBuy(approval: number, day: string, instrumentId: number, cents: number) {
+    db.prepare('INSERT INTO buy_reservations (approval, day, instrument_id, cents, intent_id) VALUES (?, ?, ?, ?, NULL)').run(approval, day, instrumentId, cents);
+  }
+  const openReservations = (day: string) => (db.prepare('SELECT instrument_id, cents FROM buy_reservations WHERE day = ? AND intent_id IS NULL ORDER BY approval').all(day) as { instrument_id: number; cents: number }[])
+    .map(row => ({ instrumentId: row.instrument_id, notionalCents: row.cents, orderId: null }));
+
   // The US cents an open order intent was approved at, saved under the journal's intent id before
-  // the order is written to eToro.
-  function bindIntentCost(intentId: string, cents: number, at: Date) {
+  // the order is written to eToro; the buy's reservation passes to the intent in the same write.
+  function bindIntentCost(intentId: string, cents: number, at: Date, approval: number | null = null) {
     if (!Number.isSafeInteger(cents) || cents <= 0) throw new RangeError('Cost must be whole positive cents');
-    db.prepare('INSERT INTO intent_costs (intent_id, cents, at) VALUES (?, ?, ?)').run(intentId, cents, at.toISOString());
+    transaction(() => {
+      db.prepare('INSERT INTO intent_costs (intent_id, cents, at) VALUES (?, ?, ?)').run(intentId, cents, at.toISOString());
+      if (approval !== null) db.prepare('UPDATE buy_reservations SET intent_id = ? WHERE approval = ?').run(intentId, approval);
+    });
   }
   const intentCost = (intentId: string) => (db.prepare('SELECT cents FROM intent_costs WHERE intent_id = ?').get(intentId) as { cents: number } | undefined)?.cents ?? null;
 
   // Each value is either never saved or in the shape markEquity and restart write: a real calendar
-  // day, whole positive cents, and a day saved only together with the equity it started at.
+  // day, whole positive cents, and a day saved only together with the equity it started at and a
+  // peak. A peak without a day is what a restart before any reading leaves.
   const readLoss = <T>(key: string, valid: (value: unknown) => boolean): T | null => {
     const value = get(key);
     if (value === undefined) return null;
@@ -123,8 +142,9 @@ export function openRiskStore(path: string) {
   const lossHalted = () => readLoss<boolean>('loss.halted', value => typeof value === 'boolean') === true;
   function lossState(): LossState {
     const state = { day: readLoss<string>('loss.day', calendarDay), dayStartCents: readLoss<number>('loss.dayStart', positiveCents), peakCents: readLoss<number>('loss.peak', positiveCents),
-      pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
+      lastCents: readLoss<number>('loss.last', positiveCents), pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
     if ((state.day === null) !== (state.dayStartCents === null)) throw new UnreadableStateError('Saved loss.day and loss.dayStart do not match');
+    if (state.day !== null && state.peakCents === null) throw new UnreadableStateError('Saved loss.day has no saved peak');
     return state;
   }
 
@@ -176,7 +196,7 @@ export function openRiskStore(path: string) {
     });
   }
 
-  return { get, set, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, bindIntentCost, intentCost, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 

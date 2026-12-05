@@ -135,6 +135,8 @@ const ONE_RATE = 10n ** BigInt(RATE_PLACES);
 const pctOf = (cents: number, pct: number) => Math.floor(cents * bps(pct) / 10_000);
 const wholeCents = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const positiveId = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
+// Jev's scores are probabilities.
+const score = (value: unknown): value is number => typeof value === 'number' && value >= 0 && value <= 1;
 
 function drawdownBps(loss: LossState, equityCents: number) {
   if (!loss.peakCents || loss.peakCents <= 0) return 0;
@@ -178,6 +180,7 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
   ({ inputs, config, now }) => {
     if (inputs.stock.chartCondition !== true) return { block: 'Chart condition is false' };
     const match = inputs.stock.entryMatch;
+    if (match !== null && match !== undefined && !score(match)) return { block: `Jev entry_match ${match} is not a score from 0 to 1` };
     if (typeof match !== 'number' || !(match >= config.entryMatchMin)) return { block: `Jev entry_match ${match ?? 'missing'} is under ${config.entryMatchMin}` };
     if (!Array.isArray(inputs.stock.news)) return { block: 'News for the stock cannot be read' };
     const since = now.getTime() - config.newsBlockMinutes * 60_000;
@@ -185,7 +188,7 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
       const at = item && typeof item.at === 'string' ? Date.parse(item.at) : NaN;
       // An item whose time cannot be read is treated as recent.
       if (Number.isFinite(at) && at < since) continue;
-      if (typeof item?.contradicts !== 'number' || typeof item.promotional !== 'number') return { block: 'A news item on the stock has no readable scores' };
+      if (!score(item?.contradicts) || !score(item.promotional)) return { block: 'A news item on the stock has no readable scores' };
       if (!(item.contradicts < config.newsBlockScore)) return { block: `A news item from ${item.at} contradicts the stock (${item.contradicts})` };
       if (!(item.promotional < config.newsBlockScore)) return { block: `A news item from ${item.at} is promotional (${item.promotional})` };
     }
@@ -277,14 +280,43 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     if (switchState.on) throw new NotSentError(`Kill switch on: ${switchState.reasons.join('; ')}`);
   }
 
-  // A buy's guard also reads the saved loss state again, so a day-loss pause or a drawdown halt
-  // recorded while the buy waited stops it; a close is never stopped by the loss rules.
-  function buyGuard() {
-    sendGuard();
-    let loss: LossState;
-    try { loss = store.lossState(); } catch { throw new NotSentError('Saved loss state cannot be read'); }
-    if (loss.halted) throw new NotSentError(`Halted after a ${config.drawdownHaltPct}% drawdown until restarted`);
-    if (loss.pausedDay === londonDate(now())) throw new NotSentError(`Buys paused after a ${config.dayLossPausePct}% day loss until the next day`);
+  // An approval stands only for the London day it was counted on; one still waiting at midnight
+  // needs a fresh check, so it never spends the next day's slot under the old day's count.
+  function sameDay(approvedDay: string) {
+    const today = londonDate(now());
+    if (today !== approvedDay) throw new NotSentError(`Approved on ${approvedDay}; on ${today} the order needs a fresh check`);
+  }
+
+  // A buy's guard also rechecks what may have changed while the buy waited: the day it was counted
+  // on (and so the plan's session), the quote's age, and the saved loss state - a day-loss pause, a
+  // drawdown halt, or a drawdown that now halves sizes when the approved size was not halved. Any
+  // of these stops the buy, which needs a fresh check; loss state that cannot be read stops it too.
+  // A close is never stopped by the loss rules.
+  function buyGuard(approved: { day: string; quoteAt: number; halved: boolean }) {
+    return () => {
+      sendGuard();
+      sameDay(approved.day);
+      const age = now().getTime() - approved.quoteAt;
+      if (!(age < config.quoteMaxAgeSeconds * 1000)) throw new NotSentError(`Quote is ${Math.floor(age / 1000)} s old at the write`);
+      let loss: LossState;
+      try { loss = store.lossState(); } catch { throw new NotSentError('Saved loss state cannot be read'); }
+      if (loss.halted) throw new NotSentError(`Halted after a ${config.drawdownHaltPct}% drawdown until restarted`);
+      if (loss.pausedDay === londonDate(now())) throw new NotSentError(`Buys paused after a ${config.dayLossPausePct}% day loss until the next day`);
+      if (loss.lastCents === null) throw new NotSentError('Saved loss state cannot be read');
+      if (!approved.halved && drawdownBps(loss, loss.lastCents) >= bps(config.drawdownHalvePct)) throw new NotSentError(`A ${config.drawdownHalvePct}% drawdown now halves sizes; the buy needs a fresh check`);
+    };
+  }
+
+  // A counted close must still be on the day it was counted; a forced close must still be under the
+  // halt that exempted it, since a restart in between makes it an ordinary close to be counted.
+  function closeGuard(approved: { day: string; forced: boolean }) {
+    return () => {
+      sendGuard();
+      if (!approved.forced) return sameDay(approved.day);
+      let halted: boolean;
+      try { halted = store.lossHalted(); } catch { throw new NotSentError('Saved halt cannot be read'); }
+      if (!halted) throw new NotSentError('The halt this forced close was approved under has been lifted; the close needs a fresh check');
+    };
   }
 
   // Gives the day's slot back for an approved order shown never to have been sent. A failure to
@@ -310,6 +342,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       if (state.day !== day) { store.set('loss.day', day); store.set('loss.dayStart', equity); state.day = day; state.dayStartCents = equity; }
       const peak = Math.max(state.peakCents ?? equity, equity);
       if (peak !== state.peakCents) store.set('loss.peak', peak);
+      store.set('loss.last', equity);
       if (equity * 10_000 <= state.dayStartCents! * (10_000 - bps(config.dayLossPausePct)) && state.pausedDay !== day) store.set('loss.pausedDay', day);
       if (!state.halted && (peak - equity) * 10_000 >= peak * bps(config.drawdownHaltPct)) store.set('loss.halted', true);
       return store.lossState();
@@ -322,7 +355,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // day still holds until the next day.
   function restart(equityCents: number) {
     if (!Number.isSafeInteger(equityCents) || equityCents <= 0) throw new RangeError('Equity must be a positive whole number of cents');
-    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); });
+    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents); });
   }
 
   function logBlock(at: Date, gate: number, reason: string, symbol: string, sizeCents: number, detail: string | null = null) {
@@ -336,24 +369,31 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   }
 
   function check(proposal: Proposal, inputs: CheckInputs): Verdict {
-    return decide(proposal, inputs).verdict;
+    return decide(proposal, inputs, null).verdict;
   }
 
-  // The daily order count is read and the approval written in one write transaction, so two
-  // writers sharing the store cannot both take the last slot. approval is the approve row's seq.
-  function decide(proposal: Proposal, inputs: CheckInputs): { verdict: Verdict; approval: number | null } {
-    try { return store.transaction(() => decideInside(proposal, inputs)); } catch (error) {
-      return { verdict: refuse(proposal, 0, `Engine error: ${error instanceof Error ? error.message : 'unknown'}`), approval: null };
+  type Decision = { verdict: Verdict; approval: number | null; day: string };
+
+  // Admission is one write transaction: the switch, the unsettled orders, the buys other writers
+  // have reserved, the daily count and the approval are all read and written while the store is
+  // held, so two writers sharing the store cannot both take the last slot, position or cash. A buy
+  // to be sent (readPending given) reads the journal inside it and reserves its stock and cost
+  // before the transaction ends. approval is the approve row's seq.
+  function decide(proposal: Proposal, inputs: CheckInputs, readPending: (() => PendingOpen[]) | null): Decision {
+    try { return store.transaction(() => decideInside(proposal, inputs, readPending)); } catch (error) {
+      return { verdict: refuse(proposal, 0, `Engine error: ${error instanceof Error ? error.message : 'unknown'}`), approval: null, day: londonDate(now()) };
     }
   }
 
-  function decideInside(proposal: Proposal, inputs: CheckInputs): { verdict: Verdict; approval: number | null } {
+  function decideInside(proposal: Proposal, given: CheckInputs, readPending: (() => PendingOpen[]) | null): Decision {
     const at = now();
+    const day = londonDate(at);
+    let inputs = given;
     const clamps: Clamp[] = [];
     const symbol = typeof proposal?.symbol === 'string' ? proposal.symbol : '?';
     const block = (gate: number, reason: string, sizeCents: number) => {
       logBlock(at, gate, reason, symbol, sizeCents);
-      return { verdict: { approved: false as const, gate, gateName: GATES[gate - 1] ?? 'engine', reason, clamps }, approval: null };
+      return { verdict: { approved: false as const, gate, gateName: GATES[gate - 1] ?? 'engine', reason, clamps }, approval: null, day };
     };
     let size = Number.isSafeInteger(proposal?.notionalCents) ? proposal.notionalCents : 0;
     let gate = 0;
@@ -363,9 +403,13 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       const switchState = killSwitch();
       if (switchState.on) return block(1, `Kill switch on: ${switchState.reasons.join('; ')}`, size);
       if (typeof proposal.symbol !== 'string' || !Number.isSafeInteger(proposal.notionalCents) || proposal.notionalCents <= 0 || !positiveId(proposal.instrumentId)) return block(0, 'Invalid proposal', size);
+      let fromJournal: PendingOpen[];
+      try { fromJournal = readPending ? readPending() : given.pending; } catch { return block(6, 'Unsettled orders cannot be read from the journal', size); }
+      // Pending orders that are not a list are left for gate 6 to block in its turn.
+      if (Array.isArray(fromJournal)) inputs = { ...given, pending: [...fromJournal, ...store.openReservations(day)] };
       const ctx: Context = { config, now: at, proposal, inputs, killSwitch: switchState, loss: null!, ordersToday: 0 };
       ctx.loss = markEquity(inputs.account, at);
-      ctx.ordersToday = store.ordersApprovedOn(londonDate(at));
+      ctx.ordersToday = store.ordersApprovedOn(day);
       for (gate = 1; gate <= GATE_CHECKS.length; gate++) {
         const result = GATE_CHECKS[gate - 1](ctx, size);
         if (!result) continue;
@@ -390,7 +434,8 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       }
       const approval = store.logEvent(at, { kind: 'approve', gate: 8, gateName: GATES[7], limit: 'buy', symbol, beforeCents: proposal.notionalCents, afterCents: order.costCents,
         detail: JSON.stringify(order.order) });
-      return { verdict: { approved: true, order: order.order, costCents: order.costCents, clamps }, approval };
+      if (readPending) store.reserveBuy(approval, day, proposal.instrumentId, order.costCents);
+      return { verdict: { approved: true, order: order.order, costCents: order.costCents, clamps }, approval, day };
     } catch (error) {
       return block(gate, `Engine error: ${error instanceof Error ? error.message : 'unknown'}`, size);
     }
@@ -462,28 +507,21 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     try { return await send(); } catch (error) { if (error instanceof NotSentError) notSent(); throw error; }
   };
 
-  // Checks a buy against the gates with the journal's unsettled orders and, when it passes, sends
-  // it once through the journal. The journal, not the caller, says what is unsettled. The switch is
-  // read once for the decision, and again with the loss state immediately before the order is
-  // written.
+  // Checks a buy against the gates and, when it passes, sends it once through the journal. Inside
+  // the admission transaction the switch is read first, then the journal's unsettled orders - the
+  // journal, not the caller, says what is unsettled - then the gates. The buy's guard rechecks the
+  // switch, the day, the quote's age and the loss state immediately before the order is written.
   async function placeBuy(journal: Pick<Journal, 'unresolved' | 'filledOpens' | 'submitOpen'>, broker: Pick<EtoroBroker, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>) {
-    const switchState = killSwitch();
-    let decision: { verdict: Verdict; approval: number | null };
-    if (switchState.on) decision = { verdict: refuse(proposal, 1, `Kill switch on: ${switchState.reasons.join('; ')}`), approval: null };
-    else {
-      let pending: PendingOpen[] | null = null;
-      try { pending = pendingFrom(journal, inputs.account); } catch { /* an unreadable journal blocks below */ }
-      decision = pending ? decide(proposal, { ...inputs, pending }) : { verdict: refuse(proposal, 6, 'Unsettled orders cannot be read from the journal'), approval: null };
-    }
-    const { verdict, approval } = decision;
+    const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account));
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
-    // The journal names the saved intent's id as the request id; its cost is saved under it before
-    // anything is written, or the order is not sent.
+    const guard = buyGuard({ day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7) });
+    // The journal names the saved intent's id as the request id; its cost is saved under it, and the
+    // buy's reservation passed to it, before anything is written, or the order is not sent.
     const intent = await submitApproved(approval, notSent => journal.submitOpen({
       open: (order: OpenOrder, requestId: string) => markNotSent(notSent, async () => {
-        try { store.bindIntentCost(requestId, costCents, now()); } catch { throw new NotSentError('The order\'s approved cost could not be saved'); }
-        return broker.open(order, requestId, buyGuard);
+        try { store.bindIntentCost(requestId, costCents, now(), approval); } catch { throw new NotSentError('The order\'s approved cost could not be saved'); }
+        return broker.open(order, requestId, guard);
       }),
     }, verdict.order));
     return { verdict, intent };
@@ -493,13 +531,13 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // exposure. A close made while the 10% drawdown halt is in force is the forced liquidation the
   // halt requires, so the daily count never stops it and it does not count toward it.
   function checkClose(position: HeldPosition, market: CloseMarket): { approved: true } | { approved: false; gate: number; reason: string } {
-    const { approval, ...verdict } = decideClose(position, market);
-    void approval;
-    return verdict;
+    const decision = decideClose(position, market);
+    return decision.approved ? { approved: true } : { approved: false, gate: decision.gate, reason: decision.reason };
   }
 
-  function decideClose(position: HeldPosition, market: CloseMarket): ({ approved: true } | { approved: false; gate: number; reason: string }) & { approval: number | null } {
+  function decideClose(position: HeldPosition, market: CloseMarket): ({ approved: true; forced: boolean } | { approved: false; gate: number; reason: string }) & { approval: number | null; day: string } {
     const at = now();
+    const day = londonDate(at);
     const switchState = killSwitch();
     let blocked = switchState.on ? { gate: 1, reason: `Kill switch on: ${switchState.reasons.join('; ')}` }
       : !positiveId(position?.positionId) || !positiveId(position.instrumentId) ? { gate: 0, reason: 'Invalid position' }
@@ -508,7 +546,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       : market.currentlyTradable !== true ? { gate: 2, reason: 'eToro says the stock is not currently tradable' } : null;
     const block = (found: { gate: number; reason: string }) => {
       logBlock(at, found.gate, found.reason, typeof position?.symbol === 'string' ? position.symbol : '?', position?.valueCents, `close position ${position?.positionId}`);
-      return { approved: false as const, ...found, approval: null };
+      return { approved: false as const, ...found, approval: null, day };
     };
     if (blocked) return block(blocked);
     try {
@@ -519,13 +557,13 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         let forced = false;
         try { forced = store.lossHalted(); } catch { forced = false; }
         if (!forced) {
-          const ordersToday = store.ordersApprovedOn(londonDate(at));
+          const ordersToday = store.ordersApprovedOn(day);
           if (ordersToday >= config.maxOrdersPerDay) return block({ gate: 8, reason: `${ordersToday} orders approved today, the most is ${config.maxOrdersPerDay}` });
         }
         const value = wholeCents(position.valueCents) ? position.valueCents : 0;
         const approval = store.logEvent(at, { kind: 'approve', gate: forced ? 7 : 8, gateName: forced ? GATES[6] : GATES[7], limit: forced ? 'forced close' : 'close', symbol: position.symbol,
           beforeCents: value, afterCents: value, detail: `close position ${position.positionId}` });
-        return { approved: true as const, approval: forced ? null : approval };
+        return { approved: true as const, forced, approval: forced ? null : approval, day };
       });
     } catch (error) {
       return block({ gate: 8, reason: `Engine error: ${error instanceof Error ? error.message : 'unknown'}` });
@@ -533,10 +571,11 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   }
 
   async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<EtoroBroker, 'close'>, position: HeldPosition, market: CloseMarket) {
-    const { approval, ...verdict } = decideClose(position, market);
+    const { approval, day, ...verdict } = decideClose(position, market);
     if (!verdict.approved) return { ...verdict, intent: null };
+    const guard = closeGuard({ day, forced: verdict.forced });
     const intent = await submitApproved(approval, notSent => journal.submitClose({
-      close: (positionId: number, instrumentId: number, requestId: string) => markNotSent(notSent, () => broker.close(positionId, instrumentId, requestId, sendGuard)),
+      close: (positionId: number, instrumentId: number, requestId: string) => markNotSent(notSent, () => broker.close(positionId, instrumentId, requestId, guard)),
     }, position.positionId, position.instrumentId!));
     return { approved: true as const, intent };
   }
