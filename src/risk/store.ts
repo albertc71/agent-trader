@@ -81,8 +81,9 @@ export function openRiskStore(path: string) {
   const insertEvent = db.prepare(`INSERT INTO risk_events (at, day, kind, gate, gate_name, limit_name, symbol, before_cents, after_cents, detail)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
 
-  function logEvent(at: Date, event: Omit<RiskEvent, 'seq' | 'at' | 'day'>) {
-    insertEvent.run(at.toISOString(), londonDate(at), event.kind, event.gate, event.gateName, event.limit, event.symbol, event.beforeCents, event.afterCents, event.detail);
+  // Returns the row's seq.
+  function logEvent(at: Date, event: Omit<RiskEvent, 'seq' | 'at' | 'day'>): number {
+    return Number(insertEvent.run(at.toISOString(), londonDate(at), event.kind, event.gate, event.gateName, event.limit, event.symbol, event.beforeCents, event.afterCents, event.detail).lastInsertRowid);
   }
 
   function events(limit = 100): RiskEvent[] {
@@ -94,6 +95,11 @@ export function openRiskStore(path: string) {
   // Approved buys and closes count toward the day's order limit; a forced close during a drawdown
   // halt is journaled as 'forced close' and does not.
   const ordersApprovedOn = (day: string) => (db.prepare("SELECT COUNT(*) AS n FROM risk_events WHERE day = ? AND kind = 'approve' AND limit_name IN ('buy', 'close')").get(day) as { n: number }).n;
+  // An approved order shown never to have been sent gives its day's slot back: its row stays in the
+  // journal, renamed so it no longer counts.
+  function releaseApproval(seq: number) {
+    db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close')").run(seq);
+  }
 
   // The US cents an open order intent was approved at, saved under the journal's intent id before
   // the order is written to eToro.
@@ -103,18 +109,23 @@ export function openRiskStore(path: string) {
   }
   const intentCost = (intentId: string) => (db.prepare('SELECT cents FROM intent_costs WHERE intent_id = ?').get(intentId) as { cents: number } | undefined)?.cents ?? null;
 
-  // Each value is either never saved or in the shape markEquity and restart write.
+  // Each value is either never saved or in the shape markEquity and restart write: a real calendar
+  // day, whole positive cents, and a day saved only together with the equity it started at.
+  const readLoss = <T>(key: string, valid: (value: unknown) => boolean): T | null => {
+    const value = get(key);
+    if (value === undefined) return null;
+    if (!valid(value)) throw new UnreadableStateError(`Saved ${key} cannot be read`);
+    return value as T;
+  };
+  const calendarDay = (value: unknown) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
+  const positiveCents = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
+  const lossHalted = () => readLoss<boolean>('loss.halted', value => typeof value === 'boolean') === true;
   function lossState(): LossState {
-    const read = <T>(key: string, valid: (value: unknown) => boolean): T | null => {
-      const value = get(key);
-      if (value === undefined) return null;
-      if (!valid(value)) throw new UnreadableStateError(`Saved ${key} cannot be read`);
-      return value as T;
-    };
-    const day = (value: unknown) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
-    const cents = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
-    return { day: read<string>('loss.day', day), dayStartCents: read<number>('loss.dayStart', cents), peakCents: read<number>('loss.peak', cents),
-      pausedDay: read<string>('loss.pausedDay', day), halted: read<boolean>('loss.halted', value => typeof value === 'boolean') === true };
+    const state = { day: readLoss<string>('loss.day', calendarDay), dayStartCents: readLoss<number>('loss.dayStart', positiveCents), peakCents: readLoss<number>('loss.peak', positiveCents),
+      pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
+    if ((state.day === null) !== (state.dayStartCents === null)) throw new UnreadableStateError('Saved loss.day and loss.dayStart do not match');
+    return state;
   }
 
   // Runs a change to several state keys as one transaction, so a stop part-way never leaves a
@@ -152,14 +163,20 @@ export function openRiskStore(path: string) {
       return Number(insertSpend.run(at.toISOString(), londonDate(at), maxMicros, purpose, 'reserved').lastInsertRowid);
     });
   }
-  // Replaces a reservation with what the call was charged, on the day it was reserved.
-  function settleSpend(id: number, micros: number) {
+  // Replaces a reservation with what the call was charged, on the day it was reserved, whatever the
+  // charge: a charge over the reservation is recorded in full and returned as the overage, with
+  // the day's total after it.
+  function settleSpend(id: number, micros: number): { overReservationMicros: number; dayMicros: number } {
     wholeMicros(micros);
-    const changed = db.prepare("UPDATE ai_spend SET micros = ?, state = 'charged' WHERE seq = ? AND state = 'reserved'").run(micros, id).changes;
-    if (changed !== 1) throw new RangeError(`No open spend reservation ${id}`);
+    return transaction(() => {
+      const row = db.prepare("SELECT micros, day FROM ai_spend WHERE seq = ? AND state = 'reserved'").get(id) as { micros: number; day: string } | undefined;
+      if (!row) throw new RangeError(`No open spend reservation ${id}`);
+      db.prepare("UPDATE ai_spend SET micros = ?, state = 'charged' WHERE seq = ?").run(micros, id);
+      return { overReservationMicros: Math.max(0, micros - row.micros), dayMicros: spentOn(row.day) };
+    });
   }
 
-  return { get, set, transaction, preview, logEvent, events, ordersApprovedOn, bindIntentCost, intentCost, lossState, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, bindIntentCost, intentCost, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 

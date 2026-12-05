@@ -7,6 +7,12 @@ import type { RiskConfig } from './config.ts';
 // spend plus every open reservation plus this one stays within the cap, so calls running at the
 // same time cannot together take the day past it. The reservation counts in full until the call's
 // charge replaces it, and stays in full when the charge is never known.
+//
+// The ledger decides which calls may start; it cannot stop a call already running. A paid caller
+// must therefore bound the provider call itself so it cannot cost more than it reserved, such as by
+// a maximum output token count priced at the model's rates. A charge that still comes back larger
+// is recorded in full and reported as an overage, and once the day is over the cap every later
+// reservation is refused.
 export function createSpendCap({ config, store, now = () => new Date() }: { config: RiskConfig; store: RiskStore; now?: () => Date }) {
   const capMicros = Math.round(config.aiDailySpendCapUsd * 1_000_000);
 
@@ -25,9 +31,16 @@ export function createSpendCap({ config, store, now = () => new Date() }: { conf
     return { allowed: true as const, reservationId, spentMicros, capMicros, reason: null };
   }
 
+  // Records what a reserved call was charged. overReservationMicros is how far the charge passed
+  // the reservation, and overCap says the day's spend is now past the cap.
+  function settle(reservationId: number, micros: number) {
+    const { overReservationMicros, dayMicros } = store.settleSpend(reservationId, micros);
+    return { chargedMicros: micros, overReservationMicros, dayMicros, overCap: dayMicros > capMicros };
+  }
+
   return {
     reservePlanningCall,
-    settle: (reservationId: number, micros: number) => store.settleSpend(reservationId, micros),
+    settle,
     record: (micros: number, purpose: string) => store.recordSpend(now(), micros, purpose),
     spentToday: () => store.spentOn(londonDate(now())),
     capMicros,

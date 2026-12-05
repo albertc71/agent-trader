@@ -104,8 +104,9 @@ switch (command) {
       const result = spend.reservePlanningCall(usd(rest[1]), rest[2] ?? 'planning call');
       console.log(result.allowed ? `RESERVED as ${result.reservationId}: US$${(spend.spentToday() / 1e6).toFixed(4)} spent or reserved today` : `REFUSED: ${result.reason}`);
     } else if (rest[0] === 'settle') {
-      spend.settle(Number(rest[1]), usd(rest[2]));
-      console.log(`Settled reservation ${rest[1]} at US$${(usd(rest[2]) / 1e6).toFixed(4)}; US$${(spend.spentToday() / 1e6).toFixed(4)} spent or reserved today`);
+      const settled = spend.settle(Number(rest[1]), usd(rest[2]));
+      console.log(`Settled reservation ${rest[1]} at US$${(usd(rest[2]) / 1e6).toFixed(4)}; US$${(settled.dayMicros / 1e6).toFixed(4)} spent or reserved today`);
+      if (settled.overReservationMicros > 0) console.log(`OVER RESERVATION by US$${(settled.overReservationMicros / 1e6).toFixed(4)}${settled.overCap ? `; the day is past the US$${config.aiDailySpendCapUsd} cap and further calls are refused` : ''}`);
     } else if (rest[0] === 'record') {
       spend.record(usd(rest[1]), rest[2] ?? 'planning call');
       console.log(`Recorded US$${(usd(rest[1]) / 1e6).toFixed(4)}; US$${(spend.spentToday() / 1e6).toFixed(4)} spent or reserved today`);

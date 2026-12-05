@@ -13,7 +13,7 @@ export const NOW = new Date('2026-12-04T15:00:00Z');
 export const AAPL_BUY: Proposal = { side: 'buy', symbol: 'AAPL', instrumentId: 1001, notionalCents: 400_000, limitRate: 238.5 };
 
 // The portfolio as read 20 seconds before each check.
-export const account = (): AccountInputs => ({ at: '2026-12-04T14:59:40Z', equityCents: 10_000_000, cashCents: 9_000_000, heldOrderIds: [], positions: [] });
+export const account = (): AccountInputs => ({ at: '2026-12-04T14:59:40Z', equityCents: 10_000_000, cashCents: 9_000_000, heldOrders: [], positions: [] });
 
 export const stock = (): StockInputs => ({
   symbol: 'AAPL',

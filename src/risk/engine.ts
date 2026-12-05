@@ -4,7 +4,7 @@ import type { Rating, RiskConfig } from './config.ts';
 import { londonDate } from './store.ts';
 import type { LossState, RiskStore } from './store.ts';
 import { NotSentError } from '../broker/transport.ts';
-import type { OpenOrder, EtoroBroker } from '../broker/etoro.ts';
+import type { HeldOrder, OpenOrder, EtoroBroker } from '../broker/etoro.ts';
 import type { Intent, Journal } from '../orders/journal.ts';
 import { PRICE_PLACES, RATE_PLACES, UNIT_PLACES, exactDecimal, quoteCostCents, scaledDecimal, unitsForCents, unscaled } from '../money.ts';
 
@@ -68,8 +68,8 @@ export interface AccountInputs {
   equityCents: number;
   // eToro's credit less the holds for its open orders, as the broker's portfolio returns it.
   cashCents: number;
-  // The order numbers whose holds are already out of cashCents.
-  heldOrderIds: number[];
+  // The holds already out of cashCents, by order number and cents held.
+  heldOrders: HeldOrder[];
   positions: HeldPosition[];
 }
 
@@ -80,8 +80,9 @@ export interface Plan {
   ratings: Record<string, Rating>;
 }
 
-// An open order sent earlier that the account snapshot may not show yet: unsettled, or filled after
-// the snapshot was read. It counts as a position of its stock at the cost it was approved for.
+// An open order sent earlier that the account snapshot does not show: unsettled, or filled with a
+// position the snapshot does not list. It counts as a position of its stock at the cost it was
+// approved for.
 export interface PendingOpen {
   instrumentId: number;
   notionalCents: number;
@@ -198,11 +199,10 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
         inputs.pending.some(item => !positiveId(item?.instrumentId) || !wholeCents(item.notionalCents) || (item.orderId !== null && !positiveId(item.orderId)))) {
       return { block: 'A position or unsettled order has no readable stock or value' };
     }
-    const heldIds = new Set(positions.map(item => item.instrumentId));
-    if (heldIds.has(proposal.instrumentId) || inputs.pending.some(item => item.instrumentId === proposal.instrumentId)) return { block: `${proposal.symbol} already has a position or an unsettled order` };
-    // Each position counts, two in one stock included; an unsettled order counts unless its stock
-    // is already held, where it may be the same position.
-    const count = positions.length + inputs.pending.filter(item => !heldIds.has(item.instrumentId)).length;
+    if (positions.some(item => item.instrumentId === proposal.instrumentId) || inputs.pending.some(item => item.instrumentId === proposal.instrumentId)) return { block: `${proposal.symbol} already has a position or an unsettled order` };
+    // Each position and each unsettled order counts. A position in the same stock as an unsettled
+    // order does not show the order filled: it may be another holding, or only part of the order.
+    const count = positions.length + inputs.pending.length;
     if (count >= config.maxPositions) return { block: `${count} positions open, the most is ${config.maxPositions}` };
     const grossCents = positions.reduce((sum, item) => sum + item.valueCents, 0) + inputs.pending.reduce((sum, item) => sum + item.notionalCents, 0);
     const room = pctOf(equityCents, config.grossPct) - grossCents;
@@ -230,13 +230,12 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     if (ask === null || limit === null) return { block: 'Ask or limit cannot be read' };
     const band = BigInt(bps(config.limitBandPct));
     if (limit * 10_000n > ask * (10_000n + band) || limit * 10_000n < ask * (10_000n - band)) return { block: `Limit ${proposal.limitRate} is outside ${config.limitBandPct}% of the ask ${inputs.stock.quote!.ask}` };
-    const { cashCents, heldOrderIds, positions } = inputs.account;
-    if (!wholeCents(cashCents) || !Array.isArray(heldOrderIds) || heldOrderIds.some(id => !positiveId(id))) return { block: 'Cash or the orders it already holds for cannot be read' };
-    // eToro's cash already leaves out the holds it shows and the cost of positions it shows, so an
-    // unsettled order is taken from cash only when the account shows neither its hold nor its stock.
-    const heldStocks = new Set(positions.map(item => item.instrumentId));
-    const promised = inputs.pending.filter(item => !heldStocks.has(item.instrumentId) && !(item.orderId !== null && heldOrderIds.includes(item.orderId)))
-      .reduce((sum, item) => sum + item.notionalCents, 0);
+    const { cashCents, heldOrders } = inputs.account;
+    if (!wholeCents(cashCents) || !Array.isArray(heldOrders) || heldOrders.some(hold => !positiveId(hold?.orderId) || !wholeCents(hold.cents))) return { block: 'Cash or the orders it already holds for cannot be read' };
+    // eToro's cash already leaves out each hold it names, so an unsettled order is taken from cash
+    // for whatever part of its cost no hold under its own order number covers.
+    const heldFor = (orderId: number | null) => heldOrders.reduce((sum, hold) => sum + (hold.orderId === orderId ? hold.cents : 0), 0);
+    const promised = inputs.pending.reduce((sum, item) => sum + Math.max(0, item.notionalCents - heldFor(item.orderId)), 0);
     const free = cashCents - promised;
     if (free <= 0) return { block: 'No cash left after unsettled orders' };
     if (sizeCents > free) return { clamps: [{ sizeCents: free, limit: `leverage ${config.leverage}: cash left after unsettled orders` }] };
@@ -249,14 +248,16 @@ export interface EngineOptions {
   store: RiskStore;
   haltFile: string;
   now?: () => Date;
+  // Reads the halt file's status; statSync unless a test stands in a disk whose reads fail.
+  statHalt?: (path: string) => unknown;
 }
 
-export function createRiskEngine({ config, store, haltFile, now = () => new Date() }: EngineOptions) {
+export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync }: EngineOptions) {
   // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
   // as on.
   function killSwitch(): { on: boolean; reasons: string[] } {
     const reasons: string[] = [];
-    try { statSync(haltFile); reasons.push(`halt file ${haltFile} exists`); } catch (error) {
+    try { statHalt(haltFile); reasons.push(`halt file ${haltFile} exists`); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reasons.push(`halt file ${haltFile} cannot be read`);
     }
     try {
@@ -274,6 +275,23 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   function sendGuard() {
     const switchState = killSwitch();
     if (switchState.on) throw new NotSentError(`Kill switch on: ${switchState.reasons.join('; ')}`);
+  }
+
+  // A buy's guard also reads the saved loss state again, so a day-loss pause or a drawdown halt
+  // recorded while the buy waited stops it; a close is never stopped by the loss rules.
+  function buyGuard() {
+    sendGuard();
+    let loss: LossState;
+    try { loss = store.lossState(); } catch { throw new NotSentError('Saved loss state cannot be read'); }
+    if (loss.halted) throw new NotSentError(`Halted after a ${config.drawdownHaltPct}% drawdown until restarted`);
+    if (loss.pausedDay === londonDate(now())) throw new NotSentError(`Buys paused after a ${config.dayLossPausePct}% day loss until the next day`);
+  }
+
+  // Gives the day's slot back for an approved order shown never to have been sent. A failure to
+  // give it back leaves it counted.
+  function release(approval: number | null) {
+    if (approval === null) return;
+    try { store.releaseApproval(approval); } catch { /* the slot stays spent */ }
   }
 
   function setKillSwitch(on: boolean, by: string) {
@@ -318,12 +336,24 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   }
 
   function check(proposal: Proposal, inputs: CheckInputs): Verdict {
+    return decide(proposal, inputs).verdict;
+  }
+
+  // The daily order count is read and the approval written in one write transaction, so two
+  // writers sharing the store cannot both take the last slot. approval is the approve row's seq.
+  function decide(proposal: Proposal, inputs: CheckInputs): { verdict: Verdict; approval: number | null } {
+    try { return store.transaction(() => decideInside(proposal, inputs)); } catch (error) {
+      return { verdict: refuse(proposal, 0, `Engine error: ${error instanceof Error ? error.message : 'unknown'}`), approval: null };
+    }
+  }
+
+  function decideInside(proposal: Proposal, inputs: CheckInputs): { verdict: Verdict; approval: number | null } {
     const at = now();
     const clamps: Clamp[] = [];
     const symbol = typeof proposal?.symbol === 'string' ? proposal.symbol : '?';
-    const block = (gate: number, reason: string, sizeCents: number): Verdict => {
+    const block = (gate: number, reason: string, sizeCents: number) => {
       logBlock(at, gate, reason, symbol, sizeCents);
-      return { approved: false, gate, gateName: GATES[gate - 1] ?? 'engine', reason, clamps };
+      return { verdict: { approved: false as const, gate, gateName: GATES[gate - 1] ?? 'engine', reason, clamps }, approval: null };
     };
     let size = Number.isSafeInteger(proposal?.notionalCents) ? proposal.notionalCents : 0;
     let gate = 0;
@@ -358,9 +388,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         clamps.push({ gate: 8, gateName: GATES[7], limit: order.limit, beforeCents: size, afterCents: order.costCents });
         store.logEvent(at, { kind: 'clamp', gate: 8, gateName: GATES[7], limit: order.limit, symbol, beforeCents: size, afterCents: order.costCents, detail: null });
       }
-      store.logEvent(at, { kind: 'approve', gate: 8, gateName: GATES[7], limit: 'buy', symbol, beforeCents: proposal.notionalCents, afterCents: order.costCents,
+      const approval = store.logEvent(at, { kind: 'approve', gate: 8, gateName: GATES[7], limit: 'buy', symbol, beforeCents: proposal.notionalCents, afterCents: order.costCents,
         detail: JSON.stringify(order.order) });
-      return { approved: true, order: order.order, costCents: order.costCents, clamps };
+      return { verdict: { approved: true, order: order.order, costCents: order.costCents, clamps }, approval };
     } catch (error) {
       return block(gate, `Engine error: ${error instanceof Error ? error.message : 'unknown'}`, size);
     }
@@ -396,15 +426,15 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       limitRate: unscaled(limitTicks, PRICE_PLACES), stopLossRate: unscaled(stop, PRICE_PLACES), takeProfitRate: unscaled(target, PRICE_PLACES) } };
   }
 
-  // The opens the account snapshot may not show yet: those the journal holds unsettled, and those
-  // it saw fill after the snapshot was read whose position the snapshot does not list. Each counts
-  // at the dollar cost saved for its own intent; one without a saved cost blocks every buy.
-  function pendingFrom(journal: Pick<Journal, 'unresolved' | 'openFilledSince'>, account: AccountInputs): PendingOpen[] {
-    const snapshotAt = typeof account?.at === 'string' ? Date.parse(account.at) : NaN;
-    if (!Number.isFinite(snapshotAt) || !Array.isArray(account.positions)) throw new Error('The account snapshot has no readable time');
+  // The opens the account snapshot does not show: those the journal holds unsettled, and those it
+  // saw fill whose position the snapshot does not list. A fill stays counted until a snapshot lists
+  // its position or eToro's lookup says the position closed, never on a clock reading alone. Each
+  // counts at the dollar cost saved for its own intent; one without a saved cost blocks every buy.
+  function pendingFrom(journal: Pick<Journal, 'unresolved' | 'filledOpens'>, account: AccountInputs): PendingOpen[] {
+    if (!Array.isArray(account?.positions)) throw new Error('The account snapshot has no readable positions');
     const shown = new Set(account.positions.map(item => item?.positionId));
     const opens = [...journal.unresolved().filter((intent: Intent) => intent.kind === 'open'),
-      ...journal.openFilledSince(new Date(snapshotAt).toISOString()).filter(intent => intent.positionId === null || !shown.has(intent.positionId))];
+      ...journal.filledOpens().filter(intent => intent.positionId === null || !shown.has(intent.positionId))];
     return opens.map(intent => {
       const payload = intent.payload as OpenOrder;
       const cost = store.intentCost(intent.id);
@@ -413,35 +443,62 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     });
   }
 
+  // Sends an approved order once through the journal. When the order is shown never to have been
+  // sent - the journal refused it as busy, or a last check or the saved cost stopped it before the
+  // write - its slot in the day's order count is given back. Any other outcome keeps the slot.
+  async function submitApproved<T>(approval: number | null, submit: (notSent: () => void) => Promise<T>): Promise<T> {
+    let notSent = false;
+    try {
+      const result = await submit(() => { notSent = true; });
+      if (notSent) release(approval);
+      return result;
+    } catch (error) {
+      if (error instanceof NotSentError) release(approval);
+      throw error;
+    }
+  }
+
+  const markNotSent = async <T>(notSent: () => void, send: () => Promise<T>): Promise<T> => {
+    try { return await send(); } catch (error) { if (error instanceof NotSentError) notSent(); throw error; }
+  };
+
   // Checks a buy against the gates with the journal's unsettled orders and, when it passes, sends
   // it once through the journal. The journal, not the caller, says what is unsettled. The switch is
-  // read once for the decision, and again by the broker immediately before the order is written.
-  async function placeBuy(journal: Pick<Journal, 'unresolved' | 'openFilledSince' | 'submitOpen'>, broker: Pick<EtoroBroker, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>) {
+  // read once for the decision, and again with the loss state immediately before the order is
+  // written.
+  async function placeBuy(journal: Pick<Journal, 'unresolved' | 'filledOpens' | 'submitOpen'>, broker: Pick<EtoroBroker, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>) {
     const switchState = killSwitch();
-    let verdict: Verdict;
-    if (switchState.on) verdict = refuse(proposal, 1, `Kill switch on: ${switchState.reasons.join('; ')}`);
+    let decision: { verdict: Verdict; approval: number | null };
+    if (switchState.on) decision = { verdict: refuse(proposal, 1, `Kill switch on: ${switchState.reasons.join('; ')}`), approval: null };
     else {
       let pending: PendingOpen[] | null = null;
       try { pending = pendingFrom(journal, inputs.account); } catch { /* an unreadable journal blocks below */ }
-      verdict = pending ? check(proposal, { ...inputs, pending }) : refuse(proposal, 6, 'Unsettled orders cannot be read from the journal');
+      decision = pending ? decide(proposal, { ...inputs, pending }) : { verdict: refuse(proposal, 6, 'Unsettled orders cannot be read from the journal'), approval: null };
     }
+    const { verdict, approval } = decision;
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
     // The journal names the saved intent's id as the request id; its cost is saved under it before
     // anything is written, or the order is not sent.
-    const guarded = {
-      open: (order: OpenOrder, requestId: string) => {
+    const intent = await submitApproved(approval, notSent => journal.submitOpen({
+      open: (order: OpenOrder, requestId: string) => markNotSent(notSent, async () => {
         try { store.bindIntentCost(requestId, costCents, now()); } catch { throw new NotSentError('The order\'s approved cost could not be saved'); }
-        return broker.open(order, requestId, sendGuard);
-      },
-    };
-    return { verdict, intent: await journal.submitOpen(guarded, verdict.order) };
+        return broker.open(order, requestId, buyGuard);
+      }),
+    }, verdict.order));
+    return { verdict, intent };
   }
 
   // A close passes the kill switch, the market gate and the daily order count only: it never adds
   // exposure. A close made while the 10% drawdown halt is in force is the forced liquidation the
   // halt requires, so the daily count never stops it and it does not count toward it.
   function checkClose(position: HeldPosition, market: CloseMarket): { approved: true } | { approved: false; gate: number; reason: string } {
+    const { approval, ...verdict } = decideClose(position, market);
+    void approval;
+    return verdict;
+  }
+
+  function decideClose(position: HeldPosition, market: CloseMarket): ({ approved: true } | { approved: false; gate: number; reason: string }) & { approval: number | null } {
     const at = now();
     const switchState = killSwitch();
     let blocked = switchState.on ? { gate: 1, reason: `Kill switch on: ${switchState.reasons.join('; ')}` }
@@ -449,31 +506,39 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       : market?.instrumentId !== position.instrumentId ? { gate: 2, reason: 'Market inputs are for another stock' }
       : market.exchangeOpen !== true ? { gate: 2, reason: 'Exchange closed' }
       : market.currentlyTradable !== true ? { gate: 2, reason: 'eToro says the stock is not currently tradable' } : null;
-    let forced = false;
-    if (!blocked) {
-      // Saved loss state that cannot be read gives no halt to exempt the close, so it is counted.
-      try { forced = store.lossState().halted; } catch { forced = false; }
-      if (!forced) {
-        try {
+    const block = (found: { gate: number; reason: string }) => {
+      logBlock(at, found.gate, found.reason, typeof position?.symbol === 'string' ? position.symbol : '?', position?.valueCents, `close position ${position?.positionId}`);
+      return { approved: false as const, ...found, approval: null };
+    };
+    if (blocked) return block(blocked);
+    try {
+      // As for a buy, the count is read and the approval written in one write transaction.
+      return store.transaction(() => {
+        // Only the saved halt itself exempts a close; other loss state, readable or not, plays no
+        // part. A halt that cannot be read gives no exemption, so the close is counted.
+        let forced = false;
+        try { forced = store.lossHalted(); } catch { forced = false; }
+        if (!forced) {
           const ordersToday = store.ordersApprovedOn(londonDate(at));
-          if (ordersToday >= config.maxOrdersPerDay) blocked = { gate: 8, reason: `${ordersToday} orders approved today, the most is ${config.maxOrdersPerDay}` };
-        } catch (error) { blocked = { gate: 8, reason: `Engine error: ${error instanceof Error ? error.message : 'unknown'}` }; }
-      }
+          if (ordersToday >= config.maxOrdersPerDay) return block({ gate: 8, reason: `${ordersToday} orders approved today, the most is ${config.maxOrdersPerDay}` });
+        }
+        const value = wholeCents(position.valueCents) ? position.valueCents : 0;
+        const approval = store.logEvent(at, { kind: 'approve', gate: forced ? 7 : 8, gateName: forced ? GATES[6] : GATES[7], limit: forced ? 'forced close' : 'close', symbol: position.symbol,
+          beforeCents: value, afterCents: value, detail: `close position ${position.positionId}` });
+        return { approved: true as const, approval: forced ? null : approval };
+      });
+    } catch (error) {
+      return block({ gate: 8, reason: `Engine error: ${error instanceof Error ? error.message : 'unknown'}` });
     }
-    if (blocked) {
-      logBlock(at, blocked.gate, blocked.reason, typeof position?.symbol === 'string' ? position.symbol : '?', position?.valueCents, `close position ${position?.positionId}`);
-      return { approved: false, ...blocked };
-    }
-    store.logEvent(at, { kind: 'approve', gate: forced ? 7 : 8, gateName: forced ? GATES[6] : GATES[7], limit: forced ? 'forced close' : 'close', symbol: position.symbol,
-      beforeCents: wholeCents(position.valueCents) ? position.valueCents : 0, afterCents: wholeCents(position.valueCents) ? position.valueCents : 0, detail: `close position ${position.positionId}` });
-    return { approved: true };
   }
 
   async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<EtoroBroker, 'close'>, position: HeldPosition, market: CloseMarket) {
-    const verdict = checkClose(position, market);
+    const { approval, ...verdict } = decideClose(position, market);
     if (!verdict.approved) return { ...verdict, intent: null };
-    const guarded = { close: (positionId: number, instrumentId: number, requestId: string) => broker.close(positionId, instrumentId, requestId, sendGuard) };
-    return { approved: true as const, intent: await journal.submitClose(guarded, position.positionId, position.instrumentId!) };
+    const intent = await submitApproved(approval, notSent => journal.submitClose({
+      close: (positionId: number, instrumentId: number, requestId: string) => markNotSent(notSent, () => broker.close(positionId, instrumentId, requestId, sendGuard)),
+    }, position.positionId, position.instrumentId!));
+    return { approved: true as const, intent };
   }
 
   return { check, checkClose, placeBuy, placeClose, markEquity, restart, killSwitch, setKillSwitch, events: store.events };
