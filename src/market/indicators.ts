@@ -9,7 +9,8 @@ import type { Market } from '../watchlist.ts';
 // so intraday figures use only 5-minute bars inside each exchange's regular hours, in its own time
 // zone. eToro's US daily volumes repeat across days and disagree with the 5-minute bars (read on
 // 5 Dec 2026), so volume is measured from regular-session 5-minute bars, which the store keeps
-// collecting; until it holds MIN_VOLUME_DAYS earlier sessions, volume is unknown.
+// collecting; until it holds MIN_VOLUME_DAYS earlier sessions, the ratio is unknown, and the bucket for
+// Jev stays unknown until it holds VOLUME_DAYS.
 
 export const REGULAR_SESSION: Readonly<Record<Market, { zone: string; open: number; close: number }>> = Object.freeze({
   // Minutes after local midnight: Nasdaq and NYSE 09:30-16:00 New York, LSE 08:00-16:30 London.
@@ -49,7 +50,8 @@ export interface IndicatorInput {
   market: Market;
   daily: readonly Candle[];
   fiveMinute: readonly Candle[];
-  price: number | null;
+  // The newest quote: its last trade, or its bid-ask midpoint, and when it was quoted.
+  quote: { price: number; at: string } | null;
   now: Date;
 }
 
@@ -86,9 +88,10 @@ function trueRanges(daily: readonly Candle[]): number[] {
   return ranges;
 }
 
-export function computeIndicators({ market, daily, fiveMinute, price: quoted, now }: IndicatorInput): Indicators {
+export function computeIndicators({ market, daily, fiveMinute, quote, now }: IndicatorInput): Indicators {
   const hours = REGULAR_SESSION[market];
-  const today = localTime(now, hours.zone).date;
+  const local = localTime(now, hours.zone);
+  const today = local.date;
   const sorted = [...daily].sort((a, b) => Date.parse(a.fromDate) - Date.parse(b.fromDate));
   const current = sorted.length > 0 && day(sorted[sorted.length - 1].fromDate) === today ? sorted[sorted.length - 1] : null;
   const complete = current ? sorted.slice(0, -1) : sorted;
@@ -105,7 +108,14 @@ export function computeIndicators({ market, daily, fiveMinute, price: quoted, no
   const todayBars = sessions.get(today) ?? [];
   const intraday = todayBars.map(bar => bar.candle);
 
-  const price = quoted ?? (intraday.length > 0 ? intraday[intraday.length - 1].close : current ? current.close : null);
+  // A quote counts only when it is no older than the newest bar: from the newest 5-minute bar's start,
+  // or from today when only a daily bar is in progress. Only a quote inside today's regular session
+  // can widen the session's low and high.
+  const quoteTime = quote && quote.price > 0 && Number.isFinite(Date.parse(quote.at)) ? localTime(quote.at, hours.zone) : null;
+  const newestBar = intraday.length > 0 ? intraday[intraday.length - 1] : null;
+  const quoteCurrent = quoteTime !== null && (newestBar ? Date.parse(quote!.at) >= Date.parse(newestBar.fromDate) : current ? quoteTime.date === today : true);
+  const price = quoteCurrent ? quote!.price : newestBar ? newestBar.close : current ? current.close : null;
+  const quoteInSession = quoteCurrent && quoteTime!.date === today && quoteTime!.minute >= hours.open && quoteTime!.minute < hours.close;
   const average20 = lastMean(complete.map(candle => candle.close), 20);
   const average50 = lastMean(complete.map(candle => candle.close), 50);
   const atr14 = lastMean(trueRanges(complete), 14);
@@ -116,23 +126,26 @@ export function computeIndicators({ market, daily, fiveMinute, price: quoted, no
   const sessionToday = current !== null || intraday.length > 0;
   const sessionLows = intraday.length > 0 ? intraday.map(candle => candle.low) : current ? [current.low] : [];
   const sessionHighs = intraday.length > 0 ? intraday.map(candle => candle.high) : current ? [current.high] : [];
-  const sessionLow = sessionToday ? Math.min(...sessionLows, ...(price !== null ? [price] : [])) : null;
-  const sessionHigh = sessionToday ? Math.max(...sessionHighs, ...(price !== null ? [price] : [])) : null;
-  const nowMinute = Math.min(localTime(now, hours.zone).minute, hours.close);
+  const sessionLow = sessionToday ? Math.min(...sessionLows, ...(quoteInSession ? [price!] : [])) : null;
+  const sessionHigh = sessionToday ? Math.max(...sessionHighs, ...(quoteInSession ? [price!] : [])) : null;
+  const nowMinute = Math.min(local.minute, hours.close);
   const minutesSinceOpen = intraday.length > 0 ? Math.max(0, nowMinute - hours.open) : null;
 
-  // Only whole earlier sessions count: the oldest day in a 1,000-bar read usually starts part-way
-  // through, and a day missing its opening bars would understate the usual volume by any time of day.
-  const whole = (bars: { minute: number; candle: Candle }[]) => bars[0].minute === hours.open && bars[bars.length - 1].minute === hours.close - 5;
-  const earlier = [...sessions.entries()].filter(([date, bars]) => date < today && whole(bars) && bars.every(bar => bar.candle.volume !== null)).slice(-VOLUME_DAYS).map(([, bars]) => bars);
+  // Volume compares like with like: an earlier session counts only with every 5-minute slot of its
+  // regular hours present, and today only its finished slots from the open on, with none missing.
+  // The oldest day in a 1,000-bar read usually starts part-way through, and a missing or still
+  // forming bar would understate one side.
+  const continuous = (bars: readonly { minute: number; candle: Candle }[]) => bars.every((bar, i) => bar.minute === hours.open + 5 * i && bar.candle.volume !== null);
+  const slots = (hours.close - hours.open) / 5;
+  const earlier = [...sessions.entries()].filter(([date, bars]) => date < today && bars.length === slots && continuous(bars)).slice(-VOLUME_DAYS).map(([, bars]) => bars);
   const volumeDays = earlier.length;
   const enough = volumeDays >= MIN_VOLUME_DAYS;
   const volumeToday = intraday.length > 0 && intraday.every(candle => candle.volume !== null) ? sum(intraday) : null;
   const averageVolume20 = enough ? mean(earlier.map(bars => sum(bars.map(bar => bar.candle)))) : null;
-  // Earlier sessions are cut at the minute of today's newest bar, so both sides cover the same bars.
-  const cutoff = todayBars.length > 0 ? todayBars[todayBars.length - 1].minute : null;
+  const finished = todayBars.filter(bar => bar.minute + 5 <= local.minute);
+  const cutoff = finished.length > 0 && continuous(finished) ? finished[finished.length - 1].minute : null;
   const usualSoFar = enough && cutoff !== null ? mean(earlier.map(bars => sum(bars.filter(bar => bar.minute <= cutoff).map(bar => bar.candle)))) : null;
-  const volumeRatio = volumeToday !== null && usualSoFar !== null && usualSoFar > 0 ? volumeToday / usualSoFar : null;
+  const volumeRatio = usualSoFar !== null && usualSoFar > 0 ? sum(finished.map(bar => bar.candle)) / usualSoFar : null;
 
   return {
     price,

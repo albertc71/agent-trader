@@ -120,6 +120,9 @@ test('Spec snapshot: the price is the last trade, else the bid-ask midpoint, and
     const later = buildSnapshot(store, AAPL, new Date('2026-12-04T17:01:30.000Z'));
     assert.equal(later.indicators!.price, 239.28);
     assert.equal(later.buckets!.quote, 'quote stale');
+    // A last trade of 0 is no price: the midpoint stands in.
+    store.putRates([{ instrumentId: ID, ask: 239.31, bid: 239.25, lastExecution: 0, date: '2026-12-04T17:01:40.000Z' }], '2026-12-04T17:01:45.000Z');
+    assert.equal(buildSnapshot(store, AAPL, new Date('2026-12-04T17:02:00.000Z')).indicators!.price, 239.28);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

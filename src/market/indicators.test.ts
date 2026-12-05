@@ -16,7 +16,7 @@ const close = (actual: number | null, expected: number, places = 4) =>
 
 test('Spec indicators: AAPL at noon New York on Friday - prior day, averages, ATR, day move and gap', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
-  const aapl = computeIndicators({ market: 'US', daily, fiveMinute, price: null, now: new Date(now) });
+  const aapl = computeIndicators({ market: 'US', daily, fiveMinute, quote: null, now: new Date(now) });
   assert.deepEqual([aapl.priorHigh, aapl.priorLow, aapl.priorClose], [237.80, 231.93, 236.40]);
   close(aapl.average20, 241.0285);
   close(aapl.average50, 239.0948);
@@ -34,7 +34,7 @@ test('Spec indicators: AAPL at noon New York on Friday - prior day, averages, AT
 
 test('Spec indicators: AAPL volume counts the regular session only and compares it with earlier sessions at the same time of day', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
-  const aapl = computeIndicators({ market: 'US', daily, fiveMinute, price: null, now: new Date(now) });
+  const aapl = computeIndicators({ market: 'US', daily, fiveMinute, quote: null, now: new Date(now) });
   // eToro's AAPL bars run from the evening before; only the 30 bars from 09:30 count.
   assert.equal(aapl.volumeToday, 16440826);
   assert.equal(aapl.volumeDays, 3);
@@ -45,7 +45,7 @@ test('Spec indicators: AAPL volume counts the regular session only and compares 
 
 test('Spec indicators: VOD.L at noon London - figures in London hours, volume from eight whole earlier sessions', () => {
   const { now, daily, fiveMinute } = fixture.cases['VOD.L'];
-  const vod = computeIndicators({ market: 'UK', daily, fiveMinute, price: null, now: new Date(now) });
+  const vod = computeIndicators({ market: 'UK', daily, fiveMinute, quote: null, now: new Date(now) });
   assert.deepEqual([vod.priorHigh, vod.priorLow, vod.priorClose, vod.price], [70.1, 68.65, 68.95, 67.75]);
   close(vod.average20, 70.6325);
   close(vod.average50, 71.139);
@@ -59,7 +59,7 @@ test('Spec indicators: VOD.L at noon London - figures in London hours, volume fr
 
 test('Spec indicators: fewer than three earlier sessions of 5-minute bars leave volume unknown rather than a guess', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
-  const thin = computeIndicators({ market: 'US', daily, fiveMinute: fiveMinute.filter(bar => bar.fromDate >= '2026-12-02T12:00:00Z'), price: null, now: new Date(now) });
+  const thin = computeIndicators({ market: 'US', daily, fiveMinute: fiveMinute.filter(bar => bar.fromDate >= '2026-12-02T12:00:00Z'), quote: null, now: new Date(now) });
   assert.equal(thin.volumeDays, 2);
   assert.deepEqual([thin.volumeRatio, thin.averageVolume20], [null, null]);
   assert.equal(thin.volumeToday, 16440826);
@@ -67,7 +67,7 @@ test('Spec indicators: fewer than three earlier sessions of 5-minute bars leave 
 
 test('Spec indicators: five days of daily history give no 20- or 50-day average or ATR', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
-  const thin = computeIndicators({ market: 'US', daily: daily.slice(-5), fiveMinute, price: null, now: new Date(now) });
+  const thin = computeIndicators({ market: 'US', daily: daily.slice(-5), fiveMinute, quote: null, now: new Date(now) });
   assert.deepEqual([thin.average20, thin.average50, thin.atr14, thin.dayMoveAtr, thin.gapAtr], [null, null, null, null, null]);
   assert.equal(thin.priorClose, 236.40);
 });
@@ -76,12 +76,12 @@ test('Spec indicators: five days of daily history give no 20- or 50-day average 
 const friday: Candle = { fromDate: '2026-12-04T00:00:00Z', open: 236.52, high: 239.66, low: 236.16, close: 239.02, volume: 4797239 };
 
 test('Spec indicators: a daily bar dated today is the session in progress, so Thursday stays the prior day', () => {
-  const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], price: 239.035, now: new Date('2026-12-04T20:00:00Z') });
+  const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z' }, now: new Date('2026-12-04T20:00:00Z') });
   assert.deepEqual([during.priorHigh, during.priorLow, during.priorClose, during.sessionToday, during.sessionOpen, during.completedDays], [237.80, 231.93, 236.40, true, 236.52, 60]);
 });
 
 test('Spec indicators: on Saturday no session is in progress and Friday is the prior day', () => {
-  const saturday = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], price: 239.035, now: new Date('2026-12-05T15:00:00Z') });
+  const saturday = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T20:59:54Z' }, now: new Date('2026-12-05T15:00:00Z') });
   assert.equal(saturday.sessionToday, false);
   assert.deepEqual([saturday.priorHigh, saturday.priorLow, saturday.priorClose, saturday.sessionOpen, saturday.minutesSinceOpen], [239.66, 236.16, 239.02, null, null]);
 });
@@ -89,8 +89,39 @@ test('Spec indicators: on Saturday no session is in progress and Friday is the p
 test('Spec indicators: bars given newest first, as eToro returns them, give the same figures', () => {
   for (const [symbol, market] of [['AAPL', 'US'], ['VOD.L', 'UK']] as const) {
     const { now, daily, fiveMinute } = fixture.cases[symbol];
-    const oldestFirst = computeIndicators({ market, daily, fiveMinute, price: null, now: new Date(now) });
-    const newestFirst = computeIndicators({ market, daily: [...daily].reverse(), fiveMinute: [...fiveMinute].reverse(), price: null, now: new Date(now) });
+    const oldestFirst = computeIndicators({ market, daily, fiveMinute, quote: null, now: new Date(now) });
+    const newestFirst = computeIndicators({ market, daily: [...daily].reverse(), fiveMinute: [...fiveMinute].reverse(), quote: null, now: new Date(now) });
     assert.deepEqual(newestFirst, oldestFirst, symbol);
   }
+});
+
+// The expected figures below were worked out from the fixture by the same fixed December UTC windows,
+// with every 5-minute slot of an earlier session required, not by this code.
+test('Spec indicators: volume compares like with like - an earlier session missing a bar is left out, and a gap today leaves volume unknown', () => {
+  const { now, daily, fiveMinute } = fixture.cases['VOD.L'];
+  const gapEarlier = computeIndicators({ market: 'UK', daily, fiveMinute: fiveMinute.filter(bar => bar.fromDate !== '2026-12-01T12:00:00.000Z'), quote: null, now: new Date(now) });
+  assert.equal(gapEarlier.volumeDays, 7);
+  close(gapEarlier.volumeRatio, 0.654085);
+  const gapToday = computeIndicators({ market: 'UK', daily, fiveMinute: fiveMinute.filter(bar => bar.fromDate !== '2026-12-04T10:00:00.000Z'), quote: null, now: new Date(now) });
+  assert.equal(gapToday.volumeRatio, null);
+});
+
+test('Spec indicators: a 5-minute bar still forming is left out of today\'s side of the volume comparison', () => {
+  // At 11:58 New York the 11:55 bar is still forming, so 29 finished bars meet earlier sessions cut at 11:50.
+  const { daily, fiveMinute } = fixture.cases.AAPL;
+  const aapl = computeIndicators({ market: 'US', daily, fiveMinute, quote: null, now: new Date('2026-12-04T16:58:00Z') });
+  assert.equal(aapl.volumeDays, 3);
+  close(aapl.volumeRatio, 0.903318);
+});
+
+test('Spec indicators: a quote counts only when no older than the newest bar, and only an in-session quote widens the session range', () => {
+  const { now, daily, fiveMinute } = fixture.cases.AAPL;
+  const at = (quote: { price: number; at: string }, moment = now) => computeIndicators({ market: 'US', daily, fiveMinute, quote, now: new Date(moment) });
+  const older = at({ price: 400, at: '2026-12-04T14:00:00Z' });
+  assert.deepEqual([older.price, older.sessionHigh], [239.40, 239.66]);
+  const newer = at({ price: 352, at: '2026-12-04T16:59:30Z' });
+  assert.deepEqual([newer.price, newer.sessionHigh], [352, 352]);
+  // 17:00 New York is after the close: the quote is the price but not a regular-session trade.
+  const late = at({ price: 353, at: '2026-12-04T22:00:00Z' }, '2026-12-04T22:30:00Z');
+  assert.deepEqual([late.price, late.sessionHigh], [353, 239.66]);
 });

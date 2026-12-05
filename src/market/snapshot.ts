@@ -52,14 +52,15 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   if (instrumentId === null) return { symbol: stock.symbol, market: stock.market, at, instrumentId, session: 'unknown', indicators: null, buckets: null, news, filings };
 
   const rate = store.latestRate(instrumentId, at);
-  const price = rate ? rate.lastExecution ?? (rate.ask + rate.bid) / 2 : null;
+  const price = rate ? (rate.lastExecution !== null && rate.lastExecution > 0 ? rate.lastExecution : (rate.ask + rate.bid) / 2) : null;
+  const quote = rate && price !== null ? { price, at: rate.date ?? rate.fetchedAt } : null;
   const quoteTime = rate ? Date.parse(rate.date ?? rate.fetchedAt) : NaN;
   const session = sessionState(store, instrumentId, at);
   const indicators = computeIndicators({
     market: stock.market,
     daily: store.candles(instrumentId, 'OneDay', at, 300),
     fiveMinute: store.candles(instrumentId, 'FiveMinutes', at, FIVE_MINUTE_HISTORY),
-    price,
+    quote,
     now,
   });
   const buckets = bucketize({ indicators, session, quoteAgeMs: Number.isFinite(quoteTime) ? Math.max(0, now.getTime() - quoteTime) : null });
