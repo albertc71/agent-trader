@@ -325,7 +325,7 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     if (!response || !Array.isArray(response.candles)) throw new TypeError('Incomplete candles');
     const group = response.candles.map(record).find(item => item && instrumentOf(item) === instrumentId);
     if (!group || !Array.isArray(group.candles)) return [];
-    return group.candles.map(record).filter((item): item is Record<string, any> => !!item && typeof item.fromDate === 'string' &&
+    return group.candles.map(record).filter((item): item is Record<string, any> => !!item && typeof item.fromDate === 'string' && Number.isFinite(Date.parse(item.fromDate)) &&
       [item.open, item.high, item.low, item.close].every(positiveNumber)).map(item => ({
       fromDate: item.fromDate, open: item.open, high: item.high, low: item.low, close: item.close, volume: optionalRate(item.volume) }));
   }
