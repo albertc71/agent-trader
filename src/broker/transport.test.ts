@@ -107,6 +107,25 @@ test('Spec transport: after a 429 a read waits for Retry-After and is repeated o
   assert.equal(sent.filter(entry => entry.method === 'POST').length, 1);
 });
 
+test('Spec transport: a 429 pauses its budget for Retry-After as soon as its headers arrive, even when its body stalls', { timeout: 5_000 }, async () => {
+  const clock = manualClock();
+  let calls = 0;
+  const { request, sent } = scriptedRequest(() => calls++ === 0 ? { status: 429, headers: { 'retry-after': '7' }, body: '{"error"', stall: true } : { status: 200, body: '{}' });
+  const send = createTransport({ request, clock, deadlineMs: 50 });
+  const stalled = send({ ...routes.rates([1001]), credentials }).catch(caught => caught);
+  await tick(); await tick();
+  const next = send({ ...routes.rates([1001]), credentials });
+  await tick(); await tick();
+  assert.equal(sent.length, 1);
+  assert.ok((await stalled) instanceof BrokerUnconfirmedError);
+  clock.advance(6_999);
+  await tick(); await tick();
+  assert.equal(sent.length, 1);
+  clock.advance(1);
+  await next;
+  assert.equal(sent.length, 2);
+});
+
 test('Spec transport: the 21st trading request in a minute waits while market data still goes', { timeout: 5_000 }, async () => {
   const clock = manualClock();
   const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{}' }));

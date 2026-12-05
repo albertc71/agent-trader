@@ -10,7 +10,7 @@ export interface Sent {
 }
 
 export type Answer =
-  | { status: number; body?: string | Buffer; headers?: Record<string, string> }
+  | { status: number; body?: string | Buffer; headers?: Record<string, string>; stall?: boolean }
   | 'hang'
   | 'network-error';
 
@@ -29,7 +29,8 @@ export function scriptedRequest(answer: (sent: Sent) => Answer) {
         if (reply === 'network-error') { req.emit('error', new Error('ECONNRESET')); return; }
         const res = Object.assign(new PassThrough(), { statusCode: reply.status, headers: reply.headers ?? {} });
         callback(res);
-        res.end(reply.body ?? '');
+        if (reply.stall) res.write(reply.body ?? '');
+        else res.end(reply.body ?? '');
       });
     };
     return req;

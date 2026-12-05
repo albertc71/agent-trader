@@ -121,7 +121,7 @@ interface TransportOptions {
 export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS }: TransportOptions = {}): Send {
   const budgets = { trading: createBudget(limits.trading, clock), data: createBudget(limits.data, clock) };
 
-  function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined): Promise<unknown> {
+  function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, budget: Budget): Promise<unknown> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let req: ReturnType<RequestFn> | undefined;
@@ -134,6 +134,9 @@ export function createTransport({ request = https.request, clock = systemClock, 
       const timer = setTimeout(() => finish(new BrokerUnconfirmedError('no answer within the deadline')), deadlineMs);
       try {
         req = request(url, { method, headers }, res => {
+          // The pause starts as soon as the 429's headers arrive, so a stalled, oversized or broken
+          // body cannot let further requests through or lose the wait.
+          if (res.statusCode === 429) budgets[budget].pauseFor(retryAfterMs(res.headers['retry-after'], clock.now()));
           const chunks: Buffer[] = [];
           let size = 0;
           res.on('data', (chunk: Buffer) => {
@@ -179,12 +182,9 @@ export function createTransport({ request = https.request, clock = systemClock, 
     for (let attempt = 0; ; attempt++) {
       await budgets[budget].acquire();
       try {
-        return await once(url, method, headers, payload);
+        return await once(url, method, headers, payload, budget);
       } catch (error) {
-        if (error instanceof BrokerStatusError && error.status === 429) {
-          budgets[budget].pauseFor(error.retryAfterMs ?? DEFAULT_RETRY_AFTER_MS);
-          if (method === 'GET' && attempt === 0) continue;
-        }
+        if (error instanceof BrokerStatusError && error.status === 429 && method === 'GET' && attempt === 0) continue;
         throw error;
       }
     }
