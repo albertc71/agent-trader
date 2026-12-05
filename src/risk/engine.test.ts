@@ -992,6 +992,25 @@ test('Spec loss rules: of several restarts saved at the same time, the last sets
   assert.equal(store.lossHalted(), true);
 });
 
+test('Spec loss rules: a restart dated before a saved reading is refused, so that reading never brings back the old peak', t => {
+  const clock = { now: new Date('2026-12-04T14:01:00Z') };
+  const { engine, store } = engineFor(t, clock);
+  engine.markEquity(reading('2026-12-04T14:00:30Z', 10_000_000));
+  const before = store.lossState();
+  // A clock set back, or --now, puts the restart at 14:00, before the reading saved at 14:00:30.
+  clock.now = new Date('2026-12-04T14:00:00Z');
+  assert.throws(() => engine.restart(9_000_000), /before the latest saved reading/);
+  assert.deepEqual(store.lossState(), before);
+  clock.now = new Date('2026-12-04T14:00:30Z');
+  engine.restart(9_000_000);
+  clock.now = new Date('2026-12-04T14:02:00Z');
+  engine.markEquity(reading('2026-12-04T14:01:30Z', 9_100_000));
+  // Read at 14:01:00 and arriving late, US$90,000 is 10% under the US$100,000 read at the restart's time.
+  engine.markEquity(reading('2026-12-04T14:01:00Z', 9_000_000));
+  assert.equal(store.lossHalted(), false);
+  assert.equal(store.lossState().peakCents, 9_100_000);
+});
+
 test('Spec loss rules: a reading already saved is answered from the saved state without working the history out again', t => {
   const { store, dir } = engineFor(t);
   const asked: string[] = [];
