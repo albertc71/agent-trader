@@ -3,8 +3,10 @@ import { bps } from './config.ts';
 import type { Rating, RiskConfig } from './config.ts';
 import { londonDate } from './store.ts';
 import type { LossState, RiskStore } from './store.ts';
+import { NotSentError } from '../broker/transport.ts';
 import type { OpenOrder, EtoroBroker } from '../broker/etoro.ts';
 import type { Intent, Journal } from '../orders/journal.ts';
+import { PRICE_PLACES, RATE_PLACES, UNIT_PLACES, exactDecimal, quoteCostCents, scaledDecimal, unitsForCents, unscaled } from '../money.ts';
 
 // Conviction requests, risk disposes: a proposed buy passes eight gates in a fixed order, and each
 // gate may only block it or shrink its size. Size a gate removes is never spent elsewhere; it stays
@@ -30,17 +32,21 @@ export interface NewsItem {
   promotional: number;
 }
 
+// Every market input names the eToro instrument it was read for, so inputs joined to the wrong
+// stock block instead of passing for the stock ordered.
 export interface StockInputs {
+  symbol: string;
+  instrumentId: number;
   exchangeOpen: boolean;
   // eToro's isCurrentlyTradable for the instrument.
   currentlyTradable: boolean;
-  quote: { ask: number; bid: number; at: string } | null;
-  // US dollars one unit of the quote's price is worth: 1 for a stock quoted in dollars, the
+  quote: { instrumentId: number; ask: number; bid: number; at: string } | null;
+  // US dollars one unit of the quote's price is worth: exactly 1 for a stock quoted in dollars, the
   // pound's dollar rate divided by 100 for a London stock quoted in pence. At most 10 decimals.
   usdPerQuoteUnit: number | null;
   // From eToro's eligibility: the smallest position in US cents, the most units per order, and
   // whether fractional units are allowed.
-  eligibility: { minimumCents: number | null; maxUnits: number | null; fractionalUnits: boolean } | null;
+  eligibility: { instrumentId: number; minimumCents: number | null; maxUnits: number | null; fractionalUnits: boolean } | null;
   // The code's own chart condition, computed from candles.
   chartCondition: boolean;
   // Jev's entry_match for the stock's latest chart check.
@@ -57,8 +63,13 @@ export interface HeldPosition {
 }
 
 export interface AccountInputs {
+  // When the portfolio these figures come from was read.
+  at: string;
   equityCents: number;
+  // eToro's credit less the holds for its open orders, as the broker's portfolio returns it.
   cashCents: number;
+  // The order numbers whose holds are already out of cashCents.
+  heldOrderIds: number[];
   positions: HeldPosition[];
 }
 
@@ -69,11 +80,12 @@ export interface Plan {
   ratings: Record<string, Rating>;
 }
 
-// An open order sent earlier whose outcome is not settled. It may have filled, so it counts as a
-// position of its stock at its full cost, and its cost is not available as cash.
+// An open order sent earlier that the account snapshot may not show yet: unsettled, or filled after
+// the snapshot was read. It counts as a position of its stock at the cost it was approved for.
 export interface PendingOpen {
   instrumentId: number;
   notionalCents: number;
+  orderId: number | null;
 }
 
 export interface CheckInputs {
@@ -95,6 +107,12 @@ export type Verdict =
   | { approved: true; order: OpenOrder; costCents: number; clamps: Clamp[] }
   | { approved: false; gate: number; gateName: string; reason: string; clamps: Clamp[] };
 
+export interface CloseMarket {
+  instrumentId: number;
+  exchangeOpen: boolean;
+  currentlyTradable: boolean;
+}
+
 export const GATES = ['kill switch', 'market open', 'fresh inputs', 'plan permits', 'two signals', 'size caps', 'loss rules', 'order shape'] as const;
 
 // A gate blocks, or lists the clamps it applies in order, each to the size the one before left.
@@ -107,39 +125,12 @@ interface Context {
   inputs: CheckInputs;
   killSwitch: { on: boolean; reasons: string[] };
   loss: LossState;
-  buysToday: number;
+  ordersToday: number;
 }
 
 export const marketOf = (symbol: string): 'uk' | 'us' => symbol.toUpperCase().endsWith('.L') ? 'uk' : 'us';
 
-const UNIT_PLACES = 6;
-const PRICE_PLACES = 4;
-const RATE_PLACES = 10;
-// units x 10^6 times price x 10^4 times rate x 10^10 is US cents x 10^18.
-const CENTS_SCALE = 10n ** BigInt(UNIT_PLACES + PRICE_PLACES + RATE_PLACES - 2);
-
-// A non-negative JSON number as a BigInt scaled by 10^places, cut toward zero, without float maths.
-function scaled(value: number, places: number): bigint {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new RangeError('Invalid number');
-  const [mantissa, exponent = '0'] = String(value).toLowerCase().split('e');
-  const [whole, fraction = ''] = mantissa.split('.');
-  const shift = Number(exponent) - fraction.length + places;
-  const digits = BigInt(whole + fraction);
-  return shift >= 0 ? digits * 10n ** BigInt(shift) : digits / 10n ** BigInt(-shift);
-}
-
-// The same, or null when the number is not positive or has more decimal places than places.
-function exact(value: unknown, places: number): bigint | null {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
-  const result = scaled(value, places);
-  return result > 0n && scaled(value, places + 12) === result * 10n ** 12n ? result : null;
-}
-
-const fixed = (value: bigint, places: number) => {
-  const text = value.toString().padStart(places + 1, '0');
-  return `${text.slice(0, -places)}.${text.slice(-places)}`.replace(/\.?0+$/, '');
-};
-
+const ONE_RATE = 10n ** BigInt(RATE_PLACES);
 const pctOf = (cents: number, pct: number) => Math.floor(cents * bps(pct) / 10_000);
 const wholeCents = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const positiveId = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
@@ -152,16 +143,19 @@ function drawdownBps(loss: LossState, equityCents: number) {
 const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
   // 1 kill switch
   ({ killSwitch }) => killSwitch.on ? { block: `Kill switch on: ${killSwitch.reasons.join('; ')}` } : null,
-  // 2 market open and eToro tradable
-  ({ inputs }) => {
+  // 2 market open and eToro tradable, for the stock ordered
+  ({ inputs, proposal }) => {
+    if (inputs.stock.symbol !== proposal.symbol || inputs.stock.instrumentId !== proposal.instrumentId) return { block: 'Market inputs are for another stock' };
     if (inputs.stock.exchangeOpen !== true) return { block: 'Exchange closed' };
     if (inputs.stock.currentlyTradable !== true) return { block: 'eToro says the stock is not currently tradable' };
     return null;
   },
-  // 3 fresh quote and a plan from the current session
+  // 3 fresh quote for the stock ordered and a plan from the current session
   ({ inputs, now, config, proposal }) => {
-    const quoteAt = inputs.stock.quote && typeof inputs.stock.quote.at === 'string' ? Date.parse(inputs.stock.quote.at) : NaN;
+    const quote = inputs.stock.quote;
+    const quoteAt = quote && typeof quote.at === 'string' ? Date.parse(quote.at) : NaN;
     if (!Number.isFinite(quoteAt)) return { block: 'No quote' };
+    if (quote!.instrumentId !== proposal.instrumentId) return { block: 'Quote is for another stock' };
     const age = now.getTime() - quoteAt;
     if (age >= config.quoteMaxAgeSeconds * 1000) return { block: `Quote is ${Math.floor(age / 1000)} s old` };
     if (age < -config.quoteMaxAgeSeconds * 1000) return { block: 'Quote is dated in the future' };
@@ -201,7 +195,9 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     const { equityCents, positions } = inputs.account;
     if (!Array.isArray(positions) || !Array.isArray(inputs.pending)) return { block: 'Positions or unsettled orders cannot be read' };
     if (positions.some(item => !positiveId(item?.instrumentId) || !wholeCents(item.valueCents)) ||
-        inputs.pending.some(item => !positiveId(item?.instrumentId) || !wholeCents(item.notionalCents))) return { block: 'A position or unsettled order has no readable stock or value' };
+        inputs.pending.some(item => !positiveId(item?.instrumentId) || !wholeCents(item.notionalCents) || (item.orderId !== null && !positiveId(item.orderId)))) {
+      return { block: 'A position or unsettled order has no readable stock or value' };
+    }
     const heldIds = new Set(positions.map(item => item.instrumentId));
     if (heldIds.has(proposal.instrumentId) || inputs.pending.some(item => item.instrumentId === proposal.instrumentId)) return { block: `${proposal.symbol} already has a position or an unsettled order` };
     // Each position counts, two in one stock included; an unsettled order counts unless its stock
@@ -225,28 +221,28 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     if (drawdownBps(loss, inputs.account.equityCents) >= bps(config.drawdownHalvePct)) return { clamps: [{ sizeCents: Math.floor(sizeCents / 2), limit: `${config.drawdownHalvePct}% drawdown halves sizes` }] };
     return null;
   },
-  // 8 order shape: the daily order count, the limit inside eToro's band, and leverage 1, so the
+  // 8 order shape: the daily order count of buys and closes, the limit inside eToro's band, and leverage 1, so the
   // size fits in the cash not already promised to unsettled orders
-  ({ inputs, config, proposal, buysToday }, sizeCents) => {
-    if (buysToday >= config.maxOrdersPerDay) return { block: `${buysToday} buys approved today, the most is ${config.maxOrdersPerDay}` };
-    const ask = exact(inputs.stock.quote!.ask, 8);
-    const limit = exact(proposal.limitRate, 8);
+  ({ inputs, config, proposal, ordersToday }, sizeCents) => {
+    if (ordersToday >= config.maxOrdersPerDay) return { block: `${ordersToday} orders approved today, the most is ${config.maxOrdersPerDay}` };
+    const ask = exactDecimal(inputs.stock.quote!.ask, 8);
+    const limit = exactDecimal(proposal.limitRate, 8);
     if (ask === null || limit === null) return { block: 'Ask or limit cannot be read' };
     const band = BigInt(bps(config.limitBandPct));
     if (limit * 10_000n > ask * (10_000n + band) || limit * 10_000n < ask * (10_000n - band)) return { block: `Limit ${proposal.limitRate} is outside ${config.limitBandPct}% of the ask ${inputs.stock.quote!.ask}` };
-    const cash = inputs.account.cashCents;
-    if (!wholeCents(cash)) return { block: 'Cash cannot be read' };
-    const free = cash - inputs.pending.reduce((sum, item) => sum + item.notionalCents, 0);
+    const { cashCents, heldOrderIds, positions } = inputs.account;
+    if (!wholeCents(cashCents) || !Array.isArray(heldOrderIds) || heldOrderIds.some(id => !positiveId(id))) return { block: 'Cash or the orders it already holds for cannot be read' };
+    // eToro's cash already leaves out the holds it shows and the cost of positions it shows, so an
+    // unsettled order is taken from cash only when the account shows neither its hold nor its stock.
+    const heldStocks = new Set(positions.map(item => item.instrumentId));
+    const promised = inputs.pending.filter(item => !heldStocks.has(item.instrumentId) && !(item.orderId !== null && heldOrderIds.includes(item.orderId)))
+      .reduce((sum, item) => sum + item.notionalCents, 0);
+    const free = cashCents - promised;
     if (free <= 0) return { block: 'No cash left after unsettled orders' };
     if (sizeCents > free) return { clamps: [{ sizeCents: free, limit: `leverage ${config.leverage}: cash left after unsettled orders` }] };
     return null;
   },
 ];
-
-// The fields of an open order in the order the journal saves them, so an approval and the
-// journal's saved intent for it compare equal as text.
-const orderKey = (order: OpenOrder) => JSON.stringify({ symbol: order.symbol, instrumentId: order.instrumentId, units: order.units,
-  limitRate: order.limitRate, stopLossRate: order.stopLossRate, takeProfitRate: order.takeProfitRate });
 
 export interface EngineOptions {
   config: RiskConfig;
@@ -256,18 +252,28 @@ export interface EngineOptions {
 }
 
 export function createRiskEngine({ config, store, haltFile, now = () => new Date() }: EngineOptions) {
-  // A halt file, or a switch state that cannot be read or is anything but a plain off, counts as on.
+  // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
+  // as on.
   function killSwitch(): { on: boolean; reasons: string[] } {
     const reasons: string[] = [];
     try { statSync(haltFile); reasons.push(`halt file ${haltFile} exists`); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reasons.push(`halt file ${haltFile} cannot be read`);
     }
     try {
-      const button = store.get('killSwitch') as { on?: unknown; by?: unknown; at?: unknown } | null;
-      if (button === null) { /* never switched */ } else if (typeof button !== 'object' || typeof button.on !== 'boolean') reasons.push('switch state cannot be read');
-      else if (button.on) reasons.push(`switched on by ${button.by} at ${button.at}`);
+      const button = store.get('killSwitch');
+      if (button === undefined) { /* never switched */ } else if (button === null || typeof button !== 'object' || typeof (button as { on?: unknown }).on !== 'boolean') {
+        reasons.push('switch state cannot be read');
+      } else if ((button as { on: boolean }).on) reasons.push(`switched on by ${(button as { by?: unknown }).by} at ${(button as { at?: unknown }).at}`);
     } catch { reasons.push('switch state cannot be read'); }
     return { on: reasons.length > 0, reasons };
+  }
+
+  // Given to the broker so the switch is read again immediately before an order is written to
+  // eToro: an order waiting for credentials or the request budget when the switch engages is not
+  // sent, and the journal records it as not sent.
+  function sendGuard() {
+    const switchState = killSwitch();
+    if (switchState.on) throw new NotSentError(`Kill switch on: ${switchState.reasons.join('; ')}`);
   }
 
   function setKillSwitch(on: boolean, by: string) {
@@ -327,9 +333,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       const switchState = killSwitch();
       if (switchState.on) return block(1, `Kill switch on: ${switchState.reasons.join('; ')}`, size);
       if (typeof proposal.symbol !== 'string' || !Number.isSafeInteger(proposal.notionalCents) || proposal.notionalCents <= 0 || !positiveId(proposal.instrumentId)) return block(0, 'Invalid proposal', size);
-      const ctx: Context = { config, now: at, proposal, inputs, killSwitch: switchState, loss: null!, buysToday: 0 };
+      const ctx: Context = { config, now: at, proposal, inputs, killSwitch: switchState, loss: null!, ordersToday: 0 };
       ctx.loss = markEquity(inputs.account, at);
-      ctx.buysToday = store.buysApprovedOn(londonDate(at));
+      ctx.ordersToday = store.ordersApprovedOn(londonDate(at));
       for (gate = 1; gate <= GATE_CHECKS.length; gate++) {
         const result = GATE_CHECKS[gate - 1](ctx, size);
         if (!result) continue;
@@ -353,7 +359,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         store.logEvent(at, { kind: 'clamp', gate: 8, gateName: GATES[7], limit: order.limit, symbol, beforeCents: size, afterCents: order.costCents, detail: null });
       }
       store.logEvent(at, { kind: 'approve', gate: 8, gateName: GATES[7], limit: 'buy', symbol, beforeCents: proposal.notionalCents, afterCents: order.costCents,
-        detail: orderKey(order.order) });
+        detail: JSON.stringify(order.order) });
       return { approved: true, order: order.order, costCents: order.costCents, clamps };
     } catch (error) {
       return block(gate, `Engine error: ${error instanceof Error ? error.message : 'unknown'}`, size);
@@ -365,77 +371,109 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   function shapeOrder(proposal: Proposal, sizeCents: number, stock: StockInputs): { block: string } | { order: OpenOrder; costCents: number; limit: string } {
     const eligibility = stock.eligibility;
     if (!eligibility || !wholeCents(eligibility.minimumCents) || typeof eligibility.fractionalUnits !== 'boolean') return { block: 'No readable eToro eligibility for the stock' };
-    const maxUnits = typeof eligibility.maxUnits === 'number' && eligibility.maxUnits > 0 ? scaled(eligibility.maxUnits, UNIT_PLACES) : 0n;
+    if (eligibility.instrumentId !== proposal.instrumentId) return { block: 'eToro eligibility is for another stock' };
+    const maxUnits = typeof eligibility.maxUnits === 'number' && eligibility.maxUnits > 0 ? scaledDecimal(eligibility.maxUnits, UNIT_PLACES).value : 0n;
     if (maxUnits <= 0n) return { block: 'No readable eToro unit maximum for the stock' };
-    const limitTicks = exact(proposal.limitRate, PRICE_PLACES);
+    const limitTicks = exactDecimal(proposal.limitRate, PRICE_PLACES);
     if (limitTicks === null) return { block: 'Limit must be a price with at most 4 decimal places' };
-    const rate = exact(stock.usdPerQuoteUnit, RATE_PLACES);
+    const rate = exactDecimal(stock.usdPerQuoteUnit, RATE_PLACES);
     if (rate === null) return { block: 'No readable dollar rate for the quote\'s price unit' };
-    if (marketOf(proposal.symbol) === 'uk' && rate >= 10n ** BigInt(RATE_PLACES - 1)) return { block: 'A London stock is quoted in pence and needs a pence-to-dollar rate under 0.1' };
-    const perUnit = limitTicks * rate;
-    let units = BigInt(sizeCents) * CENTS_SCALE / perUnit;
+    if (marketOf(proposal.symbol) === 'uk' && rate >= ONE_RATE / 10n) return { block: 'A London stock is quoted in pence and needs a pence-to-dollar rate under 0.1' };
+    if (marketOf(proposal.symbol) === 'us' && rate !== ONE_RATE) return { block: 'A US stock is quoted in dollars and needs a dollar rate of exactly 1' };
+    const whole = 10n ** BigInt(UNIT_PLACES);
+    let units = unitsForCents(sizeCents, limitTicks, rate);
     let limit = 'units rounded down to 6 decimal places';
-    if (!eligibility.fractionalUnits) { units -= units % 10n ** BigInt(UNIT_PLACES); limit = 'whole units only'; }
-    if (units > maxUnits) { units = eligibility.fractionalUnits ? maxUnits : maxUnits - maxUnits % 10n ** BigInt(UNIT_PLACES); limit = `eToro's ${eligibility.maxUnits} units per order`; }
+    if (!eligibility.fractionalUnits) { units -= units % whole; limit = 'whole units only'; }
+    if (units > maxUnits) { units = eligibility.fractionalUnits ? maxUnits : maxUnits - maxUnits % whole; limit = `eToro's ${eligibility.maxUnits} units per order`; }
     if (units <= 0n) return { block: 'Size buys no units' };
-    const product = units * perUnit;
-    const costCents = (product + CENTS_SCALE - 1n) / CENTS_SCALE;
-    const floorCents = product / CENTS_SCALE;
-    if (costCents > BigInt(Number.MAX_SAFE_INTEGER)) return { block: 'Size is too large to compute' };
-    if (floorCents < BigInt(eligibility.minimumCents)) return { block: `Size US$${(Number(floorCents) / 100).toFixed(2)} is under eToro's minimum US$${(eligibility.minimumCents / 100).toFixed(2)}` };
+    const cost = quoteCostCents(units, limitTicks, rate);
+    if (cost.ceil > BigInt(Number.MAX_SAFE_INTEGER)) return { block: 'Size is too large to compute' };
+    if (cost.floor < BigInt(eligibility.minimumCents)) return { block: `Size US$${(Number(cost.floor) / 100).toFixed(2)} is under eToro's minimum US$${(eligibility.minimumCents / 100).toFixed(2)}` };
     const stop = limitTicks * BigInt(10_000 - bps(config.stopLossPct)) / 10_000n;
     const target = (limitTicks * BigInt(10_000 + bps(config.takeProfitPct)) + 9_999n) / 10_000n;
     if (stop <= 0n || stop >= limitTicks || target <= limitTicks) return { block: 'Stop or target cannot be set' };
-    return { costCents: Number(costCents), limit, order: { symbol: proposal.symbol, instrumentId: proposal.instrumentId, units: Number(fixed(units, UNIT_PLACES)),
-      limitRate: Number(fixed(limitTicks, PRICE_PLACES)), stopLossRate: Number(fixed(stop, PRICE_PLACES)), takeProfitRate: Number(fixed(target, PRICE_PLACES)) } };
+    return { costCents: Number(cost.ceil), limit, order: { symbol: proposal.symbol, instrumentId: proposal.instrumentId, units: unscaled(units, UNIT_PLACES),
+      limitRate: unscaled(limitTicks, PRICE_PLACES), stopLossRate: unscaled(stop, PRICE_PLACES), takeProfitRate: unscaled(target, PRICE_PLACES) } };
   }
 
-  // The unsettled opens the journal holds, each at the dollar cost the engine approved it at. An
-  // intent with no matching approval cannot be costed, and blocks every buy.
-  function pendingFrom(journal: Pick<Journal, 'unresolved'>): PendingOpen[] {
-    return journal.unresolved().filter((intent: Intent) => intent.kind === 'open').map(intent => {
+  // The opens the account snapshot may not show yet: those the journal holds unsettled, and those
+  // it saw fill after the snapshot was read whose position the snapshot does not list. Each counts
+  // at the dollar cost saved for its own intent; one without a saved cost blocks every buy.
+  function pendingFrom(journal: Pick<Journal, 'unresolved' | 'openFilledSince'>, account: AccountInputs): PendingOpen[] {
+    const snapshotAt = typeof account?.at === 'string' ? Date.parse(account.at) : NaN;
+    if (!Number.isFinite(snapshotAt) || !Array.isArray(account.positions)) throw new Error('The account snapshot has no readable time');
+    const shown = new Set(account.positions.map(item => item?.positionId));
+    const opens = [...journal.unresolved().filter((intent: Intent) => intent.kind === 'open'),
+      ...journal.openFilledSince(new Date(snapshotAt).toISOString()).filter(intent => intent.positionId === null || !shown.has(intent.positionId))];
+    return opens.map(intent => {
       const payload = intent.payload as OpenOrder;
-      const cost = store.approvedCost(orderKey(payload));
-      if (cost === null || !positiveId(payload.instrumentId)) throw new Error(`Unsettled order ${intent.id} has no approval to cost it`);
-      return { instrumentId: payload.instrumentId, notionalCents: cost };
+      const cost = store.intentCost(intent.id);
+      if (cost === null || !positiveId(payload.instrumentId)) throw new Error(`Order ${intent.id} has no saved cost`);
+      return { instrumentId: payload.instrumentId, notionalCents: cost, orderId: intent.orderId };
     });
   }
 
   // Checks a buy against the gates with the journal's unsettled orders and, when it passes, sends
-  // it once through the journal. The journal, not the caller, says what is unsettled.
-  async function placeBuy(journal: Pick<Journal, 'unresolved' | 'submitOpen'>, broker: Pick<EtoroBroker, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>) {
+  // it once through the journal. The journal, not the caller, says what is unsettled. The switch is
+  // read once for the decision, and again by the broker immediately before the order is written.
+  async function placeBuy(journal: Pick<Journal, 'unresolved' | 'openFilledSince' | 'submitOpen'>, broker: Pick<EtoroBroker, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>) {
+    const switchState = killSwitch();
     let verdict: Verdict;
-    if (killSwitch().on) verdict = check(proposal, { ...inputs, pending: [] });
+    if (switchState.on) verdict = refuse(proposal, 1, `Kill switch on: ${switchState.reasons.join('; ')}`);
     else {
       let pending: PendingOpen[] | null = null;
-      try { pending = pendingFrom(journal); } catch { /* an unreadable journal blocks below */ }
+      try { pending = pendingFrom(journal, inputs.account); } catch { /* an unreadable journal blocks below */ }
       verdict = pending ? check(proposal, { ...inputs, pending }) : refuse(proposal, 6, 'Unsettled orders cannot be read from the journal');
     }
     if (!verdict.approved) return { verdict, intent: null };
-    return { verdict, intent: await journal.submitOpen(broker, verdict.order) };
+    const costCents = verdict.costCents;
+    // The journal names the saved intent's id as the request id; its cost is saved under it before
+    // anything is written, or the order is not sent.
+    const guarded = {
+      open: (order: OpenOrder, requestId: string) => {
+        try { store.bindIntentCost(requestId, costCents, now()); } catch { throw new NotSentError('The order\'s approved cost could not be saved'); }
+        return broker.open(order, requestId, sendGuard);
+      },
+    };
+    return { verdict, intent: await journal.submitOpen(guarded, verdict.order) };
   }
 
-  // A close passes the kill switch and the market gate only: it never adds exposure.
-  function checkClose(position: HeldPosition, stock: Pick<StockInputs, 'exchangeOpen' | 'currentlyTradable'>): { approved: true } | { approved: false; gate: number; reason: string } {
+  // A close passes the kill switch, the market gate and the daily order count only: it never adds
+  // exposure. A close made while the 10% drawdown halt is in force is the forced liquidation the
+  // halt requires, so the daily count never stops it and it does not count toward it.
+  function checkClose(position: HeldPosition, market: CloseMarket): { approved: true } | { approved: false; gate: number; reason: string } {
     const at = now();
     const switchState = killSwitch();
-    const blocked = switchState.on ? { gate: 1, reason: `Kill switch on: ${switchState.reasons.join('; ')}` }
-      : stock?.exchangeOpen !== true ? { gate: 2, reason: 'Exchange closed' }
-      : stock.currentlyTradable !== true ? { gate: 2, reason: 'eToro says the stock is not currently tradable' }
-      : !positiveId(position?.positionId) || !positiveId(position.instrumentId) ? { gate: 0, reason: 'Invalid position' } : null;
+    let blocked = switchState.on ? { gate: 1, reason: `Kill switch on: ${switchState.reasons.join('; ')}` }
+      : !positiveId(position?.positionId) || !positiveId(position.instrumentId) ? { gate: 0, reason: 'Invalid position' }
+      : market?.instrumentId !== position.instrumentId ? { gate: 2, reason: 'Market inputs are for another stock' }
+      : market.exchangeOpen !== true ? { gate: 2, reason: 'Exchange closed' }
+      : market.currentlyTradable !== true ? { gate: 2, reason: 'eToro says the stock is not currently tradable' } : null;
+    let forced = false;
+    if (!blocked) {
+      // Saved loss state that cannot be read gives no halt to exempt the close, so it is counted.
+      try { forced = store.lossState().halted; } catch { forced = false; }
+      if (!forced) {
+        try {
+          const ordersToday = store.ordersApprovedOn(londonDate(at));
+          if (ordersToday >= config.maxOrdersPerDay) blocked = { gate: 8, reason: `${ordersToday} orders approved today, the most is ${config.maxOrdersPerDay}` };
+        } catch (error) { blocked = { gate: 8, reason: `Engine error: ${error instanceof Error ? error.message : 'unknown'}` }; }
+      }
+    }
     if (blocked) {
       logBlock(at, blocked.gate, blocked.reason, typeof position?.symbol === 'string' ? position.symbol : '?', position?.valueCents, `close position ${position?.positionId}`);
       return { approved: false, ...blocked };
     }
-    store.logEvent(at, { kind: 'approve', gate: 2, gateName: GATES[1], limit: 'close', symbol: position.symbol, beforeCents: wholeCents(position.valueCents) ? position.valueCents : 0,
-      afterCents: wholeCents(position.valueCents) ? position.valueCents : 0, detail: `close position ${position.positionId}` });
+    store.logEvent(at, { kind: 'approve', gate: forced ? 7 : 8, gateName: forced ? GATES[6] : GATES[7], limit: forced ? 'forced close' : 'close', symbol: position.symbol,
+      beforeCents: wholeCents(position.valueCents) ? position.valueCents : 0, afterCents: wholeCents(position.valueCents) ? position.valueCents : 0, detail: `close position ${position.positionId}` });
     return { approved: true };
   }
 
-  async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<EtoroBroker, 'close'>, position: HeldPosition, stock: Pick<StockInputs, 'exchangeOpen' | 'currentlyTradable'>) {
-    const verdict = checkClose(position, stock);
+  async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<EtoroBroker, 'close'>, position: HeldPosition, market: CloseMarket) {
+    const verdict = checkClose(position, market);
     if (!verdict.approved) return { ...verdict, intent: null };
-    return { approved: true as const, intent: await journal.submitClose(broker, position.positionId, position.instrumentId!) };
+    const guarded = { close: (positionId: number, instrumentId: number, requestId: string) => broker.close(positionId, instrumentId, requestId, sendGuard) };
+    return { approved: true as const, intent: await journal.submitClose(guarded, position.positionId, position.instrumentId!) };
   }
 
   return { check, checkClose, placeBuy, placeClose, markEquity, restart, killSwitch, setKillSwitch, events: store.events };

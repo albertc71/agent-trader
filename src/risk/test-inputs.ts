@@ -12,14 +12,17 @@ export const NOW = new Date('2026-12-04T15:00:00Z');
 
 export const AAPL_BUY: Proposal = { side: 'buy', symbol: 'AAPL', instrumentId: 1001, notionalCents: 400_000, limitRate: 238.5 };
 
-export const account = (): AccountInputs => ({ equityCents: 10_000_000, cashCents: 9_000_000, positions: [] });
+// The portfolio as read 20 seconds before each check.
+export const account = (): AccountInputs => ({ at: '2026-12-04T14:59:40Z', equityCents: 10_000_000, cashCents: 9_000_000, heldOrderIds: [], positions: [] });
 
 export const stock = (): StockInputs => ({
+  symbol: 'AAPL',
+  instrumentId: 1001,
   exchangeOpen: true,
   currentlyTradable: true,
-  quote: { ask: 238.53, bid: 238.41, at: '2026-12-04T14:59:30Z' },
+  quote: { instrumentId: 1001, ask: 238.53, bid: 238.41, at: '2026-12-04T14:59:30Z' },
   usdPerQuoteUnit: 1,
-  eligibility: { minimumCents: 1000, maxUnits: 10_000, fractionalUnits: true },
+  eligibility: { instrumentId: 1001, minimumCents: 1000, maxUnits: 10_000, fractionalUnits: true },
   chartCondition: true,
   entryMatch: 0.86,
   news: [],
@@ -28,7 +31,8 @@ export const stock = (): StockInputs => ({
 // Vodafone on the London session: quoted in pence, with the pound at US$1.2715, so one penny is
 // US$0.012715.
 export const VOD_BUY: Proposal = { side: 'buy', symbol: 'VOD.L', instrumentId: 3001, notionalCents: 300_000, limitRate: 72.4 };
-export const vodStock = (): StockInputs => ({ ...stock(), quote: { ask: 72.36, bid: 72.3, at: '2026-12-04T10:59:40Z' }, usdPerQuoteUnit: 0.012715 });
+export const vodStock = (): StockInputs => ({ ...stock(), symbol: 'VOD.L', instrumentId: 3001, quote: { instrumentId: 3001, ask: 72.36, bid: 72.3, at: '2026-12-04T10:59:40Z' },
+  usdPerQuoteUnit: 0.012715, eligibility: { instrumentId: 3001, minimumCents: 1000, maxUnits: 10_000, fractionalUnits: true } });
 export const VOD_NOW = new Date('2026-12-04T11:00:00Z');
 export const ukPlan = (): Plan => ({ ...plan(), market: 'uk' });
 

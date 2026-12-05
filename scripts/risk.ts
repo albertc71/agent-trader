@@ -6,14 +6,16 @@
 //   npm run risk -- try-close close.json   (a position and its market: exchangeOpen, currentlyTradable)
 //   npm run risk -- equity account.json
 //   npm run risk -- restart <equity cents>
-//   npm run risk -- spend allow <estimate US$> | spend record <US$> <purpose>
+//   npm run risk -- spend reserve <most US$> [purpose] | spend settle <reservation> <US$> | spend record <US$> <purpose>
+// try and try-close are previews: they print the verdict and the rows a live check would write, and
+// then discard those writes, so a preview spends no daily order and moves no loss state.
 // Options: --data <folder> (default data), --config <file> (default config/risk.json),
 // --now <ISO time> to evaluate at another time.
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { DEFAULT_CONFIG_PATH, describeRiskConfig, loadRiskConfig } from '../src/risk/config.ts';
-import { openRiskStore } from '../src/risk/store.ts';
+import { londonDate, openRiskStore } from '../src/risk/store.ts';
 import { createRiskEngine } from '../src/risk/engine.ts';
 import { createSpendCap } from '../src/risk/spend.ts';
 
@@ -32,8 +34,8 @@ const spend = createSpendCap({ config, store, now });
 const dollars = (cents: number) => `US$${(cents / 100).toFixed(2)}`;
 const readJson = (path: string | undefined) => { if (!path) throw new Error('A JSON file is required'); return JSON.parse(readFileSync(path, 'utf8')); };
 
-function printEvents(count: number) {
-  for (const event of engine.events(count).reverse()) {
+function printEvents(count: number, events = engine.events(count)) {
+  for (const event of [...events].reverse()) {
     console.log(`  ${event.at} ${event.kind} gate ${event.gate} ${event.gateName} | ${event.symbol} | ${event.limit} | before ${dollars(event.beforeCents)} after ${dollars(event.afterCents)}`);
   }
 }
@@ -46,6 +48,7 @@ switch (command) {
     console.log(`Kill switch: ${switchState.on ? `ON (${switchState.reasons.join('; ')})` : 'off'}`);
     const loss = store.lossState();
     console.log(`Loss rules: day ${loss.day ?? '-'} start ${loss.dayStartCents === null ? '-' : dollars(loss.dayStartCents)}, peak ${loss.peakCents === null ? '-' : dollars(loss.peakCents)}, buys paused on ${loss.pausedDay ?? '-'}, halted ${loss.halted}`);
+    console.log(`Orders approved today: ${store.ordersApprovedOn(londonDate(now()))} of ${config.maxOrdersPerDay}, forced closes not counted`);
     console.log(`AI spend today: US$${(spend.spentToday() / 1e6).toFixed(4)} of US$${config.aiDailySpendCapUsd}`);
     console.log('Latest clamp journal rows:');
     printEvents(10);
@@ -60,18 +63,27 @@ switch (command) {
   }
   case 'try': {
     const input = readJson(rest[0]);
-    const verdict = engine.check(input.proposal, { account: input.account, stock: input.stock, plan: input.plan ?? null, pending: input.pending ?? [] });
+    const before = engine.events(1)[0]?.seq ?? 0;
+    const { verdict, rows } = store.preview(() => {
+      const verdict = engine.check(input.proposal, { account: input.account, stock: input.stock, plan: input.plan ?? null, pending: input.pending ?? [] });
+      return { verdict, rows: engine.events(50).filter(event => event.seq > before) };
+    });
     console.log(`Proposal: ${input.proposal.side} ${input.proposal.symbol} ${dollars(input.proposal.notionalCents)} limit ${input.proposal.limitRate}`);
     for (const clamp of verdict.clamps) console.log(`  clamp gate ${clamp.gate} ${clamp.gateName}: ${clamp.limit}, ${dollars(clamp.beforeCents)} -> ${dollars(clamp.afterCents)}`);
     if (verdict.approved) console.log(`APPROVED cost ${dollars(verdict.costCents)}: ${JSON.stringify(verdict.order)} leverage ${config.leverage}`);
     else console.log(`BLOCKED at gate ${verdict.gate} ${verdict.gateName}: ${verdict.reason}`);
+    console.log('Rows a live check would write (preview, not saved):');
+    printEvents(rows.length, rows);
     break;
   }
   case 'try-close': {
     const input = readJson(rest[0]);
-    const verdict = engine.checkClose(input.position, input.market);
+    const before = engine.events(1)[0]?.seq ?? 0;
+    const { verdict, rows } = store.preview(() => ({ verdict: engine.checkClose(input.position, input.market), rows: engine.events(10).filter(event => event.seq > before) }));
     console.log(`Close: ${input.position?.symbol} position ${input.position?.positionId}`);
     console.log(verdict.approved ? 'APPROVED close' : `BLOCKED at gate ${verdict.gate}: ${verdict.reason}`);
+    console.log('Rows a live check would write (preview, not saved):');
+    printEvents(rows.length, rows);
     break;
   }
   case 'equity': {
@@ -87,14 +99,17 @@ switch (command) {
     break;
   }
   case 'spend': {
-    const micros = Math.round(Number(rest[1]) * 1_000_000);
-    if (rest[0] === 'allow') {
-      const result = spend.allowPlanningCall(micros);
-      console.log(result.allowed ? `ALLOWED: US$${(result.spentMicros! / 1e6).toFixed(4)} spent today` : `REFUSED: ${result.reason}`);
+    const usd = (text: string | undefined) => Math.round(Number(text) * 1_000_000);
+    if (rest[0] === 'reserve') {
+      const result = spend.reservePlanningCall(usd(rest[1]), rest[2] ?? 'planning call');
+      console.log(result.allowed ? `RESERVED as ${result.reservationId}: US$${(spend.spentToday() / 1e6).toFixed(4)} spent or reserved today` : `REFUSED: ${result.reason}`);
+    } else if (rest[0] === 'settle') {
+      spend.settle(Number(rest[1]), usd(rest[2]));
+      console.log(`Settled reservation ${rest[1]} at US$${(usd(rest[2]) / 1e6).toFixed(4)}; US$${(spend.spentToday() / 1e6).toFixed(4)} spent or reserved today`);
     } else if (rest[0] === 'record') {
-      spend.record(micros, rest[2] ?? 'planning call');
-      console.log(`Recorded US$${(micros / 1e6).toFixed(4)}; US$${(spend.spentToday() / 1e6).toFixed(4)} spent today`);
-    } else throw new Error('Use spend allow <US$> or spend record <US$> <purpose>');
+      spend.record(usd(rest[1]), rest[2] ?? 'planning call');
+      console.log(`Recorded US$${(usd(rest[1]) / 1e6).toFixed(4)}; US$${(spend.spentToday() / 1e6).toFixed(4)} spent or reserved today`);
+    } else throw new Error('Use spend reserve <US$> [purpose], spend settle <reservation> <US$> or spend record <US$> <purpose>');
     break;
   }
   default:

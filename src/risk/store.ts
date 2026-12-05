@@ -53,18 +53,28 @@ CREATE TABLE IF NOT EXISTS ai_spend (
   micros INTEGER NOT NULL CHECK (micros >= 0),
   purpose TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS intent_costs (intent_id TEXT PRIMARY KEY, cents INTEGER NOT NULL CHECK (cents > 0), at TEXT NOT NULL);
 `;
+
+// Thrown when saved safety state is present but not in the shape the engine wrote, so the engine
+// blocks instead of reading it as off or clear.
+export class UnreadableStateError extends Error {}
 
 export function openRiskStore(path: string) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   db.exec(SCHEMA);
+  // reserved rows hold a planning call's most it may cost until its charge is known.
+  if (!(db.prepare('PRAGMA table_info(ai_spend)').all() as { name: string }[]).some(column => column.name === 'state')) {
+    db.exec("ALTER TABLE ai_spend ADD COLUMN state TEXT NOT NULL DEFAULT 'charged' CHECK (state IN ('charged', 'reserved'))");
+  }
 
   const readState = db.prepare('SELECT value FROM risk_state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO risk_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  // undefined when nothing was ever saved under the key; a saved null comes back as null.
   const get = (key: string): unknown => {
     const row = readState.get(key) as { value: string } | undefined;
-    return row ? JSON.parse(row.value) : null;
+    return row ? JSON.parse(row.value) : undefined;
   };
   const set = (key: string, value: unknown) => { writeState.run(key, JSON.stringify(value)); };
 
@@ -81,31 +91,76 @@ export function openRiskStore(path: string) {
       symbol: row.symbol, beforeCents: row.before_cents, afterCents: row.after_cents, detail: row.detail ?? null }));
   }
 
-  const buysApprovedOn = (day: string) => (db.prepare("SELECT COUNT(*) AS n FROM risk_events WHERE day = ? AND kind = 'approve' AND limit_name = 'buy'").get(day) as { n: number }).n;
+  // Approved buys and closes count toward the day's order limit; a forced close during a drawdown
+  // halt is journaled as 'forced close' and does not.
+  const ordersApprovedOn = (day: string) => (db.prepare("SELECT COUNT(*) AS n FROM risk_events WHERE day = ? AND kind = 'approve' AND limit_name IN ('buy', 'close')").get(day) as { n: number }).n;
 
-  // The US cents the engine last approved an open order at, found by the order's saved text.
-  const approvedCost = (detail: string) => (db.prepare("SELECT after_cents AS n FROM risk_events WHERE kind = 'approve' AND limit_name = 'buy' AND detail = ? ORDER BY seq DESC LIMIT 1").get(detail) as { n: number } | undefined)?.n ?? null;
+  // The US cents an open order intent was approved at, saved under the journal's intent id before
+  // the order is written to eToro.
+  function bindIntentCost(intentId: string, cents: number, at: Date) {
+    if (!Number.isSafeInteger(cents) || cents <= 0) throw new RangeError('Cost must be whole positive cents');
+    db.prepare('INSERT INTO intent_costs (intent_id, cents, at) VALUES (?, ?, ?)').run(intentId, cents, at.toISOString());
+  }
+  const intentCost = (intentId: string) => (db.prepare('SELECT cents FROM intent_costs WHERE intent_id = ?').get(intentId) as { cents: number } | undefined)?.cents ?? null;
 
+  // Each value is either never saved or in the shape markEquity and restart write.
   function lossState(): LossState {
-    return { day: get('loss.day') as string | null, dayStartCents: get('loss.dayStart') as number | null, peakCents: get('loss.peak') as number | null,
-      pausedDay: get('loss.pausedDay') as string | null, halted: get('loss.halted') === true };
+    const read = <T>(key: string, valid: (value: unknown) => boolean): T | null => {
+      const value = get(key);
+      if (value === undefined) return null;
+      if (!valid(value)) throw new UnreadableStateError(`Saved ${key} cannot be read`);
+      return value as T;
+    };
+    const day = (value: unknown) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+    const cents = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
+    return { day: read<string>('loss.day', day), dayStartCents: read<number>('loss.dayStart', cents), peakCents: read<number>('loss.peak', cents),
+      pausedDay: read<string>('loss.pausedDay', day), halted: read<boolean>('loss.halted', value => typeof value === 'boolean') === true };
   }
 
   // Runs a change to several state keys as one transaction, so a stop part-way never leaves a
-  // halt recorded without its peak, or the reverse.
+  // halt recorded without its peak, or the reverse. Inside another transaction it is a savepoint.
   function transaction<T>(run: () => T): T {
+    const nested = db.isTransaction;
+    db.exec(nested ? 'SAVEPOINT change' : 'BEGIN IMMEDIATE');
+    try { const result = run(); db.exec(nested ? 'RELEASE change' : 'COMMIT'); return result; } catch (error) {
+      db.exec(nested ? 'ROLLBACK TO change; RELEASE change' : 'ROLLBACK'); throw error;
+    }
+  }
+
+  // Runs a check whose writes are thrown away afterwards, so a preview reads the live state and
+  // its rows but changes nothing a later decision reads.
+  function preview<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE');
-    try { const result = run(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+    try { return run(); } finally { db.exec('ROLLBACK'); }
   }
 
+  // Charged spend plus every open reservation for the London day.
   const spentOn = (day: string) => (db.prepare('SELECT COALESCE(SUM(micros), 0) AS n FROM ai_spend WHERE day = ?').get(day) as { n: number }).n;
-  const insertSpend = db.prepare('INSERT INTO ai_spend (at, day, micros, purpose) VALUES (?, ?, ?, ?)');
+  const insertSpend = db.prepare('INSERT INTO ai_spend (at, day, micros, purpose, state) VALUES (?, ?, ?, ?, ?)');
+  const wholeMicros = (micros: number) => { if (!Number.isSafeInteger(micros) || micros < 0) throw new RangeError('Spend must be whole non-negative micro-dollars'); };
   function recordSpend(at: Date, micros: number, purpose: string) {
-    if (!Number.isSafeInteger(micros) || micros < 0) throw new RangeError('Spend must be whole non-negative micro-dollars');
-    insertSpend.run(at.toISOString(), londonDate(at), micros, purpose);
+    wholeMicros(micros);
+    insertSpend.run(at.toISOString(), londonDate(at), micros, purpose, 'charged');
+  }
+  // Reserves maxMicros for one call when the day's spend and reservations leave room under
+  // capMicros, in one transaction so two callers cannot both take the last room. Returns the
+  // reservation's id, or null when there is no room.
+  function reserveSpend(at: Date, maxMicros: number, capMicros: number, purpose: string): number | null {
+    wholeMicros(maxMicros);
+    return transaction(() => {
+      if (spentOn(londonDate(at)) + maxMicros > capMicros) return null;
+      return Number(insertSpend.run(at.toISOString(), londonDate(at), maxMicros, purpose, 'reserved').lastInsertRowid);
+    });
+  }
+  // Replaces a reservation with what the call was charged, on the day it was reserved.
+  function settleSpend(id: number, micros: number) {
+    wholeMicros(micros);
+    const changed = db.prepare("UPDATE ai_spend SET micros = ?, state = 'charged' WHERE seq = ? AND state = 'reserved'").run(micros, id).changes;
+    if (changed !== 1) throw new RangeError(`No open spend reservation ${id}`);
   }
 
-  return { get, set, transaction, logEvent, events, buysApprovedOn, approvedCost, lossState, spentOn, recordSpend, close: () => db.close() };
+  return { get, set, transaction, preview, logEvent, events, ordersApprovedOn, bindIntentCost, intentCost, lossState, spentOn, recordSpend, reserveSpend, settleSpend,
+    close: () => db.close() };
 }
 
 export type RiskStore = ReturnType<typeof openRiskStore>;
