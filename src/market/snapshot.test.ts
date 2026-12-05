@@ -6,9 +6,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { openMarketStore } from './store.ts';
 import type { MarketStore } from './store.ts';
-import { buildSnapshot, FIVE_MINUTE_HISTORY, UK_NEWS_NOTE } from './snapshot.ts';
+import { buildSnapshot, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
 import { computeIndicators } from './indicators.ts';
 import type { Candle } from '../broker/etoro.ts';
 
@@ -185,6 +186,32 @@ test('Spec snapshot: quotes are chosen by the moment they stand for, and one who
 // 3 Dec close moved down to 234.00 the open is a gap up, and every 4 Dec bar stays above it (the lowest,
 // 236.62, is the 10:50 New York bar). With that bar missing, a quote at 233.90 in its slot decides the
 // gap bucket: a trade there shows the gap filled, a bid-ask midpoint shows nothing traded.
+// The fixture is a file the version before rule versions wrote with its own code: AAPL's real bars for
+// 4 Dec and a newest quote at 17:00:08 with no trade, its bid-ask midpoint 236.20 below every bar's low.
+// That version counted the midpoint in the session low; today's rules count only trades (236.62).
+test('Spec replay: a snapshot built under earlier calculation rules is kept as saved and reported apart from one that no longer rebuilds the same', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const file = join(dir, 'market.sqlite');
+  try {
+    const old = new DatabaseSync(file);
+    old.exec(readFileSync(new URL('../fixtures/market-before-rule-versions.sql', import.meta.url), 'utf8'));
+    old.close();
+    const store = openMarketStore(file);
+    try {
+      const at = '2026-12-04T17:00:10.000Z';
+      const [legacy] = store.snapshots('AAPL');
+      assert.deepEqual([legacy.rules, (legacy.data as any).indicators.sessionLow], [0, 346]);
+      assert.equal(replayOutcome(store, AAPL, legacy), 'earlier rules');
+      store.putSnapshot('AAPL', at, SNAPSHOT_RULES, () => buildSnapshot(store, AAPL, new Date(at)));
+      const [kept, current] = store.snapshots('AAPL');
+      assert.deepEqual(kept, legacy);
+      assert.deepEqual([current.rules, (current.data as any).indicators.sessionLow], [SNAPSHOT_RULES, 236.62]);
+      assert.equal(replayOutcome(store, AAPL, current), 'same');
+      assert.equal(replayOutcome(store, AAPL, { ...current, data: { ...(current.data as object), session: 'closed' } }), 'differs');
+    } finally { store.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('Spec snapshot: only a traded price back through the prior close fills the gap, not a bid-ask midpoint', () => {
   for (const [lastExecution, expected] of [[233.9, 'gap up filled'], [null, 'gap up, fill unknown']] as const) {
     const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));

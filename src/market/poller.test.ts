@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createPoller } from './poller.ts';
 import type { MarketBroker } from './poller.ts';
 import { openMarketStore } from './store.ts';
-import { buildSnapshot, replaySnapshot } from './snapshot.ts';
+import { buildSnapshot, replaySnapshot, SNAPSHOT_RULES } from './snapshot.ts';
 import { noteOrderState, sessionState } from './sessions.ts';
 import { manualClock } from '../broker/test-request.ts';
 import { BrokerStatusError } from '../broker/transport.ts';
@@ -375,7 +375,7 @@ test('Spec replay: a write in the same millisecond as a snapshot, after it, thro
   try {
     const at = '2026-12-04T17:00:00.000Z';
     first.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
-    first.putSnapshot('AAPL', at, () => buildSnapshot(first, STOCKS[0], new Date(at)));
+    first.putSnapshot('AAPL', at, SNAPSHOT_RULES, () => buildSnapshot(first, STOCKS[0], new Date(at)));
     // Another connection, as another process or a poller started again would hold.
     noteOrderState(other, 1001, { state: 'pending', statusId: 11 }, at);
     other.putRates([{ ...RATES[1001], date: '2026-12-04T16:59:58.000Z' }], at);

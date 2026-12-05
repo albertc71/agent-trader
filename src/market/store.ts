@@ -113,7 +113,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
   at TEXT NOT NULL,
   data TEXT NOT NULL,
   -- The write counter when it was built: it saw the rows numbered up to this.
-  through INTEGER NOT NULL
+  through INTEGER NOT NULL,
+  -- The version of the calculation rules that built it; 0 for a snapshot from before versions were kept.
+  rules INTEGER NOT NULL
 );
 `;
 // Reads walk these from the newest row back and stop at the first that counts, so their work does not
@@ -128,7 +130,7 @@ CREATE INDEX IF NOT EXISTS candles_by_read ON candles (instrument_id, interval, 
 // Rates and candles are copied into tables keyed by ord, numbered newest read highest, since their
 // old keys merged two reads stamped with the same millisecond.
 const ADDED_COLUMNS: readonly [table: string, column: string][] = [
-  ['instruments', 'ord'], ['session_flags', 'ord'], ['news_symbols', 'ord'], ['filings', 'ord'], ['snapshots', 'through'],
+  ['instruments', 'ord'], ['session_flags', 'ord'], ['news_symbols', 'ord'], ['filings', 'ord'], ['snapshots', 'through'], ['snapshots', 'rules'],
 ];
 const REKEYED: Readonly<Record<'rates' | 'candles', string>> = {
   rates: `
@@ -188,6 +190,13 @@ export interface SessionFlag {
   open: boolean | null;
   source: string;
   at: string;
+}
+
+export interface SavedSnapshot {
+  at: string;
+  through: number;
+  rules: number;
+  data: unknown;
 }
 
 export interface StoredRate extends Rate {
@@ -460,17 +469,17 @@ export function openMarketStore(path: string) {
     },
     // Builds a snapshot from the rows written so far and saves it with that point of the counter.
     // Rows written while it builds have later numbers, so it needs no write lock to build.
-    putSnapshot(symbol: string, at: string, build: () => unknown) {
+    putSnapshot(symbol: string, at: string, rules: number, build: () => unknown) {
       at = iso(at);
       const seen = (counter.get() as { n: number }).n;
       const data = JSON.stringify(readThrough(seen, build));
-      db.prepare('INSERT INTO snapshots (symbol, at, data, through) VALUES (?, ?, ?, ?)').run(symbol, at, data, seen);
+      db.prepare('INSERT INTO snapshots (symbol, at, data, through, rules) VALUES (?, ?, ?, ?, ?)').run(symbol, at, data, seen, rules);
     },
     // Runs read with only the rows numbered up to n visible, as a snapshot saved through n saw them.
     readThrough,
-    snapshots(symbol: string): { at: string; through: number; data: unknown }[] {
-      return (db.prepare('SELECT at, through, data FROM snapshots WHERE symbol = ? ORDER BY at, seq').all(symbol) as Record<string, any>[])
-        .map(row => ({ at: row.at, through: row.through, data: JSON.parse(row.data) }));
+    snapshots(symbol: string): SavedSnapshot[] {
+      return (db.prepare('SELECT at, through, rules, data FROM snapshots WHERE symbol = ? ORDER BY at, seq').all(symbol) as Record<string, any>[])
+        .map(row => ({ at: row.at, through: row.through, rules: row.rules, data: JSON.parse(row.data) }));
     },
     counts(): Record<string, number> {
       const result: Record<string, number> = {};

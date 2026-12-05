@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { observe, openMarketStore } from './store.ts';
 import type { NewsInput } from './store.ts';
 import { parseCompanyNews } from '../news/finnhub.ts';
+import { SNAPSHOT_RULES } from './snapshot.ts';
 
 function tempStore() {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-store-'));
@@ -224,7 +225,7 @@ const AAPL_1655 = { fromDate: '2026-12-04T16:55:00Z', open: 238.98, high: 346, l
 test('Spec replay: a bar read at 16:59:59.999 and stored after a 17:00 snapshot keeps its read time, stays unfinished and stays out of the snapshot', () => {
   const { store, cleanup } = tempStore();
   try {
-    store.putSnapshot('AAPL', '2026-12-04T17:00:00.000Z', () => null);
+    store.putSnapshot('AAPL', '2026-12-04T17:00:00.000Z', SNAPSHOT_RULES, () => null);
     store.putCandles(1001, 'FiveMinutes', [AAPL_1655], '2026-12-04T16:59:59.999Z');
     const live = store.candles(1001, 'FiveMinutes', '2026-12-04T17:00:00.000Z');
     assert.deepEqual(live.map(c => c.fetchedAt), ['2026-12-04T16:59:59.999Z']);
@@ -273,7 +274,7 @@ test('Spec replay: after the clock goes back, a bar read again unchanged is kept
     // The clock went back 4 s; this read of the same bar is the only one made by 16:59:57.
     assert.equal(store.putCandles(1001, 'FiveMinutes', [AAPL_1655], '2026-12-04T16:59:55.000Z'), 1);
     const at = '2026-12-04T16:59:57.000Z';
-    store.putSnapshot('AAPL', at, () => store.candles(1001, 'FiveMinutes', at));
+    store.putSnapshot('AAPL', at, SNAPSHOT_RULES, () => store.candles(1001, 'FiveMinutes', at));
     const [saved] = store.snapshots('AAPL');
     assert.deepEqual(saved.data, [{ ...AAPL_1655, fromDate: '2026-12-04T16:55:00.000Z', fetchedAt: '2026-12-04T16:59:55.000Z' }]);
     assert.deepEqual(store.readThrough(saved.through, () => store.candles(1001, 'FiveMinutes', saved.at)), saved.data);

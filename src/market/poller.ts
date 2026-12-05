@@ -7,7 +7,7 @@ import type { Finnhub } from '../news/finnhub.ts';
 import { FeedStatusError } from '../news/http.ts';
 import { hasNewsFeed } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
-import { buildSnapshot } from './snapshot.ts';
+import { buildSnapshot, SNAPSHOT_RULES } from './snapshot.ts';
 import { noteSearchFlag, sessionEvidence, sessionState } from './sessions.ts';
 import type { MarketStore } from './store.ts';
 
@@ -168,7 +168,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
 
   function takeSnapshots() {
     const now = new Date(clock.now());
-    for (const stock of stocks) store.putSnapshot(stock.symbol, now.toISOString(), () => buildSnapshot(store, stock, now));
+    for (const stock of stocks) store.putSnapshot(stock.symbol, now.toISOString(), SNAPSHOT_RULES, () => buildSnapshot(store, stock, now));
   }
 
   const jobs: Record<Job, () => Promise<void> | void> = {

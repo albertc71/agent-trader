@@ -1,25 +1,27 @@
 // Prints what the trader knows about each watchlist stock, built only from the SQLite file: the
 // numbers worked out in code, the named buckets Jev reads and recent news with its age in minutes.
-// With --replay it rebuilds every stored snapshot from the rows it saw and reports any that differ.
+// With --replay it rebuilds every stored snapshot from the rows it saw and reports any that differ;
+// one built under earlier calculation rules is counted apart and kept as saved.
 //   node scripts/market-snapshot.ts [--db data/market.sqlite] [--at <ISO time>] [--replay]
-import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { parseArgs } from 'node:util';
 import { openMarketStore } from '../src/market/store.ts';
-import { buildSnapshot, replaySnapshot } from '../src/market/snapshot.ts';
+import { buildSnapshot, replayOutcome } from '../src/market/snapshot.ts';
 import { WATCHLIST } from '../src/watchlist.ts';
 
 const { values } = parseArgs({ options: { db: { type: 'string', default: 'data/market.sqlite' }, at: { type: 'string' }, replay: { type: 'boolean', default: false } } });
 const store = openMarketStore(values.db);
 
 if (values.replay) {
-  let same = 0, differ = 0;
+  let same = 0, differ = 0, earlier = 0;
   for (const stock of WATCHLIST) {
     for (const saved of store.snapshots(stock.symbol)) {
-      const rebuilt = JSON.parse(JSON.stringify(replaySnapshot(store, stock, saved)));
-      if (isDeepStrictEqual(rebuilt, saved.data)) same++;
+      const outcome = replayOutcome(store, stock, saved);
+      if (outcome === 'same') same++;
+      else if (outcome === 'earlier rules') earlier++;
       else { differ++; console.log(`DIFFERS ${stock.symbol} at ${saved.at}`); }
     }
   }
-  console.log(`Replay: ${same} snapshots rebuilt the same, ${differ} differ`);
+  console.log(`Replay: ${same} snapshots rebuilt the same, ${differ} differ, ${earlier} built under earlier calculation rules kept as saved and not compared`);
   if (differ > 0 || same === 0) process.exitCode = 1;
 } else {
   const now = values.at ? new Date(values.at) : new Date();

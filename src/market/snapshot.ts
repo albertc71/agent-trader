@@ -3,8 +3,9 @@ import type { Indicators } from './indicators.ts';
 import { ageBucket, ageMinutes, bucketize } from './buckets.ts';
 import type { Buckets, SessionState } from './buckets.ts';
 import { sessionState } from './sessions.ts';
+import { isDeepStrictEqual } from 'node:util';
 import { observe } from './store.ts';
-import type { MarketStore } from './store.ts';
+import type { MarketStore, SavedSnapshot } from './store.ts';
 import { hasNewsFeed } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 
@@ -21,6 +22,10 @@ export const FIVE_MINUTE_HISTORY = 6000;
 // Quotes observed over this window before the snapshot can widen today's session low and high.
 const SESSION_QUOTES_MS = 24 * 60 * 60_000;
 export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
+// The version of the rules that turn stored rows into a snapshot, saved with each snapshot. Raise it
+// when a change makes the same rows give a different snapshot, so replay tells a snapshot built under
+// earlier rules apart from one that no longer rebuilds the same.
+export const SNAPSHOT_RULES = 1;
 
 export interface TaggedItem {
   headline: string;
@@ -45,6 +50,15 @@ export interface Snapshot {
 // Rebuilds a saved snapshot from the rows it saw.
 export function replaySnapshot(store: MarketStore, stock: WatchedStock, saved: { at: string; through: number }): Snapshot {
   return store.readThrough(saved.through, () => buildSnapshot(store, stock, new Date(saved.at)));
+}
+
+// What replaying a saved snapshot shows. One built under earlier rules is kept as saved and not
+// compared: today's rules giving another answer from the same rows is no failure of replay.
+export type ReplayOutcome = 'same' | 'differs' | 'earlier rules';
+
+export function replayOutcome(store: MarketStore, stock: WatchedStock, saved: SavedSnapshot): ReplayOutcome {
+  if (saved.rules !== SNAPSHOT_RULES) return 'earlier rules';
+  return isDeepStrictEqual(JSON.parse(JSON.stringify(replaySnapshot(store, stock, saved))), saved.data) ? 'same' : 'differs';
 }
 
 export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date): Snapshot {
