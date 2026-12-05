@@ -3,6 +3,7 @@
 //   npm run risk -- show
 //   npm run risk -- switch on|off
 //   npm run risk -- try proposal.json
+//   npm run risk -- try-close close.json   (a position and its market: exchangeOpen, currentlyTradable)
 //   npm run risk -- equity account.json
 //   npm run risk -- restart <equity cents>
 //   npm run risk -- spend allow <estimate US$> | spend record <US$> <purpose>
@@ -66,6 +67,13 @@ switch (command) {
     else console.log(`BLOCKED at gate ${verdict.gate} ${verdict.gateName}: ${verdict.reason}`);
     break;
   }
+  case 'try-close': {
+    const input = readJson(rest[0]);
+    const verdict = engine.checkClose(input.position, input.market);
+    console.log(`Close: ${input.position?.symbol} position ${input.position?.positionId}`);
+    console.log(verdict.approved ? 'APPROVED close' : `BLOCKED at gate ${verdict.gate}: ${verdict.reason}`);
+    break;
+  }
   case 'equity': {
     const account = readJson(rest[0]);
     const state = engine.markEquity(account);
@@ -90,6 +98,6 @@ switch (command) {
     break;
   }
   default:
-    throw new Error('Commands: show, switch, try, equity, restart, spend');
+    throw new Error('Commands: show, switch, try, try-close, equity, restart, spend');
 }
 store.close();
