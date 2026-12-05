@@ -7,6 +7,7 @@ import type { SessionState } from './buckets.ts';
 // which shows the exchange closed. The newest observation wins.
 
 export const WAITING_FOR_MARKET = 11;
+const WAITING_SOURCE = 'order-status-11';
 // A flag older than this no longer says whether the exchange is open now; the search that renews it
 // runs every 5 minutes.
 export const FLAG_FRESH_MS = 15 * 60_000;
@@ -20,11 +21,15 @@ export function noteSearchFlag(store: MarketStore, instrument: Instrument, at: s
 }
 
 export function noteOrderState(store: MarketStore, instrumentId: number, state: OpenState, at: string) {
-  if (state.state === 'pending' && state.statusId === WAITING_FOR_MARKET) store.putSessionFlag(instrumentId, false, 'order-status-11', at);
+  if (state.state === 'pending' && state.statusId === WAITING_FOR_MARKET) store.putSessionFlag(instrumentId, false, WAITING_SOURCE, at);
 }
 
+// A fresh flag decides. Once flags go stale, status 11 still keeps the exchange closed until a later
+// open flag: the order it came from waits for the market whatever the searches stopped saying.
 export function sessionState(store: MarketStore, instrumentId: number, asOf: string): SessionState {
   const flag = store.sessionFlag(instrumentId, asOf);
-  if (!flag || Date.parse(asOf) - Date.parse(flag.at) > FLAG_FRESH_MS) return 'unknown';
-  return flag.open ? 'open' : 'closed';
+  if (flag && Date.parse(asOf) - Date.parse(flag.at) <= FLAG_FRESH_MS) return flag.open ? 'open' : 'closed';
+  const waiting = store.sessionFlag(instrumentId, asOf, { source: WAITING_SOURCE });
+  const reopened = store.sessionFlag(instrumentId, asOf, { open: true });
+  return waiting && (!reopened || reopened.seq < waiting.seq) ? 'closed' : 'unknown';
 }
