@@ -90,7 +90,7 @@ switch (command) {
     const account = readJson(rest[0]);
     const state = engine.markEquity(account);
     console.log(`Reading given: ${dollars(account.equityCents)} read at ${account.at}`);
-    console.log(`Latest equity: ${dollars(state.lastCents!)} read at ${state.lastAt}, the equity the 5% halving is judged on`);
+    console.log(`Latest equity: ${dollars(state.lastCents!)} read at ${state.lastAt}, the equity the ${config.drawdownHalvePct}% halving is judged on`);
     console.log(`Drawdown: ${(state.drawdownBps / 100).toFixed(2)}% ${state.drawdownPeakCents === null ? 'with no earlier reading to measure it from' : `from ${dollars(state.drawdownPeakCents)}, the highest equity read before the latest since the restart`}`);
     console.log(`Loss rules: day ${state.day} start ${dollars(state.dayStartCents!)}, high-water mark ${dollars(state.peakCents!)}, buys paused on ${state.pausedDay ?? '-'}, halted ${state.halted}`);
     if (state.closeAll.length > 0) console.log(`Close all: ${state.closeAll.map(item => `${item.symbol} position ${item.positionId}`).join(', ')}`);

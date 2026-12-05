@@ -46,7 +46,7 @@ const FIELDS: Field[] = [
   { name: 'limitBandPct', label: 'Largest gap between limit and quote', unit: '% of quote', gate: '8 order shape', min: 0.01, max: 10, hundredths: true },
   { name: 'stopLossPct', label: 'Stop loss under the limit', unit: '%', gate: '8 order shape', min: 0.01, max: 50, hundredths: true },
   { name: 'takeProfitPct', label: 'Take profit over the limit', unit: '%', gate: '8 order shape', min: 0.01, max: 100, hundredths: true },
-  { name: 'maxOrdersPerDay', label: 'Most orders approved in a day, forced closes after a 10% drawdown excepted', unit: 'orders', gate: '8 order shape', min: 0, max: 1000, integer: true },
+  { name: 'maxOrdersPerDay', label: 'Most orders approved in a day, forced closes under the drawdown halt excepted', unit: 'orders', gate: '8 order shape', min: 0, max: 1000, integer: true },
   { name: 'aiDailySpendCapUsd', label: 'AI spend a day before planning calls stop', unit: 'US$', gate: 'AI spend cap', min: 0, max: 1000, hundredths: true },
 ];
 
