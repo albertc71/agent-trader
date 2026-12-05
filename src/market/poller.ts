@@ -65,8 +65,10 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
 
   const resolved = () => stocks.map(stock => ({ stock, id: store.instrumentId(stock.symbol) })).filter((item): item is { stock: WatchedStock; id: number } => item.id !== null);
 
-  // Instrument ids are looked up once and kept; the search that finds one also gives its open flag.
-  async function resolveInstruments() {
+  // Instrument ids are looked up once and kept; the search that finds one also gives its open flag,
+  // so it returns the symbols it resolved and the same round's session poll skips them.
+  async function resolveInstruments(): Promise<Set<string>> {
+    const resolvedNow = new Set<string>();
     for (const stock of stocks) {
       if (store.instrumentId(stock.symbol) !== null) continue;
       const found = await attempt('etoro', `resolve ${stock.symbol}`, () => broker.search(stock.symbol), items => `${items.length} exact matches`);
@@ -76,11 +78,14 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
       const at = stamp();
       store.putInstrument(stock.symbol, ids[0], found[0].displayName?.trim() || null, at);
       noteSearchFlag(store, found[0], at);
+      resolvedNow.add(stock.symbol);
     }
+    return resolvedNow;
   }
 
-  async function pollSessions() {
+  async function pollSessions(skip: ReadonlySet<string> = new Set()) {
     for (const { stock, id } of resolved()) {
+      if (skip.has(stock.symbol)) continue;
       const found = await attempt('etoro', `session ${stock.symbol}`, () => broker.search(stock.symbol),
         items => { const item = items.find(entry => entry.instrumentId === id); return item ? `isOpen ${item.isOpen} isExchangeOpen ${item.isExchangeOpen}` : 'instrument missing'; });
       const item = found?.find(entry => entry.instrumentId === id);
@@ -145,7 +150,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   }
 
   const jobs: Record<Job, () => Promise<void> | void> = {
-    sessions: async () => { await resolveInstruments(); await pollSessions(); unknownDue = true; },
+    sessions: async () => { await pollSessions(await resolveInstruments()); unknownDue = true; },
     rates: async () => { const includeUnknown = unknownDue; unknownDue = false; await pollRates(includeUnknown); },
     fiveMinute: () => pollCandles('FiveMinutes', true),
     daily: () => pollCandles('OneDay', false),

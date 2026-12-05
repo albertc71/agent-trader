@@ -93,6 +93,17 @@ test('Spec instrument ids: looked up once and read from the store afterwards', a
   } finally { env.cleanup(); }
 });
 
+// Review finding: a fresh start searched every stock twice, once to resolve it and again for its flag.
+test('Spec instrument ids: a fresh start searches each stock once, and the next sessions round once more', async () => {
+  const env = setup();
+  try {
+    await env.poller.runDue();
+    assert.deepEqual(env.calls.filter(call => call.startsWith('search')), ['search AAPL', 'search VOD.L']);
+    await runFor(env, 5 * 60_000 + 1000);
+    assert.deepEqual(env.calls.filter(call => call.startsWith('search')), ['search AAPL', 'search VOD.L', 'search AAPL', 'search VOD.L']);
+  } finally { env.cleanup(); }
+});
+
 test('Spec UK stocks: no news or filings call is ever made for a UK stock, and its snapshot says chart and plan only', async () => {
   const env = setup();
   try {
