@@ -121,7 +121,10 @@ export function computeIndicators({ market, daily, fiveMinute, price: quoted, no
   const nowMinute = Math.min(localTime(now, hours.zone).minute, hours.close);
   const minutesSinceOpen = intraday.length > 0 ? Math.max(0, nowMinute - hours.open) : null;
 
-  const earlier = [...sessions.entries()].filter(([date, bars]) => date < today && bars.every(bar => bar.candle.volume !== null)).slice(-VOLUME_DAYS).map(([, bars]) => bars);
+  // Only whole earlier sessions count: the oldest day in a 1,000-bar read usually starts part-way
+  // through, and a day missing its opening bars would understate the usual volume by any time of day.
+  const whole = (bars: { minute: number; candle: Candle }[]) => bars[0].minute === hours.open && bars[bars.length - 1].minute === hours.close - 5;
+  const earlier = [...sessions.entries()].filter(([date, bars]) => date < today && whole(bars) && bars.every(bar => bar.candle.volume !== null)).slice(-VOLUME_DAYS).map(([, bars]) => bars);
   const volumeDays = earlier.length;
   const enough = volumeDays >= MIN_VOLUME_DAYS;
   const volumeToday = intraday.length > 0 && intraday.every(candle => candle.volume !== null) ? sum(intraday) : null;

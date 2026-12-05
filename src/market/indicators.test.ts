@@ -43,7 +43,7 @@ test('Spec indicators: AAPL volume counts the regular session only and compares 
   close(aapl.volumeRatio, 0.907471);
 });
 
-test('Spec indicators: VOD.L at noon London - figures in London hours with nine earlier sessions of volume', () => {
+test('Spec indicators: VOD.L at noon London - figures in London hours, volume from eight whole earlier sessions', () => {
   const { now, daily, fiveMinute } = fixture.cases['VOD.L'];
   const vod = computeIndicators({ market: 'UK', daily, fiveMinute, price: null, now: new Date(now) });
   assert.deepEqual([vod.priorHigh, vod.priorLow, vod.priorClose, vod.price], [70.1, 68.65, 68.95, 67.75]);
@@ -52,8 +52,9 @@ test('Spec indicators: VOD.L at noon London - figures in London hours with nine 
   close(vod.atr14, 2.760714);
   close(vod.dayMovePct, 0.427757);
   close(vod.gapAtr, 0.452781);
-  assert.deepEqual([vod.sessionOpen, vod.sessionLow, vod.sessionHigh, vod.minutesSinceOpen, vod.volumeToday, vod.volumeDays], [68.80, 67.55, 68.85, 240, 10652773, 9]);
-  close(vod.volumeRatio, 0.697469);
+  assert.deepEqual([vod.sessionOpen, vod.sessionLow, vod.sessionHigh, vod.minutesSinceOpen, vod.volumeToday, vod.volumeDays], [68.80, 67.55, 68.85, 240, 10652773, 8]);
+  // The oldest read session, 23 Nov, starts at 09:40, so it is left out of the usual volume.
+  close(vod.volumeRatio, 0.668441);
 });
 
 test('Spec indicators: fewer than three earlier sessions of 5-minute bars leave volume unknown rather than a guess', () => {
@@ -83,4 +84,13 @@ test('Spec indicators: on Saturday no session is in progress and Friday is the p
   const saturday = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], price: 239.035, now: new Date('2026-12-05T15:00:00Z') });
   assert.equal(saturday.sessionToday, false);
   assert.deepEqual([saturday.priorHigh, saturday.priorLow, saturday.priorClose, saturday.sessionOpen, saturday.minutesSinceOpen], [239.66, 236.16, 239.02, null, null]);
+});
+
+test('Spec indicators: bars given newest first, as eToro returns them, give the same figures', () => {
+  for (const [symbol, market] of [['AAPL', 'US'], ['VOD.L', 'UK']] as const) {
+    const { now, daily, fiveMinute } = fixture.cases[symbol];
+    const oldestFirst = computeIndicators({ market, daily, fiveMinute, price: null, now: new Date(now) });
+    const newestFirst = computeIndicators({ market, daily: [...daily].reverse(), fiveMinute: [...fiveMinute].reverse(), price: null, now: new Date(now) });
+    assert.deepEqual(newestFirst, oldestFirst, symbol);
+  }
 });
