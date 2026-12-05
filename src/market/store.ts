@@ -38,8 +38,9 @@ CREATE INDEX IF NOT EXISTS session_flags_by_instrument ON session_flags (instrum
 CREATE TABLE IF NOT EXISTS rates (
   instrument_id INTEGER NOT NULL,
   fetched_at TEXT NOT NULL,
-  -- The moment the quote stands for in eToro's clock, else the moment it was read.
-  quoted_at TEXT NOT NULL,
+  -- The moment the quote stands for: eToro's quote time, or the moment it was read if that is earlier
+  -- or the quote has no time. NULL when its time is unreadable or too far after the read to trust.
+  quoted_at TEXT,
   ask REAL NOT NULL,
   bid REAL NOT NULL,
   last REAL,
@@ -132,9 +133,9 @@ const ADDED_COLUMNS: readonly [table: string, column: string][] = [
 const REKEYED: Readonly<Record<'rates' | 'candles', string>> = {
   rates: `
 ALTER TABLE rates RENAME TO rates_before_order;
-CREATE TABLE rates (instrument_id INTEGER NOT NULL, fetched_at TEXT NOT NULL, quoted_at TEXT NOT NULL, ask REAL NOT NULL, bid REAL NOT NULL,
+CREATE TABLE rates (instrument_id INTEGER NOT NULL, fetched_at TEXT NOT NULL, quoted_at TEXT, ask REAL NOT NULL, bid REAL NOT NULL,
   last REAL, quote_at TEXT, ord INTEGER NOT NULL, PRIMARY KEY (instrument_id, ord));
-INSERT INTO rates SELECT instrument_id, fetched_at, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', quote_at), fetched_at), ask, bid, last, quote_at,
+INSERT INTO rates SELECT instrument_id, fetched_at, NULL, ask, bid, last, quote_at,
   -ROW_NUMBER() OVER (PARTITION BY instrument_id ORDER BY fetched_at DESC) FROM rates_before_order;
 DROP TABLE rates_before_order;`,
   candles: `
@@ -191,26 +192,34 @@ export interface SessionFlag {
 
 export interface StoredRate extends Rate {
   fetchedAt: string;
+  // The moment the quote stands for, as representedTime gives it.
+  quotedAt: string;
 }
 
-// A quote's trade price, else its bid-ask midpoint, and the moment it stands for: when it was quoted,
-// or when it was read if that is earlier.
+// A quote's trade price, else its bid-ask midpoint, and the moment it stands for. traded says the price
+// is a trade: a midpoint is no evidence that anything traded at that price.
 export interface Observation {
   price: number;
   at: string;
+  traded: boolean;
 }
 
 // eToro's clock and this computer's can differ by seconds; a quote stamped later than this after it
 // was read has a broken time and is not used.
 export const QUOTE_CLOCK_SLACK_MS = 60_000;
 
+// The moment a quote read at `fetched` stands for: its own time, or the read if that is earlier or it
+// has none. null when its time cannot be read or lies past the slack, so the quote is not used.
+export function representedTime(date: string | null, fetched: string): string | null {
+  if (date === null) return iso(fetched);
+  const quoted = Date.parse(date);
+  if (!Number.isFinite(quoted) || quoted > Date.parse(fetched) + QUOTE_CLOCK_SLACK_MS) return null;
+  return new Date(Math.min(quoted, Date.parse(fetched))).toISOString();
+}
+
 export function observe(rate: StoredRate): Observation {
-  const fetched = Date.parse(rate.fetchedAt);
-  const quoted = rate.date === null ? fetched : Date.parse(rate.date);
-  return {
-    price: rate.lastExecution !== null && rate.lastExecution > 0 ? rate.lastExecution : (rate.ask + rate.bid) / 2,
-    at: new Date(Number.isFinite(quoted) ? Math.min(quoted, fetched) : fetched).toISOString(),
-  };
+  const traded = rate.lastExecution !== null && rate.lastExecution > 0;
+  return { price: traded ? rate.lastExecution! : (rate.ask + rate.bid) / 2, at: rate.quotedAt, traded };
 }
 
 // A bar as it stood at some moment, and when that version of it was read.
@@ -260,7 +269,15 @@ export function openMarketStore(path: string) {
     db.exec(SCHEMA);
     const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some(row => row.name === column);
     for (const [table, column] of ADDED_COLUMNS) if (!has(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
-    for (const table of ['rates', 'candles'] as const) if (!has(table, 'ord')) db.exec(REKEYED[table]);
+    for (const table of ['rates', 'candles'] as const) {
+      if (has(table, 'ord')) continue;
+      db.exec(REKEYED[table]);
+      // The moment each copied quote stands for comes from the same function new reads use, so the two agree.
+      if (table === 'rates') {
+        const fill = db.prepare('UPDATE rates SET quoted_at = ? WHERE instrument_id = ? AND ord = ?');
+        for (const row of db.prepare('SELECT instrument_id, ord, fetched_at, quote_at FROM rates').all() as Record<string, any>[]) fill.run(representedTime(row.quote_at, row.fetched_at), row.instrument_id, row.ord);
+      }
+    }
     db.exec(INDEXES);
   });
 
@@ -291,9 +308,9 @@ export function openMarketStore(path: string) {
   const putInstrument = db.prepare('INSERT INTO instruments (symbol, instrument_id, display_name, resolved_at, ord) VALUES (?, ?, ?, ?, ?) ON CONFLICT (symbol) DO NOTHING');
   const latestCandle = db.prepare('SELECT fetched_at, open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY ord DESC LIMIT 1');
   const insertCandle = db.prepare('INSERT OR IGNORE INTO candles (instrument_id, interval, from_date, fetched_at, open, high, low, close, volume, ord) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
-  // A quote counts when it has a price and its time is no more than the slack after it was read.
-  const validQuote = `(last > 0 OR (ask > 0 AND bid > 0)) AND quoted_at <= strftime('%Y-%m-%dT%H:%M:%fZ', fetched_at, '+${QUOTE_CLOCK_SLACK_MS / 1000} seconds')`;
-  const toRate = (row: Record<string, any>): StoredRate => ({ instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at });
+  // A quote counts when it has a price and a time it can stand for.
+  const validQuote = 'quoted_at IS NOT NULL AND (last > 0 OR (ask > 0 AND bid > 0))';
+  const toRate = (row: Record<string, any>): StoredRate => ({ instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at, quotedAt: row.quoted_at });
 
   return {
     // asOf leaves out an id resolved later, so a replayed snapshot sees only what was known then.
@@ -327,20 +344,18 @@ export function openMarketStore(path: string) {
         const ord = nextOrd();
         const insert = db.prepare('INSERT INTO rates (instrument_id, fetched_at, quoted_at, ask, bid, last, quote_at, ord) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
         for (const rate of rates) {
-          const quoted = rate.date !== null && Number.isFinite(Date.parse(rate.date)) ? iso(rate.date) : at;
-          insert.run(rate.instrumentId, at, quoted, rate.ask, rate.bid, rate.lastExecution, rate.date, ord);
+          insert.run(rate.instrumentId, at, representedTime(rate.date, at), rate.ask, rate.bid, rate.lastExecution, rate.date, ord);
         }
       });
     },
-    // The valid quote that stands for the newest moment, by eToro's own quote time, among those read
-    // by asOf: a later read repeating an older quote, or one with a broken time, does not hide it.
+    // The valid quote that stands for the newest moment among those read by asOf: a later read
+    // repeating an older quote, or one with a broken time, does not hide it.
     latestRate(instrumentId: number, asOf: string): StoredRate | null {
       asOf = iso(asOf);
       // +ord keeps SQLite off the primary key's ord range, which would read and sort every quote of the
       // stock; the quote-time index finds the newest first.
-      const latest = new Date(Date.parse(asOf) + QUOTE_CLOCK_SLACK_MS).toISOString();
       const row = db.prepare(`SELECT * FROM rates WHERE instrument_id = ? AND quoted_at <= ? AND fetched_at <= ? AND +ord <= ? AND ${validQuote}
-        ORDER BY quoted_at DESC, ord DESC LIMIT 1`).get(instrumentId, latest, asOf, through) as Record<string, any> | undefined;
+        ORDER BY quoted_at DESC, ord DESC LIMIT 1`).get(instrumentId, asOf, asOf, through) as Record<string, any> | undefined;
       return row ? toRate(row) : null;
     },
     // Every valid quote read by asOf that was quoted within the window before it, oldest first, as
@@ -348,9 +363,8 @@ export function openMarketStore(path: string) {
     observations(instrumentId: number, asOf: string, sinceMs: number): Observation[] {
       asOf = iso(asOf);
       const since = new Date(Date.parse(asOf) - sinceMs).toISOString();
-      const latest = new Date(Date.parse(asOf) + QUOTE_CLOCK_SLACK_MS).toISOString();
       return (db.prepare(`SELECT * FROM rates WHERE instrument_id = ? AND quoted_at >= ? AND quoted_at <= ? AND fetched_at <= ? AND +ord <= ? AND ${validQuote}
-        ORDER BY quoted_at, ord`).all(instrumentId, since, latest, asOf, through) as Record<string, any>[]).map(row => observe(toRate(row)));
+        ORDER BY quoted_at, ord`).all(instrumentId, since, asOf, asOf, through) as Record<string, any>[]).map(row => observe(toRate(row)));
     },
 
     // Saves a candle when it differs from the newest saved version of the same bar, or when that

@@ -1,6 +1,6 @@
 import type { Candle } from '../broker/etoro.ts';
 import type { Market } from '../watchlist.ts';
-import type { StoredCandle } from './store.ts';
+import type { Observation, StoredCandle } from './store.ts';
 
 // Numbers worked out in code from eToro candles, because Jev reads numbers and dates poorly.
 //
@@ -54,11 +54,12 @@ export interface IndicatorInput {
   daily: readonly Candle[];
   // Each bar with the moment its version was read, which says whether it had finished by then.
   fiveMinute: readonly StoredCandle[];
-  // The newest quote: its last trade, or its bid-ask midpoint, and the moment it stands for.
-  quote: { price: number; at: string } | null;
-  // Every quote observed recently, newest or not: each one inside today's regular session is a trade
-  // the session's low and high include, even in a slot whose bar is missing.
-  observations?: readonly { price: number; at: string }[];
+  // The newest quote: its last trade, or its bid-ask midpoint, the moment it stands for, and whether
+  // its price is a trade.
+  quote: Observation | null;
+  // Every quote observed recently, newest or not: each trade inside today's regular session counts in
+  // the session's low and high, even in a slot whose bar is missing. A midpoint does not.
+  observations?: readonly Observation[];
   now: Date;
 }
 
@@ -131,7 +132,7 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
     return time.date === today && time.minute >= hours.open && time.minute < hours.close;
   };
   // Trades seen today in regular hours, whichever price was picked as current.
-  const sessionTrades = [...observations, ...(quote ? [quote] : [])].filter(seen => seen.price > 0 && inSession(seen.at)).map(seen => seen.price);
+  const sessionTrades = [...observations, ...(quote ? [quote] : [])].filter(seen => seen.traded && seen.price > 0 && inSession(seen.at)).map(seen => seen.price);
   const average20 = lastMean(complete.map(candle => candle.close), 20);
   const average50 = lastMean(complete.map(candle => candle.close), 50);
   const atr14 = lastMean(trueRanges(complete), 14);

@@ -160,6 +160,48 @@ test('Spec snapshot: a quote stamped well after it was read has a broken time an
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('Spec snapshot: quotes are chosen by the moment they stand for, and one whose time cannot be read is not used', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T16:00:00.000Z');
+    store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T17:00:05.000Z');
+    store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute, '2026-12-04T17:00:05.000Z');
+    // Read at 17:00:00 with eToro's clock 45 s ahead: it stands for 17:00:00.
+    store.putRates([{ instrumentId: ID, ask: 240.01, bid: 239.99, lastExecution: 350, date: '2026-12-04T17:00:45.000Z' }], '2026-12-04T17:00:00.000Z');
+    // Read at 17:00:30 and quoted at 17:00:25: the newer of the two.
+    store.putRates([{ instrumentId: ID, ask: 241.01, bid: 240.99, lastExecution: 351, date: '2026-12-04T17:00:25.000Z' }], '2026-12-04T17:00:30.000Z');
+    // Read last, with a time that cannot be read.
+    store.putRates([{ instrumentId: ID, ask: 289.01, bid: 288.99, lastExecution: 399, date: 'not a time' }], '2026-12-04T17:00:40.000Z');
+    const snapshot = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:50.000Z'));
+    assert.deepEqual([snapshot.indicators!.price, snapshot.buckets!.quote], [351, 'quote fresh']);
+    // 61 s after 17:00:25 the chosen quote is stale; the 17:00:45 stamp would still have read fresh.
+    const later = buildSnapshot(store, AAPL, new Date('2026-12-04T17:01:26.000Z'));
+    assert.deepEqual([later.indicators!.price, later.buckets!.quote], [351, 'quote stale']);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// AAPL opened at 237.13 on 4 Dec, 0.41 ATR above its real prior close of 236.40, short of a gap. With the
+// 3 Dec close moved down to 234.00 the open is a gap up, and every 4 Dec bar stays above it (the lowest,
+// 236.62, is the 10:50 New York bar). With that bar missing, a quote at 233.90 in its slot decides the
+// gap bucket: a trade there shows the gap filled, a bid-ask midpoint shows nothing traded.
+test('Spec snapshot: only a traded price back through the prior close fills the gap, not a bid-ask midpoint', () => {
+  for (const [lastExecution, expected] of [[233.9, 'gap up filled'], [null, 'gap up, fill unknown']] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+    const store = openMarketStore(join(dir, 'market.sqlite'));
+    try {
+      store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T14:00:00.000Z');
+      store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily.map(bar => bar.fromDate.startsWith('2026-12-03') ? { ...bar, close: 345 } : bar), '2026-12-04T17:00:05.000Z');
+      store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute.filter(bar => Date.parse(bar.fromDate) !== Date.parse('2026-12-04T15:50:00Z')), '2026-12-04T17:00:05.000Z');
+      store.putRates([{ instrumentId: ID, ask: 233.95, bid: 233.85, lastExecution, date: '2026-12-04T15:52:00.000Z' }], '2026-12-04T15:52:01.000Z');
+      store.putRates([{ instrumentId: ID, ask: 238.01, bid: 237.99, lastExecution: 348, date: '2026-12-04T17:00:10.000Z' }], '2026-12-04T17:00:10.000Z');
+      const snapshot = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:20.000Z'));
+      assert.equal(snapshot.buckets!.gap, expected, String(lastExecution));
+      assert.equal(snapshot.indicators!.price, 348);
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 test('Spec snapshot: today\'s volume needs the 5-minute bar that just ended, read after it ended', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));

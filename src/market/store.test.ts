@@ -247,7 +247,7 @@ test('Spec replay: two reads stored in the same millisecond are both kept, and t
   } finally { cleanup(); }
 });
 
-test('Spec replay: after the clock goes back, the flag, quote and bar written last are still the newest', () => {
+test('Spec replay: after the clock goes back, the flag and bar written last are still the newest, and a quote stands for no later than its read', () => {
   const { store, cleanup } = tempStore();
   try {
     const at = '2026-12-04T17:00:00.000Z';
@@ -257,7 +257,9 @@ test('Spec replay: after the clock goes back, the flag, quote and bar written la
     assert.equal(store.sessionFlag(1001, at)!.open, false);
     store.putRates([{ instrumentId: 1001, ask: 239.43, bid: 236.40, lastExecution: 239.425, date: '2026-12-04T16:59:59.000Z' }], at);
     store.putRates([{ instrumentId: 1001, ask: 239.53, bid: 239.52, lastExecution: 239.525, date: '2026-12-04T17:00:01.000Z' }], back);
-    assert.equal(store.latestRate(1001, at)!.lastExecution, 239.525);
+    // The second quote was read at 16:59:55 by this computer's clock, so it stands for 16:59:55 and the
+    // first, read at 17:00 and quoted at 16:59:59, is the newer one.
+    assert.deepEqual(observe(store.latestRate(1001, at)!), { price: 239.425, at: '2026-12-04T16:59:59.000Z', traded: true });
     store.putCandles(1001, 'FiveMinutes', [AAPL_1655], at);
     store.putCandles(1001, 'FiveMinutes', [{ ...AAPL_1655, close: 346 }], back);
     assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[346, back]]);
@@ -278,7 +280,7 @@ test('Spec quotes: the newest valid quote is used even when a later read repeats
     store.putRates(quote(0, '2026-12-04T15:01:29.000Z', 0, 0), '2026-12-04T15:01:30.000Z');
     const latest = store.latestRate(1001, '2026-12-04T15:01:30.000Z')!;
     assert.equal(latest.lastExecution, 239.425);
-    assert.deepEqual(observe(latest), { price: 239.425, at: '2026-12-04T15:00:29.000Z' });
+    assert.deepEqual(observe(latest), { price: 239.425, at: '2026-12-04T15:00:29.000Z', traded: true });
     assert.deepEqual(store.observations(1001, '2026-12-04T15:01:30.000Z', 60 * 60_000).map(seen => seen.price), [237.7, 239.425]);
   } finally { cleanup(); }
 });
@@ -323,7 +325,7 @@ test('Spec replay: a file from before the write counter keeps its reads, and its
       store.readThrough(saved.through, () => {
         assert.equal(store.instrumentId('AAPL', at), 1001);
         assert.equal(store.sessionFlag(1001, at)!.open, true);
-        assert.deepEqual(observe(store.latestRate(1001, at)!), { price: 239.425, at: '2026-12-04T16:59:54.248Z' });
+        assert.deepEqual(observe(store.latestRate(1001, at)!), { price: 239.425, at: '2026-12-04T16:59:54.248Z', traded: true });
         assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[239.6, '2026-12-04T16:59:00.000Z']]);
       });
       assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[239.62, at]]);

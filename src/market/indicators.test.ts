@@ -83,19 +83,19 @@ test('Spec indicators: five days of daily history give no 20- or 50-day average 
 const friday: Candle = { fromDate: '2026-12-04T00:00:00Z', open: 236.52, high: 239.66, low: 236.16, close: 239.02, volume: 4797239 };
 
 test('Spec indicators: a daily bar dated today is the session in progress, so Thursday stays the prior day', () => {
-  const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z' }, now: new Date('2026-12-04T20:00:00Z') });
+  const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z', traded: true }, now: new Date('2026-12-04T20:00:00Z') });
   assert.deepEqual([during.priorHigh, during.priorLow, during.priorClose, during.sessionToday, during.completedDays], [237.80, 231.93, 236.40, true, 60]);
 });
 
 // Review of the gap evidence: the daily bar's open (236.52) can be an extended-hours trade, so with no
 // regular-session 5-minute bars the open and the gap are unknown.
 test('Spec indicators: with only the daily bar for today the session open and the gap are unknown', () => {
-  const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z' }, now: new Date('2026-12-04T20:00:00Z') });
+  const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z', traded: true }, now: new Date('2026-12-04T20:00:00Z') });
   assert.deepEqual([during.sessionOpen, during.gapAtr], [null, null]);
 });
 
 test('Spec indicators: on Saturday no session is in progress and Friday is the prior day', () => {
-  const saturday = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T20:59:54Z' }, now: new Date('2026-12-05T15:00:00Z') });
+  const saturday = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T20:59:54Z', traded: true }, now: new Date('2026-12-05T15:00:00Z') });
   assert.equal(saturday.sessionToday, false);
   assert.deepEqual([saturday.priorHigh, saturday.priorLow, saturday.priorClose, saturday.sessionOpen, saturday.minutesSinceOpen], [239.66, 236.16, 239.02, null, null]);
 });
@@ -131,7 +131,7 @@ test('Spec indicators: a 5-minute bar still forming is left out of today\'s side
 
 test('Spec indicators: a quote counts as the price only when no older than the newest bar\'s close, and any in-session quote widens the session range', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
-  const at = (quote: { price: number; at: string }, moment = now) => computeIndicators({ market: 'US', daily, fiveMinute, quote, now: new Date(moment) });
+  const at = (quote: { price: number; at: string }, moment = now) => computeIndicators({ market: 'US', daily, fiveMinute, quote: { ...quote, traded: true }, now: new Date(moment) });
   const older = at({ price: 400, at: '2026-12-04T14:00:00Z' });
   assert.deepEqual([older.price, older.sessionHigh], [239.40, 239.66]);
   // 11:57 New York falls inside the 11:55 bar, whose close was read at 12:00: the bar is the newer
@@ -154,8 +154,8 @@ test('Spec indicators: a quote counts as the price only when no older than the n
 test('Spec indicators: a quote in a slot whose bar is missing still counts in the session low, so a trade back through the prior close is seen', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
   const without = fiveMinute.filter(bar => bar.fromDate !== '2026-12-04T15:50:00.000Z');
-  const quote = { price: 239.3, at: '2026-12-04T17:00:00.000Z' };
-  const filled = computeIndicators({ market: 'US', daily, fiveMinute: without, quote, observations: [{ price: 236.3, at: '2026-12-04T15:52:00.000Z' }, quote], now: new Date(now) });
+  const quote = { price: 239.3, at: '2026-12-04T17:00:00.000Z', traded: true };
+  const filled = computeIndicators({ market: 'US', daily, fiveMinute: without, quote, observations: [{ price: 236.3, at: '2026-12-04T15:52:00.000Z', traded: true }, quote], now: new Date(now) });
   assert.deepEqual([filled.price, filled.sessionOpen, filled.priorClose, filled.sessionLow, filled.sessionComplete], [239.3, 237.13, 236.40, 236.3, false]);
   // Without that quote the lowest trade seen is the 10:05 bar's 236.62, above the prior close.
   const unseen = computeIndicators({ market: 'US', daily, fiveMinute: without, quote, observations: [quote], now: new Date(now) });
