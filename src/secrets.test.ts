@@ -2,7 +2,9 @@
 // read and write pairs separate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVault, storeKeys, SERVICE, ENTRIES } from './secrets.ts';
+import { createVault, storeKeys } from './secrets.ts';
+
+const NAMES = ['etoro-demo-read-api-key', 'etoro-demo-read-user-key', 'etoro-demo-write-api-key', 'etoro-demo-write-user-key'];
 
 // Credential Manager stand-in: one map per run, keyed by service and entry name.
 function memoryEntries() {
@@ -20,8 +22,8 @@ const KEYS = { readApi: 'example-public-key', readUser: 'example-demo-read-key',
 
 test('Spec keys: the four keys go into agent-trader entries and come back as a read pair and a write pair', async () => {
   const { Entry, store } = memoryEntries();
-  assert.deepEqual(storeKeys(Entry, KEYS), Object.values(ENTRIES));
-  assert.deepEqual([...store.keys()].sort(), Object.values(ENTRIES).map(name => `${SERVICE}/${name}`).sort());
+  assert.deepEqual(storeKeys(Entry, KEYS), NAMES);
+  assert.deepEqual([...store.keys()].sort(), NAMES.map(name => `agent-trader/${name}`));
   const vault = createVault(Entry);
   assert.deepEqual(await vault.read(), { app: 'example-public-key', user: 'example-demo-read-key' });
   assert.deepEqual(await vault.write(), { app: 'example-public-key', user: 'example-demo-write-key' });
@@ -31,10 +33,10 @@ test('Spec keys: a Write key equal to the Read key is refused when storing and w
   const { Entry, store } = memoryEntries();
   assert.throws(() => storeKeys(Entry, { ...KEYS, writeUser: KEYS.readUser }), /must differ/);
   assert.equal(store.size, 0);
-  store.set(`${SERVICE}/${ENTRIES.readApi}`, KEYS.readApi);
-  store.set(`${SERVICE}/${ENTRIES.readUser}`, KEYS.readUser);
-  store.set(`${SERVICE}/${ENTRIES.writeApi}`, KEYS.writeApi);
-  store.set(`${SERVICE}/${ENTRIES.writeUser}`, KEYS.readUser);
+  store.set('agent-trader/etoro-demo-read-api-key', KEYS.readApi);
+  store.set('agent-trader/etoro-demo-read-user-key', KEYS.readUser);
+  store.set('agent-trader/etoro-demo-write-api-key', KEYS.writeApi);
+  store.set('agent-trader/etoro-demo-write-user-key', KEYS.readUser);
   await assert.rejects(createVault(Entry).write(), /must differ/);
 });
 

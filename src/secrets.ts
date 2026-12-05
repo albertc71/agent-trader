@@ -33,7 +33,8 @@ export function createVault(Entry: EntryConstructor): Vault {
     async read(): Promise<Credentials> { return { app: get(ENTRIES.readApi), user: get(ENTRIES.readUser) }; },
     async write(): Promise<Credentials> {
       const user = get(ENTRIES.writeUser);
-      // A Write key that is the Read key would let a read-only key place orders.
+      // Equal private keys mean one slot holds the wrong key: a write-capable key in the Read slot,
+      // or the Read key misconfigured into the Write slot, which would fail every order.
       if (user === get(ENTRIES.readUser)) throw new Error('The Demo Write key must differ from the Demo Read key');
       return { app: get(ENTRIES.writeApi), user };
     },
