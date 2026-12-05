@@ -216,7 +216,15 @@ test('Spec journal journey: a close, a cancel and a stop edit each reach eToro o
   const path = join(tempDir(t), 'journal.sqlite');
   // Answers shaped as eToro's live Demo close and lookups recorded on 5 Dec 2026, and its
   // documented cancel and stop-edit answers.
-  const { request, sent } = scriptedRequest(({ method, url }) => {
+  const savedBeforeSend: string[] = [];
+  const { request, sent } = scriptedRequest(({ method, url, headers }) => {
+    if (method !== 'GET') {
+      // Each write's intent must already be saved in SQLite when the write leaves.
+      const reader = new DatabaseSync(path);
+      const row = reader.prepare('SELECT kind, state FROM intents WHERE id = ?').get(headers['x-request-id']) as { kind: string; state: string } | undefined;
+      reader.close();
+      if (row?.state === 'saved') savedBeforeSend.push(row.kind);
+    }
     if (method === 'POST') return { status: 200, body: '{"token":"7f1da128-f516-4710-8474-915566c4b22e","orderForClose":{"orderID":13904638,"statusID":1}}' };
     if (method === 'DELETE') return { status: 200, body: '{"token":"7f1da128-f516-4710-8474-915566c4b22e"}' };
     if (method === 'PATCH') return 'network-error';
@@ -235,6 +243,7 @@ test('Spec journal journey: a close, a cancel and a stop edit each reach eToro o
   assert.deepEqual([close.state, cancel.state, edit.state], ['accepted', 'accepted', 'unknown']);
   const writes = () => sent.filter(item => item.method !== 'GET');
   assert.deepEqual(writes().map(item => [item.method, item.headers['x-request-id']]), [['POST', close.id], ['DELETE', cancel.id], ['PATCH', edit.id]]);
+  assert.deepEqual(savedBeforeSend, ['close', 'cancel', 'edit']);
   first.close();
 
   const second = openJournal(path);
@@ -384,11 +393,15 @@ test(`Formal verification (bounded, every sequence of ${DEPTH} steps over ${STEP
   assert.equal(run, KINDS.length * STEPS.length ** DEPTH);
 });
 
-// Spec check replays. A written spec of the journal's ordering rule (two subjects, answers that
-// arrive late and in any order, restarts, lookups) was explored over every order of events up to
-// 7 steps. With each safeguard removed it found the shortest order below that sends a second live
-// order; these replay those orders, and one where a resend is allowed, on the real journal.
-// "sent" or "held" is the spec's answer for that submit.
+// Spec check replays. Rule they cover: no new order for a stock or position is sent while an
+// earlier one for it may still be live and unsettled. A written spec of that rule (two subjects,
+// answers that arrive late and in any order, restarts, lookups) was explored over every order of
+// events up to 7 steps. With each safeguard removed it found the shortest order below that sends a
+// second live order; these replay those orders, and one where a new order is allowed, on the real
+// journal. "sent" or "held" is the spec's answer for that submit.
+// The spec treats saving and sending as one step, has no resend of an existing intent, and gives
+// no answer after a restart. Saving before the send is checked by the two journeys above, and
+// at-most-once sending of each intent by the bounded check above.
 const REPLAYS: [string, string[]][] = [
   ['a 5xx answer keeps the stock locked', ['submit S sent', 'answer S 5xx', 'submit S held']],
   ['a send still awaiting its answer keeps the stock locked', ['submit S sent', 'submit S held']],
