@@ -35,9 +35,9 @@ if (portfolio) console.log(`portfolio: available cash US$${(portfolio.cashCents 
 
 const eligibility = await step('eligibility', () => broker.eligibility(WATCHLIST));
 if (eligibility) {
-  console.log('eligibility: symbol | instrumentId | canOpen | canClose | quantity | units | maxUnits | minimum US$');
+  console.log('eligibility: symbol | instrumentId | canOpen | open positions | limit orders | canClose | quantity | units | maxUnits | minimum US$');
   for (const item of eligibility) {
-    console.log(`  ${item.symbol} | ${item.instrumentId ?? '-'} | ${item.canOpen} | ${item.canClose} | ${item.allowedOrderQuantityType ?? '-'} | ${item.unitsQuantityType ?? '-'} | ${item.maxUnits ?? '-'} | ${item.minimumCents === null ? '-' : (item.minimumCents / 100).toFixed(2)}`);
+    console.log(`  ${item.symbol} | ${item.instrumentId ?? '-'} | ${item.canOpen} | ${item.allowOpenPosition} | ${item.allowEntryOrders} | ${item.canClose} | ${item.allowedOrderQuantityType ?? '-'} | ${item.unitsQuantityType ?? '-'} | ${item.maxUnits ?? '-'} | ${item.minimumCents === null ? '-' : (item.minimumCents / 100).toFixed(2)}`);
   }
 }
 

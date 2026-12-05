@@ -83,6 +83,8 @@ export interface Eligibility {
   instrumentId: number | null;
   canOpen: boolean;
   canClose: boolean;
+  allowOpenPosition: boolean;
+  allowEntryOrders: boolean;
   fractionalUnits: boolean;
   maxUnits: number | null;
   minimumCents: number | null;
@@ -91,8 +93,8 @@ export interface Eligibility {
 }
 
 function parseEligibility(symbol: string, item: Record<string, any> | null): Eligibility {
-  const none: Eligibility = { symbol, instrumentId: null, canOpen: false, canClose: false, fractionalUnits: false, maxUnits: null, minimumCents: null,
-    allowedOrderQuantityType: null, unitsQuantityType: null };
+  const none: Eligibility = { symbol, instrumentId: null, canOpen: false, canClose: false, allowOpenPosition: false, allowEntryOrders: false,
+    fractionalUnits: false, maxUnits: null, minimumCents: null, allowedOrderQuantityType: null, unitsQuantityType: null };
   if (!item || !positiveInt(item.instrumentId)) return none;
   const configs = Array.isArray(item.leverageConfigs) ? item.leverageConfigs.filter((entry: Record<string, any>) => record(entry) &&
     lower(entry.settlementType) === 'real' && lower(entry.direction) === 'long' &&
@@ -108,6 +110,8 @@ function parseEligibility(symbol: string, item: Record<string, any> | null): Eli
     instrumentId: item.instrumentId,
     canOpen: item.allowOpenPosition === true && item.allowEntryOrders === true && unitOrders && positiveNumber(item.maxUnitsPerOrder) && minimum !== null,
     canClose: item.allowClosePosition === true,
+    allowOpenPosition: item.allowOpenPosition === true,
+    allowEntryOrders: item.allowEntryOrders === true,
     fractionalUnits: FRACTIONAL_UNIT_TYPES.includes(lower(item.unitsQuantityType) ?? ''),
     maxUnits: positiveNumber(item.maxUnitsPerOrder) ? item.maxUnitsPerOrder : null,
     minimumCents: minimum,
@@ -269,9 +273,9 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
   async function search(symbol: string): Promise<Instrument[]> {
     const response = record(await send({ ...routes.search(symbol, ['instrumentId', 'internalSymbolFull', 'displayname', 'exchangeID', 'isOpen', 'currentRate']), credentials: await vault.read() }));
     if (!response || !Array.isArray(response.items)) throw new TypeError('Incomplete search');
-    return response.items.map(record).filter((item): item is Record<string, any> => !!item && positiveInt(item.instrumentId) &&
+    return response.items.map(record).filter((item): item is Record<string, any> => !!item && positiveInt(instrumentOf(item)) &&
       lower(item.internalSymbolFull) === symbol.toLowerCase()).map(item => ({
-      instrumentId: item.instrumentId, symbol: item.internalSymbolFull, displayName: typeof item.displayname === 'string' ? item.displayname : null,
+      instrumentId: instrumentOf(item), symbol: item.internalSymbolFull, displayName: typeof item.displayname === 'string' ? item.displayname : null,
       exchangeId: positiveInt(item.exchangeID) ? item.exchangeID : null, isOpen: typeof item.isOpen === 'boolean' ? item.isOpen : null,
       currentRate: optionalRate(item.currentRate) }));
   }
@@ -279,8 +283,8 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
   async function instruments(ids: readonly number[]): Promise<Record<string, unknown>[]> {
     const response = record(await send({ ...routes.instruments(ids), credentials: await vault.read() }));
     if (!response || !Array.isArray(response.instrumentDisplayDatas)) throw new TypeError('Incomplete instruments');
-    return response.instrumentDisplayDatas.map(record).filter((item): item is Record<string, any> => !!item && positiveInt(item.instrumentID)).map(item => ({
-      instrumentId: item.instrumentID, symbol: item.symbolFull ?? null, displayName: item.instrumentDisplayName ?? null,
+    return response.instrumentDisplayDatas.map(record).filter((item): item is Record<string, any> => !!item && positiveInt(instrumentOf(item))).map(item => ({
+      instrumentId: instrumentOf(item), symbol: item.symbolFull ?? null, displayName: item.instrumentDisplayName ?? null,
       exchangeId: item.exchangeID ?? null, instrumentTypeId: item.instrumentTypeID ?? null, priceSource: item.priceSource ?? null }));
   }
 

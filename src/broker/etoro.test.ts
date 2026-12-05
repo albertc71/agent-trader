@@ -139,12 +139,20 @@ test('Practice-desk lesson: eligibility accepts both the documented and the live
   const { broker, calls } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [liveAapl, documented] }));
   const [aapl, msft, vod] = await broker.eligibility(['AAPL', 'MSFT', 'VOD.L']);
   assert.deepEqual(calls[0].body, { symbols: ['AAPL', 'MSFT', 'VOD.L'], currency: 'USD' });
-  assert.deepEqual(aapl, { symbol: 'AAPL', instrumentId: 1001, canOpen: true, canClose: true, fractionalUnits: true, maxUnits: 5841, minimumCents: 1000,
-    allowedOrderQuantityType: 'all', unitsQuantityType: 'fractional' });
+  assert.deepEqual(aapl, { symbol: 'AAPL', instrumentId: 1001, canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true,
+    fractionalUnits: true, maxUnits: 5841, minimumCents: 1000, allowedOrderQuantityType: 'all', unitsQuantityType: 'fractional' });
   assert.equal(msft.canOpen, true);
   assert.equal(msft.fractionalUnits, true);
   assert.equal(vod.canOpen, false);
   assert.equal(vod.instrumentId, null);
+});
+
+test('Spec eligibility: a stock that takes no limit orders cannot be opened and says why', async () => {
+  const { broker } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [{ ...liveAapl, allowEntryOrders: false }] }));
+  const [aapl] = await broker.eligibility(['AAPL']);
+  assert.equal(aapl.canOpen, false);
+  assert.equal(aapl.allowOpenPosition, true);
+  assert.equal(aapl.allowEntryOrders, false);
 });
 
 test('Practice-desk lesson: two eligible leverage configurations leave the stock closed to new orders', async () => {
@@ -166,6 +174,17 @@ test('Spec market data: search keeps exact symbol matches, rates and candles kee
   assert.deepEqual(await broker.candles(2045, 'OneDay', 5), [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }]);
   assert.deepEqual(calls.map(call => call.path), ['/api/v1/market-data/search', '/api/v1/market-data/instruments/rates', '/api/v1/market-data/instruments/2045/history/candles/desc/OneDay/5']);
   assert.ok(calls.every(call => call.credentials === READ));
+});
+
+test('Spec market data: instrument metadata keeps its id, symbol, exchange and price source', async () => {
+  // Shape and field spelling from eToro's instrument display data reference.
+  const { broker, calls } = brokerAnswering(() => ({ instrumentDisplayDatas: [
+    { instrumentID: 1001, instrumentDisplayName: 'Apple', instrumentTypeID: 5, exchangeID: 4, symbolFull: 'AAPL', stocksIndustryId: 8, priceSource: 'Nasdaq', hasExpirationDate: false, isInternalInstrument: false, images: [] },
+    { instrumentDisplayName: 'No id' }] }));
+  assert.deepEqual(await broker.instruments([1001]), [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple', exchangeId: 4, instrumentTypeId: 5, priceSource: 'Nasdaq' }]);
+  assert.equal(calls[0].path, '/api/v1/market-data/instruments');
+  assert.deepEqual(calls[0].query, { instrumentIds: '1001' });
+  assert.equal(calls[0].credentials, READ);
 });
 
 test('Spec keys: a missing Write key stops an order before it is sent', async () => {
