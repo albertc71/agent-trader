@@ -336,34 +336,41 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // Records the account's equity for the loss rules and returns their state. It is called before
   // every check and by the trading loop on each portfolio read. While halted it lists every open
   // position to close.
-  function markEquity(account: AccountInputs, at = now()) {
+  function markEquity(account: AccountInputs) {
     const equity = account.equityCents;
     if (!Number.isSafeInteger(equity) || equity <= 0) throw new RangeError('Equity must be a positive whole number of cents');
     const readAt = typeof account.at === 'string' ? Date.parse(account.at) : NaN;
     if (!Number.isFinite(readAt)) throw new RangeError('The account reading has no readable time');
+    // Readings can arrive out of order, so each is placed by the time it was read, not by when it
+    // arrives: it belongs to the London day it was read on, a reading of an earlier day than the
+    // saved one never sets that day's start, and an older reading never replaces the latest.
+    const day = londonDate(new Date(readAt));
     const loss = store.transaction(() => {
-      const day = londonDate(at);
       const state = store.lossState();
-      if (state.day !== day) { store.set('loss.day', day); store.set('loss.dayStart', equity); state.day = day; state.dayStartCents = equity; }
+      if (state.day === null || day > state.day) { store.set('loss.day', day); store.set('loss.dayStart', equity); state.day = day; state.dayStartCents = equity; }
+      if (day === state.day && equity * 10_000 <= state.dayStartCents! * (10_000 - bps(config.dayLossPausePct)) && state.pausedDay !== day) store.set('loss.pausedDay', day);
+      if (state.restartAt !== null && readAt < Date.parse(state.restartAt)) return store.lossState();
       const peak = Math.max(state.peakCents ?? equity, equity);
       if (peak !== state.peakCents) store.set('loss.peak', peak);
-      // A reading older than the latest saved one never replaces it, so a stale snapshot cannot
-      // undo a drawdown a newer reading recorded. It still sets the day, peak, pause and halt,
-      // which only ever tighten.
-      if (state.lastAt === null || readAt >= Date.parse(state.lastAt)) { store.set('loss.last', equity); store.set('loss.lastAt', new Date(readAt).toISOString()); }
-      if (equity * 10_000 <= state.dayStartCents! * (10_000 - bps(config.dayLossPausePct)) && state.pausedDay !== day) store.set('loss.pausedDay', day);
-      if (!state.halted && (peak - equity) * 10_000 >= peak * bps(config.drawdownHaltPct)) store.set('loss.halted', true);
+      const newest = state.lastAt === null || readAt >= Date.parse(state.lastAt);
+      if (newest) { store.set('loss.last', equity); store.set('loss.lastAt', new Date(readAt).toISOString()); }
+      // The halt is judged on the peak as it now stands, against both this reading and the latest
+      // one, so a delayed reading that raises the peak halts on a drawdown it reveals.
+      const lowest = newest ? equity : Math.min(equity, state.lastCents!);
+      if (!state.halted && (peak - lowest) * 10_000 >= peak * bps(config.drawdownHaltPct)) store.set('loss.halted', true);
       return store.lossState();
     });
     return { ...loss, drawdownBps: drawdownBps(loss, loss.lastCents!), closeAll: loss.halted ? account.positions : [] };
   }
 
   // A person's restart after a halt: the halt clears, and the drawdown is measured from the equity
-  // at restart so the old peak does not halt again at once. A day-loss pause on the same London
-  // day still holds until the next day.
+  // at restart so the old peak does not halt again at once; readings taken before the restart no
+  // longer move the peak, the latest equity or the halt. A day-loss pause on the same London day
+  // still holds until the next day.
   function restart(equityCents: number) {
     if (!Number.isSafeInteger(equityCents) || equityCents <= 0) throw new RangeError('Equity must be a positive whole number of cents');
-    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents); store.set('loss.lastAt', null); });
+    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents);
+      const at = now().toISOString(); store.set('loss.lastAt', at); store.set('loss.restartAt', at); });
   }
 
   function logBlock(at: Date, gate: number, reason: string, symbol: string, sizeCents: number, detail: string | null = null) {
@@ -417,7 +424,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       // block in its turn, so the gates before it still report first.
       if (Array.isArray(fromJournal)) inputs = { ...given, pending: [...fromJournal, ...store.openReservations(day)] };
       const ctx: Context = { config, now: at, proposal, inputs, killSwitch: switchState, loss: null!, ordersToday: 0, pendingUnreadable: fromJournal === null };
-      ctx.loss = markEquity(inputs.account, at);
+      ctx.loss = markEquity(inputs.account);
       ctx.ordersToday = store.ordersApprovedOn(day);
       for (gate = 1; gate <= GATE_CHECKS.length; gate++) {
         const result = GATE_CHECKS[gate - 1](ctx, size);
