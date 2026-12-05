@@ -335,32 +335,43 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
 
   // Records the account's equity for the loss rules and returns their state. It is called before
   // every check and by the trading loop on each portfolio read. While halted it lists every open
-  // position to close.
+  // position to close, from the latest portfolio reading only: an older one may lack positions
+  // opened since, so then closeAll is empty and refreshPortfolio asks for a fresh read.
   function markEquity(account: AccountInputs) {
     const equity = account.equityCents;
     if (!Number.isSafeInteger(equity) || equity <= 0) throw new RangeError('Equity must be a positive whole number of cents');
     const readAt = typeof account.at === 'string' ? Date.parse(account.at) : NaN;
     if (!Number.isFinite(readAt)) throw new RangeError('The account reading has no readable time');
-    // Readings can arrive out of order, so each is placed by the time it was read, not by when it
-    // arrives: it belongs to the London day it was read on, a reading of an earlier day than the
-    // saved one never sets that day's start, and an older reading never replaces the latest.
+    // Readings can arrive out of order, so each is saved by the time it was read and the rules are
+    // worked out from every reading by that time, not by arrival: the day's start is its earliest
+    // reading, the pause looks at all of the day's readings against it, a peak counts only against
+    // readings taken after it, and an older reading never replaces the latest.
+    const at = new Date(readAt).toISOString();
     const day = londonDate(new Date(readAt));
+    let newest = false;
     const loss = store.transaction(() => {
       const state = store.lossState();
-      if (state.day === null || day > state.day) { store.set('loss.day', day); store.set('loss.dayStart', equity); state.day = day; state.dayStartCents = equity; }
-      if (day === state.day && equity * 10_000 <= state.dayStartCents! * (10_000 - bps(config.dayLossPausePct)) && state.pausedDay !== day) store.set('loss.pausedDay', day);
-      if (state.restartAt !== null && readAt < Date.parse(state.restartAt)) return store.lossState();
-      const peak = Math.max(state.peakCents ?? equity, equity);
+      store.addReading(at, equity, 'reading');
+      if (state.day === null || day > state.day) { store.set('loss.day', day); state.day = day; }
+      if (day === state.day) {
+        const { firstCents, lowCents } = store.dayReadings(day)!;
+        if (firstCents !== state.dayStartCents) store.set('loss.dayStart', firstCents);
+        if (lowCents * 10_000 <= firstCents * (10_000 - bps(config.dayLossPausePct)) && state.pausedDay !== day) store.set('loss.pausedDay', day);
+      }
+      if (state.restartAt !== null && at < state.restartAt) return store.lossState();
+      const since = store.sinceRestart(state.restartAt);
+      const peak = since.peakCents!;
       if (peak !== state.peakCents) store.set('loss.peak', peak);
-      const newest = state.lastAt === null || readAt >= Date.parse(state.lastAt);
-      if (newest) { store.set('loss.last', equity); store.set('loss.lastAt', new Date(readAt).toISOString()); }
-      // The halt is judged on the peak as it now stands, against both this reading and the latest
-      // one, so a delayed reading that raises the peak halts on a drawdown it reveals.
-      const lowest = newest ? equity : Math.min(equity, state.lastCents!);
-      if (!state.halted && (peak - lowest) * 10_000 >= peak * bps(config.drawdownHaltPct)) store.set('loss.halted', true);
+      newest = state.lastAt === null || at >= state.lastAt;
+      if (newest) { store.set('loss.last', equity); store.set('loss.lastAt', at); }
+      // Each pair of readings is judged when the later of the two arrives: this reading against the
+      // highest taken up to it, and the lowest taken from it on against this one.
+      const highest = since.highestUpTo(at)!, lowest = since.lowestFrom(at)!;
+      const halts = (high: number, low: number) => (high - low) * 10_000 >= high * bps(config.drawdownHaltPct);
+      if (!state.halted && (halts(highest, equity) || halts(equity, lowest))) store.set('loss.halted', true);
       return store.lossState();
     });
-    return { ...loss, drawdownBps: drawdownBps(loss, loss.lastCents!), closeAll: loss.halted ? account.positions : [] };
+    return { ...loss, drawdownBps: drawdownBps(loss, loss.lastCents!), closeAll: loss.halted && newest ? account.positions : [], refreshPortfolio: loss.halted && !newest };
   }
 
   // A person's restart after a halt: the halt clears, and the drawdown is measured from the equity
@@ -370,7 +381,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   function restart(equityCents: number) {
     if (!Number.isSafeInteger(equityCents) || equityCents <= 0) throw new RangeError('Equity must be a positive whole number of cents');
     store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents);
-      const at = now().toISOString(); store.set('loss.lastAt', at); store.set('loss.restartAt', at); });
+      const at = now().toISOString(); store.set('loss.lastAt', at); store.set('loss.restartAt', at); store.addReading(at, equityCents, 'restart'); });
   }
 
   function logBlock(at: Date, gate: number, reason: string, symbol: string, sizeCents: number, detail: string | null = null) {

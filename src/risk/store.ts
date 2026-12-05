@@ -61,6 +61,15 @@ CREATE TABLE IF NOT EXISTS ai_spend (
 );
 CREATE TABLE IF NOT EXISTS intent_costs (intent_id TEXT PRIMARY KEY, cents INTEGER NOT NULL CHECK (cents > 0), at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS buy_reservations (approval INTEGER PRIMARY KEY, day TEXT NOT NULL, instrument_id INTEGER NOT NULL, cents INTEGER NOT NULL CHECK (cents > 0), intent_id TEXT);
+CREATE TABLE IF NOT EXISTS equity_readings (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  day TEXT NOT NULL,
+  cents INTEGER NOT NULL CHECK (cents > 0),
+  source TEXT NOT NULL CHECK (source IN ('reading', 'restart'))
+);
+CREATE INDEX IF NOT EXISTS equity_readings_at ON equity_readings (at);
+CREATE INDEX IF NOT EXISTS equity_readings_day ON equity_readings (day, at);
 `;
 
 // Thrown when saved safety state is present but not in the shape the engine wrote, so the engine
@@ -129,6 +138,32 @@ export function openRiskStore(path: string) {
       if (approval !== null) db.prepare('UPDATE buy_reservations SET intent_id = ? WHERE approval = ?').run(intentId, approval);
     });
   }
+  // Every equity reading by the time the portfolio was read, and each restart with the equity it
+  // set, so the loss rules can be worked out again from all readings whatever order they arrive in.
+  // Times are ISO strings from toISOString, so they sort as text.
+  const insertReading = db.prepare('INSERT INTO equity_readings (at, day, cents, source) VALUES (?, ?, ?, ?)');
+  const addReading = (at: string, cents: number, source: 'reading' | 'restart') => Number(insertReading.run(at, londonDate(new Date(at)), cents, source).lastInsertRowid);
+  // The day's first reading by read time, and its lowest.
+  const dayReadings = (day: string) => {
+    const first = db.prepare("SELECT cents FROM equity_readings WHERE day = ? AND source = 'reading' ORDER BY at, seq LIMIT 1").get(day) as { cents: number } | undefined;
+    const low = db.prepare("SELECT MIN(cents) AS n FROM equity_readings WHERE day = ? AND source = 'reading'").get(day) as { n: number | null };
+    return first ? { firstCents: first.cents, lowCents: low.n! } : null;
+  };
+  // Readings that count toward the peak and the halt: those since the latest restart, by both when
+  // they were read and when they were saved, with the restart's own equity as the first of them.
+  const restartSeq = () => (db.prepare("SELECT MAX(seq) AS n FROM equity_readings WHERE source = 'restart'").get() as { n: number | null }).n ?? 0;
+  function sinceRestart(restartAt: string | null) {
+    const since = restartAt ?? '';
+    const seq = restartSeq();
+    const one = (sql: string, ...args: (string | number)[]) => (db.prepare(sql).get(since, seq, ...args) as { n: number | null }).n;
+    const where = 'at >= ? AND seq >= ?';
+    return {
+      peakCents: one(`SELECT MAX(cents) AS n FROM equity_readings WHERE ${where}`),
+      highestUpTo: (at: string) => one(`SELECT MAX(cents) AS n FROM equity_readings WHERE ${where} AND at <= ?`, at),
+      lowestFrom: (at: string) => one(`SELECT MIN(cents) AS n FROM equity_readings WHERE ${where} AND source = 'reading' AND at >= ?`, at),
+    };
+  }
+
   const intentCost = (intentId: string) => (db.prepare('SELECT cents FROM intent_costs WHERE intent_id = ?').get(intentId) as { cents: number } | undefined)?.cents ?? null;
 
   // Each value is either never saved or in the shape markEquity and restart write: a real calendar
@@ -142,14 +177,17 @@ export function openRiskStore(path: string) {
   };
   const calendarDay = (value: unknown) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
     !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
-  const readingTime = (value: unknown) => value === null || (typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value);
+  const readingTime = (value: unknown) => typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value;
   const positiveCents = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
   const lossHalted = () => readLoss<boolean>('loss.halted', value => typeof value === 'boolean') === true;
   function lossState(): LossState {
     const state = { day: readLoss<string>('loss.day', calendarDay), dayStartCents: readLoss<number>('loss.dayStart', positiveCents), peakCents: readLoss<number>('loss.peak', positiveCents),
-      lastCents: readLoss<number>('loss.last', positiveCents), lastAt: readLoss<string | null>('loss.lastAt', readingTime), restartAt: readLoss<string>('loss.restartAt', readingTime), pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
+      lastCents: readLoss<number>('loss.last', positiveCents), lastAt: readLoss<string>('loss.lastAt', readingTime), restartAt: readLoss<string>('loss.restartAt', readingTime), pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
     if ((state.day === null) !== (state.dayStartCents === null)) throw new UnreadableStateError('Saved loss.day and loss.dayStart do not match');
     if (state.day !== null && state.peakCents === null) throw new UnreadableStateError('Saved loss.day has no saved peak');
+    // markEquity and restart save the latest equity with its time, and a restart with both.
+    if ((state.lastCents === null) !== (state.lastAt === null)) throw new UnreadableStateError('Saved loss.last and loss.lastAt do not match');
+    if (state.restartAt !== null && state.lastAt === null) throw new UnreadableStateError('Saved loss.restartAt has no saved latest equity');
     return state;
   }
 
@@ -201,7 +239,7 @@ export function openRiskStore(path: string) {
     });
   }
 
-  return { get, set, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 
