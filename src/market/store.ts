@@ -401,10 +401,13 @@ export function openMarketStore(path: string) {
     },
 
     // Saves a candle when it differs from the newest saved version of the same bar, when that version
-    // was asked for before the bar ended and this one after (readers tell a finished bar by the moment
-    // its request was sent, since an answer can arrive after the close yet describe the bar before it),
-    // or when that version was read later than this one, as after the clock went back: a reader at this
-    // read's moment cannot see it. `at` is when the answer arrived, `asked` when its request was sent.
+    // stands for an earlier moment than this one, or when that version was read later than this one, as
+    // after the clock went back: a reader at this read's moment cannot see it. A version stands for the
+    // moment its request was sent while the bar was forming, and for the bar's end once it was asked
+    // for after it ended (readers tell a finished bar by the moment its request was sent, since an answer
+    // can arrive after the close yet describe the bar before it), so an unchanged forming bar read again
+    // later is kept: a quote is weighed against the moment its close stands for. An unchanged read of a
+    // finished bar adds nothing. `at` is when the answer arrived, `asked` when its request was sent.
     // Returns how many versions were added.
     putCandles(instrumentId: number, interval: CandleInterval, candles: readonly Candle[], at: string, asked: string = at): number {
       return transaction(() => {
@@ -416,9 +419,10 @@ export function openMarketStore(path: string) {
           const from = iso(candle.fromDate);
           const last = latestCandle.get(instrumentId, interval, from) as Record<string, any> | undefined;
           const ends = Date.parse(from) + INTERVAL_MS[interval];
-          const finishes = last !== undefined && Date.parse(last.asked_at) < ends && Date.parse(asked) >= ends;
+          const standsFor = (sent: number) => Math.min(sent, ends);
+          const later = last !== undefined && standsFor(Date.parse(asked)) > standsFor(Date.parse(last.asked_at));
           const visible = last !== undefined && Date.parse(last.fetched_at) <= Date.parse(at);
-          if (last && visible && !finishes && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
+          if (last && visible && !later && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
           added += Number(insertCandle.run(instrumentId, interval, from, at, asked, candle.open, candle.high, candle.low, candle.close, candle.volume, ord).changes);
         }
         return added;

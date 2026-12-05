@@ -56,7 +56,8 @@ test('Spec replay: a bar read again with new values is kept as a new version, an
   try {
     const bar = { fromDate: '2026-12-04T00:00:00Z', open: 236.52, high: 348, low: 236.16, close: 347, volume: 1_000_000 };
     assert.equal(store.putCandles(1001, 'OneDay', [bar], '2026-12-04T15:00:00.000Z'), 1);
-    assert.equal(store.putCandles(1001, 'OneDay', [bar], '2026-12-04T15:30:00.000Z'), 0);
+    // Unchanged while the day is still forming: kept, since its close now stands for 15:30.
+    assert.equal(store.putCandles(1001, 'OneDay', [bar], '2026-12-04T15:30:00.000Z'), 1);
     assert.equal(store.putCandles(1001, 'OneDay', [{ ...bar, high: 240.15, close: 236.40, volume: 52310000 }], '2026-12-04T21:00:00.000Z'), 1);
     assert.equal(store.candles(1001, 'OneDay', '2026-12-04T16:00:00.000Z')[0].close, 347);
     assert.equal(store.candles(1001, 'OneDay', '2026-12-04T21:00:00.000Z')[0].close, 236.40);
@@ -188,11 +189,13 @@ test('Spec replay: each bar comes back with the moment its version was read, and
   try {
     const bar = { fromDate: '2026-12-04T16:55:00Z', open: 238.98, high: 346, low: 238.94, close: 239.4, volume: 23730 };
     store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T16:57:00.000Z');
-    assert.equal(store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T16:59:00.000Z'), 0);
+    // Unchanged and still forming at 16:59: kept, since its close now stands for 16:59.
+    assert.equal(store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T16:59:00.000Z'), 1);
     // The same values after 17:00, when the bar ended, are its finished version.
     assert.equal(store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T17:00:05.000Z'), 1);
     assert.equal(store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T17:05:05.000Z'), 0);
-    assert.deepEqual(store.candles(1001, 'FiveMinutes', '2026-12-04T16:59:30.000Z').map(c => [c.close, c.fetchedAt]), [[239.4, '2026-12-04T16:57:00.000Z']]);
+    assert.deepEqual(store.candles(1001, 'FiveMinutes', '2026-12-04T16:58:30.000Z').map(c => [c.close, c.fetchedAt]), [[239.4, '2026-12-04T16:57:00.000Z']]);
+    assert.deepEqual(store.candles(1001, 'FiveMinutes', '2026-12-04T16:59:30.000Z').map(c => [c.close, c.fetchedAt]), [[239.4, '2026-12-04T16:59:00.000Z']]);
     assert.deepEqual(store.candles(1001, 'FiveMinutes', '2026-12-04T17:06:00.000Z').map(c => [c.close, c.fetchedAt]), [[239.4, '2026-12-04T17:00:05.000Z']]);
   } finally { cleanup(); }
 });

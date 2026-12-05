@@ -332,6 +332,32 @@ test('Spec snapshot: a 5-minute bar asked for before it ended stays unfinished e
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('Spec snapshot: a forming bar read again unchanged after a newer quote is kept, so the price is its close, not the older quote', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    // AAPL's 4 Dec bars to the 09:30 New York opening bar, which ends at 14:35 UTC.
+    const opening = bars.cases.AAPL.fiveMinute.find(bar => Date.parse(bar.fromDate) === Date.parse('2026-12-04T14:30:00Z'))!;
+    const upToOpen = bars.cases.AAPL.fiveMinute.filter(bar => Date.parse(bar.fromDate) <= Date.parse(opening.fromDate));
+    store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T14:00:00.000Z');
+    store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T14:00:00.000Z');
+    store.putCandles(ID, 'FiveMinutes', upToOpen, '2026-12-04T14:31:01.000Z', '2026-12-04T14:31:00.000Z');
+    // A trade quoted at 14:32, a dollar above the bar's close.
+    store.putRates([{ instrumentId: ID, ask: opening.close + 1.01, bid: opening.close + 0.99, lastExecution: opening.close + 1, date: '2026-12-04T14:32:00.000Z' }], '2026-12-04T14:32:01.000Z');
+    const save = (at: string) => store.putSnapshot('AAPL', at, SNAPSHOT_RULES, () => buildSnapshot(store, AAPL, new Date(at)));
+    save('2026-12-04T14:32:30.000Z');
+    // The opening bar asked for again at 14:33, still forming and unchanged.
+    assert.equal(store.putCandles(ID, 'FiveMinutes', [opening], '2026-12-04T14:33:01.000Z', '2026-12-04T14:33:00.000Z'), 1);
+    save('2026-12-04T14:33:30.000Z');
+    const saved = store.snapshots('AAPL');
+    assert.deepEqual(saved.map(row => (row.data as { indicators: { price: number } }).indicators.price), [opening.close + 1, opening.close]);
+    for (const row of saved) assert.equal(replayOutcome(store, AAPL, row), 'same');
+    // A finished bar read again unchanged adds no version.
+    assert.equal(store.putCandles(ID, 'FiveMinutes', [opening], '2026-12-04T14:35:02.000Z', '2026-12-04T14:35:01.000Z'), 1);
+    assert.equal(store.putCandles(ID, 'FiveMinutes', [opening], '2026-12-04T14:36:02.000Z', '2026-12-04T14:36:01.000Z'), 0);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 // Intent: the chosen warm-up rule - Jev gets a volume label once 20 earlier sessions are stored,
 // however many incomplete sessions sit between them and today. AAPL's 3 Dec bars, eToro's whole UTC
 // day of near round-the-clock trading, stand in for each earlier November weekday (New York on
