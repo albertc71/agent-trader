@@ -56,6 +56,12 @@ test('Spec buckets: day move in ATRs and volume against its usual level', () => 
   for (const [ratio, label] of volume) assert.equal(at({ volumeRatio: ratio }).volume, label, String(ratio));
 });
 
+// Intent: the chosen warm-up rule - Jev gets a volume label only once the 20-session baseline exists.
+test('Spec buckets: volume stays unknown until 20 earlier sessions are stored, though the ratio is shown', () => {
+  assert.equal(at({ volumeDays: 19, volumeRatio: 1.5 }).volume, 'volume unknown');
+  assert.equal(at({ volumeDays: 20, volumeRatio: 1.5 }).volume, 'volume above usual');
+});
+
 test('Spec buckets: a gap holds after 30 minutes only while the session stays beyond the prior close', () => {
   // A gap of 0.6 ATR: open 238.10 over a 234.50 close.
   const gapUp = { gapAtr: 0.6, sessionOpen: 238.10 };

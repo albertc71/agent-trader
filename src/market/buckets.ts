@@ -1,3 +1,4 @@
+import { VOLUME_DAYS } from './indicators.ts';
 import type { Indicators } from './indicators.ts';
 
 // Named buckets Jev can read in place of numbers. Distances are measured in ATRs, so one threshold
@@ -64,7 +65,9 @@ function gapBucket(i: Indicators): string {
 export function bucketize({ indicators: i, session, quoteAgeMs }: BucketInput): Buckets {
   const atrOk = known(i.atr14) && i.atr14! > 0;
   const move = i.dayMoveAtr;
-  const ratio = i.volumeRatio;
+  // Jev gets a volume label only against a full 20-session baseline; a shorter one stays in the
+  // indicators for reading by hand.
+  const ratio = i.volumeDays >= VOLUME_DAYS ? i.volumeRatio : null;
   const atrPct = known(i.atr14, i.price) && i.price! > 0 ? (i.atr14! / i.price!) * 100 : null;
   return {
     session: session === 'closed' ? 'market closed' : session === 'unknown' ? 'market hours unknown'
