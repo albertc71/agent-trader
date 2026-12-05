@@ -1,6 +1,6 @@
 # agent-trader
 
-A multi-agent trader for eToro. So far it has its eToro Demo broker adapter (the routes it may call, the transport, the broker that reads eToro's answers, a SQLite order journal and the key store) and its risk engine (the gates every order passes, the kill switch and the AI spend cap). Later parts add market data, the screening and planning agents and the trading loop with its dashboard.
+A multi-agent trader for eToro. So far it has its eToro Demo broker adapter (the routes it may call, the transport, the broker that reads eToro's answers, a SQLite order journal and the key store), its risk engine (the gates every order passes, the kill switch and the AI spend cap) and its market data and news feeds. Later parts add the screening and planning agents and the trading loop with its dashboard.
 
 Requirements: Windows, Node 22.18 or newer. TypeScript runs through Node's type stripping, so there is no build step.
 
@@ -60,3 +60,33 @@ npm run risk -- spend record 0.05 "portfolio manager"  # a charge with no reserv
 `try` and `try-close` print the verdict and the rows a live check would write, then discard them, so a preview counts toward no daily order limit and moves no loss state.
 
 Options: `--data <folder>` (default `data`), `--config <file>`, `--now <ISO time>`. The formal checks in `src/risk/formal.test.ts` cover four rules on the real engine: a clamp never grows an order, the kill switch blocks every order, the kill switch also stops an order it engages on between approval and the write (while the broker reads its key, and while the request waits for the trading budget, through each of the four ways the switch is on), an order of unknown outcome is never resent (replays of the order journal's spec check, through the engine and the journal), and no order passes the size caps, for US and London stocks.
+
+## Market data and news
+
+`npm run market:poll -- --minutes 10` polls the watchlist in `src/watchlist.ts` (five US and five UK stocks) and stores every answer in `data/market.sqlite`; `--db` names another file. It reads with the Demo Read pair only and sends no order. At the end it prints row counts and any failed calls, and exits with 1 when a call failed.
+
+- Instrument ids come from eToro's search once per symbol and are kept in the file.
+- Whether a stock's exchange is open comes from eToro's search flags (`isOpen`, then `isExchangeOpen`), read every 5 minutes, and from order status 11 (waiting for the market), which marks the exchange closed until a later open flag. eToro has no trading-hours endpoint. A flag older than 15 minutes counts as unknown.
+- Quotes are read every 30 seconds for stocks whose exchange is open, every 5 minutes while the flag is unknown, and never while it is closed.
+- 5-minute and daily candles: the first read takes 1,000 bars, eToro's most per call; later reads take only the bars since the newest stored one, plus two. 5-minute bars are read every 5 minutes while the exchange is open or unknown, daily bars every 30 minutes. A bar read again with different values is kept as a new version, so a replay sees the bar as it was then.
+- US news comes from Finnhub company-news on the free tier, every 5 minutes, at most 30 calls a minute. The key goes in the `X-Finnhub-Token` header, never in the address. Without a key, news is skipped and market data still runs.
+- US filings come from SEC EDGAR submissions (`data.sec.gov`), every 10 minutes, with no key, at most 5 requests a second (the SEC allows 10) and the generic User-Agent `agent-trader/0.1 (personal research tool)`.
+- A news story is stored once, matched by its feed id, by its link without `utm_` tracking, or by its headline's words and day; a story about two watchlist companies is listed under both. A filing is stored once by its accession number.
+- Every call, failed or not, is written to the fetch log; a failed call does not stop the others.
+
+`npm run keys:store-finnhub` stores the Finnhub key from the environment variable `FINNHUB_API_KEY` in Credential Manager as `finnhub-api-key`. A run with `FINNHUB_API_KEY` set uses that value instead.
+
+`npm run market:snapshot` prints, for each stock, what the trader knows at a moment (`--at`, default now), built only from the file. Code works out the prior-day high and low, the 20- and 50-day averages of daily closes, the 14-day ATR, the day move in percent and in ATRs, the gap at the open, and today's volume against its 20-day average, adjusted for how much of a usual day's volume has traded by this time of day. It turns them into named buckets for Jev, which is weak at numbers and dates: for example `just below prior-day high`, `near 20-day average`, `gap up holding after 30 minutes` or `volume above usual`. Bucket text holds no prices or dates; too little history gives an unknown bucket. News and filings carry their age in whole minutes and an age bucket such as `under an hour old`. The poller stores a snapshot of each stock every 5 minutes. `npm run market:snapshot -- --replay` rebuilds each stored snapshot at its own moment from the file and reports any that differ.
+
+### UK news
+
+No free licensed feed covers UK company news, so UK stocks trade on chart and plan only at first: they get market data and buckets, no news or filings call is made for them, and their snapshot says `no licensed news feed; chart and plan only`. Finnhub's company-news covers North American companies only. Paid options, with prices as listed on 5 Dec 2026:
+
+| Option | Price | LSE coverage |
+| --- | --- | --- |
+| [Ticker RNS API](https://developers.ticker.app/pricing) | £29 a month (15-minute delay), £59 or £149 for faster plans; personal use | Regulatory News Service announcements for LSE companies, the official UK source |
+| [Alpha Vantage NEWS_SENTIMENT](https://www.alphavantage.co/premium/) | US$49.99 a month (75 calls a minute); premium only | Not documented; its other endpoints name LSE stocks as `VOD.LON` |
+| [EODHD news](https://eodhd.com/pricing) | US$19.99 a month and up | Tickers take an exchange suffix such as `VOD.LSE`; LSE news coverage is not confirmed |
+| [Marketaux](https://www.marketaux.com/pricing) | US$29, US$49 or US$99 a month | Says it covers 80 markets; LSE is not confirmed |
+| [Massive news](https://massive.com/pricing) | Included in Stocks plans, US$199 a month for Advanced | US stocks only; no LSE |
+| LSEG RNS direct | Licence from LSEG | Full, but needs a commercial licence |
