@@ -102,11 +102,11 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return (db.prepare(`SELECT * FROM intents WHERE state IN (${placeholders}) ORDER BY created_at, id`).all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
   }
 
-  // Opens a lookup found filled at or after the given time, whose positions an account snapshot
-  // read before then does not show yet.
-  function openFilledSince(at: string): Intent[] {
-    return (db.prepare("SELECT * FROM intents WHERE kind = 'open' AND state IN ('filled', 'partial-terminal') AND updated_at >= ? ORDER BY created_at, id")
-      .all(at) as Record<string, any>[]).map(toIntent);
+  // Opens a lookup found filled whose position eToro has not yet been seen to close. A portfolio
+  // read may not show such a position yet, so a reader counts each one until a portfolio does.
+  function filledOpens(): Intent[] {
+    return (db.prepare("SELECT * FROM intents WHERE kind = 'open' AND state IN ('filled', 'partial-terminal') ORDER BY created_at, id")
+      .all() as Record<string, any>[]).map(toIntent);
   }
 
   function get(id: string): Intent | null {
@@ -202,10 +202,21 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
         update(intent.id, intent.state, { detail: `Lookup failed: ${error instanceof Error ? error.message : 'unknown'}`, lookup: true });
       }
     }
+    // A filled open whose position the portfolio does not show may be one eToro has not listed yet
+    // or one already closed; only the order's own lookup answering closed ends it.
+    for (const intent of filledOpens()) {
+      if (!intent.orderId) continue;
+      const payload = intent.payload as Record<string, any>;
+      try {
+        if ((await loadPortfolio()).positions.some(position => position.positionId === intent.positionId)) continue;
+        const result = await broker.lookupOpen({ orderId: intent.orderId, instrumentId: payload.instrumentId, symbol: payload.symbol });
+        if (result.state === 'filled-closed') update(intent.id, 'filled-closed', { positionId: result.positionId, detail: null, lookup: true });
+      } catch { /* it stays filled, and stays counted, until a later round */ }
+    }
     return unresolved();
   }
 
-  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openFilledSince, get, close: () => db.close() };
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, filledOpens, get, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;
