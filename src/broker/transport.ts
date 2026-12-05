@@ -1,4 +1,5 @@
 import https from 'node:https';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { ORIGIN, budgetFor } from './routes.ts';
 import type { Budget, Method, Query } from './routes.ts';
@@ -123,6 +124,15 @@ export interface RequestStart {
   at: number;
 }
 
+// The moments requests started inside the work run by withRequestStarts, in order. A read sent again
+// after a 429 adds its second start, so the last start of a read that succeeded is the attempt that did.
+const requestStarts = new AsyncLocalStorage<number[]>();
+export async function withRequestStarts<T>(run: () => Promise<T>): Promise<{ value: T; lastStart: number | null }> {
+  const starts: number[] = [];
+  const value = await requestStarts.run(starts, run);
+  return { value, lastStart: starts.length > 0 ? starts[starts.length - 1] : null };
+}
+
 interface TransportOptions {
   request?: RequestFn;
   clock?: Clock;
@@ -195,7 +205,9 @@ export function createTransport({ request = https.request, clock = systemClock, 
     for (let attempt = 0; ; attempt++) {
       await budgets[budget].acquire();
       beforeWrite?.();
-      onRequestStart?.({ method, path: url.pathname, attempt: attempt + 1, at: clock.now() });
+      const at = clock.now();
+      requestStarts.getStore()?.push(at);
+      onRequestStart?.({ method, path: url.pathname, attempt: attempt + 1, at });
       try {
         return await once(url, method, headers, payload, budget);
       } catch (error) {

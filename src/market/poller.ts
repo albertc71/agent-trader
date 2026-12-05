@@ -1,6 +1,6 @@
 import type { EtoroBroker } from '../broker/etoro.ts';
 import type { CandleInterval } from '../broker/routes.ts';
-import { BrokerStatusError, systemClock } from '../broker/transport.ts';
+import { BrokerStatusError, systemClock, withRequestStarts } from '../broker/transport.ts';
 import type { Clock } from '../broker/transport.ts';
 import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
@@ -131,19 +131,27 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   }
 
   // The first read of a stock takes the full 1,000 bars; later reads take what is missing plus two.
-  // Says whether a read was made.
-  async function readCandles(stock: WatchedStock, id: number, interval: 'FiveMinutes' | 'OneDay', onlyTrading: boolean): Promise<boolean> {
+  // Returns the moment the read was asked for, or null when no read was made. That moment is the start
+  // of the request that answered, after any wait for the rate budget or a 429; a broker that sends no
+  // request through the transport gives the moment the read began.
+  async function readCandles(stock: WatchedStock, id: number, interval: 'FiveMinutes' | 'OneDay', onlyTrading: boolean): Promise<string | null> {
     const now = stamp();
     const newest = store.newestCandleDate(id, interval);
-    if (newest !== null && onlyTrading && sessionState(store, id, now) === 'closed') return false;
+    if (newest !== null && onlyTrading && sessionState(store, id, now) === 'closed') return null;
+    let asked = now;
     const count = newest === null ? MAX_CANDLES : Math.min(MAX_CANDLES, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
-    const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, () => broker.candles(id, interval as CandleInterval, count), reply => `${reply.bars.length} bars`,
+    const read = async () => {
+      const { value, lastStart } = await withRequestStarts(() => broker.candles(id, interval as CandleInterval, count));
+      if (lastStart !== null) asked = new Date(lastStart).toISOString();
+      return value;
+    };
+    const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, read, reply => `${reply.bars.length} bars`,
       reply => reply.rejected > 0 ? `${reply.rejected} unreadable bars dropped, ${reply.bars.length} kept` : reply.bars.length === 0 ? 'no bars for this instrument' : null);
     if (candles && candles.bars.length > 0) {
-      const added = store.putCandles(id, interval, candles.bars, stamp(), now);
+      const added = store.putCandles(id, interval, candles.bars, stamp(), asked);
       store.log('store', `candles ${stock.symbol} ${interval}`, true, `${added} new versions`, stamp());
     }
-    return true;
+    return asked;
   }
 
   async function pollCandles(interval: 'FiveMinutes' | 'OneDay', onlyTrading: boolean) {
@@ -195,8 +203,8 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     for (const stock of stocks) {
       const id = store.instrumentId(stock.symbol);
       if (id !== null) {
-        const asked = clock.now();
-        if (await readCandles(stock, id, 'FiveMinutes', true) && slot(clock.now()) !== slot(asked)) await readCandles(stock, id, 'FiveMinutes', true);
+        const asked = await readCandles(stock, id, 'FiveMinutes', true);
+        if (asked !== null && slot(clock.now()) !== slot(Date.parse(asked))) await readCandles(stock, id, 'FiveMinutes', true);
       }
       snapshot(stock, new Date(clock.now()));
     }

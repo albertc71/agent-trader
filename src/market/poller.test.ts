@@ -435,6 +435,46 @@ test('Spec polling: a stock\'s snapshot follows its own 5-minute read, and a rea
   } finally { env.cleanup(); }
 });
 
+test('Spec polling: a 5-minute read refused with a 429 before the bar ended and answered by its retry after it counts the bar finished, with no third read', { timeout: 10_000 }, async () => {
+  const env = setup();
+  try {
+    const today = FIXTURE.cases.AAPL.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-04'));
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
+    env.store.putCandles(1001, 'OneDay', FIXTURE.cases.AAPL.daily, '2026-12-04T14:00:00.000Z');
+    // eToro's answers on the wire: the first 5-minute request gets a 429 asking for a 5-second wait.
+    const fiveMinuteSent: number[] = [];
+    const { request } = scriptedRequest(sent => {
+      const now = env.clock.now();
+      const json = (body: unknown) => ({ status: 200, body: JSON.stringify(body) });
+      if (sent.url.pathname.endsWith('/search')) {
+        return json({ items: [{ instrumentId: 1001, internalSymbolFull: 'AAPL', displayname: 'Apple', isOpen: true, isExchangeOpen: true }] });
+      }
+      if (sent.url.pathname.endsWith('/rates')) return json({ rates: [{ ...RATES[1001], date: new Date(now).toISOString() }] });
+      if (sent.url.pathname.includes('/OneDay/')) return json({ interval: 'OneDay', candles: [{ instrumentId: 1001, candles: FIXTURE.cases.AAPL.daily }] });
+      fiveMinuteSent.push(now);
+      if (fiveMinuteSent.length === 1) return { status: 429, headers: { 'retry-after': '5' } };
+      return json({ interval: 'FiveMinutes', candles: [{ instrumentId: 1001, candles: today.filter(bar => Date.parse(bar.fromDate) <= now) }] });
+    });
+    const send = createTransport({ request, clock: env.clock });
+    const credentials = { app: 'example-public-key', user: 'example-private-key' };
+    const broker = createEtoroBroker({ send, vault: { read: async () => credentials, write: async () => credentials } });
+    // 14:44:58 UTC is 09:44:58 in New York; the 09:40 bar ends at 14:45:00.
+    env.clock.advance(Date.parse('2026-12-04T14:44:58Z') - env.clock.now());
+    const poller = createPoller({ broker, store: env.store, stocks: [STOCKS[0]], finnhub: null, edgar: null, clock: env.clock });
+    let done = false;
+    const round = poller.runDue().then(() => { done = true; });
+    for (let waited = 0; !done && waited < 60; waited++) { await tick(); if (env.clock.sleeping > 0) env.clock.advance(1000); }
+    await round;
+    assert.equal(fiveMinuteSent.length, 2);
+    const [refused, answered] = fiveMinuteSent;
+    assert.ok(refused < Date.parse('2026-12-04T14:45:00Z') && answered >= Date.parse('2026-12-04T14:45:00Z'));
+    const versions = env.store.db.prepare(`SELECT asked_at FROM candles WHERE instrument_id = 1001 AND interval = 'FiveMinutes' AND from_date = '2026-12-04T14:40:00.000Z'`).all();
+    assert.deepEqual(versions.map(row => row.asked_at), [new Date(answered).toISOString()]);
+    const [snapshot] = env.store.snapshots('AAPL');
+    assert.equal((snapshot.data as { indicators: { minutesSinceOpen: number } }).indicators.minutesSinceOpen, 15);
+  } finally { env.cleanup(); }
+});
+
 test('Spec replay: a write in the same millisecond as a snapshot, after it, through another connection or after a reopen, keeps its read time and stays out of the snapshot', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-cutoff-'));
   const file = join(dir, 'market.sqlite');
