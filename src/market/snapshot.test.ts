@@ -245,6 +245,35 @@ test('Spec replay: a snapshot built under earlier calculation rules is kept as s
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// The fixture is a file the version before finished bars were preferred wrote with its own code: AAPL's
+// 4 Dec bars to the 09:40 New York bar, read finished at 14:45:02, then a forming 09:40 version with a
+// close 0.50 lower, asked at 14:44:58 and saved at 14:45:03, and a snapshot at 14:45:04 that took it.
+test('Spec replay: a snapshot that took a forming bar saved after the finished one is reported as built under earlier rules, and kept as saved', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const file = join(dir, 'market.sqlite');
+  try {
+    const old = new DatabaseSync(file);
+    old.exec(readFileSync(new URL('../fixtures/market-before-finished-bars-preferred.sql', import.meta.url), 'utf8'));
+    old.close();
+    const store = openMarketStore(file);
+    try {
+      const at = '2026-12-04T14:45:04.000Z';
+      const [earlier] = store.snapshots('AAPL');
+      const figures = (saved: { data: unknown }) => {
+        const { price, sessionComplete } = (saved.data as { indicators: { price: number; sessionComplete: boolean } }).indicators;
+        return [price, sessionComplete];
+      };
+      assert.deepEqual([earlier.rules, ...figures(earlier)], [1, 236.71, false]);
+      assert.equal(replayOutcome(store, AAPL, earlier), 'earlier rules');
+      store.putSnapshot('AAPL', at, SNAPSHOT_RULES, () => buildSnapshot(store, AAPL, new Date(at)));
+      const [kept, current] = store.snapshots('AAPL');
+      assert.deepEqual(kept, earlier);
+      assert.deepEqual(figures(current), [237.21, true]);
+      assert.equal(replayOutcome(store, AAPL, current), 'same');
+    } finally { store.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('Spec snapshot: only a traded price back through the prior close fills the gap, not a bid-ask midpoint', () => {
   for (const [lastExecution, expected] of [[233.9, 'gap up filled'], [null, 'gap up, fill unknown']] as const) {
     const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));

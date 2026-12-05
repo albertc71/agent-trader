@@ -11,7 +11,8 @@ import type { CandleInterval } from '../broker/routes.ts';
 // or process makes it. A snapshot records the counter as it read (through), and a replay reads only
 // rows numbered up to it, so no later write joins a past snapshot, even one stamped with the same
 // millisecond or an earlier one after the clock went back. The read times stay as they were observed,
-// and the newest version of anything is the one written last.
+// and the newest version of anything is the one written last, except that a bar's finished version is
+// preferred over a forming one written after it.
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS write_order (
