@@ -471,7 +471,9 @@ test('Spec polling: a 5-minute read refused with a 429 before the bar ended and 
     const versions = env.store.db.prepare(`SELECT asked_at FROM candles WHERE instrument_id = 1001 AND interval = 'FiveMinutes' AND from_date = '2026-12-04T14:40:00.000Z'`).all();
     assert.deepEqual(versions.map(row => row.asked_at), [new Date(answered).toISOString()]);
     const [snapshot] = env.store.snapshots('AAPL');
-    assert.equal((snapshot.data as { indicators: { minutesSinceOpen: number } }).indicators.minutesSinceOpen, 15);
+    // Every slot from the 09:30 open through the 09:40 bar has ended and was read after it ended.
+    const { sessionComplete, minutesSinceOpen } = (snapshot.data as { indicators: { sessionComplete: boolean; minutesSinceOpen: number } }).indicators;
+    assert.deepEqual([sessionComplete, minutesSinceOpen], [true, 15]);
   } finally { env.cleanup(); }
 });
 
