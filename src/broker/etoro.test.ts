@@ -202,14 +202,15 @@ test('Spec keys: a missing Write key stops an order before it is sent', async ()
   assert.equal(calls.length, 0);
 });
 
-// The risk engine takes an unsettled order's cost out of cash only when eToro has not already held
-// it, so the portfolio names each held order.
-test('Spec portfolio: the order numbers of the holds taken out of cash are listed, copy-trading holds left out', async () => {
+// The risk engine takes from cash only the part of an unsettled order's cost eToro has not already
+// held for it, so the portfolio names each held order with the amount held.
+test('Spec portfolio: the holds taken out of cash are listed by order number and amount, copy-trading holds left out', async () => {
   const { broker } = brokerAnswering(() => ({ clientPortfolio: { credit: 99930.14,
     ordersForOpen: [{ mirrorId: 0, amount: 60.35, orderID: 13902598 }, { mirrorId: 7, amount: 500, orderID: 13902601 }],
     orders: [{ amount: 10.005, orderId: 13902599 }, { amount: 5 }], positions: [] } }));
   const portfolio = await broker.portfolio();
-  assert.deepEqual(portfolio.heldOrderIds, [13902598, 13902599]);
+  // US$10.005 held is rounded up to 1,001 cents, as cash is rounded down.
+  assert.deepEqual(portfolio.heldOrders, [{ orderId: 13902598, cents: 7010 }, { orderId: 13902599, cents: 1001 }]);
   assert.equal(portfolio.cashCents, 9993014 - 7010 - 1001 - 500);
 });
 

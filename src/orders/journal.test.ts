@@ -137,7 +137,7 @@ function closeBroker() {
     close: async () => { closes++; return { orderId: 13904638 }; },
     lookupOpen: async (): Promise<OpenState> => ({ state: 'unknown' }),
     lookupClose: async () => (answers.shift() ?? { state: 'pending' }) as Awaited<ReturnType<Lookups['lookupClose']>>,
-    portfolio: async () => ({ cashCents: 0, heldOrderIds: [], positions: [] }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
   };
 }
 
@@ -263,7 +263,7 @@ test('Spec journal: cancel and stop edits are settled by lookup, not by their ac
     editStops: async () => ({ accepted: true as const }),
     lookupOpen: async (): Promise<OpenState> => status === 6 ? { state: 'pending' } : { state: 'cancelled', executed: false },
     lookupClose: async () => ({ state: 'unknown' as const }),
-    portfolio: async () => ({ cashCents: 0, heldOrderIds: [], positions: [{ positionId: 3384520391, instrumentId: 1001, units: 0.25, openRate: 238.4, stopLossRate, takeProfitRate: 248.04 }] }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [{ positionId: 3384520391, instrumentId: 1001, units: 0.25, openRate: 238.4, stopLossRate, takeProfitRate: 248.04 }] }),
   };
   const cancel = await journal.submitCancel(broker, { orderId: 13902598, instrumentId: 1001, symbol: 'AAPL' });
   const edit = await journal.submitEdit(broker, 3384520391, { stopLossRate: 233.73 });
@@ -282,7 +282,7 @@ test('Spec journal: reconciliation runs every minute', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   let rounds = 0;
-  const reconciler = startReconciler(journal, { lookupOpen: async () => ({ state: 'pending' }), lookupClose: async () => ({ state: 'pending' }), portfolio: async () => ({ cashCents: 0, heldOrderIds: [], positions: [] }) },
+  const reconciler = startReconciler(journal, { lookupOpen: async () => ({ state: 'pending' }), lookupClose: async () => ({ state: 'pending' }), portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }) },
     RECONCILE_INTERVAL_MS, () => { rounds++; });
   assert.equal(RECONCILE_INTERVAL_MS, 60_000);
   t.mock.timers.tick(59_999);
@@ -329,7 +329,7 @@ async function runSequence(path: string, kind: Kind, sequence: Step[]) {
       if (lookupAnswer === 'lookup:cancelled') return { state: 'cancelled', executed: false };
       return { state: 'pending' };
     },
-    portfolio: async () => ({ cashCents: 0, heldOrderIds: [], positions: [] }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
   };
   // Model of the rule, kept apart from the journal: each sent intent that may have made an order,
   // and whether a lookup by order number can still settle it. The subject is busy while any is open.
@@ -426,7 +426,7 @@ for (const [name, steps] of REPLAYS) {
         : result === 'terminal' ? { state: 'partial-terminal', orderId, positionId: 3384520391 } : { state: 'pending' },
       lookupClose: async () => result === 'filled' ? { state: 'filled', positionId: 3384520391, remainingUnits: 0 }
         : result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
-      portfolio: async () => ({ cashCents: 0, heldOrderIds: [], positions: [] }),
+      portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
     };
     let journal = openJournal(path);
     const journals = [journal];

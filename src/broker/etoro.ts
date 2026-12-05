@@ -44,31 +44,40 @@ export interface Position {
 export interface Portfolio {
   // Credit less the money held for open orders, so those holds are already out of it.
   cashCents: number;
-  // The order numbers of the holds taken out of cashCents, where eToro names them.
-  heldOrderIds: number[];
+  // The holds taken out of cashCents, by order number and amount in cents, where eToro names the order.
+  heldOrders: HeldOrder[];
   positions: Position[];
+}
+
+export interface HeldOrder {
+  orderId: number;
+  cents: number;
 }
 
 // eToro spells an order's number orderID in its portfolio schema and orderId in order answers.
 const orderNumber = (order: Record<string, any>): number | null => positiveInt(order.orderID) ? order.orderID : positiveInt(order.orderId) ? order.orderId : null;
 
-function availableCash(portfolio: Record<string, any>): { cashCents: number; heldOrderIds: number[] } {
+function availableCash(portfolio: Record<string, any>): { cashCents: number; heldOrders: HeldOrder[] } {
   if (!Array.isArray(portfolio.ordersForOpen) || !Array.isArray(portfolio.orders)) throw new TypeError('Incomplete portfolio');
   let result = decimalCents(portfolio.credit);
-  const heldOrderIds: number[] = [];
+  const heldOrders: HeldOrder[] = [];
+  const hold = (order: Record<string, any>) => {
+    const cents = decimalCents(order.amount, true);
+    result -= cents;
+    const orderId = orderNumber(order);
+    if (orderId !== null) heldOrders.push({ orderId, cents });
+  };
   for (const order of portfolio.ordersForOpen) {
     if (!record(order) || !Number.isSafeInteger(order.mirrorId) || order.mirrorId < 0) throw new TypeError('Incomplete order');
     // A mirrorId other than 0 belongs to a copy-trading allocation, whose money is already set aside.
-    if (order.mirrorId === 0) { result -= decimalCents(order.amount, true); const id = orderNumber(order); if (id !== null) heldOrderIds.push(id); }
+    if (order.mirrorId === 0) hold(order);
   }
   for (const order of portfolio.orders) {
     if (!record(order)) throw new TypeError('Incomplete order');
-    result -= decimalCents(order.amount, true);
-    const id = orderNumber(order);
-    if (id !== null) heldOrderIds.push(id);
+    hold(order);
   }
   if (!Number.isSafeInteger(result)) throw new TypeError('Invalid available cash');
-  return { cashCents: result, heldOrderIds };
+  return { cashCents: result, heldOrders };
 }
 
 export function parsePortfolio(response: unknown): Portfolio {
