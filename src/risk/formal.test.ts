@@ -50,23 +50,39 @@ function randomCase(next: () => number, day: number) {
   const holdings = between(next, 0, 9);
   input.account.positions = Array.from({ length: holdings }, (_, i) => ({ positionId: 900 + i, instrumentId: 2000 + i, symbol: `H${i}`, valueCents: Math.floor(equity * next() * 0.2) }));
   input.pending = Array.from({ length: between(next, 0, 2) }, (_, i) => ({ instrumentId: 3000 + i, notionalCents: Math.floor(equity * next() * 0.1) }));
+  // A third of cases are London stocks quoted in pence, at a pound worth US$1.05 to US$1.45.
+  const uk = next() < 0.3;
+  input.plan!.market = uk ? 'uk' : 'us';
+  input.stock.usdPerQuoteUnit = uk ? Number((0.0105 + next() * 0.004).toFixed(6)) : 1;
   const limitRate = price(next);
   const spread = next() < 0.8 ? 0.94 + next() * 0.12 : 0.85 + next() * 0.3;
   input.stock.quote!.ask = Number((limitRate * spread).toFixed(between(next, 2, 4))) || limitRate;
   input.stock.eligibility = { minimumCents: pick(next, [0, 1000, 5000]), maxUnits: pick(next, [0.5, 1, 10, 10_000]), fractionalUnits: next() < 0.7 };
-  const proposal: Proposal = { side: 'buy', symbol: 'AAPL', instrumentId: next() < 0.1 ? 2000 : 1001, limitRate,
+  const symbol = uk ? 'VOD.L' : 'AAPL';
+  input.plan!.ratings[symbol] = 'Buy';
+  const proposal: Proposal = { side: 'buy', symbol, instrumentId: next() < 0.1 ? 2000 : 1001, limitRate,
     notionalCents: pick(next, [1, 999, 1000, between(next, 1, equity * 2), Math.floor(equity / 20), Math.floor(equity / 20) + 1, equity]) || 1 };
   const peak = Math.floor(equity * (1 + next() * 0.12)) || 1;
-  return { now, input, proposal, peak };
+  return { now, input, proposal, peak, uk };
 }
+
+// What an approved order costs in US cents, worked out from its own units, limit and the quote's
+// dollar rate, apart from the engine: units have 6 decimal places, prices 4 and rates 10, so the
+// product is cents x 10^18. Returned rounded down and up.
+function independentCost(order: { units: number; limitRate: number }, usdPerQuoteUnit: number) {
+  const product = BigInt(Math.round(order.units * 1e6)) * BigInt(Math.round(order.limitRate * 1e4)) * BigInt(Math.round(usdPerQuoteUnit * 1e10));
+  const scale = 10n ** 18n;
+  return { floor: product / scale, ceil: (product + scale - 1n) / scale };
+}
+const pendingSum = (input: CheckInputs) => input.pending.reduce((sum, item) => sum + item.notionalCents, 0);
 
 test(`Formal verification (property, seed ${SEED}, 3000 cases): a clamp never grows an order`, t => {
   const next = random(SEED);
   const clock = { now: NOW };
   const { engine, store } = engineFor(t, clock);
-  let approved = 0, clamped = 0;
+  let approved = 0, clamped = 0, ukApproved = 0;
   for (let i = 0; i < 3000; i++) {
-    const { now, input, proposal, peak } = randomCase(next, i);
+    const { now, input, proposal, peak, uk } = randomCase(next, i);
     clock.now = now;
     engine.restart(peak);
     const label = `case ${i}: ${JSON.stringify({ proposal, input })}`;
@@ -85,16 +101,18 @@ test(`Formal verification (property, seed ${SEED}, 3000 cases): a clamp never gr
     if (verdict.approved) {
       approved++;
       if (verdict.clamps.length > 0) clamped++;
-      // What the order can cost at its limit, from its own units and price: units have 6 decimal
-      // places and prices 4, so units x 10^6 x price x 10^4 is the cost in cents x 10^8.
-      const cost = BigInt(Math.round(verdict.order.units * 1e6)) * BigInt(Math.round(verdict.order.limitRate * 1e4));
-      assert.ok(cost <= BigInt(proposal.notionalCents) * 100_000_000n, label);
-      assert.ok(verdict.costCents <= proposal.notionalCents, label);
+      if (uk) ukApproved++;
+      // The order costs no more than the last clamp left, and so no more than proposed.
+      const cost = independentCost(verdict.order, input.stock.usdPerQuoteUnit!);
+      assert.equal(BigInt(verdict.costCents), cost.ceil, label);
+      assert.ok(cost.ceil <= BigInt(size) && size <= proposal.notionalCents, label);
+      // Removed size stays cash: the order and the unsettled ones fit in the cash.
+      assert.ok(verdict.costCents + pendingSum(input) <= input.account.cashCents, label);
       assert.equal(verdict.order.instrumentId, proposal.instrumentId, label);
     }
   }
   // The rule is not met by blocking everything: many cases pass, and many pass shrunk.
-  assert.ok(approved > 300 && clamped > 100, `approved ${approved}, clamped ${clamped}`);
+  assert.ok(approved > 250 && clamped > 100 && ukApproved > 50, `approved ${approved}, clamped ${clamped}, London ${ukApproved}`);
 });
 
 test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buys): no order passes the size caps`, t => {
@@ -105,13 +123,13 @@ test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buy
   const grossBps = BigInt(Math.round(config.grossPct * 100));
   let approvals = 0, refusedAtCap = 0;
   for (let i = 0; i < 500; i++) {
-    const { now, input, peak } = randomCase(next, i);
+    const { now, input, peak, uk } = randomCase(next, i);
     clock.now = now;
     engine.restart(next() < 0.7 ? input.account.equityCents : peak);
     const equity = BigInt(input.account.equityCents);
     for (let step = 0; step < 12; step++) {
       const instrumentId = pick(next, [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 2000]);
-      const proposal: Proposal = { side: 'buy', symbol: `S${instrumentId}`, instrumentId, limitRate: input.stock.quote!.ask,
+      const proposal: Proposal = { side: 'buy', symbol: `S${instrumentId}${uk ? '.L' : ''}`, instrumentId, limitRate: input.stock.quote!.ask,
         notionalCents: Math.max(1, pick(next, [Math.floor(input.account.equityCents / 10), between(next, 1, input.account.equityCents), 1000])) };
       input.plan!.ratings[proposal.symbol] = 'Buy';
       const held = new Set([...input.account.positions.map(item => item.instrumentId), ...input.pending.map(item => item.instrumentId)]);
@@ -120,12 +138,13 @@ test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buy
       const label = `case ${i} step ${step}: ${JSON.stringify({ proposal, input })}`;
       if (!verdict.approved) { if (verdict.gate === 6) refusedAtCap++; continue; }
       approvals++;
-      const cost = BigInt(verdict.costCents);
+      const cost = independentCost(verdict.order, input.stock.usdPerQuoteUnit!).ceil;
+      assert.equal(BigInt(verdict.costCents), cost, `cost: ${label}`);
       assert.ok(cost * 10_000n <= equity * perStockBps, `per stock: ${label}`);
       assert.ok((gross + cost) * 10_000n <= equity * grossBps, `gross: ${label}`);
-      assert.ok(held.size + 1 <= config.maxPositions, `positions: ${label}`);
+      assert.ok(input.account.positions.length + input.pending.length + 1 <= config.maxPositions, `positions: ${label}`);
       assert.ok(!held.has(instrumentId), `one per stock: ${label}`);
-      assert.ok(cost <= BigInt(input.account.cashCents), `leverage 1: ${label}`);
+      assert.ok(cost + BigInt(pendingSum(input)) <= BigInt(input.account.cashCents), `leverage 1: ${label}`);
       input.account.positions.push({ positionId: 10_000 + step, instrumentId, symbol: proposal.symbol, valueCents: verdict.costCents });
       input.account.cashCents -= verdict.costCents;
     }
@@ -202,13 +221,17 @@ function journalRows(dir: string, sources: Source[]) {
   return rows;
 }
 
-type Step = 'place:accepted' | 'place:refused' | 'place:5xx' | 'place:lost' | 'place:crash' | 'restart' | 'lookup:cancelled' | 'lookup:pending';
-const STEPS: Step[] = ['place:accepted', 'place:refused', 'place:5xx', 'place:lost', 'place:crash', 'restart', 'lookup:cancelled', 'lookup:pending'];
+type Step = 'place:accepted' | 'place:refused' | 'place:5xx' | 'place:lost' | 'place:crash' | 'place:held' | 'answer:accepted' | 'answer:lost'
+  | 'restart' | 'lookup:cancelled' | 'lookup:pending';
+const STEPS: Step[] = ['place:accepted', 'place:refused', 'place:5xx', 'place:lost', 'place:crash', 'place:held', 'answer:accepted', 'answer:lost',
+  'restart', 'lookup:cancelled', 'lookup:pending'];
 const DEPTH = 3;
 
 // Places AAPL buys through the risk engine and the journal over one sequence of answers, restarts
 // and lookups, and checks each send against a model of the rule kept apart from both: a buy whose
-// outcome is unknown keeps its stock busy until a lookup by its order number settles it.
+// outcome is unknown keeps its stock busy until a lookup by its order number settles it. A held
+// send is still waiting for eToro while later steps run, and its answer arrives late, after any
+// buys, restarts or lookups in between.
 async function runSequence(dir: string, run: number, sequence: Step[]) {
   const config = loadRiskConfig();
   const store = openRiskStore(join(dir, `risk-${run}.sqlite`));
@@ -226,13 +249,26 @@ async function runSequence(dir: string, run: number, sequence: Step[]) {
   const model: { settleable: boolean; open: boolean }[] = [];
   let journal: Journal = openJournal(path);
   const journals = [journal];
+  const held: { answer: (accepted: boolean) => void; done: Promise<unknown>; intent: { settleable: boolean } }[] = [];
   for (const step of sequence) {
-    if (step.startsWith('place:')) {
+    if (step.startsWith('answer:')) {
+      for (const item of held.splice(0)) {
+        item.answer(step === 'answer:accepted');
+        await item.done;
+        if (step === 'answer:accepted') item.intent.settleable = true;
+      }
+    } else if (step.startsWith('place:')) {
       const allowed = !model.some(intent => intent.open);
       const before = sentIds.length;
       const outcome = step.slice('place:'.length);
+      let answer: (accepted: boolean) => void = () => {};
       const broker = { open: async (_order: unknown, requestId: string) => {
         sentIds.push(requestId);
+        if (outcome === 'held') {
+          return new Promise<{ orderId: number }>((resolve, reject) => {
+            answer = accepted => accepted ? resolve({ orderId: nextOrder++ }) : reject(new BrokerUnconfirmedError('connection failed'));
+          });
+        }
         if (outcome === 'accepted') return { orderId: nextOrder++ };
         if (outcome === 'refused') throw new BrokerStatusError(400, null, 'rejected');
         if (outcome === '5xx') throw new BrokerStatusError(503, null, 'unavailable');
@@ -244,11 +280,19 @@ async function runSequence(dir: string, run: number, sequence: Step[]) {
         await new Promise(resolve => setImmediate(resolve));
         journal = openJournal(path);
         journals.push(journal);
+      } else if (outcome === 'held') {
+        const done = engine.placeBuy(journal, broker, AAPL_BUY, inputs());
+        await new Promise(resolve => setImmediate(resolve));
+        if (sentIds.length > before) {
+          const intent = { settleable: false, open: true };
+          model.push(intent);
+          held.push({ answer: accepted => answer(accepted), done, intent });
+        } else await done;
       } else await engine.placeBuy(journal, broker, AAPL_BUY, inputs());
       const [last] = store.events(1);
       assert.equal(last.kind, allowed ? 'approve' : 'block', `engine verdict, allowed=${allowed} in ${label}`);
       assert.equal(sentIds.length - before, allowed ? 1 : 0, `send allowed=${allowed} in ${label}`);
-      if (allowed && outcome !== 'refused') model.push({ settleable: outcome === 'accepted', open: true });
+      if (allowed && outcome !== 'refused' && outcome !== 'held') model.push({ settleable: outcome === 'accepted', open: true });
     } else if (step === 'restart') {
       journal = openJournal(path);
       journals.push(journal);
@@ -259,6 +303,8 @@ async function runSequence(dir: string, run: number, sequence: Step[]) {
     }
     assert.equal(new Set(sentIds).size, sentIds.length, `an intent was sent twice in ${label}`);
   }
+  // Answer any send still held, so its journal write lands before the journal closes.
+  for (const item of held.splice(0)) { item.answer(false); await item.done; }
   for (const item of journals) item.close();
   store.close();
 }
