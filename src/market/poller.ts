@@ -48,13 +48,14 @@ export interface PollerOptions {
   clock?: Clock;
 }
 
-// Four lanes run side by side, so slow open-flag searches or slow candle, news or filings reads hold
-// up neither the 30-second quotes nor the 5-minute snapshots, which take what has been stored by then.
-// A lane never overlaps itself.
+// Four lanes run side by side, so slow open-flag searches or slow daily, news or filings reads hold
+// up neither the 30-second quotes nor the 5-minute snapshots. A snapshot follows its round's 5-minute
+// reads: only a bar read after it ended counts as finished, so a snapshot taken before them would find
+// the last slot unfinished every round. A lane never overlaps itself.
 const SESSION_LANE: readonly Job[] = ['sessions'];
 const RATE_LANE: readonly Job[] = ['rates'];
-const FEED_LANE: readonly Job[] = ['fiveMinute', 'daily', 'news', 'filings'];
-const SNAPSHOT_LANE: readonly Job[] = ['snapshots'];
+const FEED_LANE: readonly Job[] = ['daily', 'news', 'filings'];
+const SNAPSHOT_LANE: readonly Job[] = ['fiveMinute', 'snapshots'];
 const LANES = [SESSION_LANE, RATE_LANE, FEED_LANE, SNAPSHOT_LANE] as const;
 
 export function createPoller({ broker, store, stocks, finnhub, edgar, clock = systemClock }: PollerOptions) {

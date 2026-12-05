@@ -5,7 +5,7 @@
 // (1001) and VOD.L (7078) read on 4 and 5 Dec 2026.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -307,6 +307,47 @@ test('Spec polling: with ids kept, snapshots come every 5 minutes and unknown st
     released = true;
     for (const release of releases) release();
     await done;
+  } finally { env.cleanup(); }
+});
+
+// AAPL's eToro Demo 5-minute bars: 4 Dec 2026 as read, and 20 earlier November weekdays copied from its
+// complete 3 Dec session, so a snapshot has the 20 earlier sessions the volume figure needs.
+const FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
+const NOVEMBER_WEEKDAYS = [3, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 30];
+
+test('Spec polling: each scheduled snapshot follows the 5-minute reads of its round, so with 20 earlier sessions stored the volume figure is known every round', async () => {
+  const env = setup();
+  try {
+    const aapl = FIXTURE.cases.AAPL;
+    const session = aapl.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-03'));
+    const earlier = NOVEMBER_WEEKDAYS.flatMap(day => session.map(bar => ({ ...bar, fromDate: `2026-11-${String(day).padStart(2, '0')}${bar.fromDate.slice(10)}` })));
+    const today = aapl.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-04'));
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-11-01T00:00:00.000Z');
+    env.store.putCandles(1001, 'FiveMinutes', earlier, '2026-12-01T00:00:00.000Z');
+    env.store.putCandles(1001, 'OneDay', aapl.daily, '2026-12-04T14:00:00.000Z');
+    // A healthy broker: each 5-minute answer holds the bars that have started by then, the newest still forming.
+    const broker: MarketBroker = {
+      search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }],
+      rates: async ids => ids.map(id => ({ ...RATES[id as 1001], date: new Date(env.clock.now()).toISOString() })),
+      candles: async (_id: number, interval: CandleInterval, count: number) =>
+        reply((interval === 'FiveMinutes' ? today : aapl.daily).filter(bar => Date.parse(bar.fromDate) <= env.clock.now()).slice(-count)),
+    };
+    // 14:41 UTC is 09:41 in New York, eleven minutes into the regular session.
+    env.clock.advance(Date.parse('2026-12-04T14:41:00Z') - env.clock.now());
+    const poller = createPoller({ broker, store: env.store, stocks: [STOCKS[0]], finnhub: null, edgar: null, clock: env.clock });
+    const done = poller.runUntil(env.clock.now() + 16 * 60_000);
+    for (let second = 0; second < 16 * 60; second++) { await settle(); env.clock.advance(1000); }
+    await done;
+    const saved = env.store.snapshots('AAPL').map(({ at, data }) => {
+      const { indicators } = data as { indicators: { volumeDays: number; sessionComplete: boolean; minutesSinceOpen: number } };
+      return [at, indicators.volumeDays, indicators.sessionComplete, indicators.minutesSinceOpen];
+    });
+    assert.deepEqual(saved, [
+      ['2026-12-04T14:41:00.000Z', 20, true, 11],
+      ['2026-12-04T14:46:00.000Z', 20, true, 16],
+      ['2026-12-04T14:51:00.000Z', 20, true, 21],
+      ['2026-12-04T14:56:00.000Z', 20, true, 26],
+    ]);
   } finally { env.cleanup(); }
 });
 
