@@ -68,6 +68,14 @@ test('Spec status ids: open lookup states by status id', async () => {
   }
 });
 
+test('Practice-desk lesson: an open lookup reads the position id spelled positionId or positionID', async () => {
+  const { positionId, ...rest } = liveFilledBuy.positionExecutions[0];
+  const { broker } = brokerAnswering(() => ({ ...liveFilledBuy, positionExecutions: [{ ...rest, positionID: positionId }] }));
+  assert.deepEqual(await broker.lookupOpen(AAPL_ORDER), { state: 'filled', orderId: 13902598, positionId: 3384520391 });
+  const { broker: closed } = brokerAnswering(() => ({ ...liveFilledBuy, positionExecutions: [{ ...rest, positionID: positionId, state: 'closed' }] }));
+  assert.deepEqual(await closed.lookupOpen(AAPL_ORDER), { state: 'filled-closed', positionId: 3384520391 });
+});
+
 test('Practice-desk lesson: a closed execution wins over its remaining units', async () => {
   const { broker } = brokerAnswering(() => ({ ...liveFilledBuy, positionExecutions: [{ ...liveFilledBuy.positionExecutions[0], state: 'closed' }] }));
   assert.deepEqual(await broker.lookupOpen(AAPL_ORDER), { state: 'filled-closed', positionId: 3384520391 });

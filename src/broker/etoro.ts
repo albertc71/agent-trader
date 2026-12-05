@@ -215,12 +215,13 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
         lower(asset.currency) !== 'usd' || asset.side !== 'long' || lower(asset.settlementType) !== 'real' || asset.leverage !== 1 ||
         !Array.isArray(executions) || executions.length !== 1) return { state: 'unknown' };
     const execution = record(executions[0]);
-    if (!execution || !positiveInt(execution.positionId) || !positiveInt(record(execution.openingData)?.orderId)) return { state: 'unknown' };
+    const positionId = execution && holdingId(execution);
+    if (!execution || !positiveInt(positionId) || !positiveInt(record(execution.openingData)?.orderId)) return { state: 'unknown' };
     // After a full close in Virtual Portfolio, the live Demo lookup turned the state to closed but kept
     // remainingUnits at the units opened, so the closed state alone marks the position closed.
-    if (execution.state === 'closed') return { state: 'filled-closed', positionId: execution.positionId };
+    if (execution.state === 'closed') return { state: 'filled-closed', positionId };
     if (execution.state !== 'open' || !positiveNumber(execution.remainingUnits)) return { state: 'unknown' };
-    return { state: id === FILLED ? 'filled' : 'partial-terminal', orderId: response.orderId, positionId: execution.positionId };
+    return { state: id === FILLED ? 'filled' : 'partial-terminal', orderId: response.orderId, positionId };
   }
 
   async function close(positionId: number, instrumentId: number, requestId: string): Promise<{ orderId: number }> {
