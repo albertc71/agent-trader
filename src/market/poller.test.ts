@@ -277,6 +277,38 @@ test('Spec polling: quotes keep their 30-second rhythm while the open-flag searc
   } finally { env.cleanup(); }
 });
 
+// Review of the snapshot cadence: snapshots waited behind the feed reads, which waited for the searches,
+// and stocks of unknown state were quoted only after a search round finished.
+test('Spec polling: with ids kept, snapshots come every 5 minutes and unknown stocks are quoted every 5 minutes while searches and a news read hang', async () => {
+  const env = setup();
+  try {
+    // A warm start: both ids are kept, AAPL's exchange was last seen open and VOD.L's state is unknown.
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-04T14:00:00.000Z');
+    env.store.putSessionFlag(1001, true, 'search', '2026-12-04T14:59:00.000Z');
+    // Every read that hangs stays pending until released; once released, later reads answer at once.
+    let released = false;
+    const releases: (() => void)[] = [];
+    const hang = <T>() => released ? Promise.resolve([] as T) : new Promise<T>(resolve => { releases.push(() => resolve([] as T)); });
+    const rates: string[] = [];
+    const broker: MarketBroker = {
+      search: () => hang(),
+      rates: async ids => { rates.push(`${(env.clock.now() - start) / 1000} ${ids.join(',')}`); return ids.map(id => RATES[id as 1001 | 7078]); },
+      candles: async () => reply([]),
+    };
+    const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: { companyNews: () => hang() }, edgar: null, clock: env.clock });
+    const start = env.clock.now();
+    const done = poller.runUntil(start + 6 * 60_000);
+    for (let second = 0; second < 360; second++) { await settle(); env.clock.advance(1000); }
+    assert.deepEqual(env.store.snapshots('AAPL').map(saved => (Date.parse(saved.at) - start) / 1000), [0, 300]);
+    assert.deepEqual(rates.filter(call => call.endsWith('7078')), ['0 1001,7078', '300 1001,7078']);
+    assert.equal(rates.length, 12);
+    released = true;
+    for (const release of releases) release();
+    await done;
+  } finally { env.cleanup(); }
+});
+
 test('Spec replay: a write in the same millisecond as a snapshot, after it, through another connection or after a reopen, keeps its read time and stays out of the snapshot', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-cutoff-'));
   const file = join(dir, 'market.sqlite');

@@ -48,17 +48,20 @@ export interface PollerOptions {
   clock?: Clock;
 }
 
-// Three lanes run side by side, so neither slow open-flag searches nor slow candle, news or filings
-// reads hold up the 30-second quotes. Within the feed lane snapshots run last, so they see what that
-// lane read. A lane never overlaps itself.
+// Four lanes run side by side, so slow open-flag searches or slow candle, news or filings reads hold
+// up neither the 30-second quotes nor the 5-minute snapshots, which take what has been stored by then.
+// A lane never overlaps itself.
 const SESSION_LANE: readonly Job[] = ['sessions'];
 const RATE_LANE: readonly Job[] = ['rates'];
-const FEED_LANE: readonly Job[] = ['fiveMinute', 'daily', 'news', 'filings', 'snapshots'];
+const FEED_LANE: readonly Job[] = ['fiveMinute', 'daily', 'news', 'filings'];
+const SNAPSHOT_LANE: readonly Job[] = ['snapshots'];
+const LANES = [SESSION_LANE, RATE_LANE, FEED_LANE, SNAPSHOT_LANE] as const;
 
 export function createPoller({ broker, store, stocks, finnhub, edgar, clock = systemClock }: PollerOptions) {
   const nextRun = new Map<Job, number>();
-  // Set by each sessions round, so the next rates round also quotes stocks whose state is unknown.
-  let unknownDue = false;
+  // When the rates job next also quotes stocks whose state is unknown: once every 5 minutes, on its own
+  // timer, so a slow search round never delays it.
+  let nextUnknown = 0;
   const stamp = () => new Date(clock.now()).toISOString();
 
   // Logs each call under the moment it started; an answer that arrived but lacks something asked for
@@ -159,8 +162,12 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   }
 
   const jobs: Record<Job, () => Promise<void> | void> = {
-    sessions: async () => { await refreshSessions(); unknownDue = true; },
-    rates: async () => { const includeUnknown = unknownDue; unknownDue = false; await pollRates(includeUnknown); },
+    sessions: refreshSessions,
+    rates: async () => {
+      const includeUnknown = clock.now() >= nextUnknown;
+      if (includeUnknown) nextUnknown = clock.now() + INTERVALS.sessions;
+      await pollRates(includeUnknown);
+    },
     fiveMinute: () => pollCandles('FiveMinutes', true),
     daily: () => pollCandles('OneDay', false),
     news: pollNews,
@@ -169,7 +176,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   };
 
   // The sessions round in flight, if any. On a fresh start it resolves the instrument ids, so the
-  // rates lane waits for it while no id is known, and the feed lane always waits for it.
+  // other lanes wait for it only while no id is known.
   let sessionsRun: Promise<void> = Promise.resolve();
 
   async function runLane(lane: readonly Job[], ran: Job[]) {
@@ -186,13 +193,15 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
 
   const running = new Map<readonly Job[], Promise<void>>();
   function startLanes(ran: Job[]): Promise<unknown> {
-    if (!running.has(SESSION_LANE)) running.set(SESSION_LANE, runLane(SESSION_LANE, ran).finally(() => running.delete(SESSION_LANE)));
-    if (!running.has(RATE_LANE)) running.set(RATE_LANE, (async () => { if (resolved().length === 0) await sessionsRun; await runLane(RATE_LANE, ran); })().finally(() => running.delete(RATE_LANE)));
-    if (!running.has(FEED_LANE)) running.set(FEED_LANE, (async () => { await sessionsRun; await runLane(FEED_LANE, ran); })().finally(() => running.delete(FEED_LANE)));
+    for (const lane of LANES) {
+      if (running.has(lane)) continue;
+      const run = lane === SESSION_LANE ? runLane(lane, ran) : (async () => { if (resolved().length === 0) await sessionsRun; await runLane(lane, ran); })();
+      running.set(lane, run.finally(() => running.delete(lane)));
+    }
     return Promise.all(running.values());
   }
 
-  // Starts every due job whose lane is free and waits for both lanes.
+  // Starts every due job whose lane is free and waits for every lane.
   async function runDue(): Promise<Job[]> {
     const ran: Job[] = [];
     await startLanes(ran);
