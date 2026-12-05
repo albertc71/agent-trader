@@ -46,6 +46,7 @@ export function limitSize(unitsText: string, priceText: string, maxUnits: number
   if (units <= 0n || price <= 0n || units > maximum) throw new RangeError('Order exceeds a limit');
   const scale = 10n ** BigInt(UNIT_PLACES + PRICE_PLACES - 2);
   const product = units * price;
+  if ((product + scale - 1n) / scale > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('Order exceeds a limit');
   return {
     units: Number(unitsText),
     limitRate: Number(priceText),
