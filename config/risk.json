@@ -1,0 +1,19 @@
+{
+  "quoteMaxAgeSeconds": 60,
+  "buyRatings": ["Buy", "Overweight"],
+  "entryMatchMin": 0.8,
+  "newsBlockScore": 0.7,
+  "newsBlockMinutes": 30,
+  "perStockPct": 5,
+  "grossPct": 50,
+  "maxPositions": 8,
+  "dayLossPausePct": 2,
+  "drawdownHalvePct": 5,
+  "drawdownHaltPct": 10,
+  "leverage": 1,
+  "limitBandPct": 10,
+  "stopLossPct": 2,
+  "takeProfitPct": 4,
+  "maxOrdersPerDay": 20,
+  "aiDailySpendCapUsd": 3
+}

@@ -11,7 +11,8 @@
     "test": "node --test \"src/**/*.test.ts\"",
     "check": "tsc --noEmit",
     "keys:store": "node scripts/store-keys.ts",
-    "probe:demo": "node scripts/demo-probe.ts"
+    "probe:demo": "node scripts/demo-probe.ts",
+    "risk": "node scripts/risk.ts"
   },
   "dependencies": {
     "@napi-rs/keyring": "2.1.2"
