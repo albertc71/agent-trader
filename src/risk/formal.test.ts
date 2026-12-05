@@ -29,6 +29,7 @@ function dayInputs(day: number): { now: Date; input: CheckInputs } {
   const input = inputs();
   input.plan!.date = now.toISOString().slice(0, 10);
   input.stock.quote!.at = new Date(now.getTime() - 5_000).toISOString();
+  input.account.at = new Date(now.getTime() - 20_000).toISOString();
   return { now, input };
 }
 
@@ -92,14 +93,17 @@ test(`Formal verification (property, seed ${SEED}, 3000 cases): a clamp never gr
   const next = random(SEED);
   const clock = { now: NOW };
   const { engine, store } = engineFor(t, clock);
-  let approved = 0, clamped = 0, ukApproved = 0;
+  let approved = 0, clamped = 0, ukApproved = 0, halved = 0, halted = 0;
   for (let i = 0; i < 3000; i++) {
     const { now, input, proposal, peak, uk } = randomCase(next, i);
-    clock.now = now;
+    clock.now = new Date(now.getTime() - 30_000);
     engine.restart(peak);
+    clock.now = now;
     const label = `case ${i}: ${JSON.stringify({ proposal, input })}`;
     const before = store.events(1)[0]?.seq ?? 0;
     const verdict = engine.check(proposal, input);
+    if (verdict.clamps.some(clamp => clamp.gate === 7)) halved++;
+    if (!verdict.approved && verdict.gate === 7 && /^Halted/.test(verdict.reason)) halted++;
     const rows = store.events(20).filter(event => event.seq > before);
     // Every journaled clamp is a shrink, and the clamps chain from the proposed size downward.
     let size = proposal.notionalCents;
@@ -125,6 +129,8 @@ test(`Formal verification (property, seed ${SEED}, 3000 cases): a clamp never gr
   }
   // The rule is not met by blocking everything: many cases pass, and many pass shrunk.
   assert.ok(approved > 250 && clamped > 100 && ukApproved > 50, `approved ${approved}, clamped ${clamped}, London ${ukApproved}`);
+  // Each case's reading is taken after its restart, so the drawdowns it draws are reached.
+  assert.ok(halved > 200 && halted > 40, `halved ${halved}, halted ${halted}`);
 });
 
 test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buys): no order passes the size caps`, t => {
@@ -133,11 +139,12 @@ test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buy
   const { engine, config } = engineFor(t, clock);
   const perStockBps = BigInt(Math.round(config.perStockPct * 100));
   const grossBps = BigInt(Math.round(config.grossPct * 100));
-  let approvals = 0, refusedAtCap = 0;
+  let approvals = 0, refusedAtCap = 0, halvedSteps = 0, haltedSteps = 0;
   for (let i = 0; i < 500; i++) {
     const { now, input, peak, uk } = randomCase(next, i);
-    clock.now = now;
+    clock.now = new Date(now.getTime() - 30_000);
     engine.restart(next() < 0.7 ? input.account.equityCents : peak);
+    clock.now = now;
     const equity = BigInt(input.account.equityCents);
     for (let step = 0; step < 12; step++) {
       const instrumentId = pick(next, [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 2000]);
@@ -149,8 +156,9 @@ test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buy
       const gross = BigInt([...input.account.positions, ...input.pending].reduce((sum, item) => sum + ('valueCents' in item ? item.valueCents : item.notionalCents), 0));
       const verdict = engine.check(proposal, input);
       const label = `case ${i} step ${step}: ${JSON.stringify({ proposal, input })}`;
-      if (!verdict.approved) { if (verdict.gate === 6) refusedAtCap++; continue; }
+      if (!verdict.approved) { if (verdict.gate === 6) refusedAtCap++; if (verdict.gate === 7 && /^Halted/.test(verdict.reason)) haltedSteps++; continue; }
       approvals++;
+      if (verdict.clamps.some(clamp => clamp.gate === 7)) halvedSteps++;
       const cost = independentCost(verdict.order, input.stock.usdPerQuoteUnit!).ceil;
       assert.equal(BigInt(verdict.costCents), cost, `cost: ${label}`);
       assert.ok(cost * 10_000n <= equity * perStockBps, `per stock: ${label}`);
@@ -163,6 +171,7 @@ test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buy
     }
   }
   assert.ok(approvals > 300 && refusedAtCap > 500, `approved ${approvals}, refused at the caps ${refusedAtCap}`);
+  assert.ok(halvedSteps > 30 && haltedSteps > 20, `halved ${halvedSteps}, halted ${haltedSteps}`);
 });
 
 // The seven conditions gates 2 to 8 check, each either passing or failing in a case.
@@ -207,7 +216,10 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
       const failing = CONDITIONS.filter((_, bit) => pattern & (1 << bit));
       for (const [, apply] of failing) apply(input, proposal);
       engine.restart(input.account.equityCents);
-      if (failing.some(([name]) => name.startsWith('halted'))) engine.markEquity({ ...input.account, equityCents: Math.floor(input.account.equityCents * 0.9) });
+      // The restart is at NOW, so the reading that halts is taken at NOW, not before it.
+      const halting = failing.some(([name]) => name.startsWith('halted'));
+      if (halting) engine.markEquity({ ...input.account, at: NOW.toISOString(), equityCents: Math.floor(input.account.equityCents * 0.9) });
+      assert.equal(store.lossHalted(), halting, `halt recorded: ${source}`);
       const label = `${source}, failing: ${failing.map(([name]) => name).join(', ') || 'none'}`;
       const verdict = engine.check(proposal, input);
       assert.equal(verdict.approved, false, label);

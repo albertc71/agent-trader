@@ -852,6 +852,72 @@ test('Spec loss rules: a reading taken before a restart that arrives after it do
   assert.equal(store.lossState().peakCents, 9_050_000);
 });
 
+test('Spec loss rules: the day starts at its earliest reading by read time, so a buy waiting for the request budget when an earlier, higher reading arrives is paused, and so is the next check', { timeout: 5_000 }, async t => {
+  const { engine, journal, broker, sent, waitThenEngage, time } = await sharedClock(t, '2026-12-04T14:59:10Z');
+  time.advance(50_000);
+  engine.markEquity(reading('2026-12-04T10:00:00Z', 9_650_000));
+  const input = inputs();
+  input.account = reading('2026-12-04T14:59:40Z', 9_650_000);
+  const placing = engine.placeBuy(journal, broker, AAPL_BUY, input);
+  // Read at 09:00 and arriving last, US$99,000 is the day's first reading; US$96,500 is 2.53% under it.
+  await waitThenEngage(() => engine.markEquity(reading('2026-12-04T09:00:00Z', 9_900_000)), 10_000);
+  const placed = await placing;
+  assert.equal(placed.verdict.approved, true);
+  assert.equal(placed.intent?.state, 'refused');
+  assert.equal(placed.intent?.detail, 'Buys paused after a 2% day loss until the next day');
+  assert.deepEqual(sentTo(sent), []);
+  const next = inputs();
+  next.account = reading('2026-12-04T15:00:20Z', 9_650_000);
+  next.stock.quote!.at = '2026-12-04T15:00:30Z';
+  assert.equal(blockedAt(engine.check(AAPL_BUY, next)), '7: Buys paused after a 2% day loss until the next day');
+});
+
+test('Spec loss rules: a low reading that arrives after a later, higher peak is judged against the readings before it, so a rise does not halt', t => {
+  const { engine, store } = engineFor(t);
+  engine.markEquity(reading('2026-12-04T08:00:00Z', 9_500_000));
+  engine.markEquity(reading('2026-12-04T11:00:00Z', 10_000_000));
+  // US$90,000 at 10:00 is 5.3% under the US$95,000 read before it; the US$100,000 came after it.
+  engine.markEquity(reading('2026-12-04T10:00:00Z', 9_000_000));
+  assert.equal(store.lossHalted(), false);
+});
+
+test('Spec loss rules: a peak that arrives after the trough and recovery read later still halts on that trough', t => {
+  const { engine, store } = engineFor(t);
+  engine.markEquity(reading('2026-12-04T09:30:00Z', 9_000_000));
+  engine.markEquity(reading('2026-12-04T10:00:00Z', 9_900_000));
+  // US$100,000 read at 09:00 arrives last; the US$90,000 read at 09:30 is 10% under it.
+  engine.markEquity(reading('2026-12-04T09:00:00Z', 10_000_000));
+  assert.equal(store.lossHalted(), true);
+});
+
+test('Spec loss rules: when an older reading reveals a halt, no close list comes from its stale positions until a fresh portfolio is read', t => {
+  const { engine } = engineFor(t);
+  const held = [heldPosition(0), heldPosition(1)];
+  engine.markEquity({ ...reading('2026-12-04T08:00:00Z', 9_100_000), positions: [] });
+  engine.markEquity({ ...reading('2026-12-04T14:00:00Z', 9_000_000), positions: held });
+  // Read at noon with one position, US$100,000 arrives last; the latest US$90,000 is 10% under it.
+  const revealed = engine.markEquity({ ...reading('2026-12-04T12:00:00Z', 10_000_000), positions: held.slice(0, 1) });
+  assert.equal(revealed.halted, true);
+  assert.deepEqual(revealed.closeAll, []);
+  assert.equal(revealed.refreshPortfolio, true);
+  const fresh = engine.markEquity({ ...reading('2026-12-04T14:05:00Z', 9_050_000), positions: held });
+  assert.deepEqual(fresh.closeAll.map(position => position.positionId), held.map(position => position.positionId));
+  assert.equal(fresh.refreshPortfolio, false);
+});
+
+test('Spec unreadable saved state: a saved restart time of null, or a latest equity saved without its time, blocks every buy', t => {
+  const { engine, store } = engineFor(t);
+  engine.restart(10_000_000);
+  store.set('loss.restartAt', null);
+  assert.equal(blockedAt(engine.check(AAPL_BUY, inputs())), '0: Engine error: Saved loss.restartAt cannot be read');
+  store.set('loss.restartAt', '2026-12-04T15:00:00.000Z');
+  store.set('loss.lastAt', null);
+  assert.equal(blockedAt(engine.check(AAPL_BUY, inputs())), '0: Engine error: Saved loss.lastAt cannot be read');
+  const fresh = engineFor(t);
+  fresh.store.set('loss.last', 10_000_000);
+  assert.equal(blockedAt(fresh.engine.check(AAPL_BUY, inputs())), '0: Engine error: Saved loss.last and loss.lastAt do not match');
+});
+
 // A buy and a close counted on 4 December that are still waiting for the request budget at
 // London midnight. December London time is UTC.
 for (const kind of ['buy', 'close'] as const) {
