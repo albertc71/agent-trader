@@ -109,6 +109,14 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
       .all() as Record<string, any>[]).map(toIntent);
   }
 
+  // Every open that may hold stock or cash the account does not show yet: unresolved, or filled
+  // and not yet seen closed. One statement reads one snapshot, so an open that reconcile moves
+  // from accepted to filled meanwhile is listed once, in one of its two states.
+  function openExposure(): Intent[] {
+    return (db.prepare(`SELECT * FROM intents WHERE kind = 'open' AND state IN (${placeholders}, 'filled', 'partial-terminal') ORDER BY created_at, id`)
+      .all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
+  }
+
   function get(id: string): Intent | null {
     const row = getRow.get(id) as Record<string, any> | undefined;
     return row ? toIntent(row) : null;
@@ -216,7 +224,7 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return unresolved();
   }
 
-  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, filledOpens, get, close: () => db.close() };
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, get, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

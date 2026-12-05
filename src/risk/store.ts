@@ -26,8 +26,10 @@ export interface LossState {
   day: string | null;
   dayStartCents: number | null;
   peakCents: number | null;
-  // The equity of the latest reading markEquity recorded.
+  // The latest portfolio reading by the time it was read, and that time; a restart clears the time
+  // so the next reading of any time replaces the restart's equity.
   lastCents: number | null;
+  lastAt: string | null;
   pausedDay: string | null;
   halted: boolean;
 }
@@ -138,11 +140,12 @@ export function openRiskStore(path: string) {
   };
   const calendarDay = (value: unknown) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
     !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
+  const readingTime = (value: unknown) => value === null || (typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value);
   const positiveCents = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
   const lossHalted = () => readLoss<boolean>('loss.halted', value => typeof value === 'boolean') === true;
   function lossState(): LossState {
     const state = { day: readLoss<string>('loss.day', calendarDay), dayStartCents: readLoss<number>('loss.dayStart', positiveCents), peakCents: readLoss<number>('loss.peak', positiveCents),
-      lastCents: readLoss<number>('loss.last', positiveCents), pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
+      lastCents: readLoss<number>('loss.last', positiveCents), lastAt: readLoss<string | null>('loss.lastAt', readingTime), pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
     if ((state.day === null) !== (state.dayStartCents === null)) throw new UnreadableStateError('Saved loss.day and loss.dayStart do not match');
     if (state.day !== null && state.peakCents === null) throw new UnreadableStateError('Saved loss.day has no saved peak');
     return state;

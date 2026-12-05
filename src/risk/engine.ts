@@ -127,6 +127,8 @@ interface Context {
   killSwitch: { on: boolean; reasons: string[] };
   loss: LossState;
   ordersToday: number;
+  // Set when the journal's unsettled orders could not be read; gate 6 blocks on it in its turn.
+  pendingUnreadable: boolean;
 }
 
 export const marketOf = (symbol: string): 'uk' | 'us' => symbol.toUpperCase().endsWith('.L') ? 'uk' : 'us';
@@ -195,7 +197,8 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     return null;
   },
   // 6 size caps: one position per stock, the position count, per stock, gross
-  ({ inputs, config, proposal }, sizeCents) => {
+  ({ inputs, config, proposal, pendingUnreadable }, sizeCents) => {
+    if (pendingUnreadable) return { block: 'Unsettled orders cannot be read from the journal' };
     const { equityCents, positions } = inputs.account;
     if (!Array.isArray(positions) || !Array.isArray(inputs.pending)) return { block: 'Positions or unsettled orders cannot be read' };
     if (positions.some(item => !positiveId(item?.instrumentId) || !wholeCents(item.valueCents)) ||
@@ -218,10 +221,10 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
   },
   // 7 loss rules: a day loss pauses buys for the rest of the day, a deep drawdown halts, a
   // smaller one halves the size
-  ({ inputs, config, now, loss }, sizeCents) => {
+  ({ config, now, loss }, sizeCents) => {
     if (loss.halted) return { block: `Halted after a ${config.drawdownHaltPct}% drawdown until restarted` };
     if (loss.pausedDay === londonDate(now)) return { block: `Buys paused after a ${config.dayLossPausePct}% day loss until the next day` };
-    if (drawdownBps(loss, inputs.account.equityCents) >= bps(config.drawdownHalvePct)) return { clamps: [{ sizeCents: Math.floor(sizeCents / 2), limit: `${config.drawdownHalvePct}% drawdown halves sizes` }] };
+    if (drawdownBps(loss, loss.lastCents!) >= bps(config.drawdownHalvePct)) return { clamps: [{ sizeCents: Math.floor(sizeCents / 2), limit: `${config.drawdownHalvePct}% drawdown halves sizes` }] };
     return null;
   },
   // 8 order shape: the daily order count of buys and closes, the limit inside eToro's band, and leverage 1, so the
@@ -336,18 +339,23 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   function markEquity(account: AccountInputs, at = now()) {
     const equity = account.equityCents;
     if (!Number.isSafeInteger(equity) || equity <= 0) throw new RangeError('Equity must be a positive whole number of cents');
+    const readAt = typeof account.at === 'string' ? Date.parse(account.at) : NaN;
+    if (!Number.isFinite(readAt)) throw new RangeError('The account reading has no readable time');
     const loss = store.transaction(() => {
       const day = londonDate(at);
       const state = store.lossState();
       if (state.day !== day) { store.set('loss.day', day); store.set('loss.dayStart', equity); state.day = day; state.dayStartCents = equity; }
       const peak = Math.max(state.peakCents ?? equity, equity);
       if (peak !== state.peakCents) store.set('loss.peak', peak);
-      store.set('loss.last', equity);
+      // A reading older than the latest saved one never replaces it, so a stale snapshot cannot
+      // undo a drawdown a newer reading recorded. It still sets the day, peak, pause and halt,
+      // which only ever tighten.
+      if (state.lastAt === null || readAt >= Date.parse(state.lastAt)) { store.set('loss.last', equity); store.set('loss.lastAt', new Date(readAt).toISOString()); }
       if (equity * 10_000 <= state.dayStartCents! * (10_000 - bps(config.dayLossPausePct)) && state.pausedDay !== day) store.set('loss.pausedDay', day);
       if (!state.halted && (peak - equity) * 10_000 >= peak * bps(config.drawdownHaltPct)) store.set('loss.halted', true);
       return store.lossState();
     });
-    return { ...loss, drawdownBps: drawdownBps(loss, equity), closeAll: loss.halted ? account.positions : [] };
+    return { ...loss, drawdownBps: drawdownBps(loss, loss.lastCents!), closeAll: loss.halted ? account.positions : [] };
   }
 
   // A person's restart after a halt: the halt clears, and the drawdown is measured from the equity
@@ -355,7 +363,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // day still holds until the next day.
   function restart(equityCents: number) {
     if (!Number.isSafeInteger(equityCents) || equityCents <= 0) throw new RangeError('Equity must be a positive whole number of cents');
-    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents); });
+    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents); store.set('loss.lastAt', null); });
   }
 
   function logBlock(at: Date, gate: number, reason: string, symbol: string, sizeCents: number, detail: string | null = null) {
@@ -403,11 +411,12 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       const switchState = killSwitch();
       if (switchState.on) return block(1, `Kill switch on: ${switchState.reasons.join('; ')}`, size);
       if (typeof proposal.symbol !== 'string' || !Number.isSafeInteger(proposal.notionalCents) || proposal.notionalCents <= 0 || !positiveId(proposal.instrumentId)) return block(0, 'Invalid proposal', size);
-      let fromJournal: PendingOpen[];
-      try { fromJournal = readPending ? readPending() : given.pending; } catch { return block(6, 'Unsettled orders cannot be read from the journal', size); }
-      // Pending orders that are not a list are left for gate 6 to block in its turn.
+      let fromJournal: PendingOpen[] | null;
+      try { fromJournal = readPending ? readPending() : given.pending; } catch { fromJournal = null; }
+      // Pending orders that are not a list, or a journal that cannot be read, are left for gate 6 to
+      // block in its turn, so the gates before it still report first.
       if (Array.isArray(fromJournal)) inputs = { ...given, pending: [...fromJournal, ...store.openReservations(day)] };
-      const ctx: Context = { config, now: at, proposal, inputs, killSwitch: switchState, loss: null!, ordersToday: 0 };
+      const ctx: Context = { config, now: at, proposal, inputs, killSwitch: switchState, loss: null!, ordersToday: 0, pendingUnreadable: fromJournal === null };
       ctx.loss = markEquity(inputs.account, at);
       ctx.ordersToday = store.ordersApprovedOn(day);
       for (gate = 1; gate <= GATE_CHECKS.length; gate++) {
@@ -475,11 +484,11 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // saw fill whose position the snapshot does not list. A fill stays counted until a snapshot lists
   // its position or eToro's lookup says the position closed, never on a clock reading alone. Each
   // counts at the dollar cost saved for its own intent; one without a saved cost blocks every buy.
-  function pendingFrom(journal: Pick<Journal, 'unresolved' | 'filledOpens'>, account: AccountInputs): PendingOpen[] {
+  function pendingFrom(journal: Pick<Journal, 'openExposure'>, account: AccountInputs): PendingOpen[] {
     if (!Array.isArray(account?.positions)) throw new Error('The account snapshot has no readable positions');
     const shown = new Set(account.positions.map(item => item?.positionId));
-    const opens = [...journal.unresolved().filter((intent: Intent) => intent.kind === 'open'),
-      ...journal.filledOpens().filter(intent => intent.positionId === null || !shown.has(intent.positionId))];
+    const filled = (intent: Intent) => intent.state === 'filled' || intent.state === 'partial-terminal';
+    const opens = journal.openExposure().filter(intent => !(filled(intent) && intent.positionId !== null && shown.has(intent.positionId)));
     return opens.map(intent => {
       const payload = intent.payload as OpenOrder;
       const cost = store.intentCost(intent.id);
@@ -511,7 +520,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // the admission transaction the switch is read first, then the journal's unsettled orders - the
   // journal, not the caller, says what is unsettled - then the gates. The buy's guard rechecks the
   // switch, the day, the quote's age and the loss state immediately before the order is written.
-  async function placeBuy(journal: Pick<Journal, 'unresolved' | 'filledOpens' | 'submitOpen'>, broker: Pick<EtoroBroker, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>) {
+  async function placeBuy(journal: Pick<Journal, 'openExposure' | 'submitOpen'>, broker: Pick<EtoroBroker, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>) {
     const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account));
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
