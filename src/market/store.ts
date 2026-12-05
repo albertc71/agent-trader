@@ -115,8 +115,11 @@ CREATE TABLE IF NOT EXISTS snapshots (
   through INTEGER NOT NULL
 );
 `;
+// Reads walk these from the newest row back and stop at the first that counts, so their work does not
+// grow with the stored history.
 const INDEXES = `
-CREATE INDEX IF NOT EXISTS rates_by_quote ON rates (instrument_id, quoted_at);
+CREATE INDEX IF NOT EXISTS rates_by_quote_order ON rates (instrument_id, quoted_at, ord);
+CREATE INDEX IF NOT EXISTS session_flags_by_order ON session_flags (instrument_id, ord);
 CREATE INDEX IF NOT EXISTS candles_by_read ON candles (instrument_id, interval, from_date, fetched_at, ord);
 `;
 // Files written before the write counter: their rows are numbered 0 or below and their snapshots
@@ -333,8 +336,10 @@ export function openMarketStore(path: string) {
     // by asOf: a later read repeating an older quote, or one with a broken time, does not hide it.
     latestRate(instrumentId: number, asOf: string): StoredRate | null {
       asOf = iso(asOf);
+      // +ord keeps SQLite off the primary key's ord range, which would read and sort every quote of the
+      // stock; the quote-time index finds the newest first.
       const latest = new Date(Date.parse(asOf) + QUOTE_CLOCK_SLACK_MS).toISOString();
-      const row = db.prepare(`SELECT * FROM rates WHERE instrument_id = ? AND quoted_at <= ? AND fetched_at <= ? AND ord <= ? AND ${validQuote}
+      const row = db.prepare(`SELECT * FROM rates WHERE instrument_id = ? AND quoted_at <= ? AND fetched_at <= ? AND +ord <= ? AND ${validQuote}
         ORDER BY quoted_at DESC, ord DESC LIMIT 1`).get(instrumentId, latest, asOf, through) as Record<string, any> | undefined;
       return row ? toRate(row) : null;
     },
@@ -344,7 +349,7 @@ export function openMarketStore(path: string) {
       asOf = iso(asOf);
       const since = new Date(Date.parse(asOf) - sinceMs).toISOString();
       const latest = new Date(Date.parse(asOf) + QUOTE_CLOCK_SLACK_MS).toISOString();
-      return (db.prepare(`SELECT * FROM rates WHERE instrument_id = ? AND quoted_at >= ? AND quoted_at <= ? AND fetched_at <= ? AND ord <= ? AND ${validQuote}
+      return (db.prepare(`SELECT * FROM rates WHERE instrument_id = ? AND quoted_at >= ? AND quoted_at <= ? AND fetched_at <= ? AND +ord <= ? AND ${validQuote}
         ORDER BY quoted_at, ord`).all(instrumentId, since, latest, asOf, through) as Record<string, any>[]).map(row => observe(toRate(row)));
     },
 
