@@ -27,18 +27,20 @@ The adapter reads eToro keys from Windows Credential Manager under the service `
 
 ## Risk engine
 
-Conviction requests, risk disposes: a proposed buy passes eight gates in order, and each gate may only block it or shrink its size. Size a gate removes is not spent elsewhere; it stays cash. Every clamp and every block is written to the clamp journal in `data/risk.sqlite` with the gate, the limit, the stock, the size before and the size after. Any failure inside the engine blocks the order.
+Conviction requests, risk disposes: a proposed buy passes eight gates in order, and each gate may only block it or shrink its size. Size a gate removes is not spent elsewhere; it stays cash. Every clamp and every block is written to the clamp journal in `data/risk.sqlite` with the gate, the limit, the stock, the size before and the size after. Any failure inside the engine, and any input it cannot read, blocks the order.
 
 1. Kill switch. The dashboard's switch (`setKillSwitch`) or a file named `HALT` in the data folder stops every new order, closes included. A halt file or switch state that cannot be read counts as on. The two are separate: turning the switch off leaves a halt file in force until it is deleted.
 2. Market open. The exchange is open and eToro says the stock is currently tradable.
 3. Fresh inputs. The quote is under 60 seconds old, and the plan was written for today's London date and the stock's session (`.L` stocks are UK, the rest US).
 4. Plan permits. Buys only, so nothing opens a short, and the plan rates the stock Buy or Overweight.
 5. Two signals. The code's chart condition is true and Jev's `entry_match` is at least 0.8, so news alone never buys. A news item on the stock from the last 30 minutes scoring 0.7 or more as contradicting or promotional blocks the buy.
-6. Size caps. One position per stock, counting unsettled orders from the journal as held at their full cost; at most 8 positions; a buy is cut to 5% of equity, then to what is left under 50% of equity invested.
+6. Size caps. One position per stock, counting unsettled orders from the journal as held at the cost the engine approved them at; at most 8 positions, each position counted even when two share a stock; a buy is cut to 5% of equity, then to what is left under 50% of equity invested. An unsettled order with no matching approval blocks every buy.
 7. Loss rules. Equity 2% under the London day's first reading pauses buys until the next day. 5% under the peak halves the size. 10% under the peak halts buys and lists every position to close, until `npm run risk -- restart` sets a new peak.
-8. Order shape. At most 20 buys approved a day; the limit within 10% of the ask, eToro's band; leverage 1, so the size is cut to the cash available; units rounded down so the order costs no more than the size left, within eToro's unit maximum and minimum; a stop 2% under and a target 4% over the limit.
+8. Order shape. At most 20 buys approved a day; the limit within 10% of the ask, eToro's band; leverage 1, so the size is cut to the cash not already promised to unsettled orders; units rounded down so the order costs no more than the size left, within eToro's unit maximum, and blocked when it rounds under eToro's minimum; a stop 2% under and a target 4% over the limit.
 
-A close passes only the kill switch and the market gate, since it adds no exposure. `placeBuy` and `placeClose` send through the order journal, which still sends each order at most once.
+Sizes, cash and eToro's minimums are US dollars, while prices stay in the quote's own unit. Each check carries `usdPerQuoteUnit`, the dollars one unit of the quote is worth: 1 for a US stock, and the pound's dollar rate divided by 100 for a London (`.L`) stock quoted in pence. A missing rate blocks the buy, and so does a London rate of 0.1 or more, which would be a pound rate given for a pence quote. The order's limit, stop and target stay in pence.
+
+A close passes only the kill switch and the market gate (`checkClose`), since it adds no exposure. `placeBuy` and `placeClose` send through the order journal, which still sends each order at most once. A restart after a halt leaves a same-day 2% pause in force until the next day.
 
 The AI spend cap allows a planning call only while the London day's recorded spend plus the call's estimate stays within US$3.
 
@@ -48,9 +50,10 @@ Every limit sits in `config/risk.json`, which the dashboard shows. A file that i
 npm run risk -- show                     # limits, kill switch, loss state, AI spend, latest clamp rows
 npm run risk -- switch on                # or off
 npm run risk -- try proposal.json        # check a proposal; sends nothing
+npm run risk -- try-close close.json     # check a close: { position, market }; sends nothing
 npm run risk -- equity account.json      # record equity for the loss rules
 npm run risk -- restart <equity cents>   # resume after a 10% halt
 npm run risk -- spend allow 0.05         # or: spend record 0.05 "portfolio manager"
 ```
 
-Options: `--data <folder>` (default `data`), `--config <file>`, `--now <ISO time>`. The formal checks in `src/risk/formal.test.ts` cover four rules on the real engine: a clamp never grows an order, the kill switch blocks every order, an order of unknown outcome is never resent, and no order passes the size caps.
+Options: `--data <folder>` (default `data`), `--config <file>`, `--now <ISO time>`. The formal checks in `src/risk/formal.test.ts` cover four rules on the real engine: a clamp never grows an order, the kill switch blocks every order, an order of unknown outcome is never resent, including when its answer arrives late, and no order passes the size caps, for US and London stocks.
