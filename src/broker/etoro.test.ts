@@ -188,7 +188,6 @@ test('Spec market data: search keeps exact symbol matches, rates and candles kee
   assert.ok(calls.every(call => call.credentials === READ));
 });
 
-// Review finding: a bar with an unreadable date reached the store, where reading the date threw and stopped the poller.
 test('Spec market data: a candle whose date cannot be read is dropped, and the other bars are kept', async () => {
   const good = { instrumentID: 2045, fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 };
   const { broker } = brokerAnswering(() => ({ interval: 'OneDay', candles: [{ instrumentId: 2045, candles: [{ ...good, fromDate: 'not a date' }, good] }] }));
