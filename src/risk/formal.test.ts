@@ -9,7 +9,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openJournal } from '../orders/journal.ts';
 import type { Journal, Lookups } from '../orders/journal.ts';
-import { BrokerStatusError, BrokerUnconfirmedError } from '../broker/transport.ts';
+import { BrokerStatusError, BrokerUnconfirmedError, createTransport } from '../broker/transport.ts';
+import { createEtoroBroker } from '../broker/etoro.ts';
+import { scriptedRequest } from '../broker/test-request.ts';
 import { loadRiskConfig } from './config.ts';
 import { openRiskStore } from './store.ts';
 import type { RiskStore } from './store.ts';
@@ -20,7 +22,7 @@ import { AAPL_BUY, NOW, engineFor, inputs, random } from './test-inputs.ts';
 const SEED = 20261204;
 const DAY_MS = 86_400_000;
 
-// Inputs for the case's own London day, so each case starts with no buys approved that day.
+// Inputs for the case's own London day, so each case starts with no orders approved that day.
 function dayInputs(day: number): { now: Date; input: CheckInputs } {
   const now = new Date(NOW.getTime() + day * DAY_MS);
   const input = inputs();
@@ -49,7 +51,7 @@ function randomCase(next: () => number, day: number) {
   input.account.cashCents = pick(next, [0, 1, Math.floor(equity * next()), equity, equity * 2]);
   const holdings = between(next, 0, 9);
   input.account.positions = Array.from({ length: holdings }, (_, i) => ({ positionId: 900 + i, instrumentId: 2000 + i, symbol: `H${i}`, valueCents: Math.floor(equity * next() * 0.2) }));
-  input.pending = Array.from({ length: between(next, 0, 2) }, (_, i) => ({ instrumentId: 3000 + i, notionalCents: Math.floor(equity * next() * 0.1) }));
+  input.pending = Array.from({ length: between(next, 0, 2) }, (_, i) => ({ instrumentId: 3000 + i, notionalCents: Math.floor(equity * next() * 0.1), orderId: null }));
   // A third of cases are London stocks quoted in pence, at a pound worth US$1.05 to US$1.45.
   const uk = next() < 0.3;
   input.plan!.market = uk ? 'uk' : 'us';
@@ -57,13 +59,22 @@ function randomCase(next: () => number, day: number) {
   const limitRate = price(next);
   const spread = next() < 0.8 ? 0.94 + next() * 0.12 : 0.85 + next() * 0.3;
   input.stock.quote!.ask = Number((limitRate * spread).toFixed(between(next, 2, 4))) || limitRate;
-  input.stock.eligibility = { minimumCents: pick(next, [0, 1000, 5000]), maxUnits: pick(next, [0.5, 1, 10, 10_000]), fractionalUnits: next() < 0.7 };
+  input.stock.eligibility = { instrumentId: 0, minimumCents: pick(next, [0, 1000, 5000]), maxUnits: pick(next, [0.5, 1, 10, 10_000]), fractionalUnits: next() < 0.7 };
   const symbol = uk ? 'VOD.L' : 'AAPL';
   input.plan!.ratings[symbol] = 'Buy';
   const proposal: Proposal = { side: 'buy', symbol, instrumentId: next() < 0.1 ? 2000 : 1001, limitRate,
     notionalCents: pick(next, [1, 999, 1000, between(next, 1, equity * 2), Math.floor(equity / 20), Math.floor(equity / 20) + 1, equity]) || 1 };
+  forStock(input, proposal);
   const peak = Math.floor(equity * (1 + next() * 0.12)) || 1;
   return { now, input, proposal, peak, uk };
+}
+
+// Names the proposal's stock on every market input, as the data part reads them for that stock.
+function forStock(input: CheckInputs, proposal: Proposal) {
+  input.stock.symbol = proposal.symbol;
+  input.stock.instrumentId = proposal.instrumentId;
+  input.stock.quote!.instrumentId = proposal.instrumentId;
+  input.stock.eligibility!.instrumentId = proposal.instrumentId;
 }
 
 // What an approved order costs in US cents, worked out from its own units, limit and the quote's
@@ -132,6 +143,7 @@ test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buy
       const proposal: Proposal = { side: 'buy', symbol: `S${instrumentId}${uk ? '.L' : ''}`, instrumentId, limitRate: input.stock.quote!.ask,
         notionalCents: Math.max(1, pick(next, [Math.floor(input.account.equityCents / 10), between(next, 1, input.account.equityCents), 1000])) };
       input.plan!.ratings[proposal.symbol] = 'Buy';
+      forStock(input, proposal);
       const held = new Set([...input.account.positions.map(item => item.instrumentId), ...input.pending.map(item => item.instrumentId)]);
       const gross = BigInt([...input.account.positions, ...input.pending].reduce((sum, item) => sum + ('valueCents' in item ? item.valueCents : item.notionalCents), 0));
       const verdict = engine.check(proposal, input);
@@ -201,7 +213,7 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
       assert.equal(verdict.approved ? 0 : verdict.gate, 1, label);
       const placed = await engine.placeBuy(journal, broker, proposal, input);
       assert.equal(placed.intent, null, label);
-      const closed = await engine.placeClose(journal, broker, position, { exchangeOpen: !failing.some(([name]) => name === 'exchange closed'), currentlyTradable: true });
+      const closed = await engine.placeClose(journal, broker, position, { instrumentId: 1004, exchangeOpen: !failing.some(([name]) => name === 'exchange closed'), currentlyTradable: true });
       assert.equal(closed.approved ? 0 : closed.gate, 1, label);
       assert.equal(sends, 0, label);
       cases++;
@@ -221,102 +233,121 @@ function journalRows(dir: string, sources: Source[]) {
   return rows;
 }
 
-type Step = 'place:accepted' | 'place:refused' | 'place:5xx' | 'place:lost' | 'place:crash' | 'place:held' | 'answer:accepted' | 'answer:lost'
-  | 'restart' | 'lookup:cancelled' | 'lookup:pending';
-const STEPS: Step[] = ['place:accepted', 'place:refused', 'place:5xx', 'place:lost', 'place:crash', 'place:held', 'answer:accepted', 'answer:lost',
-  'restart', 'lookup:cancelled', 'lookup:pending'];
-const DEPTH = 3;
 
-// Places AAPL buys through the risk engine and the journal over one sequence of answers, restarts
-// and lookups, and checks each send against a model of the rule kept apart from both: a buy whose
-// outcome is unknown keeps its stock busy until a lookup by its order number settles it. A held
-// send is still waiting for eToro while later steps run, and its answer arrives late, after any
-// buys, restarts or lookups in between.
-async function runSequence(dir: string, run: number, sequence: Step[]) {
-  const config = loadRiskConfig();
-  const store = openRiskStore(join(dir, `risk-${run}.sqlite`));
-  const engine = createRiskEngine({ config, store, haltFile: join(dir, 'HALT'), now: () => NOW });
-  const path = join(dir, `journal-${run}.sqlite`);
-  const label = sequence.join(' > ');
-  const sentIds: string[] = [];
-  let nextOrder = 13902598;
-  let lookupAnswer: Step = 'lookup:pending';
-  const lookups: Lookups = {
-    lookupOpen: async () => lookupAnswer === 'lookup:cancelled' ? { state: 'cancelled', executed: false } : { state: 'pending' },
-    lookupClose: async () => ({ state: 'pending' }),
-    portfolio: async () => ({ cashCents: 0, positions: [] }),
-  };
-  const model: { settleable: boolean; open: boolean }[] = [];
-  let journal: Journal = openJournal(path);
-  const journals = [journal];
-  const held: { answer: (accepted: boolean) => void; done: Promise<unknown>; intent: { settleable: boolean } }[] = [];
-  for (const step of sequence) {
-    if (step.startsWith('answer:')) {
-      for (const item of held.splice(0)) {
-        item.answer(step === 'answer:accepted');
-        await item.done;
-        if (step === 'answer:accepted') item.intent.settleable = true;
-      }
-    } else if (step.startsWith('place:')) {
-      const allowed = !model.some(intent => intent.open);
-      const before = sentIds.length;
-      const outcome = step.slice('place:'.length);
-      let answer: (accepted: boolean) => void = () => {};
-      const broker = { open: async (_order: unknown, requestId: string) => {
-        sentIds.push(requestId);
-        if (outcome === 'held') {
-          return new Promise<{ orderId: number }>((resolve, reject) => {
-            answer = accepted => accepted ? resolve({ orderId: nextOrder++ }) : reject(new BrokerUnconfirmedError('connection failed'));
-          });
-        }
-        if (outcome === 'accepted') return { orderId: nextOrder++ };
-        if (outcome === 'refused') throw new BrokerStatusError(400, null, 'rejected');
-        if (outcome === '5xx') throw new BrokerStatusError(503, null, 'unavailable');
-        if (outcome === 'lost') throw new BrokerUnconfirmedError('connection failed');
-        return new Promise<never>(() => {});
-      } };
-      if (outcome === 'crash') {
-        void engine.placeBuy(journal, broker, AAPL_BUY, inputs()).catch(() => undefined);
-        await new Promise(resolve => setImmediate(resolve));
-        journal = openJournal(path);
-        journals.push(journal);
-      } else if (outcome === 'held') {
-        const done = engine.placeBuy(journal, broker, AAPL_BUY, inputs());
-        await new Promise(resolve => setImmediate(resolve));
-        if (sentIds.length > before) {
-          const intent = { settleable: false, open: true };
-          model.push(intent);
-          held.push({ answer: accepted => answer(accepted), done, intent });
-        } else await done;
-      } else await engine.placeBuy(journal, broker, AAPL_BUY, inputs());
-      const [last] = store.events(1);
-      assert.equal(last.kind, allowed ? 'approve' : 'block', `engine verdict, allowed=${allowed} in ${label}`);
-      assert.equal(sentIds.length - before, allowed ? 1 : 0, `send allowed=${allowed} in ${label}`);
-      if (allowed && outcome !== 'refused' && outcome !== 'held') model.push({ settleable: outcome === 'accepted', open: true });
-    } else if (step === 'restart') {
-      journal = openJournal(path);
-      journals.push(journal);
-    } else {
-      lookupAnswer = step;
-      await journal.reconcile(lookups);
-      if (step === 'lookup:cancelled') for (const intent of model) if (intent.settleable) intent.open = false;
+// The same rule for an order already approved: the switch engages while the broker reads its Write
+// key, after the engine's decision and before the write, through each way it can engage then.
+// An unreadable halt file is left out here: its path is fixed when the engine is made.
+const ENGAGES: Source[] = ['halt file', 'switch', 'unreadable switch'];
+
+test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch engages between approval and write, for buys and closes): the kill switch blocks every order`, async t => {
+  const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{"orderId":13902598}' }));
+  const send = createTransport({ request });
+  const position: HeldPosition = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
+  for (const source of ENGAGES) {
+    for (const kind of ['buy', 'close'] as const) {
+      const { store, haltFile, dir, keep } = engineFor(t);
+      let locked = false;
+      const reading: RiskStore = { ...store, get: key => { if (key === 'killSwitch' && locked) throw new Error('database is locked'); return store.get(key); } };
+      const engine = createRiskEngine({ config: loadRiskConfig(), store: reading, haltFile, now: () => NOW });
+      const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+      const engage = () => {
+        if (source === 'halt file') writeFileSync(haltFile, '');
+        else if (source === 'switch') engine.setKillSwitch(true, 'the dashboard');
+        else locked = true;
+      };
+      const vault = { read: async () => ({ app: 'example-public-key', user: 'example-demo-read-key' }),
+        write: async () => { engage(); return { app: 'example-public-key', user: 'example-demo-write-key' }; } };
+      const broker = createEtoroBroker({ send, vault });
+      const label = `${source}, ${kind}`;
+      const placed = kind === 'buy' ? await engine.placeBuy(journal, broker, AAPL_BUY, inputs())
+        : await engine.placeClose(journal, broker, position, { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true });
+      assert.equal(kind === 'buy' ? (placed as { verdict: { approved: boolean } }).verdict.approved : (placed as { approved: boolean }).approved, true, `approved before the switch: ${label}`);
+      assert.equal(placed.intent?.state, 'refused', label);
+      assert.equal(sent.length, 0, label);
     }
-    assert.equal(new Set(sentIds).size, sentIds.length, `an intent was sent twice in ${label}`);
   }
-  // Answer any send still held, so its journal write lands before the journal closes.
-  for (const item of held.splice(0)) { item.answer(false); await item.done; }
-  for (const item of journals) item.close();
-  store.close();
+});
+
+// An order of unknown outcome is never resent. Two layers hold it: the journal refuses a second
+// send for a stock or position while an earlier intent for it is unresolved, and the engine counts
+// each unresolved or just-filled open as a position, so a buy of the same stock is blocked before
+// it reaches the journal. The journal's own spec check (src/orders/journal.test.ts) explored a
+// written spec of the rule over every order of events up to 7 steps, two subjects, late answers
+// in any order, restarts and lookups, and replays the shortest order that broke it with each
+// safeguard removed. These replay the same orders through placeBuy and placeClose with the real
+// engine, store and journal. "sent" or "held" is the spec's answer for that step.
+const RESEND_REPLAYS: [string, string[]][] = [
+  ['a 5xx answer keeps the stock locked', ['buy S sent', 'answer S 5xx', 'buy S held']],
+  ['a buy still awaiting its answer keeps the stock locked', ['buy S sent', 'buy S held']],
+  ['a restart during a send keeps the stock locked', ['buy S sent', 'restart', 'buy S held']],
+  ['a close that ended part-filled keeps its position locked', ['close P sent', 'answer P accepted', 'lookup terminal', 'close P held']],
+  ['a filled buy keeps its stock taken while another stock is bought and a close still waits',
+    ['buy S sent', 'close P sent', 'answer S accepted', 'lookup filled', 'buy S held', 'buy T sent', 'close P held']],
+];
+
+// S is AAPL, T is MSFT, P is a held NVDA position. The account snapshot was read before every
+// step and so never shows a fill.
+const NVDA: HeldPosition = { positionId: 3384520391, instrumentId: 1137, symbol: 'NVDA', valueCents: 70_000 };
+const MSFT_BUY: Proposal = { side: 'buy', symbol: 'MSFT', instrumentId: 1004, notionalCents: 300_000, limitRate: 480 };
+function buyInputs(proposal: Proposal) {
+  const input = inputs();
+  input.account.positions = [NVDA];
+  if (proposal.symbol === 'MSFT') {
+    forStock(input, proposal);
+    input.stock.quote!.ask = 480.12;
+  }
+  return { account: input.account, stock: input.stock, plan: input.plan };
 }
 
-test(`Formal verification (bounded, every sequence of ${DEPTH} steps over ${STEPS.length} events, through the risk engine and the journal): an order of unknown outcome is never resent`, { timeout: 600_000 }, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-resend-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  let run = 0;
-  const walk = async (prefix: Step[]): Promise<void> => {
-    if (prefix.length === DEPTH) { await runSequence(dir, run++, prefix); return; }
-    for (const step of STEPS) await walk([...prefix, step]);
-  };
-  await walk([]);
-  assert.equal(run, STEPS.length ** DEPTH);
-});
+type Subject = 'S' | 'T' | 'P';
+
+for (const [name, steps] of RESEND_REPLAYS) {
+  test(`Formal verification replay (spec, through the risk engine and the journal): ${name}`, { timeout: 5_000 }, async t => {
+    const { engine, dir } = engineFor(t);
+    const path = join(dir, 'journal.sqlite');
+    const waiting: Record<Subject, { resolve: (value: { orderId: number }) => void; reject: (error: Error) => void }[]> = { S: [], T: [], P: [] };
+    const sends: Record<Subject, number> = { S: 0, T: 0, P: 0 };
+    const deferred = (subject: Subject) => {
+      sends[subject]++;
+      return new Promise<{ orderId: number }>((resolve, reject) => { waiting[subject].push({ resolve, reject }); });
+    };
+    const broker = { open: (order: { instrumentId: number }) => deferred(order.instrumentId === 1001 ? 'S' : 'T'), close: () => deferred('P') };
+    let result = 'pending';
+    const lookups: Lookups = {
+      lookupOpen: async ({ orderId }) => result === 'filled' ? { state: 'filled', orderId, positionId: 3384520392 } : { state: 'pending' },
+      lookupClose: async () => result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
+      portfolio: async () => ({ cashCents: 0, heldOrderIds: [], positions: [] }),
+    };
+    let journal: Journal = openJournal(path, () => NOW);
+    const journals = [journal];
+    const settling: Promise<unknown>[] = [];
+    for (const step of steps) {
+      const [verb, a, b] = step.split(' ');
+      const label = `${step} in ${steps.join(' > ')}`;
+      if (verb === 'buy' || verb === 'close') {
+        const subject = a as Subject;
+        const before = sends[subject];
+        const proposal = subject === 'T' ? MSFT_BUY : AAPL_BUY;
+        settling.push((verb === 'buy' ? engine.placeBuy(journal, broker, proposal, buyInputs(proposal))
+          : engine.placeClose(journal, broker, NVDA, { instrumentId: 1137, exchangeOpen: true, currentlyTradable: true })).catch(() => undefined));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(sends[subject] - before, b === 'sent' ? 1 : 0, label);
+      } else if (verb === 'answer') {
+        const answer = waiting[a as Subject].shift()!;
+        if (b === 'accepted') answer.resolve({ orderId: a === 'S' ? 13902598 : 13904638 });
+        else answer.reject(new BrokerStatusError(503, null, 'unavailable'));
+        await new Promise(resolve => setImmediate(resolve));
+      } else if (verb === 'restart') {
+        journal = openJournal(path, () => NOW);
+        journals.push(journal);
+      } else {
+        result = a;
+        await journal.reconcile(lookups);
+      }
+    }
+    // Answer every send still waiting, so its journal write lands before the journals close.
+    for (const list of Object.values(waiting)) for (const item of list.splice(0)) item.reject(new BrokerUnconfirmedError('connection failed'));
+    await Promise.all(settling);
+    for (const item of journals) item.close();
+  });
+}
