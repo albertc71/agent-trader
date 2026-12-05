@@ -42,24 +42,33 @@ export interface Position {
 }
 
 export interface Portfolio {
+  // Credit less the money held for open orders, so those holds are already out of it.
   cashCents: number;
+  // The order numbers of the holds taken out of cashCents, where eToro names them.
+  heldOrderIds: number[];
   positions: Position[];
 }
 
-function availableCashCents(portfolio: Record<string, any>): number {
+// eToro spells an order's number orderID in its portfolio schema and orderId in order answers.
+const orderNumber = (order: Record<string, any>): number | null => positiveInt(order.orderID) ? order.orderID : positiveInt(order.orderId) ? order.orderId : null;
+
+function availableCash(portfolio: Record<string, any>): { cashCents: number; heldOrderIds: number[] } {
   if (!Array.isArray(portfolio.ordersForOpen) || !Array.isArray(portfolio.orders)) throw new TypeError('Incomplete portfolio');
   let result = decimalCents(portfolio.credit);
+  const heldOrderIds: number[] = [];
   for (const order of portfolio.ordersForOpen) {
     if (!record(order) || !Number.isSafeInteger(order.mirrorId) || order.mirrorId < 0) throw new TypeError('Incomplete order');
     // A mirrorId other than 0 belongs to a copy-trading allocation, whose money is already set aside.
-    if (order.mirrorId === 0) result -= decimalCents(order.amount, true);
+    if (order.mirrorId === 0) { result -= decimalCents(order.amount, true); const id = orderNumber(order); if (id !== null) heldOrderIds.push(id); }
   }
   for (const order of portfolio.orders) {
     if (!record(order)) throw new TypeError('Incomplete order');
     result -= decimalCents(order.amount, true);
+    const id = orderNumber(order);
+    if (id !== null) heldOrderIds.push(id);
   }
   if (!Number.isSafeInteger(result)) throw new TypeError('Invalid available cash');
-  return result;
+  return { cashCents: result, heldOrderIds };
 }
 
 export function parsePortfolio(response: unknown): Portfolio {
@@ -75,7 +84,7 @@ export function parsePortfolio(response: unknown): Portfolio {
       openRate: optionalRate(position.openRate), stopLossRate: optionalRate(position.stopLossRate), takeProfitRate: optionalRate(position.takeProfitRate) };
   });
   if (new Set(positions.map(position => position.positionId)).size !== positions.length) throw new TypeError('Duplicate position');
-  return { cashCents: availableCashCents(portfolio), positions };
+  return { ...availableCash(portfolio), positions };
 }
 
 export interface Eligibility {
@@ -187,12 +196,13 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     });
   }
 
-  async function open(order: OpenOrder, requestId: string): Promise<{ orderId: number }> {
+  // beforeWrite, when given, runs immediately before the order is written to eToro; see SendInput.
+  async function open(order: OpenOrder, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }> {
     if (!order || typeof order.symbol !== 'string' || !positiveInt(order.instrumentId) || !positiveNumber(order.units) || !positiveNumber(order.limitRate) ||
         !positiveNumber(order.stopLossRate) || !positiveNumber(order.takeProfitRate) ||
         !(order.stopLossRate < order.limitRate && order.limitRate < order.takeProfitRate)) throw new NotSentError('Invalid open order');
     const credentials = await writeCredentials();
-    const response = record(await send({ ...routes.open(), credentials, requestId, body: {
+    const response = record(await send({ ...routes.open(), credentials, requestId, beforeWrite, body: {
       action: 'open', transaction: 'buy', instrumentId: order.instrumentId, settlementType: 'real', orderType: 'limitIOC', leverage: 1,
       units: order.units, limitRate: order.limitRate, orderCurrency: 'usd', stopLossRate: order.stopLossRate, takeProfitRate: order.takeProfitRate,
       stopLossType: 'fixed',
@@ -224,10 +234,10 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     return { state: id === FILLED ? 'filled' : 'partial-terminal', orderId: response.orderId, positionId };
   }
 
-  async function close(positionId: number, instrumentId: number, requestId: string): Promise<{ orderId: number }> {
+  async function close(positionId: number, instrumentId: number, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }> {
     if (!positiveInt(positionId) || !positiveInt(instrumentId)) throw new NotSentError('Invalid close');
     const credentials = await writeCredentials();
-    const response = record(await send({ ...routes.close(positionId), credentials, requestId, body: { InstrumentID: instrumentId } }));
+    const response = record(await send({ ...routes.close(positionId), credentials, requestId, beforeWrite, body: { InstrumentID: instrumentId } }));
     const orderId = record(response?.orderForClose)?.orderID;
     if (!positiveInt(orderId)) throw new BrokerUnconfirmedError('close accepted without an order number');
     return { orderId };

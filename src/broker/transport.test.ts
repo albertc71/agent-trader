@@ -155,3 +155,18 @@ test('Spec transport: the 61st market data request in a minute waits', { timeout
   await sixtyFirst;
   assert.equal(sent.length, 61);
 });
+
+// The risk engine reads its kill switch through beforeWrite, so a write queued behind the trading
+// budget is checked again at the moment it would go out.
+test('Spec transport: a write waiting for the trading budget is not sent when its last check refuses it', { timeout: 5_000 }, async () => {
+  const clock = manualClock();
+  const { request, sent } = scriptedRequest(() => OK);
+  const send = createTransport({ request, clock });
+  for (let i = 0; i < 20; i++) await send({ ...routes.eligibility(), credentials, body: {} });
+  let switchOn = false;
+  const queued = send({ ...routes.open(), credentials, requestId, body: { action: 'open' }, beforeWrite: () => { if (switchOn) throw new NotSentError('Kill switch on'); } });
+  switchOn = true;
+  clock.advance(60_000);
+  await assert.rejects(queued, NotSentError);
+  assert.equal(sent.length, 20);
+});

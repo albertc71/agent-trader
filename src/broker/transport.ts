@@ -23,6 +23,9 @@ export interface SendInput {
   body?: unknown;
   credentials: Credentials;
   requestId?: string;
+  // Runs after the request budget allows the request and immediately before it is written. A
+  // NotSentError it throws stops the request with nothing sent.
+  beforeWrite?: () => void;
 }
 
 export type Send = (input: SendInput) => Promise<unknown>;
@@ -166,7 +169,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
     });
   }
 
-  return async function send({ method, path, query, body, credentials, requestId = randomUUID() }: SendInput): Promise<unknown> {
+  return async function send({ method, path, query, body, credentials, requestId = randomUUID(), beforeWrite }: SendInput): Promise<unknown> {
     const budget = budgetFor({ method, path, query });
     if (!budget) throw new NotSentError('eToro route not allowed');
     if (!credentials || typeof credentials.app !== 'string' || !credentials.app ||
@@ -181,6 +184,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
     // caller's journal owns whether an order may be sent again.
     for (let attempt = 0; ; attempt++) {
       await budgets[budget].acquire();
+      beforeWrite?.();
       try {
         return await once(url, method, headers, payload, budget);
       } catch (error) {
