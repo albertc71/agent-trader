@@ -1,5 +1,5 @@
 import type { Instrument, OpenState } from '../broker/etoro.ts';
-import type { MarketStore } from './store.ts';
+import type { MarketStore, SessionFlag } from './store.ts';
 import type { SessionState } from './buckets.ts';
 
 // eToro has no trading-hours endpoint. Whether a stock's exchange is open comes from the open flags
@@ -27,9 +27,14 @@ export function noteOrderState(store: MarketStore, instrumentId: number, state: 
 // A fresh flag decides. Once flags go stale, status 11 still keeps the exchange closed until a later
 // open flag: the order it came from waits for the market whatever the searches stopped saying.
 export function sessionState(store: MarketStore, instrumentId: number, asOf: string): SessionState {
+  return sessionEvidence(store, instrumentId, asOf).state;
+}
+
+// The state and the flag that decided it, if any.
+export function sessionEvidence(store: MarketStore, instrumentId: number, asOf: string): { state: SessionState; flag: SessionFlag | null } {
   const flag = store.sessionFlag(instrumentId, asOf);
-  if (flag && Date.parse(asOf) - Date.parse(flag.at) <= FLAG_FRESH_MS) return flag.open ? 'open' : 'closed';
+  if (flag && Date.parse(asOf) - Date.parse(flag.at) <= FLAG_FRESH_MS) return { state: flag.open ? 'open' : 'closed', flag };
   const waiting = store.sessionFlag(instrumentId, asOf, { source: WAITING_SOURCE });
   const reopened = store.sessionFlag(instrumentId, asOf, { open: true });
-  return waiting && (!reopened || reopened.seq < waiting.seq) ? 'closed' : 'unknown';
+  return waiting && (!reopened || reopened.seq < waiting.seq) ? { state: 'closed', flag: waiting } : { state: 'unknown', flag: null };
 }

@@ -8,7 +8,7 @@ import { FeedStatusError } from '../news/http.ts';
 import { hasNewsFeed } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import { buildSnapshot } from './snapshot.ts';
-import { noteSearchFlag, sessionState } from './sessions.ts';
+import { noteSearchFlag, sessionEvidence, sessionState } from './sessions.ts';
 import type { MarketStore } from './store.ts';
 
 // Polls eToro market data, Finnhub news and SEC filings for the watchlist into the store. Each job
@@ -104,12 +104,15 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   }
 
   // Quotes every 30 s for stocks whose exchange is open, and on the 5-minute round for stocks whose
-  // state is unknown. A stock whose exchange is closed gets none.
+  // state is unknown. A stock whose exchange is closed gets none. The log names each stock with the
+  // state that put it in the batch and the flag that decided it.
   async function pollRates(includeUnknown: boolean) {
     const now = stamp();
-    const ids = resolved().filter(({ id }) => { const state = sessionState(store, id, now); return state === 'open' || (includeUnknown && state === 'unknown'); }).map(item => item.id);
-    if (ids.length === 0) return;
-    const rates = await attempt('etoro', `rates ${ids.join(',')}`, () => broker.rates(ids), items => `${items.length} quotes`,
+    const batch = resolved().map(item => ({ ...item, ...sessionEvidence(store, item.id, now) })).filter(({ state }) => state === 'open' || (includeUnknown && state === 'unknown'));
+    if (batch.length === 0) return;
+    const ids = batch.map(item => item.id);
+    const target = `rates ${batch.map(({ stock, id, state, flag }) => `${stock.symbol} ${id} ${state}${flag ? ` (${flag.source} at ${flag.at})` : ''}`).join(', ')}`;
+    const rates = await attempt('etoro', target, () => broker.rates(ids), items => `${items.length} quotes`,
       items => { const absent = ids.filter(id => !items.some(rate => rate.instrumentId === id)); return absent.length > 0 ? `no quote for ${absent.join(',')}` : null; });
     if (rates) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId)), stamp());
   }

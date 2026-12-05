@@ -151,7 +151,7 @@ test('Spec polling: a failed call is logged and the other stocks are still read'
     const log = env.store.db.prepare('SELECT target, ok, detail FROM fetch_log ORDER BY seq').all() as Record<string, any>[];
     assert.deepEqual({ ...log[0] }, { target: 'resolve AAPL', ok: 0, detail: 'connection failed' });
     assert.equal(env.store.instrumentId('VOD.L'), 7078);
-    assert.ok(log.some(row => row.target === 'rates 7078' && row.ok === 1));
+    assert.ok(log.some(row => row.target.startsWith('rates VOD.L 7078 ') && row.ok === 1));
   } finally { env.cleanup(); }
 });
 
@@ -217,7 +217,8 @@ test('Spec polling: an answer missing part of what was asked is logged as failed
     await poller.pollRates(false);
     await poller.pollCandles('FiveMinutes', true);
     const log = (env.store.db.prepare('SELECT target, ok, detail FROM fetch_log ORDER BY seq').all() as Record<string, any>[]).map(row => ({ ...row }));
-    assert.deepEqual(log.find(row => row.target === 'rates 1001,7078'), { target: 'rates 1001,7078', ok: 0, detail: 'no quote for 7078' });
+    // Each stock in the batch is named with its state and the flag that decided it.
+    assert.deepEqual(log.find(row => row.target.startsWith('rates ')), { target: 'rates AAPL 1001 open (search at 2026-12-04T15:00:00.000Z), VOD.L 7078 open (search at 2026-12-04T15:00:00.000Z)', ok: 0, detail: 'no quote for 7078' });
     assert.deepEqual(log.find(row => row.target === 'candles AAPL FiveMinutes 1000'), { target: 'candles AAPL FiveMinutes 1000', ok: 0, detail: 'no bars for this instrument' });
     assert.deepEqual(log.find(row => row.target === 'candles VOD.L FiveMinutes 1000'), { target: 'candles VOD.L FiveMinutes 1000', ok: 0, detail: '1 unreadable bars dropped, 1 kept' });
     assert.equal(env.store.counts().candles, 1);
