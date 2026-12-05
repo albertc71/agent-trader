@@ -87,6 +87,20 @@ test('Spec journal: an intent saved by a run that stopped before the answer is u
   second.close();
 });
 
+test('Spec journal: a second order for a stock while the first awaits its answer is not sent', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  let sends = 0;
+  const answers: ((value: { orderId: number }) => void)[] = [];
+  const broker = { open: () => { sends++; return new Promise<{ orderId: number }>(resolve => { answers.push(resolve); }); } };
+  const first = journal.submitOpen(broker, AAPL);
+  const second = journal.submitOpen(broker, AAPL).then(() => 'sent', error => error.message);
+  answers.forEach((answer, index) => answer({ orderId: 13902598 + index }));
+  assert.match(await second, /unresolved intent already covers instrument:1001/);
+  assert.equal((await first).state, 'accepted');
+  assert.equal(sends, 1);
+  journal.close();
+});
+
 test('Spec journal: an eToro error answer is refused and frees the instrument', async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   const { request } = scriptedRequest(() => ({ status: 400, body: '{"errorCode":"LimitRateOutOfRange"}' }));
