@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { openJournal } from '../orders/journal.ts';
 import type { OpenOrder } from '../broker/etoro.ts';
 import { createSpendCap } from './spend.ts';
-import { AAPL_BUY, NOW, account, engineFor, inputs } from './test-inputs.ts';
+import { AAPL_BUY, NOW, VOD_BUY, VOD_NOW, account, engineFor, inputs, ukPlan, vodStock } from './test-inputs.ts';
 import type { CheckInputs, Proposal } from './engine.ts';
 
 const blockedAt = (verdict: { approved: boolean; gate?: number; reason?: string }) => verdict.approved ? 'approved' : `${verdict.gate}: ${verdict.reason}`;
@@ -44,7 +44,8 @@ const BLOCKS: [string, (input: CheckInputs, proposal: Proposal) => void, string]
   ['gross at 50%', input => { input.account.positions = [{ positionId: 1, instrumentId: 1004, symbol: 'MSFT', valueCents: 5_000_000 }]; }, '6: Gross exposure is at 50% of equity'],
   ['limit 10.01% over the ask', (_input, proposal) => { proposal.limitRate = 262.4069; }, '8: Limit 262.4069 is outside 10% of the ask 238.53'],
   ['limit 10.01% under the ask', (_input, proposal) => { proposal.limitRate = 214.6531; }, '8: Limit 214.6531 is outside 10% of the ask 238.53'],
-  ['a size under eToro\'s minimum', (_input, proposal) => { proposal.notionalCents = 999; }, '8: Size US$9.99 is under eToro\'s minimum US$10.00'],
+  // US$10.00 at 238.5 buys 0.03565 units (rounded down), which cost US$9.999828: under the minimum.
+  ['units that cost just under eToro\'s minimum', (_input, proposal) => { proposal.notionalCents = 1000; }, '8: Size US$9.99 is under eToro\'s minimum US$10.00'],
   ['whole units only and the size buys less than one', (input, proposal) => { input.stock.eligibility!.fractionalUnits = false; proposal.notionalCents = 28_000; }, '8: Size buys no units'],
 ];
 
@@ -83,8 +84,6 @@ test('Spec clamps: a 10% buy is cut to 5% of equity, and with 48% invested to th
     [[6, '5% of equity per stock', 'AAPL', 1_000_000, 500_000], [6, '50% of equity gross', 'AAPL', 500_000, 200_000]]);
 });
 
-// Found by the size-caps property check: when the per-stock cap shrank a buy, the gross cap was
-// no longer checked, so a buy went through with gross exposure already past 50%.
 test('Spec clamps: a buy cut to the per-stock cap is still blocked when gross exposure is past 50%', t => {
   const { engine } = engineFor(t);
   const input = inputs();
@@ -106,7 +105,88 @@ test('Spec cash: with leverage 1 a buy larger than the cash left is cut to the c
   const input = inputs();
   input.account.cashCents = 150_000;
   const verdict = engine.check(AAPL_BUY, input);
-  assert.deepEqual(verdict.clamps.map(clamp => [clamp.gate, clamp.limit, clamp.afterCents]), [[8, 'leverage 1: available cash', 150_000]]);
+  assert.deepEqual(verdict.clamps.map(clamp => [clamp.gate, clamp.limit, clamp.afterCents]), [[8, 'leverage 1: cash left after unsettled orders', 150_000]]);
+});
+
+test('Spec cash: cash promised to unsettled orders is not available to a new buy', t => {
+  const { engine } = engineFor(t);
+  const input = inputs();
+  input.account.cashCents = 500_000;
+  input.pending = [{ instrumentId: 1004, notionalCents: 350_000 }];
+  const verdict = engine.check(AAPL_BUY, input);
+  assert.deepEqual(verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 400_000, 150_000]]);
+  input.pending = [{ instrumentId: 1004, notionalCents: 500_000 }];
+  assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '8: No cash left after unsettled orders');
+});
+
+// Review finding: London stocks are quoted in pence while every size is in US dollars.
+test('Spec pence: a London buy is sized in dollars through the pence rate, with its limit, stop and target in pence', t => {
+  const { engine } = engineFor(t, { now: VOD_NOW });
+  const verdict = engine.check(VOD_BUY, { ...inputs(), stock: vodStock(), plan: ukPlan() });
+  assert.equal(verdict.approved, true);
+  if (!verdict.approved) return;
+  // One share at 72.4p costs 72.4 x 0.012715 = US$0.920566; US$3,000 buys 3,258.864655 units.
+  // 72.4 x 0.98 = 70.952; 72.4 x 1.04 = 75.296.
+  assert.deepEqual(verdict.order, { symbol: 'VOD.L', instrumentId: 3001, units: 3258.864655, limitRate: 72.4, stopLossRate: 70.952, takeProfitRate: 75.296 });
+  // 3258.864655 x 0.920566 = 2,999.99999... dollars, rounded up to whole cents.
+  assert.equal(verdict.costCents, 300_000);
+});
+
+test('Spec pence: a London stock with no pence rate, or a rate that looks like dollars, is blocked', t => {
+  const { engine } = engineFor(t, { now: VOD_NOW });
+  const input = { ...inputs(), stock: vodStock(), plan: ukPlan() };
+  input.stock.usdPerQuoteUnit = null;
+  assert.equal(blockedAt(engine.check(VOD_BUY, input)), '8: No readable dollar rate for the quote\'s price unit');
+  input.stock.usdPerQuoteUnit = 1.2715;
+  assert.equal(blockedAt(engine.check(VOD_BUY, input)), '8: A London stock is quoted in pence and needs a pence-to-dollar rate under 0.1');
+});
+
+// Review finding: inputs the gates cannot read must block, never pass.
+const UNREADABLE: [string, (input: CheckInputs) => void, string][] = [
+  ['news that is not a list', input => { (input.stock as { news: unknown }).news = null; }, '5: News for the stock cannot be read'],
+  ['a recent news item with no scores', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z' } as never]; }, '5: A news item on the stock has no readable scores'],
+  ['a position with no stock', input => { input.account.positions = [{ positionId: 1, instrumentId: null, symbol: 'AAPL', valueCents: 70_000 }]; }, '6: A position or unsettled order has no readable stock or value'],
+  ['an unsettled order with no value', input => { input.pending = [{ instrumentId: 1004, notionalCents: Number.NaN }]; }, '6: A position or unsettled order has no readable stock or value'],
+  ['no unit maximum', input => { input.stock.eligibility!.maxUnits = null; }, '8: No readable eToro unit maximum for the stock'],
+  ['no minimum position', input => { input.stock.eligibility!.minimumCents = null; }, '8: No readable eToro eligibility for the stock'],
+];
+
+for (const [name, change, expected] of UNREADABLE) {
+  test(`Spec unreadable input blocks: ${name}`, t => {
+    const { engine } = engineFor(t);
+    const input = inputs();
+    change(input);
+    assert.equal(blockedAt(engine.check(AAPL_BUY, input)), expected);
+  });
+}
+
+test('Spec size caps: two positions in one stock count as two toward the 8', t => {
+  const { engine } = engineFor(t);
+  const input = inputs();
+  input.account.positions = Array.from({ length: 8 }, (_, i) => ({ positionId: 100 + i, instrumentId: 2000 + Math.min(i, 6), symbol: `S${Math.min(i, 6)}`, valueCents: 100_000 }));
+  assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '6: 8 positions open, the most is 8');
+});
+
+test('Spec unsettled orders: placeBuy costs each unsettled order at the dollars it was approved for', async t => {
+  const { engine, dir, keep } = engineFor(t, { now: VOD_NOW });
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const broker = { open: async () => { throw new Error('connection reset'); } };
+  const uk = { account: account(), stock: vodStock(), plan: ukPlan() };
+  // The answer is lost, so the VOD.L order stays unsettled at US$3,000.
+  assert.equal((await engine.placeBuy(journal, broker, VOD_BUY, uk)).intent?.state, 'unknown');
+  uk.account.cashCents = 450_000;
+  const next = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902598 }) }, { ...VOD_BUY, symbol: 'BARC.L', instrumentId: 3002, notionalCents: 300_000 }, { ...uk, plan: { ...ukPlan(), ratings: { 'BARC.L': 'Buy' } } });
+  assert.deepEqual(next.verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 300_000, 150_000]]);
+});
+
+test('Spec unsettled orders: an unsettled order the engine never approved blocks every buy', async t => {
+  const { engine, dir, keep } = engineFor(t);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const lost = await journal.submitOpen({ open: async () => { throw new Error('connection reset'); } },
+    { symbol: 'MSFT', instrumentId: 1004, units: 1, limitRate: 480, stopLossRate: 470.4, takeProfitRate: 499.2 });
+  assert.equal(lost.state, 'unknown');
+  const placed = await engine.placeBuy(journal, { open: async () => ({ orderId: 1 }) }, AAPL_BUY, inputs());
+  assert.equal(blockedAt(placed.verdict), '6: Unsettled orders cannot be read from the journal');
 });
 
 test('Spec daily count: the 21st buy in a day is blocked, and the next day buys resume', t => {
@@ -184,6 +264,25 @@ test('Spec kill switch: the halt file and the switch each block buys and closes,
   assert.equal(sends, 2);
 });
 
+test('Spec kill switch: a stored switch state that is not a plain on or off counts as on, and placeBuy reads the switch before the journal', async t => {
+  const { engine, store } = engineFor(t);
+  store.set('killSwitch', { on: 'no' });
+  assert.equal(blockedAt(engine.check(AAPL_BUY, inputs())), '1: Kill switch on: switch state cannot be read');
+  store.set('killSwitch', 0);
+  assert.equal(engine.killSwitch().on, true);
+  const journal = { unresolved: () => { throw new Error('journal is locked'); }, submitOpen: async () => { throw new Error('never sent'); } };
+  const placed = await engine.placeBuy(journal as never, { open: async () => ({ orderId: 1 }) }, AAPL_BUY, inputs());
+  assert.equal(blockedAt(placed.verdict), '1: Kill switch on: switch state cannot be read');
+});
+
+test('Spec close: checkClose approves a close in an open market and journals it', t => {
+  const { engine, store } = engineFor(t);
+  const position = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
+  assert.deepEqual(engine.checkClose(position, { exchangeOpen: false, currentlyTradable: true }), { approved: false, gate: 2, reason: 'Exchange closed' });
+  assert.deepEqual(engine.checkClose(position, { exchangeOpen: true, currentlyTradable: true }), { approved: true });
+  assert.deepEqual(store.events().map(event => [event.kind, event.limit, event.detail]), [['approve', 'close', 'close position 3384520391'], ['block', 'Exchange closed', 'close position 3384520391']]);
+});
+
 test('Spec engine failure: inputs the engine cannot read block the buy', t => {
   const { engine } = engineFor(t);
   const input = inputs();
@@ -200,6 +299,7 @@ test('Spec spend cap: planning calls stop once the day\'s AI spend would pass US
   spend.record(50_000, 'research manager');
   assert.equal(spend.allowPlanningCall(1).reason, 'US$3.0000 spent today plus US$0.0000 would pass the US$3 cap');
   clock.now = new Date('2026-12-05T00:00:01Z');
-  assert.deepEqual({ ...spend.allowPlanningCall(50_000), reason: null }, { allowed: true, spentMicros: 0, capMicros: 3_000_000, reason: null });
+  const nextDay = spend.allowPlanningCall(50_000);
+  assert.deepEqual([nextDay.allowed, nextDay.spentMicros, nextDay.capMicros], [true, 0, 3_000_000]);
 });
 

@@ -83,6 +83,9 @@ export function openRiskStore(path: string) {
 
   const buysApprovedOn = (day: string) => (db.prepare("SELECT COUNT(*) AS n FROM risk_events WHERE day = ? AND kind = 'approve' AND limit_name = 'buy'").get(day) as { n: number }).n;
 
+  // The US cents the engine last approved an open order at, found by the order's saved text.
+  const approvedCost = (detail: string) => (db.prepare("SELECT after_cents AS n FROM risk_events WHERE kind = 'approve' AND limit_name = 'buy' AND detail = ? ORDER BY seq DESC LIMIT 1").get(detail) as { n: number } | undefined)?.n ?? null;
+
   function lossState(): LossState {
     return { day: get('loss.day') as string | null, dayStartCents: get('loss.dayStart') as number | null, peakCents: get('loss.peak') as number | null,
       pausedDay: get('loss.pausedDay') as string | null, halted: get('loss.halted') === true };
@@ -102,7 +105,7 @@ export function openRiskStore(path: string) {
     insertSpend.run(at.toISOString(), londonDate(at), micros, purpose);
   }
 
-  return { get, set, transaction, logEvent, events, buysApprovedOn, lossState, spentOn, recordSpend, close: () => db.close() };
+  return { get, set, transaction, logEvent, events, buysApprovedOn, approvedCost, lossState, spentOn, recordSpend, close: () => db.close() };
 }
 
 export type RiskStore = ReturnType<typeof openRiskStore>;

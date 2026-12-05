@@ -18,11 +18,19 @@ export const stock = (): StockInputs => ({
   exchangeOpen: true,
   currentlyTradable: true,
   quote: { ask: 238.53, bid: 238.41, at: '2026-12-04T14:59:30Z' },
+  usdPerQuoteUnit: 1,
   eligibility: { minimumCents: 1000, maxUnits: 10_000, fractionalUnits: true },
   chartCondition: true,
   entryMatch: 0.86,
   news: [],
 });
+
+// Vodafone on the London session: quoted in pence, with the pound at US$1.2715, so one penny is
+// US$0.012715.
+export const VOD_BUY: Proposal = { side: 'buy', symbol: 'VOD.L', instrumentId: 3001, notionalCents: 300_000, limitRate: 72.4 };
+export const vodStock = (): StockInputs => ({ ...stock(), quote: { ask: 72.36, bid: 72.3, at: '2026-12-04T10:59:40Z' }, usdPerQuoteUnit: 0.012715 });
+export const VOD_NOW = new Date('2026-12-04T11:00:00Z');
+export const ukPlan = (): Plan => ({ ...plan(), market: 'uk' });
 
 export const plan = (): Plan => ({ date: '2026-12-04', market: 'us', ratings: { AAPL: 'Buy', MSFT: 'Overweight', NVDA: 'Hold', 'VOD.L': 'Buy' } });
 
