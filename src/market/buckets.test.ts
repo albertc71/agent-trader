@@ -10,7 +10,7 @@ import type { Indicators } from './indicators.ts';
 const aapl: Indicators = {
   price: 352, priorHigh: 239.40, priorLow: 231.6, priorClose: 234.50, average20: 349, average50: 340, atr14: 6,
   dayMovePct: 2.35, dayMoveAtr: (352 - 234.50) / 6, sessionToday: true, sessionOpen: 234.52, sessionLow: 231.55, sessionHigh: 352,
-  gapAtr: (234.52 - 234.50) / 6, minutesSinceOpen: 95, volumeToday: 30_000_000, averageVolume20: 50_000_000, volumeRatio: 1.5, completedDays: 300,
+  gapAtr: (234.52 - 234.50) / 6, minutesSinceOpen: 95, volumeToday: 30_000_000, averageVolume20: 50_000_000, volumeDays: 20, volumeRatio: 1.5, completedDays: 300,
 };
 const at = (overrides: Partial<Indicators>) => bucketize({ indicators: { ...aapl, ...overrides }, session: 'open', quoteAgeMs: 5_000 });
 

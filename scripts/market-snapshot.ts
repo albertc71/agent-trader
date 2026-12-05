@@ -31,7 +31,7 @@ if (values.replay) {
       const i = s.indicators;
       console.log(`  price ${round(i.price, 3)}  prior high ${round(i.priorHigh, 3)}  prior low ${round(i.priorLow, 3)}  prior close ${round(i.priorClose, 3)}`);
       console.log(`  20-day avg ${round(i.average20, 3)}  50-day avg ${round(i.average50, 3)}  ATR14 ${round(i.atr14, 3)}  day move ${round(i.dayMovePct)}% (${round(i.dayMoveAtr)} ATR)`);
-      console.log(`  volume today ${i.volumeToday ?? '-'}  20-day avg volume ${round(i.averageVolume20, 0)}  ratio ${round(i.volumeRatio)}  gap ${round(i.gapAtr)} ATR  minutes since open ${i.minutesSinceOpen ?? '-'}  complete days ${i.completedDays}`);
+      console.log(`  volume today ${i.volumeToday ?? '-'}  20-day avg volume ${round(i.averageVolume20, 0)}  ratio ${round(i.volumeRatio)} over ${i.volumeDays} sessions  gap ${round(i.gapAtr)} ATR  minutes since open ${i.minutesSinceOpen ?? '-'}  complete days ${i.completedDays}`);
     }
     if (s.buckets) console.log(`  buckets: ${Object.values(s.buckets).join('; ')}`);
     if (typeof s.news === 'string') console.log(`  news: ${s.news}`);

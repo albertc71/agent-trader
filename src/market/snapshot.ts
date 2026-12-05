@@ -12,6 +12,8 @@ import type { WatchedStock } from '../watchlist.ts';
 
 export const NEWS_WINDOW_MS = 24 * 60 * 60_000;
 export const FILINGS_WINDOW_MS = 7 * 24 * 60 * 60_000;
+// Enough 5-minute bars for 21 sessions of eToro's near round-the-clock US trading (about 280 a day).
+export const FIVE_MINUTE_HISTORY = 6000;
 export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 
 export interface TaggedItem {
@@ -54,8 +56,9 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   const quoteTime = rate ? Date.parse(rate.date ?? rate.fetchedAt) : NaN;
   const session = sessionState(store, instrumentId, at);
   const indicators = computeIndicators({
+    market: stock.market,
     daily: store.candles(instrumentId, 'OneDay', at, 300),
-    fiveMinute: store.candles(instrumentId, 'FiveMinutes', at, 1000),
+    fiveMinute: store.candles(instrumentId, 'FiveMinutes', at, FIVE_MINUTE_HISTORY),
     price,
     now,
   });
