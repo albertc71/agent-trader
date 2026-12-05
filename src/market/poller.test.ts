@@ -15,6 +15,8 @@ import { openMarketStore } from './store.ts';
 import { buildSnapshot } from './snapshot.ts';
 import { noteOrderState, sessionState } from './sessions.ts';
 import { manualClock } from '../broker/test-request.ts';
+import { BrokerStatusError } from '../broker/transport.ts';
+import { FeedStatusError } from '../news/http.ts';
 import type { Candle, Instrument } from '../broker/etoro.ts';
 import type { CandleInterval } from '../broker/routes.ts';
 import type { WatchedStock } from '../watchlist.ts';
@@ -83,17 +85,18 @@ test('Spec polling: quotes every 30 s only for the stock whose exchange is open;
   } finally { env.cleanup(); }
 });
 
-test('Spec instrument ids: looked up once and read from the store afterwards', async () => {
+test('Spec instrument ids: looked up once and read from the store afterwards; later searches only renew the open flag', async () => {
   const env = setup();
   try {
-    await env.poller.resolveInstruments();
-    await env.poller.resolveInstruments();
-    assert.deepEqual(env.calls.filter(call => call.startsWith('search')), ['search AAPL', 'search VOD.L']);
-    assert.equal(env.store.instrumentId('VOD.L'), 7078);
+    await env.poller.refreshSessions();
+    env.clock.advance(60_000);
+    await env.poller.refreshSessions();
+    const targets = (env.store.db.prepare("SELECT target FROM fetch_log WHERE source = 'etoro' ORDER BY seq").all() as { target: string }[]).map(row => row.target);
+    assert.deepEqual(targets, ['resolve AAPL', 'resolve VOD.L', 'session AAPL', 'session VOD.L']);
+    assert.deepEqual({ ...env.store.db.prepare("SELECT instrument_id, resolved_at FROM instruments WHERE symbol = 'VOD.L'").get() }, { instrument_id: 7078, resolved_at: '2026-12-04T15:00:00.000Z' });
   } finally { env.cleanup(); }
 });
 
-// Review finding: a fresh start searched every stock twice, once to resolve it and again for its flag.
 test('Spec instrument ids: a fresh start searches each stock once, and the next sessions round once more', async () => {
   const env = setup();
   try {
@@ -165,4 +168,130 @@ test('Spec replay: every stored snapshot is rebuilt the same from the store alon
     }
     assert.equal(buildSnapshot(env.store, STOCKS[0], new Date(env.clock.now())).indicators!.sessionHigh, 361);
   } finally { env.cleanup(); }
+});
+
+// Lets the poller finish what it can before the clock moves: the stand-ins answer at once, so a few
+// turns of the event loop are enough for every lane that is not waiting on the hanging read.
+async function settle() {
+  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve));
+}
+
+test('Spec polling: quotes keep their 30-second rhythm while a news read hangs', async () => {
+  const env = setup();
+  try {
+    let release = () => {};
+    const hanging = { companyNews: () => new Promise<never[]>(resolve => { release = () => resolve([]); }) };
+    const rates: number[] = [];
+    const broker: MarketBroker = {
+      search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: symbol === 'AAPL', isExchangeOpen: null, currentRate: null }],
+      rates: async ids => { rates.push(env.clock.now()); return ids.map(id => RATES[id as 1001 | 7078]); },
+      candles: async () => [],
+    };
+    const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: hanging, edgar: null, clock: env.clock });
+    const start = env.clock.now();
+    const done = poller.runUntil(start + 3 * 60_000);
+    for (let second = 0; second < 180; second++) { await settle(); env.clock.advance(1000); }
+    assert.deepEqual(rates.map(at => (at - start) / 1000), [0, 30, 60, 90, 120, 150]);
+    release();
+    await done;
+  } finally { env.cleanup(); }
+});
+
+test('Spec polling: an answer missing part of what was asked is logged as failed with what was missing, and its usable part is kept', async () => {
+  const env = setup();
+  try {
+    const broker: MarketBroker = {
+      search: async symbol => symbol === 'AAPL'
+        ? [{ instrumentId: 1001, symbol, displayName: 'Apple', exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }]
+        : [7078, 7079].map(instrumentId => ({ instrumentId, symbol, displayName: null, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null })),
+      rates: async () => [RATES[1001]],
+      candles: async () => [],
+    };
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-04T14:00:00.000Z');
+    const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
+    await poller.refreshSessions();
+    await poller.refreshSessions();
+    env.store.putSessionFlag(7078, true, 'search', new Date(env.clock.now()).toISOString());
+    await poller.pollRates(false);
+    await poller.pollCandles('FiveMinutes', true);
+    const log = (env.store.db.prepare('SELECT target, ok, detail FROM fetch_log ORDER BY seq').all() as Record<string, any>[]).map(row => ({ ...row }));
+    assert.deepEqual(log.find(row => row.target === 'rates 1001,7078'), { target: 'rates 1001,7078', ok: 0, detail: 'no quote for 7078' });
+    assert.deepEqual(log.find(row => row.target === 'candles AAPL FiveMinutes 1000'), { target: 'candles AAPL FiveMinutes 1000', ok: 0, detail: 'no bars for this instrument' });
+    assert.equal(env.store.counts().rates, 1);
+    // The kept VOD.L id is in the two-instrument answer, so its flag is renewed; an unresolved symbol
+    // with two instruments would be logged as failed.
+    assert.deepEqual(log.filter(row => row.target === 'session VOD.L').map(row => row.ok), [1, 1]);
+    const blank = openMarketStore(':memory:');
+    try {
+      await createPoller({ broker, store: blank, stocks: [STOCKS[1]], finnhub: null, edgar: null, clock: env.clock }).refreshSessions();
+      assert.deepEqual({ ...(blank.db.prepare('SELECT target, ok, detail FROM fetch_log').get() as object) }, { target: 'resolve VOD.L', ok: 0, detail: 'expected one instrument, found 2' });
+      assert.equal(blank.instrumentId('VOD.L'), null);
+    } finally { blank.close(); }
+  } finally { env.cleanup(); }
+});
+
+test('Spec polling: a refusal is logged by its HTTP status only, never the provider\'s error text', async () => {
+  const env = setup();
+  try {
+    const echo = 'invalid token=d4k2example in request /company-news?token=d4k2example';
+    const poller = createPoller({
+      broker: { search: async () => { throw new BrokerStatusError(429, null, echo); }, rates: async () => [], candles: async () => [] },
+      store: env.store, stocks: STOCKS, finnhub: { companyNews: async () => { throw new FeedStatusError(401, echo); } },
+      edgar: { recentFilings: async () => { throw new FeedStatusError(403, echo); } }, clock: env.clock,
+    });
+    await poller.refreshSessions();
+    await poller.pollNews();
+    await poller.pollFilings();
+    const log = env.store.db.prepare('SELECT source, detail FROM fetch_log ORDER BY seq').all() as Record<string, any>[];
+    assert.deepEqual(log.map(row => `${row.source} ${row.detail}`), ['etoro HTTP 429', 'etoro HTTP 429', 'finnhub HTTP 401', 'sec HTTP 403']);
+  } finally { env.cleanup(); }
+});
+
+// Formal verification (bounded check, every order of 6 events in one millisecond, 720 orders): every
+// stored snapshot is rebuilt the same from the store alone, whatever the poller or the store wrote in
+// the same millisecond after it. Each order runs on a fresh in-memory store that already holds a
+// minute-old round of reads, against stand-ins whose answers change on every call: a sessions round,
+// a quote read, a 5-minute bar read, a news read, a different instrument id offered for AAPL and a
+// snapshot, then a closing snapshot in the same millisecond. The expected answer is each snapshot as
+// stored when it was built.
+const EVENTS = ['sessions', 'rates', 'fiveMinute', 'news', 'remap', 'snapshot'] as const;
+function orders<T>(items: readonly T[]): T[][] {
+  if (items.length <= 1) return [[...items]];
+  return items.flatMap((item, i) => orders([...items.slice(0, i), ...items.slice(i + 1)]).map(rest => [item, ...rest]));
+}
+
+test('Formal replay: snapshots rebuild the same whatever is written in the same millisecond after them', async () => {
+  const all = orders(EVENTS);
+  assert.equal(all.length, 720);
+  for (const order of all) {
+    const store = openMarketStore(':memory:');
+    try {
+      const clock = manualClock(Date.parse('2026-12-04T16:59:00Z'));
+      let call = 0;
+      const broker: MarketBroker = {
+        search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: (call++ % 2) === 0, isExchangeOpen: null, currentRate: null }],
+        rates: async ids => ids.map(id => ({ ...RATES[id as 1001 | 7078], lastExecution: 345 + (call++) / 100, date: new Date(clock.now()).toISOString() })),
+        candles: async (id, interval) => interval === 'OneDay' ? DAILY[id] : [{ fromDate: '2026-12-04T16:55:00Z', open: 236.01, high: 346 + (call++) / 100, low: 235.8, close: 236.08, volume: 23730 + call }],
+      };
+      const finnhub = { companyNews: async () => [{ source: 'finnhub', externalId: String(call++), headline: `Apple story ${call}`, summary: null, url: null, publisher: 'Reuters', publishedAt: '2026-12-04T16:50:00.000Z' }] };
+      const poller = createPoller({ broker, store, stocks: STOCKS, finnhub, edgar: null, clock });
+      await poller.runDue();
+      clock.advance(60_000);
+      for (const event of order) {
+        if (event === 'sessions') await poller.refreshSessions();
+        else if (event === 'rates') await poller.pollRates(true);
+        else if (event === 'fiveMinute') await poller.pollCandles('FiveMinutes', false);
+        else if (event === 'news') await poller.pollNews();
+        else if (event === 'remap') store.putInstrument('AAPL', 9999, 'Other', new Date(clock.now()).toISOString());
+        else poller.takeSnapshots();
+      }
+      poller.takeSnapshots();
+      for (const stock of STOCKS) {
+        for (const snapshot of store.snapshots(stock.symbol)) {
+          const rebuilt = JSON.parse(JSON.stringify(buildSnapshot(store, stock, new Date(snapshot.at))));
+          assert.ok(isDeepStrictEqual(rebuilt, snapshot.data), `${order.join(' ')}: ${stock.symbol} at ${snapshot.at}`);
+        }
+      }
+    } finally { store.close(); }
+  }
 });

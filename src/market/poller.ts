@@ -32,8 +32,10 @@ const BAR_MS: Record<'FiveMinutes' | 'OneDay', number> = { FiveMinutes: 5 * 60_0
 const NEWS_LOOKBACK_MS = 24 * 60 * 60_000;
 const FILINGS_LOOKBACK_MS = 30 * 24 * 60 * 60_000;
 
-const reason = (error: unknown) => error instanceof BrokerStatusError ? `HTTP ${error.status} ${error.detail}`
-  : error instanceof FeedStatusError || error instanceof Error ? error.message : 'failed';
+// A refusal is logged by its status only: a provider's error body can echo the request, key included,
+// and the fetch log is kept in the file and printed. The other errors carry this project's own fixed text.
+const reason = (error: unknown) => error instanceof BrokerStatusError || error instanceof FeedStatusError ? `HTTP ${error.status}`
+  : error instanceof Error ? error.message : 'failed';
 
 export type MarketBroker = Pick<EtoroBroker, 'search' | 'rates' | 'candles'>;
 
@@ -46,16 +48,29 @@ export interface PollerOptions {
   clock?: Clock;
 }
 
+// Two lanes run side by side, so slow candle, news or filings reads never hold up the 30-second
+// quotes. Within the quote lane the sessions job runs first, so quotes read fresh open flags; within
+// the feed lane snapshots run last, so they see what that lane read. A lane never overlaps itself.
+const QUOTE_LANE: readonly Job[] = ['sessions', 'rates'];
+const FEED_LANE: readonly Job[] = ['fiveMinute', 'daily', 'news', 'filings', 'snapshots'];
+
 export function createPoller({ broker, store, stocks, finnhub, edgar, clock = systemClock }: PollerOptions) {
   const nextRun = new Map<Job, number>();
   // Set by each sessions round, so the next rates round also quotes stocks whose state is unknown.
   let unknownDue = false;
-  const stamp = () => new Date(clock.now()).toISOString();
+  // Every write after a snapshot is stamped later than it, so a write in the same millisecond can
+  // never join a snapshot on replay that it was not part of when the snapshot was built.
+  let floor = 0;
+  const moment = () => Math.max(clock.now(), floor);
+  const stamp = () => new Date(moment()).toISOString();
 
-  async function attempt<T>(source: string, target: string, run: () => Promise<T>, describe: (value: T) => string): Promise<T | null> {
+  // Logs each call; an answer that arrived but lacks something asked for is logged as failed with
+  // what was missing, and its usable part is still returned.
+  async function attempt<T>(source: string, target: string, run: () => Promise<T>, describe: (value: T) => string, missing?: (value: T) => string | null): Promise<T | null> {
     try {
       const value = await run();
-      store.log(source, target, true, describe(value), stamp());
+      const gap = missing?.(value) ?? null;
+      store.log(source, target, gap === null, gap ?? describe(value), stamp());
       return value;
     } catch (error) {
       store.log(source, target, false, reason(error), stamp());
@@ -65,31 +80,25 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
 
   const resolved = () => stocks.map(stock => ({ stock, id: store.instrumentId(stock.symbol) })).filter((item): item is { stock: WatchedStock; id: number } => item.id !== null);
 
-  // Instrument ids are looked up once and kept; the search that finds one also gives its open flag,
-  // so it returns the symbols it resolved and the same round's session poll skips them.
-  async function resolveInstruments(): Promise<Set<string>> {
-    const resolvedNow = new Set<string>();
+  // One search per stock gives its open flag; for a stock not yet resolved it also gives the
+  // instrument id, which is kept and read from the store afterwards.
+  async function refreshSessions() {
     for (const stock of stocks) {
-      if (store.instrumentId(stock.symbol) !== null) continue;
-      const found = await attempt('etoro', `resolve ${stock.symbol}`, () => broker.search(stock.symbol), items => `${items.length} exact matches`);
-      if (!found) continue;
-      const ids = [...new Set(found.map(item => item.instrumentId))];
-      if (ids.length !== 1) { store.log('etoro', `resolve ${stock.symbol}`, false, `expected one instrument, found ${ids.length}`, stamp()); continue; }
+      const cached = store.instrumentId(stock.symbol);
+      const target = `${cached === null ? 'resolve' : 'session'} ${stock.symbol}`;
+      const idOf = (items: readonly { instrumentId: number }[]) => {
+        if (cached !== null) return items.some(item => item.instrumentId === cached) ? cached : null;
+        const ids = [...new Set(items.map(item => item.instrumentId))];
+        return ids.length === 1 ? ids[0] : null;
+      };
+      const found = await attempt('etoro', target, () => broker.search(stock.symbol), items => `${items.length} exact matches`,
+        items => idOf(items) !== null ? null : cached !== null ? `instrument ${cached} missing from the answer` : `expected one instrument, found ${new Set(items.map(item => item.instrumentId)).size}`);
+      const id = found ? idOf(found) : null;
+      if (!found || id === null) continue;
+      const item = found.find(entry => entry.instrumentId === id)!;
       const at = stamp();
-      store.putInstrument(stock.symbol, ids[0], found[0].displayName?.trim() || null, at);
-      noteSearchFlag(store, found[0], at);
-      resolvedNow.add(stock.symbol);
-    }
-    return resolvedNow;
-  }
-
-  async function pollSessions(skip: ReadonlySet<string> = new Set()) {
-    for (const { stock, id } of resolved()) {
-      if (skip.has(stock.symbol)) continue;
-      const found = await attempt('etoro', `session ${stock.symbol}`, () => broker.search(stock.symbol),
-        items => { const item = items.find(entry => entry.instrumentId === id); return item ? `isOpen ${item.isOpen} isExchangeOpen ${item.isExchangeOpen}` : 'instrument missing'; });
-      const item = found?.find(entry => entry.instrumentId === id);
-      if (item) noteSearchFlag(store, item, stamp());
+      if (cached === null) store.putInstrument(stock.symbol, id, item.displayName?.trim() || null, at);
+      noteSearchFlag(store, item, at);
     }
   }
 
@@ -99,7 +108,8 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     const now = stamp();
     const ids = resolved().filter(({ id }) => { const state = sessionState(store, id, now); return state === 'open' || (includeUnknown && state === 'unknown'); }).map(item => item.id);
     if (ids.length === 0) return;
-    const rates = await attempt('etoro', `rates ${ids.join(',')}`, () => broker.rates(ids), items => `${items.length} quotes`);
+    const rates = await attempt('etoro', `rates ${ids.join(',')}`, () => broker.rates(ids), items => `${items.length} quotes`,
+      items => { const absent = ids.filter(id => !items.some(rate => rate.instrumentId === id)); return absent.length > 0 ? `no quote for ${absent.join(',')}` : null; });
     if (rates) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId)), stamp());
   }
 
@@ -110,8 +120,9 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
       const newest = store.newestCandleDate(id, interval);
       if (newest !== null && onlyTrading && sessionState(store, id, now) === 'closed') continue;
       const count = newest === null ? MAX_CANDLES : Math.min(MAX_CANDLES, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
-      const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, () => broker.candles(id, interval as CandleInterval, count), items => `${items.length} bars`);
-      if (candles) {
+      const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, () => broker.candles(id, interval as CandleInterval, count), items => `${items.length} bars`,
+        items => items.length === 0 ? 'no bars for this instrument' : null);
+      if (candles && candles.length > 0) {
         const added = store.putCandles(id, interval, candles, stamp());
         store.log('store', `candles ${stock.symbol} ${interval}`, true, `${added} new versions`, stamp());
       }
@@ -145,12 +156,13 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   }
 
   function takeSnapshots() {
-    const now = new Date(clock.now());
+    const now = new Date(moment());
     for (const stock of stocks) store.putSnapshot(stock.symbol, now.toISOString(), buildSnapshot(store, stock, now));
+    floor = now.getTime() + 1;
   }
 
   const jobs: Record<Job, () => Promise<void> | void> = {
-    sessions: async () => { await pollSessions(await resolveInstruments()); unknownDue = true; },
+    sessions: async () => { await refreshSessions(); unknownDue = true; },
     rates: async () => { const includeUnknown = unknownDue; unknownDue = false; await pollRates(includeUnknown); },
     fiveMinute: () => pollCandles('FiveMinutes', true),
     daily: () => pollCandles('OneDay', false),
@@ -158,29 +170,46 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     filings: pollFilings,
     snapshots: takeSnapshots,
   };
-  // Order within one round: sessions first, so the rates and candles jobs read fresh open flags,
-  // and snapshots last, so they see everything this round read.
-  const ORDER: Job[] = ['sessions', 'rates', 'fiveMinute', 'daily', 'news', 'filings', 'snapshots'];
 
-  async function runDue(): Promise<Job[]> {
-    const ran: Job[] = [];
-    for (const job of ORDER) {
+  // The sessions round in flight, if any: the feed lane waits for it, because on a fresh start it
+  // resolves the instrument ids the candle reads need. It makes only eToro searches.
+  let sessionsRun: Promise<void> = Promise.resolve();
+
+  async function runLane(lane: readonly Job[], ran: Job[]) {
+    for (const job of lane) {
       const now = clock.now();
       if ((nextRun.get(job) ?? 0) > now) continue;
       nextRun.set(job, now + INTERVALS[job]);
-      await jobs[job]();
+      const run = (async () => { await jobs[job](); })();
+      if (job === 'sessions') sessionsRun = run.catch(() => {});
+      try { await run; } catch (error) { store.log('poller', job, false, reason(error), stamp()); }
       ran.push(job);
     }
+  }
+
+  const running = new Map<readonly Job[], Promise<void>>();
+  function startLanes(ran: Job[]): Promise<unknown> {
+    if (!running.has(QUOTE_LANE)) running.set(QUOTE_LANE, runLane(QUOTE_LANE, ran).finally(() => running.delete(QUOTE_LANE)));
+    if (!running.has(FEED_LANE)) running.set(FEED_LANE, (async () => { await sessionsRun; await runLane(FEED_LANE, ran); })().finally(() => running.delete(FEED_LANE)));
+    return Promise.all(running.values());
+  }
+
+  // Starts every due job whose lane is free and waits for both lanes.
+  async function runDue(): Promise<Job[]> {
+    const ran: Job[] = [];
+    await startLanes(ran);
     return ran;
   }
 
-  // Runs rounds until the clock passes `until`, checking every second which jobs are due.
+  // Runs until the clock passes `until`, checking every second which jobs are due, without waiting
+  // for a busy lane.
   async function runUntil(until: number) {
     while (clock.now() < until) {
-      await runDue();
+      void startLanes([]);
       await clock.sleep(1000);
     }
+    await Promise.all(running.values());
   }
 
-  return { runDue, runUntil, resolveInstruments, pollSessions, pollRates, pollCandles, pollNews, pollFilings, takeSnapshots };
+  return { runDue, runUntil, refreshSessions, pollRates, pollCandles, pollNews, pollFilings, takeSnapshots };
 }
