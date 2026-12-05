@@ -156,6 +156,8 @@ export function urlKey(url: string | null): string | null {
 }
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+// SQLite compares the stored moments as text, so every moment saved or compared goes through iso():
+// '2026-12-04T15:00:00Z' sorts after '2026-12-04T15:00:00.500Z', and an offset sorts by its local clock.
 const iso = (value: string) => new Date(value).toISOString();
 
 export function openMarketStore(path: string) {
@@ -176,29 +178,35 @@ export function openMarketStore(path: string) {
   return {
     // asOf leaves out an id resolved later, so a replayed snapshot sees only what was known then.
     instrumentId(symbol: string, asOf = '9999-12-31T23:59:59.999Z'): number | null {
+      asOf = iso(asOf);
       const row = instrumentRow.get(symbol, asOf) as { instrument_id: number } | undefined;
       return row ? row.instrument_id : null;
     },
     putInstrument(symbol: string, instrumentId: number, displayName: string | null, at: string) {
+      at = iso(at);
       putInstrument.run(symbol, instrumentId, displayName, at);
     },
 
     putSessionFlag(instrumentId: number, open: boolean | null, source: string, at: string) {
+      at = iso(at);
       db.prepare('INSERT INTO session_flags (instrument_id, open, source, at) VALUES (?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, at);
     },
     // The newest flag that said open or closed; a search answering neither is kept but skipped here.
     sessionFlag(instrumentId: number, asOf: string): SessionFlag | null {
+      asOf = iso(asOf);
       const row = db.prepare('SELECT open, source, at FROM session_flags WHERE instrument_id = ? AND at <= ? AND open IS NOT NULL ORDER BY at DESC, seq DESC LIMIT 1').get(instrumentId, asOf) as Record<string, any> | undefined;
       return row ? { open: row.open === null ? null : row.open === 1, source: row.source, at: row.at } : null;
     },
 
     putRates(rates: readonly Rate[], at: string) {
+      at = iso(at);
       transaction(() => {
         const insert = db.prepare('INSERT OR IGNORE INTO rates (instrument_id, fetched_at, ask, bid, last, quote_at) VALUES (?, ?, ?, ?, ?, ?)');
         for (const rate of rates) insert.run(rate.instrumentId, at, rate.ask, rate.bid, rate.lastExecution, rate.date);
       });
     },
     latestRate(instrumentId: number, asOf: string): StoredRate | null {
+      asOf = iso(asOf);
       const row = db.prepare('SELECT * FROM rates WHERE instrument_id = ? AND fetched_at <= ? ORDER BY fetched_at DESC LIMIT 1').get(instrumentId, asOf) as Record<string, any> | undefined;
       return row ? { instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at } : null;
     },
@@ -206,6 +214,7 @@ export function openMarketStore(path: string) {
     // Saves a candle only when it differs from the newest saved version of the same bar, and returns
     // how many versions were added.
     putCandles(instrumentId: number, interval: CandleInterval, candles: readonly Candle[], at: string): number {
+      at = iso(at);
       return transaction(() => {
         let added = 0;
         for (const candle of candles) {
@@ -219,6 +228,7 @@ export function openMarketStore(path: string) {
     },
     // Each bar as it stood at asOf, oldest first: its newest version read by then.
     candles(instrumentId: number, interval: CandleInterval, asOf: string, limit = 1000): Candle[] {
+      asOf = iso(asOf);
       const rows = db.prepare(`SELECT from_date, open, high, low, close, volume FROM (
           SELECT *, ROW_NUMBER() OVER (PARTITION BY from_date ORDER BY fetched_at DESC) AS version
           FROM candles WHERE instrument_id = ? AND interval = ? AND fetched_at <= ?)
@@ -233,6 +243,7 @@ export function openMarketStore(path: string) {
     // Stores a news item once and links it to the symbol. A story already stored under the same
     // feed id, link or headline on the same day is not stored again; it only gains the symbol.
     putNews(item: NewsInput, symbol: string, at: string): { id: number; added: boolean } {
+      at = iso(at);
       return transaction(() => {
         const published = iso(item.publishedAt);
         const keys = { url: urlKey(item.url), headline: headlineKey(item.headline, published) };
@@ -250,6 +261,7 @@ export function openMarketStore(path: string) {
     },
     // News for a symbol known by asOf and published within the window before it, newest first.
     news(symbol: string, asOf: string, sinceMs: number): StoredNews[] {
+      asOf = iso(asOf);
       const since = new Date(Date.parse(asOf) - sinceMs).toISOString();
       return (db.prepare(`SELECT n.* FROM news_items n JOIN news_symbols s ON s.item_id = n.id
         WHERE s.symbol = ? AND s.first_seen_at <= ? AND n.published_at >= ? AND n.published_at <= ? ORDER BY n.published_at DESC, n.id DESC`)
@@ -258,22 +270,26 @@ export function openMarketStore(path: string) {
     },
 
     putFiling(filing: FilingInput, at: string): boolean {
+      at = iso(at);
       return Number(db.prepare(`INSERT OR IGNORE INTO filings (accession, cik, symbol, form, filed_on, accepted_at, description, url, first_seen_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(filing.accession, filing.cik, filing.symbol, filing.form, filing.filedOn,
         filing.acceptedAt === null ? null : iso(filing.acceptedAt), filing.description, filing.url, at).changes) === 1;
     },
     filings(symbol: string, asOf: string, sinceMs: number): StoredFiling[] {
+      asOf = iso(asOf);
       const since = new Date(Date.parse(asOf) - sinceMs).toISOString();
-      return (db.prepare(`SELECT * FROM filings WHERE symbol = ? AND first_seen_at <= ? AND COALESCE(accepted_at, filed_on) >= ?
-        ORDER BY COALESCE(accepted_at, filed_on) DESC`).all(symbol, asOf, since) as Record<string, any>[]).map(row => ({
+      return (db.prepare(`SELECT * FROM filings WHERE symbol = ? AND first_seen_at <= ? AND COALESCE(accepted_at, filed_on || 'T00:00:00.000Z') >= ?
+        ORDER BY COALESCE(accepted_at, filed_on || 'T00:00:00.000Z') DESC, accession DESC`).all(symbol, asOf, since) as Record<string, any>[]).map(row => ({
         accession: row.accession, cik: row.cik, symbol: row.symbol, form: row.form, filedOn: row.filed_on, acceptedAt: row.accepted_at,
         description: row.description, url: row.url, firstSeenAt: row.first_seen_at }));
     },
 
     log(source: string, target: string, ok: boolean, detail: string | null, at: string) {
+      at = iso(at);
       db.prepare('INSERT INTO fetch_log (at, source, target, ok, detail) VALUES (?, ?, ?, ?, ?)').run(at, source, target, ok ? 1 : 0, detail === null ? null : detail.slice(0, 500));
     },
     putSnapshot(symbol: string, at: string, data: unknown) {
+      at = iso(at);
       db.prepare('INSERT INTO snapshots (symbol, at, data) VALUES (?, ?, ?)').run(symbol, at, JSON.stringify(data));
     },
     snapshots(symbol: string): { at: string; data: unknown }[] {

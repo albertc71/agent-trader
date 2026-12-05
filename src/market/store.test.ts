@@ -73,6 +73,36 @@ test('Spec filings de-dup: a filing read twice is stored once', () => {
   } finally { cleanup(); }
 });
 
+// Review finding: moments written without milliseconds or with an offset compared wrongly as text.
+test('Spec replay: a moment written without milliseconds or with an offset is the same moment', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const bar = { fromDate: '2026-12-04T00:00:00Z', open: 236.52, high: 348, low: 236.16, close: 347, volume: 1_000_000 };
+    store.putCandles(1001, 'OneDay', [bar], '2026-12-04T15:00:00.500Z');
+    // 15:00:00 is half a second before the read, and 10:00:01 New York is half a second after it.
+    assert.deepEqual(store.candles(1001, 'OneDay', '2026-12-04T15:00:00Z'), []);
+    assert.equal(store.candles(1001, 'OneDay', '2026-12-04T10:00:01-05:00')[0].close, 347);
+    // 04:00 New York is 09:00 UTC; as text it would sort before 08:59 UTC.
+    store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T04:00:00-05:00');
+    assert.equal(store.instrumentId('AAPL', '2026-12-04T08:59:59.999Z'), null);
+    assert.equal(store.instrumentId('AAPL', '2026-12-04T09:00:00.000Z'), 1001);
+  } finally { cleanup(); }
+});
+
+// Review finding: a filing with only its filing date was compared as a bare date against a full moment.
+test('Spec filings: a filing with no acceptance time counts from midnight UTC of its filing date, and ties list the later accession first', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const base = { cik: 1018724, symbol: 'AMZN', form: '4', acceptedAt: null, description: null, url: 'https://www.sec.gov/Archives/edgar/data/1018724/doc.htm' };
+    store.putFiling({ ...base, accession: '0001104659-26-134848', filedOn: '2026-12-04' }, '2026-12-05T10:00:00.000Z');
+    store.putFiling({ ...base, accession: '0001104659-26-134849', filedOn: '2026-12-04' }, '2026-12-05T10:00:00.000Z');
+    store.putFiling({ ...base, accession: '0001104659-26-134700', filedOn: '2026-12-03' }, '2026-12-05T10:00:00.000Z');
+    // The window from 4 Dec 00:00 UTC takes both 4 Dec filings and leaves out 3 Dec.
+    const since4Dec = Date.parse('2026-12-05T10:00:00.000Z') - Date.parse('2026-12-04T00:00:00.000Z');
+    assert.deepEqual(store.filings('AMZN', '2026-12-05T10:00:00.000Z', since4Dec).map(filing => filing.accession), ['0001104659-26-134849', '0001104659-26-134848']);
+  } finally { cleanup(); }
+});
+
 // Formal verification (property test, seed 20261205, 400 cases): however many times a story is
 // fetched, under however many watchlist symbols, with whatever link tracking, headline case or
 // punctuation, the store keeps it once and links it to each symbol it was fetched under. Each case
