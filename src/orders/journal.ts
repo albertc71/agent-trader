@@ -10,9 +10,10 @@ import type { EtoroBroker, OpenOrder } from '../broker/etoro.ts';
 
 export type IntentKind = 'open' | 'close' | 'cancel' | 'edit';
 
-// saved: written, send not answered yet. refused: eToro answered with an error or nothing was sent,
-// so no order exists. accepted: eToro took it and gave an order number where it has one.
-// unknown: no usable answer, so the order may or may not exist. terminal-partial: a close eToro
+// saved: written, send not answered yet. refused: nothing was sent, or eToro answered with a 4xx
+// other than 408 and 409, which it raises before acting, so no order exists. accepted: eToro took it
+// and gave an order number where it has one. unknown: no usable answer, or a 3xx, 5xx, 408 or 409
+// answer that does not show whether eToro acted, so the order may or may not exist. terminal-partial: a close eToro
 // ended part-filled, which a person reconciles in eToro, so it keeps holding its position.
 export type IntentState =
   | 'saved' | 'refused' | 'accepted' | 'unknown' | 'pending' | 'partial'
