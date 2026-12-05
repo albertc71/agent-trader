@@ -180,3 +180,37 @@ test('Spec replay: a candle limit returns the newest bars as they stood at the m
     assert.deepEqual(store.candles(1001, 'OneDay', '2026-12-04T21:00:00.000Z', 2).map(c => [c.fromDate.slice(0, 10), c.close]), [['2026-12-03', 347], ['2026-12-04', 239.02]]);
   } finally { cleanup(); }
 });
+
+test('Spec replay: each bar comes back with the moment its version was read, and a bar read unchanged after it ended is kept as finished', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const bar = { fromDate: '2026-12-04T16:55:00Z', open: 238.98, high: 346, low: 238.94, close: 239.4, volume: 23730 };
+    store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T16:57:00.000Z');
+    assert.equal(store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T16:59:00.000Z'), 0);
+    // The same values after 17:00, when the bar ended, are its finished version.
+    assert.equal(store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T17:00:05.000Z'), 1);
+    assert.equal(store.putCandles(1001, 'FiveMinutes', [bar], '2026-12-04T17:05:05.000Z'), 0);
+    assert.deepEqual(store.candles(1001, 'FiveMinutes', '2026-12-04T16:59:30.000Z').map(c => [c.close, c.fetchedAt]), [[239.4, '2026-12-04T16:57:00.000Z']]);
+    assert.deepEqual(store.candles(1001, 'FiveMinutes', '2026-12-04T17:06:00.000Z').map(c => [c.close, c.fetchedAt]), [[239.4, '2026-12-04T17:00:05.000Z']]);
+  } finally { cleanup(); }
+});
+
+test('Spec news de-dup: a file from before news aliases gets them once when it opens, never again', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-store-'));
+  const file = join(dir, 'market.sqlite');
+  try {
+    const first = openMarketStore(file);
+    first.putNews(fitch, 'AAPL', '2026-12-05T10:00:00.000Z');
+    // As an older file stood: news items with no alias rows.
+    first.db.exec('DELETE FROM news_aliases; PRAGMA user_version = 0;');
+    first.close();
+    const count = (store: ReturnType<typeof openMarketStore>) => (store.db.prepare('SELECT COUNT(*) AS n FROM news_aliases').get() as { n: number }).n;
+    const reopened = openMarketStore(file);
+    assert.equal(count(reopened), 3);
+    assert.equal(reopened.putNews(fitch, 'AAPL', '2026-12-05T11:00:00.000Z').added, false);
+    reopened.db.exec('DELETE FROM news_aliases');
+    reopened.close();
+    const again = openMarketStore(file);
+    try { assert.equal(count(again), 0); } finally { again.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

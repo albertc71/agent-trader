@@ -48,32 +48,30 @@ export interface PollerOptions {
   clock?: Clock;
 }
 
-// Two lanes run side by side, so slow candle, news or filings reads never hold up the 30-second
-// quotes. Within the quote lane the sessions job runs first, so quotes read fresh open flags; within
-// the feed lane snapshots run last, so they see what that lane read. A lane never overlaps itself.
-const QUOTE_LANE: readonly Job[] = ['sessions', 'rates'];
+// Three lanes run side by side, so neither slow open-flag searches nor slow candle, news or filings
+// reads hold up the 30-second quotes. Within the feed lane snapshots run last, so they see what that
+// lane read. A lane never overlaps itself.
+const SESSION_LANE: readonly Job[] = ['sessions'];
+const RATE_LANE: readonly Job[] = ['rates'];
 const FEED_LANE: readonly Job[] = ['fiveMinute', 'daily', 'news', 'filings', 'snapshots'];
 
 export function createPoller({ broker, store, stocks, finnhub, edgar, clock = systemClock }: PollerOptions) {
   const nextRun = new Map<Job, number>();
   // Set by each sessions round, so the next rates round also quotes stocks whose state is unknown.
   let unknownDue = false;
-  // Every write after a snapshot is stamped later than it, so a write in the same millisecond can
-  // never join a snapshot on replay that it was not part of when the snapshot was built.
-  let floor = 0;
-  const moment = () => Math.max(clock.now(), floor);
-  const stamp = () => new Date(moment()).toISOString();
+  const stamp = () => new Date(clock.now()).toISOString();
 
-  // Logs each call; an answer that arrived but lacks something asked for is logged as failed with
-  // what was missing, and its usable part is still returned.
+  // Logs each call under the moment it started; an answer that arrived but lacks something asked for
+  // is logged as failed with what was missing, and its usable part is still returned.
   async function attempt<T>(source: string, target: string, run: () => Promise<T>, describe: (value: T) => string, missing?: (value: T) => string | null): Promise<T | null> {
+    const started = stamp();
     try {
       const value = await run();
       const gap = missing?.(value) ?? null;
-      store.log(source, target, gap === null, gap ?? describe(value), stamp());
+      store.log(source, target, gap === null, gap ?? describe(value), started);
       return value;
     } catch (error) {
-      store.log(source, target, false, reason(error), stamp());
+      store.log(source, target, false, reason(error), started);
       return null;
     }
   }
@@ -121,7 +119,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
       if (newest !== null && onlyTrading && sessionState(store, id, now) === 'closed') continue;
       const count = newest === null ? MAX_CANDLES : Math.min(MAX_CANDLES, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
       const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, () => broker.candles(id, interval as CandleInterval, count), items => `${items.length} bars`,
-        items => items.length === 0 ? 'no bars for this instrument' : null);
+        items => (items.rejected ?? 0) > 0 ? `${items.rejected} unreadable bars dropped, ${items.length} kept` : items.length === 0 ? 'no bars for this instrument' : null);
       if (candles && candles.length > 0) {
         const added = store.putCandles(id, interval, candles, stamp());
         store.log('store', `candles ${stock.symbol} ${interval}`, true, `${added} new versions`, stamp());
@@ -156,9 +154,8 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   }
 
   function takeSnapshots() {
-    const now = new Date(moment());
-    for (const stock of stocks) store.putSnapshot(stock.symbol, now.toISOString(), buildSnapshot(store, stock, now));
-    floor = now.getTime() + 1;
+    const now = new Date(clock.now());
+    for (const stock of stocks) store.putSnapshot(stock.symbol, now.toISOString(), () => buildSnapshot(store, stock, now));
   }
 
   const jobs: Record<Job, () => Promise<void> | void> = {
@@ -171,8 +168,8 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     snapshots: takeSnapshots,
   };
 
-  // The sessions round in flight, if any: the feed lane waits for it, because on a fresh start it
-  // resolves the instrument ids the candle reads need. It makes only eToro searches.
+  // The sessions round in flight, if any. On a fresh start it resolves the instrument ids, so the
+  // rates lane waits for it while no id is known, and the feed lane always waits for it.
   let sessionsRun: Promise<void> = Promise.resolve();
 
   async function runLane(lane: readonly Job[], ran: Job[]) {
@@ -189,7 +186,8 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
 
   const running = new Map<readonly Job[], Promise<void>>();
   function startLanes(ran: Job[]): Promise<unknown> {
-    if (!running.has(QUOTE_LANE)) running.set(QUOTE_LANE, runLane(QUOTE_LANE, ran).finally(() => running.delete(QUOTE_LANE)));
+    if (!running.has(SESSION_LANE)) running.set(SESSION_LANE, runLane(SESSION_LANE, ran).finally(() => running.delete(SESSION_LANE)));
+    if (!running.has(RATE_LANE)) running.set(RATE_LANE, (async () => { if (resolved().length === 0) await sessionsRun; await runLane(RATE_LANE, ran); })().finally(() => running.delete(RATE_LANE)));
     if (!running.has(FEED_LANE)) running.set(FEED_LANE, (async () => { await sessionsRun; await runLane(FEED_LANE, ran); })().finally(() => running.delete(FEED_LANE)));
     return Promise.all(running.values());
   }

@@ -142,6 +142,11 @@ export interface StoredRate extends Rate {
   fetchedAt: string;
 }
 
+// A bar as it stood at some moment, and when that version of it was read.
+export interface StoredCandle extends Candle {
+  fetchedAt: string;
+}
+
 // Two reports of one story often differ only in case, punctuation or tracking parameters, so
 // duplicates are found by these keys rather than by each feed's own id.
 export function headlineKey(headline: string, publishedAt: string): string {
@@ -165,24 +170,45 @@ const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 // SQLite compares the stored moments as text, so every moment saved or compared goes through iso():
 // '2026-12-04T15:00:00Z' sorts after '2026-12-04T15:00:00.500Z', and an offset sorts by its local clock.
 const iso = (value: string) => new Date(value).toISOString();
+const MINUTE_MS = 60_000;
+const INTERVAL_MS: Record<CandleInterval, number> = {
+  OneMinute: MINUTE_MS, FiveMinutes: 5 * MINUTE_MS, TenMinutes: 10 * MINUTE_MS, FifteenMinutes: 15 * MINUTE_MS, ThirtyMinutes: 30 * MINUTE_MS,
+  OneHour: 60 * MINUTE_MS, FourHours: 240 * MINUTE_MS, OneDay: 1440 * MINUTE_MS, OneWeek: 7 * 1440 * MINUTE_MS,
+};
 
 export function openMarketStore(path: string) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
-  // Files written before aliases were kept get the keys their stories were stored under.
-  db.exec(`INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'id:' || source || ':' || external_id, id FROM news_items;
-    INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'url:' || url_key, id FROM news_items WHERE url_key IS NOT NULL;
-    INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'headline:' || headline_key, id FROM news_items;`);
 
   function transaction<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE');
     try { const result = run(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
 
+  // Files written before aliases were kept get the keys their stories were stored under, once:
+  // user_version 1 marks a file whose aliases are complete.
+  transaction(() => {
+    if ((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version >= 1) return;
+    db.exec(`INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'id:' || source || ':' || external_id, id FROM news_items;
+      INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'url:' || url_key, id FROM news_items WHERE url_key IS NOT NULL;
+      INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'headline:' || headline_key, id FROM news_items;
+      PRAGMA user_version = 1;`);
+  });
+
+  // A snapshot taken at T was built, under the write lock, from what was stored by T. Every write
+  // after it, from this connection or any other, is stamped after the newest snapshot, so on replay
+  // no write can join a snapshot it was not part of. Callers run this inside the write's transaction.
+  const newestSnapshot = db.prepare('SELECT MAX(at) AS at FROM snapshots');
+  function stampAfterSnapshots(at: string): string {
+    at = iso(at);
+    const newest = (newestSnapshot.get() as { at: string | null }).at;
+    return newest !== null && at <= newest ? new Date(Date.parse(newest) + 1).toISOString() : at;
+  }
+
   const instrumentRow = db.prepare('SELECT instrument_id, display_name FROM instruments WHERE symbol = ? AND resolved_at <= ?');
   const putInstrument = db.prepare('INSERT INTO instruments (symbol, instrument_id, display_name, resolved_at) VALUES (?, ?, ?, ?) ON CONFLICT (symbol) DO NOTHING');
-  const latestCandle = db.prepare('SELECT open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY fetched_at DESC LIMIT 1');
+  const latestCandle = db.prepare('SELECT fetched_at, open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY fetched_at DESC LIMIT 1');
   const insertCandle = db.prepare('INSERT OR IGNORE INTO candles (instrument_id, interval, from_date, fetched_at, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
 
   return {
@@ -195,13 +221,13 @@ export function openMarketStore(path: string) {
     // The first id resolved for a symbol is kept: replacing it would make snapshots taken under it
     // rebuild without it.
     putInstrument(symbol: string, instrumentId: number, displayName: string | null, at: string) {
-      at = iso(at);
-      putInstrument.run(symbol, instrumentId, displayName, at);
+      transaction(() => { putInstrument.run(symbol, instrumentId, displayName, stampAfterSnapshots(at)); });
     },
 
     putSessionFlag(instrumentId: number, open: boolean | null, source: string, at: string) {
-      at = iso(at);
-      db.prepare('INSERT INTO session_flags (instrument_id, open, source, at) VALUES (?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, at);
+      transaction(() => {
+        db.prepare('INSERT INTO session_flags (instrument_id, open, source, at) VALUES (?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, stampAfterSnapshots(at));
+      });
     },
     // The newest flag that said open or closed; a search answering neither is kept but skipped here.
     sessionFlag(instrumentId: number, asOf: string, only: { source?: string; open?: boolean } = {}): SessionFlag | null {
@@ -212,8 +238,8 @@ export function openMarketStore(path: string) {
     },
 
     putRates(rates: readonly Rate[], at: string) {
-      at = iso(at);
       transaction(() => {
+        at = stampAfterSnapshots(at);
         const insert = db.prepare('INSERT OR IGNORE INTO rates (instrument_id, fetched_at, ask, bid, last, quote_at) VALUES (?, ?, ?, ?, ?, ?)');
         for (const rate of rates) insert.run(rate.instrumentId, at, rate.ask, rate.bid, rate.lastExecution, rate.date);
       });
@@ -224,32 +250,35 @@ export function openMarketStore(path: string) {
       return row ? { instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at } : null;
     },
 
-    // Saves a candle only when it differs from the newest saved version of the same bar, and returns
-    // how many versions were added.
+    // Saves a candle when it differs from the newest saved version of the same bar, or when that
+    // version was read before the bar ended and this one after: readers tell a finished bar by the
+    // moment it was read. Returns how many versions were added.
     putCandles(instrumentId: number, interval: CandleInterval, candles: readonly Candle[], at: string): number {
-      at = iso(at);
       return transaction(() => {
+        at = stampAfterSnapshots(at);
         let added = 0;
         for (const candle of candles) {
           const from = iso(candle.fromDate);
           const last = latestCandle.get(instrumentId, interval, from) as Record<string, any> | undefined;
-          if (last && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
+          const ends = Date.parse(from) + INTERVAL_MS[interval];
+          const finishes = last !== undefined && Date.parse(last.fetched_at) < ends && Date.parse(at) >= ends;
+          if (last && !finishes && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
           added += Number(insertCandle.run(instrumentId, interval, from, at, candle.open, candle.high, candle.low, candle.close, candle.volume).changes);
         }
         return added;
       });
     },
     // Each bar as it stood at asOf, oldest first: its newest version read by then.
-    candles(instrumentId: number, interval: CandleInterval, asOf: string, limit = 1000): Candle[] {
+    candles(instrumentId: number, interval: CandleInterval, asOf: string, limit = 1000): StoredCandle[] {
       asOf = iso(asOf);
-      // The newest bar dates come first from the key order, then each one's version as of asOf, so the
-      // work stays within `limit` bars however long the history grows.
-      const rows = db.prepare(`SELECT c.from_date, c.open, c.high, c.low, c.close, c.volume
-        FROM (SELECT DISTINCT from_date FROM candles WHERE instrument_id = ? AND interval = ? AND fetched_at <= ? ORDER BY from_date DESC LIMIT ?) d
+      // The key order gives the newest bar dates first, starting at asOf because a bar read by then
+      // began by then, so the work stays within `limit` bars however much history lies after asOf.
+      const rows = db.prepare(`SELECT c.from_date, c.fetched_at, c.open, c.high, c.low, c.close, c.volume
+        FROM (SELECT DISTINCT from_date FROM candles WHERE instrument_id = ? AND interval = ? AND from_date <= ? AND fetched_at <= ? ORDER BY from_date DESC LIMIT ?) d
         JOIN candles c ON c.instrument_id = ? AND c.interval = ? AND c.from_date = d.from_date
           AND c.fetched_at = (SELECT MAX(fetched_at) FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ?)
-        ORDER BY c.from_date DESC`).all(instrumentId, interval, asOf, limit, instrumentId, interval, instrumentId, interval, asOf) as Record<string, any>[];
-      return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume }));
+        ORDER BY c.from_date DESC`).all(instrumentId, interval, asOf, asOf, limit, instrumentId, interval, instrumentId, interval, asOf) as Record<string, any>[];
+      return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume, fetchedAt: row.fetched_at }));
     },
     newestCandleDate(instrumentId: number, interval: CandleInterval): string | null {
       const row = db.prepare('SELECT MAX(from_date) AS newest FROM candles WHERE instrument_id = ? AND interval = ?').get(instrumentId, interval) as { newest: string | null };
@@ -260,8 +289,8 @@ export function openMarketStore(path: string) {
     // id, link or headline on the same day is not stored again; it gains the symbol and this read's
     // keys, unless the read matches two stored stories, when which one its keys belong to is unclear.
     putNews(item: NewsInput, symbol: string, at: string): { id: number; added: boolean } {
-      at = iso(at);
       return transaction(() => {
+        at = stampAfterSnapshots(at);
         const published = iso(item.publishedAt);
         const keys = { url: urlKey(item.url), headline: headlineKey(item.headline, published) };
         const aliases = [`id:${item.source}:${item.externalId}`, ...(keys.url ? [`url:${keys.url}`] : []), `headline:${keys.headline}`];
@@ -290,10 +319,9 @@ export function openMarketStore(path: string) {
     },
 
     putFiling(filing: FilingInput, at: string): boolean {
-      at = iso(at);
-      return Number(db.prepare(`INSERT OR IGNORE INTO filings (accession, cik, symbol, form, filed_on, accepted_at, description, url, first_seen_at)
+      return transaction(() => Number(db.prepare(`INSERT OR IGNORE INTO filings (accession, cik, symbol, form, filed_on, accepted_at, description, url, first_seen_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(filing.accession, filing.cik, filing.symbol, filing.form, filing.filedOn,
-        filing.acceptedAt === null ? null : iso(filing.acceptedAt), filing.description, filing.url, at).changes) === 1;
+        filing.acceptedAt === null ? null : iso(filing.acceptedAt), filing.description, filing.url, stampAfterSnapshots(at)).changes) === 1);
     },
     filings(symbol: string, asOf: string, sinceMs: number): StoredFiling[] {
       asOf = iso(asOf);
@@ -308,9 +336,11 @@ export function openMarketStore(path: string) {
       at = iso(at);
       db.prepare('INSERT INTO fetch_log (at, source, target, ok, detail) VALUES (?, ?, ?, ?, ?)').run(at, source, target, ok ? 1 : 0, detail === null ? null : detail.slice(0, 500));
     },
-    putSnapshot(symbol: string, at: string, data: unknown) {
+    // Builds and saves a snapshot under the write lock, so no write can land between what it read and
+    // the moment it is saved under.
+    putSnapshot(symbol: string, at: string, build: () => unknown) {
       at = iso(at);
-      db.prepare('INSERT INTO snapshots (symbol, at, data) VALUES (?, ?, ?)').run(symbol, at, JSON.stringify(data));
+      transaction(() => { db.prepare('INSERT INTO snapshots (symbol, at, data) VALUES (?, ?, ?)').run(symbol, at, JSON.stringify(build())); });
     },
     snapshots(symbol: string): { at: string; data: unknown }[] {
       return (db.prepare('SELECT at, data FROM snapshots WHERE symbol = ? ORDER BY at, seq').all(symbol) as Record<string, any>[])
