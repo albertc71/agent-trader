@@ -469,6 +469,7 @@ function onDay(clock: { now: Date }, day: string, equityCents: number) {
   const input = inputs();
   input.plan!.date = day;
   input.stock.quote!.at = `${day}T14:59:50Z`;
+  input.account.at = `${day}T14:59:40Z`;
   input.account.equityCents = equityCents;
   input.account.positions = [{ positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 }];
   return input;
@@ -760,8 +761,8 @@ for (const [name, approvedAt, during, expected] of [
     // The budget's last trading request was at 14:59:10, so a buy at 15:00:00 waits 10 s.
     const { engine, journal, broker, sent, waitThenEngage, time } = await sharedClock(t, '2026-12-04T14:59:10Z');
     time.advance(50_000);
-    engine.markEquity({ ...account(), equityCents: 10_000_000 }, new Date('2026-12-03T15:00:00Z'));
-    engine.markEquity({ ...account(), equityCents: 9_600_000 }, new Date('2026-12-04T08:00:00Z'));
+    engine.markEquity({ ...account(), at: '2026-12-03T15:00:00Z', equityCents: 10_000_000 });
+    engine.markEquity({ ...account(), at: '2026-12-04T08:00:00Z', equityCents: 9_600_000 });
     const input = inputs();
     input.account.equityCents = approvedAt;
     const placing = engine.placeBuy(journal, broker, AAPL_BUY, input);
@@ -778,8 +779,8 @@ for (const [name, approvedAt, during, expected] of [
 test('Spec loss rules: a portfolio reading older than the latest one cannot undo a 5% drawdown recorded while a full-size buy waits', { timeout: 5_000 }, async t => {
   const { engine, journal, broker, sent, waitThenEngage, time } = await sharedClock(t, '2026-12-04T14:59:10Z');
   time.advance(50_000);
-  engine.markEquity({ ...account(), equityCents: 10_000_000 }, new Date('2026-12-03T15:00:00Z'));
-  engine.markEquity({ ...account(), equityCents: 9_600_000 }, new Date('2026-12-04T08:00:00Z'));
+  engine.markEquity({ ...account(), at: '2026-12-03T15:00:00Z', equityCents: 10_000_000 });
+  engine.markEquity({ ...account(), at: '2026-12-04T08:00:00Z', equityCents: 9_600_000 });
   const stale = () => { const input = inputs(); input.account.equityCents = 9_600_000; return input; };
   const placing = engine.placeBuy(journal, broker, AAPL_BUY, stale());
   const seen: { staleCheck?: ReturnType<RiskEngine['check']> } = {};
@@ -795,6 +796,60 @@ test('Spec loss rules: a portfolio reading older than the latest one cannot undo
   assert.equal(placed.intent?.detail, 'A 5% drawdown now halves sizes; the buy needs a fresh check');
   assert.deepEqual(seen.staleCheck!.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[7, 400_000, 200_000]]);
   assert.deepEqual(sentTo(sent), []);
+});
+
+const reading = (at: string, equityCents: number) => ({ ...account(), at, equityCents });
+
+test('Spec loss rules: a snapshot read before London midnight that arrives after it does not set the new day\'s start, so a 2% fall from that day\'s first reading still pauses buys', t => {
+  const clock = { now: new Date('2026-12-04T15:00:05Z') };
+  const { engine } = engineFor(t, clock);
+  engine.markEquity(reading('2026-12-04T15:00:00Z', 10_000_000));
+  clock.now = new Date('2026-12-05T00:05:00Z');
+  // Read a minute before midnight, it arrives after; the first reading of 5 December follows it.
+  engine.markEquity(reading('2026-12-04T23:59:00Z', 9_600_000));
+  engine.markEquity(reading('2026-12-05T00:01:00Z', 9_900_000));
+  // US$96,500 is 2.53% under the day's first reading of US$99,000 and 3.5% under the peak.
+  const input = inputs();
+  input.account = reading('2026-12-05T00:04:00Z', 9_650_000);
+  input.plan!.date = '2026-12-05';
+  input.stock.quote!.at = '2026-12-05T00:04:50Z';
+  assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '7: Buys paused after a 2% day loss until the next day');
+});
+
+test('Spec loss rules: a delayed reading that raises the peak to show a 10% drawdown halts, and a halved buy waiting for the request budget is not sent', { timeout: 5_000 }, async t => {
+  const { engine, store, journal, broker, sent, waitThenEngage, time } = await sharedClock(t, '2026-12-04T14:59:10Z');
+  time.advance(50_000);
+  engine.markEquity(reading('2026-12-04T08:00:00Z', 9_100_000));
+  engine.markEquity(reading('2026-12-04T10:00:00Z', 9_600_000));
+  // US$90,000 is 6.25% under the US$96,000 peak and 1.1% under the day's start: halving only.
+  const input = inputs();
+  input.account = reading('2026-12-04T14:59:40Z', 9_000_000);
+  const placing = engine.placeBuy(journal, broker, AAPL_BUY, input);
+  // A reading of US$100,000 taken at noon arrives late; the latest US$90,000 is 10% under it.
+  await waitThenEngage(() => engine.markEquity(reading('2026-12-04T12:00:00Z', 10_000_000)), 10_000);
+  const placed = await placing;
+  assert.deepEqual(placed.verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[7, 400_000, 200_000]]);
+  assert.equal(placed.intent?.state, 'refused');
+  assert.equal(placed.intent?.detail, 'Halted after a 10% drawdown until restarted');
+  assert.equal(store.lossHalted(), true);
+  assert.deepEqual(sentTo(sent), []);
+});
+
+test('Spec loss rules: a reading taken before a restart that arrives after it does not bring back the old peak, and the same-day 2% pause still holds', t => {
+  const { engine, store, clock } = engineFor(t);
+  engine.markEquity(reading('2026-12-04T08:00:00Z', 10_000_000));
+  engine.markEquity(reading('2026-12-04T14:00:00Z', 9_000_000));
+  assert.equal(store.lossHalted(), true);
+  engine.restart(9_000_000);
+  engine.markEquity(reading('2026-12-04T15:01:00Z', 9_050_000));
+  engine.markEquity(reading('2026-12-04T13:00:00Z', 10_000_000));
+  clock.now = new Date('2026-12-04T15:03:00Z');
+  const input = inputs();
+  input.account = reading('2026-12-04T15:02:00Z', 9_000_000);
+  input.stock.quote!.at = '2026-12-04T15:02:50Z';
+  assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '7: Buys paused after a 2% day loss until the next day');
+  assert.equal(store.lossHalted(), false);
+  assert.equal(store.lossState().peakCents, 9_050_000);
 });
 
 // A buy and a close counted on 4 December that are still waiting for the request budget at
