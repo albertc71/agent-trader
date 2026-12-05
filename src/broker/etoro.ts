@@ -147,8 +147,10 @@ export interface OpenOrder {
   takeProfitRate: number;
 }
 
+// statusId 11 is eToro's WaitingForMarket: the order waits for its exchange to open.
 export type OpenState =
-  | { state: 'pending' | 'partial' | 'unknown' }
+  | { state: 'pending'; statusId?: number }
+  | { state: 'partial' | 'unknown' }
   | { state: 'rejected' | 'cancelled'; executed: false }
   | { state: 'filled' | 'partial-terminal'; orderId: number; positionId: number }
   | { state: 'filled-closed'; positionId: number };
@@ -181,6 +183,7 @@ export interface Instrument {
   displayName: string | null;
   exchangeId: number | null;
   isOpen: boolean | null;
+  isExchangeOpen: boolean | null;
   currentRate: number | null;
 }
 
@@ -225,7 +228,7 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     if (!response || response.orderId !== expected.orderId) return { state: 'unknown' };
     const id = record(response.status)?.id;
     const executions = response.positionExecutions;
-    if (PENDING.includes(id)) return { state: 'pending' };
+    if (PENDING.includes(id)) return { state: 'pending', statusId: id };
     if ((id === REJECTED || CANCELLED.includes(id)) && Array.isArray(executions) && executions.length === 0) return { state: id === REJECTED ? 'rejected' : 'cancelled', executed: false };
     if (id === PARTIAL) return { state: 'partial' };
     const asset = record(response.asset);
@@ -291,13 +294,13 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
   }
 
   async function search(symbol: string): Promise<Instrument[]> {
-    const response = record(await send({ ...routes.search(symbol, ['instrumentId', 'internalSymbolFull', 'displayname', 'exchangeID', 'isOpen', 'currentRate']), credentials: await vault.read() }));
+    const response = record(await send({ ...routes.search(symbol, ['instrumentId', 'internalSymbolFull', 'displayname', 'exchangeID', 'isOpen', 'isExchangeOpen', 'currentRate']), credentials: await vault.read() }));
     if (!response || !Array.isArray(response.items)) throw new TypeError('Incomplete search');
     return response.items.map(record).filter((item): item is Record<string, any> => !!item && positiveInt(instrumentOf(item)) &&
       lower(item.internalSymbolFull) === symbol.toLowerCase()).map(item => ({
       instrumentId: instrumentOf(item), symbol: item.internalSymbolFull, displayName: typeof item.displayname === 'string' ? item.displayname : null,
       exchangeId: positiveInt(item.exchangeID) ? item.exchangeID : null, isOpen: typeof item.isOpen === 'boolean' ? item.isOpen : null,
-      currentRate: optionalRate(item.currentRate) }));
+      isExchangeOpen: typeof item.isExchangeOpen === 'boolean' ? item.isExchangeOpen : null, currentRate: optionalRate(item.currentRate) }));
   }
 
   async function instruments(ids: readonly number[]): Promise<Record<string, unknown>[]> {
