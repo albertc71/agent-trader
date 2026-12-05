@@ -24,7 +24,6 @@ export const INTERVALS = Object.freeze({
   daily: 30 * 60_000,
   news: 5 * 60_000,
   filings: 10 * 60_000,
-  snapshots: 5 * 60_000,
 });
 export type Job = keyof typeof INTERVALS;
 
@@ -50,13 +49,11 @@ export interface PollerOptions {
 }
 
 // Four lanes run side by side, so slow open-flag searches or slow daily, news or filings reads hold
-// up neither the 30-second quotes nor the 5-minute snapshots. A snapshot follows its round's 5-minute
-// reads: only a bar read after it ended counts as finished, so a snapshot taken before them would find
-// the last slot unfinished every round. A lane never overlaps itself.
+// up neither the 30-second quotes nor the 5-minute bars and snapshots. A lane never overlaps itself.
 const SESSION_LANE: readonly Job[] = ['sessions'];
 const RATE_LANE: readonly Job[] = ['rates'];
 const FEED_LANE: readonly Job[] = ['daily', 'news', 'filings'];
-const SNAPSHOT_LANE: readonly Job[] = ['fiveMinute', 'snapshots'];
+const SNAPSHOT_LANE: readonly Job[] = ['fiveMinute'];
 const LANES = [SESSION_LANE, RATE_LANE, FEED_LANE, SNAPSHOT_LANE] as const;
 
 // Each call the poller makes gets the next number of this process. The number follows the call's async
@@ -134,20 +131,23 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   }
 
   // The first read of a stock takes the full 1,000 bars; later reads take what is missing plus two.
-  async function pollCandles(interval: 'FiveMinutes' | 'OneDay', onlyTrading: boolean) {
+  // Says whether a read was made.
+  async function readCandles(stock: WatchedStock, id: number, interval: 'FiveMinutes' | 'OneDay', onlyTrading: boolean): Promise<boolean> {
     const now = stamp();
-    for (const { stock, id } of resolved()) {
-      const newest = store.newestCandleDate(id, interval);
-      const asked = stamp();
-      if (newest !== null && onlyTrading && sessionState(store, id, now) === 'closed') continue;
-      const count = newest === null ? MAX_CANDLES : Math.min(MAX_CANDLES, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
-      const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, () => broker.candles(id, interval as CandleInterval, count), reply => `${reply.bars.length} bars`,
-        reply => reply.rejected > 0 ? `${reply.rejected} unreadable bars dropped, ${reply.bars.length} kept` : reply.bars.length === 0 ? 'no bars for this instrument' : null);
-      if (candles && candles.bars.length > 0) {
-        const added = store.putCandles(id, interval, candles.bars, stamp(), asked);
-        store.log('store', `candles ${stock.symbol} ${interval}`, true, `${added} new versions`, stamp());
-      }
+    const newest = store.newestCandleDate(id, interval);
+    if (newest !== null && onlyTrading && sessionState(store, id, now) === 'closed') return false;
+    const count = newest === null ? MAX_CANDLES : Math.min(MAX_CANDLES, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
+    const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, () => broker.candles(id, interval as CandleInterval, count), reply => `${reply.bars.length} bars`,
+      reply => reply.rejected > 0 ? `${reply.rejected} unreadable bars dropped, ${reply.bars.length} kept` : reply.bars.length === 0 ? 'no bars for this instrument' : null);
+    if (candles && candles.bars.length > 0) {
+      const added = store.putCandles(id, interval, candles.bars, stamp(), now);
+      store.log('store', `candles ${stock.symbol} ${interval}`, true, `${added} new versions`, stamp());
     }
+    return true;
+  }
+
+  async function pollCandles(interval: 'FiveMinutes' | 'OneDay', onlyTrading: boolean) {
+    for (const { stock, id } of resolved()) await readCandles(stock, id, interval, onlyTrading);
   }
 
   async function pollNews() {
@@ -179,9 +179,27 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     }
   }
 
+  const snapshot = (stock: WatchedStock, now: Date) => store.putSnapshot(stock.symbol, now.toISOString(), SNAPSHOT_RULES, () => buildSnapshot(store, stock, now));
   function takeSnapshots() {
     const now = new Date(clock.now());
-    for (const stock of stocks) store.putSnapshot(stock.symbol, now.toISOString(), SNAPSHOT_RULES, () => buildSnapshot(store, stock, now));
+    for (const stock of stocks) snapshot(stock, now);
+  }
+
+  // Each stock's snapshot is taken right after its own 5-minute read, since a bar counts as finished
+  // only when asked for after it ended: a snapshot shared by the whole round would wait for the slowest
+  // stock and could pass a bar boundary that an earlier stock's read did not. A read asked for in an
+  // earlier 5-minute slot than the moment it ends is made once more, as the bar that ended in between
+  // was still forming when asked for.
+  async function fiveMinuteRound() {
+    const slot = (ms: number) => Math.floor(ms / BAR_MS.FiveMinutes);
+    for (const stock of stocks) {
+      const id = store.instrumentId(stock.symbol);
+      if (id !== null) {
+        const asked = clock.now();
+        if (await readCandles(stock, id, 'FiveMinutes', true) && slot(clock.now()) !== slot(asked)) await readCandles(stock, id, 'FiveMinutes', true);
+      }
+      snapshot(stock, new Date(clock.now()));
+    }
   }
 
   const jobs: Record<Job, () => Promise<void> | void> = {
@@ -191,11 +209,10 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
       if (includeUnknown) nextUnknown = clock.now() + INTERVALS.sessions;
       await pollRates(includeUnknown);
     },
-    fiveMinute: () => pollCandles('FiveMinutes', true),
+    fiveMinute: fiveMinuteRound,
     daily: () => pollCandles('OneDay', false),
     news: pollNews,
     filings: pollFilings,
-    snapshots: takeSnapshots,
   };
 
   // The sessions round in flight, if any. On a fresh start it resolves the instrument ids, so the

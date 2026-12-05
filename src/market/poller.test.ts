@@ -396,6 +396,45 @@ test('Spec polling: each scheduled snapshot follows the 5-minute reads of its ro
   } finally { env.cleanup(); }
 });
 
+test('Spec polling: a stock\'s snapshot follows its own 5-minute read, and a read asked before the bar ended is made again when it ends after it', async () => {
+  const env = setup();
+  try {
+    // Two US stocks on AAPL's 4 Dec bars; each 5-minute answer takes 8 s and holds the bars that had
+    // started when it was asked for, the newest still forming.
+    const today = FIXTURE.cases.AAPL.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-04'));
+    const stocks: WatchedStock[] = [STOCKS[0], { symbol: 'MSFT', market: 'US', cik: 789019 }];
+    for (const [symbol, id] of [['AAPL', 1001], ['MSFT', 1002]] as const) {
+      env.store.putInstrument(symbol, id, symbol, '2026-12-04T14:00:00.000Z');
+      env.store.putCandles(id, 'OneDay', FIXTURE.cases.AAPL.daily, '2026-12-04T14:00:00.000Z');
+    }
+    const broker: MarketBroker = {
+      search: async symbol => [{ instrumentId: symbol === 'MSFT' ? 1002 : 1001, symbol, displayName: symbol, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }],
+      rates: async ids => ids.map(id => ({ ...RATES[1001], instrumentId: id, date: new Date(env.clock.now()).toISOString() })),
+      candles: async (_id: number, interval: CandleInterval, count: number) => {
+        if (interval !== 'FiveMinutes') return reply(FIXTURE.cases.AAPL.daily.slice(-count));
+        const asked = env.clock.now();
+        env.clock.advance(8000);
+        return reply(today.filter(bar => Date.parse(bar.fromDate) <= asked).slice(-count));
+      },
+    };
+    // 14:44:50 UTC is 09:44:50 in New York; the 09:40 bar ends at 14:45:00.
+    env.clock.advance(Date.parse('2026-12-04T14:44:50Z') - env.clock.now());
+    const poller = createPoller({ broker, store: env.store, stocks, finnhub: null, edgar: null, clock: env.clock });
+    await poller.runDue();
+    const saved = (symbol: string) => env.store.snapshots(symbol).map(({ at, data }) => {
+      const { indicators } = data as { indicators: { sessionComplete: boolean; minutesSinceOpen: number } };
+      return [at, indicators.sessionComplete, indicators.minutesSinceOpen];
+    });
+    // AAPL: asked 14:44:50, answered 14:44:58, its snapshot at once, before the 09:40 bar ended.
+    assert.deepEqual(saved('AAPL'), [['2026-12-04T14:44:58.000Z', true, 14]]);
+    // MSFT: asked 14:44:58 and answered 14:45:06, after the 09:40 bar ended, so asked again at 14:45:06.
+    assert.deepEqual(saved('MSFT'), [['2026-12-04T14:45:14.000Z', true, 15]]);
+    const versions = env.store.db.prepare(`SELECT asked_at, fetched_at FROM candles WHERE instrument_id = 1002 AND interval = 'FiveMinutes' AND from_date = '2026-12-04T14:40:00.000Z' ORDER BY ord`).all();
+    assert.deepEqual(versions.map(row => [row.asked_at, row.fetched_at]), [
+      ['2026-12-04T14:44:58.000Z', '2026-12-04T14:45:06.000Z'], ['2026-12-04T14:45:06.000Z', '2026-12-04T14:45:14.000Z']]);
+  } finally { env.cleanup(); }
+});
+
 test('Spec replay: a write in the same millisecond as a snapshot, after it, through another connection or after a reopen, keeps its read time and stays out of the snapshot', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-cutoff-'));
   const file = join(dir, 'market.sqlite');
