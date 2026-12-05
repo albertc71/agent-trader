@@ -114,14 +114,24 @@ export function retryAfterMs(header: string | string[] | undefined, now: number)
 
 type RequestFn = typeof https.request;
 
+// One request about to go out, after its budget let it through: the path only, never the query,
+// headers or body, so a record of starts holds no keys. attempt counts from 1; a retry is 2.
+export interface RequestStart {
+  method: Method;
+  path: string;
+  attempt: number;
+  at: number;
+}
+
 interface TransportOptions {
   request?: RequestFn;
   clock?: Clock;
   deadlineMs?: number;
   limits?: Record<Budget, number>;
+  onRequestStart?: (start: RequestStart) => void;
 }
 
-export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS }: TransportOptions = {}): Send {
+export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart }: TransportOptions = {}): Send {
   const budgets = { trading: createBudget(limits.trading, clock), data: createBudget(limits.data, clock) };
 
   function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, budget: Budget): Promise<unknown> {
@@ -185,6 +195,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
     for (let attempt = 0; ; attempt++) {
       await budgets[budget].acquire();
       beforeWrite?.();
+      onRequestStart?.({ method, path: url.pathname, attempt: attempt + 1, at: clock.now() });
       try {
         return await once(url, method, headers, payload, budget);
       } catch (error) {

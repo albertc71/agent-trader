@@ -107,6 +107,25 @@ test('Spec transport: after a 429 a read waits for Retry-After and is repeated o
   assert.equal(sent.filter(entry => entry.method === 'POST').length, 1);
 });
 
+// Review of the request log: the poller logged when it asked, not when a request left after waiting
+// for its budget, and missed the repeat after a 429.
+test('Spec transport: each request start is reported after its budget wait, repeats included, by path without the query', { timeout: 5_000 }, async () => {
+  const clock = manualClock();
+  let reads = 0;
+  const { request } = scriptedRequest(() => ++reads === 1 ? { status: 429, headers: { 'retry-after': '5' } } : { status: 200, body: '[]' });
+  const starts: unknown[] = [];
+  const send = createTransport({ request, clock, onRequestStart: start => starts.push(start) });
+  const read = send({ ...routes.rates([1001, 7078]), credentials });
+  while (clock.sleeping === 0) await tick();
+  clock.advance(5_000);
+  await read;
+  await assert.rejects(send({ method: 'POST', path: '/api/v2/trading/execution/orders', credentials }), NotSentError);
+  assert.deepEqual(starts, [
+    { method: 'GET', path: '/api/v1/market-data/instruments/rates', attempt: 1, at: 0 },
+    { method: 'GET', path: '/api/v1/market-data/instruments/rates', attempt: 2, at: 5_000 },
+  ]);
+});
+
 test('Spec transport: a 429 pauses its budget for Retry-After as soon as its headers arrive, even when its body stalls', { timeout: 5_000 }, async () => {
   const clock = manualClock();
   let calls = 0;
