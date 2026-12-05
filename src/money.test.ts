@@ -18,3 +18,7 @@ test('Plan money: a limit buy is sized from decimal text within the unit maximum
   assert.throws(() => limitSize('5842', '238.53', 5841), RangeError);
   assert.throws(() => limitSize('0.1234567', '238.53', 5841), TypeError);
 });
+
+test('Plan money: a notional too large for exact cents is refused, not rounded', () => {
+  assert.throws(() => limitSize('9999999999', '9999999999', 9999999999), RangeError);
+});
