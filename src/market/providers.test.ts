@@ -56,14 +56,14 @@ test('Spec providers: sec-only reads one round of filings with no key read and n
   } finally { store.close(); }
 });
 
-test('Spec providers: news-only reads Finnhub once a run, and a second run counts the same story as seen again', async () => {
+test('Spec providers: news-only reads Finnhub once a run, and a second run names the same story as seen again', async () => {
   const { make, called } = factories(['finnhubKey', 'finnhub']);
   const store = openMarketStore(':memory:');
   try {
     for (let run = 0; run < 2; run++) await runMarketPoll({ mode: 'news-only', minutes: 5, make, store, stocks: STOCKS, say: () => {} });
     assert.deepEqual(called, ['finnhubKey', 'finnhub', 'finnhub AAPL', 'finnhubKey', 'finnhub', 'finnhub AAPL']);
     const details = (store.db.prepare("SELECT detail FROM fetch_log WHERE source = 'store' ORDER BY seq").all() as { detail: string }[]).map(row => row.detail);
-    assert.deepEqual(details, ['1 new, 0 seen again, of 1 read', '0 new, 1 seen again, of 1 read']);
+    assert.deepEqual(details, ['1 new (feed ids 25286), 0 seen again, of 1 read', '0 new, 1 seen again (feed ids 25286), of 1 read']);
     assert.equal(store.counts().news_items, 1);
   } finally { store.close(); }
 });

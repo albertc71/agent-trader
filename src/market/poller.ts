@@ -10,7 +10,7 @@ import type { WatchedStock } from '../watchlist.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildSnapshot, SNAPSHOT_RULES } from './snapshot.ts';
 import { noteSearchFlag, sessionEvidence, sessionState } from './sessions.ts';
-import type { MarketStore } from './store.ts';
+import type { MarketStore, NewsInput } from './store.ts';
 
 // Polls eToro market data, Finnhub news and SEC filings for the watchlist into the store. Each job
 // runs on its own interval; a failed call is logged and the next round tries again, so one bad
@@ -156,8 +156,11 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
       const items = await attempt('finnhub', `company-news ${stock.symbol}`, () => finnhub.companyNews(stock.symbol, new Date(now - NEWS_LOOKBACK_MS), new Date(now)), list => `${list.length} items`);
       if (!items) continue;
       const at = stamp();
-      const added = items.filter(item => store.putNews(item, stock.symbol, at).added).length;
-      store.log('store', `news ${stock.symbol}`, true, `${added} new, ${items.length - added} seen again, of ${items.length} read`, at);
+      const added = items.filter(item => store.putNews(item, stock.symbol, at).added);
+      const seen = items.filter(item => !added.includes(item));
+      // The feed ids, up to ten of each, let two runs be shown to have read the same story.
+      const ids = (list: readonly NewsInput[]) => list.length === 0 ? '' : ` (feed ids ${list.slice(0, 10).map(item => item.externalId).join(', ')}${list.length > 10 ? ` and ${list.length - 10} more` : ''})`;
+      store.log('store', `news ${stock.symbol}`, true, `${added.length} new${ids(added)}, ${seen.length} seen again${ids(seen)}, of ${items.length} read`, at);
     }
   }
 
