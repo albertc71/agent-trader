@@ -102,6 +102,13 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return (db.prepare(`SELECT * FROM intents WHERE state IN (${placeholders}) ORDER BY created_at, id`).all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
   }
 
+  // Opens a lookup found filled at or after the given time, whose positions an account snapshot
+  // read before then does not show yet.
+  function openFilledSince(at: string): Intent[] {
+    return (db.prepare("SELECT * FROM intents WHERE kind = 'open' AND state IN ('filled', 'partial-terminal') AND updated_at >= ? ORDER BY created_at, id")
+      .all(at) as Record<string, any>[]).map(toIntent);
+  }
+
   function get(id: string): Intent | null {
     const row = getRow.get(id) as Record<string, any> | undefined;
     return row ? toIntent(row) : null;
@@ -198,7 +205,7 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return unresolved();
   }
 
-  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, get, close: () => db.close() };
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openFilledSince, get, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;
