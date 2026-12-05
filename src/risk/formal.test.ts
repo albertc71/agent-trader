@@ -4,14 +4,15 @@
 // SQLite store and the real order journal.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openJournal } from '../orders/journal.ts';
 import type { Journal, Lookups } from '../orders/journal.ts';
 import { BrokerStatusError, BrokerUnconfirmedError, createTransport } from '../broker/transport.ts';
 import { createEtoroBroker } from '../broker/etoro.ts';
-import { scriptedRequest } from '../broker/test-request.ts';
+import { routes } from '../broker/routes.ts';
+import { manualClock, scriptedRequest } from '../broker/test-request.ts';
 import { loadRiskConfig } from './config.ts';
 import { openRiskStore } from './store.ts';
 import type { RiskStore } from './store.ts';
@@ -234,38 +235,59 @@ function journalRows(dir: string, sources: Source[]) {
 }
 
 
-// The same rule for an order already approved: the switch engages while the broker reads its Write
-// key, after the engine's decision and before the write, through each way it can engage then.
-// An unreadable halt file is left out here: its path is fixed when the engine is made.
-const ENGAGES: Source[] = ['halt file', 'switch', 'unreadable switch'];
+// The same rule for an order already approved: the switch engages after the engine's decision and
+// before the write, through each way it can engage, at two moments - while the request waits for
+// the trading budget a first request used up, and while the broker reads its Write key.
+const ENGAGES: Source[] = SOURCES;
+const MOMENTS = ['waiting for the request budget', 'reading the Write key'] as const;
 
-test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch engages between approval and write, for buys and closes): the kill switch blocks every order`, async t => {
-  const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{"orderId":13902598}' }));
-  const send = createTransport({ request });
+test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch engages at each of ${MOMENTS.length} moments between approval and write, for buys and closes): the kill switch blocks every order`, { timeout: 60_000 }, async t => {
   const position: HeldPosition = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
+  let cases = 0;
   for (const source of ENGAGES) {
-    for (const kind of ['buy', 'close'] as const) {
-      const { store, haltFile, dir, keep } = engineFor(t);
-      let locked = false;
-      const reading: RiskStore = { ...store, get: key => { if (key === 'killSwitch' && locked) throw new Error('database is locked'); return store.get(key); } };
-      const engine = createRiskEngine({ config: loadRiskConfig(), store: reading, haltFile, now: () => NOW });
-      const journal = keep(openJournal(join(dir, 'journal.sqlite')));
-      const engage = () => {
-        if (source === 'halt file') writeFileSync(haltFile, '');
-        else if (source === 'switch') engine.setKillSwitch(true, 'the dashboard');
-        else locked = true;
-      };
-      const vault = { read: async () => ({ app: 'example-public-key', user: 'example-demo-read-key' }),
-        write: async () => { engage(); return { app: 'example-public-key', user: 'example-demo-write-key' }; } };
-      const broker = createEtoroBroker({ send, vault });
-      const label = `${source}, ${kind}`;
-      const placed = kind === 'buy' ? await engine.placeBuy(journal, broker, AAPL_BUY, inputs())
-        : await engine.placeClose(journal, broker, position, { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true });
-      assert.equal(kind === 'buy' ? (placed as { verdict: { approved: boolean } }).verdict.approved : (placed as { approved: boolean }).approved, true, `approved before the switch: ${label}`);
-      assert.equal(placed.intent?.state, 'refused', label);
-      assert.equal(sent.length, 0, label);
+    for (const moment of MOMENTS) {
+      for (const kind of ['buy', 'close'] as const) {
+        const { store, haltFile, dir, keep } = engineFor(t);
+        let locked = false, haltUnreadable = false;
+        const reading: RiskStore = { ...store, get: key => { if (key === 'killSwitch' && locked) throw new Error('database is locked'); return store.get(key); } };
+        const statHalt = (path: string) => {
+          if (haltUnreadable) throw Object.assign(new Error(`EACCES: permission denied, stat '${path}'`), { code: 'EACCES' });
+          return statSync(path);
+        };
+        const engine = createRiskEngine({ config: loadRiskConfig(), store: reading, haltFile, now: () => NOW, statHalt });
+        const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+        const engage = () => {
+          if (source === 'halt file') writeFileSync(haltFile, '');
+          else if (source === 'switch') engine.setKillSwitch(true, 'the dashboard');
+          else if (source === 'unreadable halt file') haltUnreadable = true;
+          else locked = true;
+        };
+        const clock = manualClock();
+        const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{"orderId":13902598,"orderForClose":{"orderID":13902599}}' }));
+        const send = createTransport({ request, clock, limits: { trading: 1, data: 60 } });
+        const keys = { app: 'example-public-key', user: 'example-demo-write-key' };
+        // A first trading request uses the one slot, so the order below waits for the budget.
+        await send({ ...routes.eligibility(), credentials: keys, body: {} });
+        const vault = { read: async () => keys, write: async () => { if (moment === 'reading the Write key') engage(); return keys; } };
+        const broker = createEtoroBroker({ send, vault });
+        const label = `${source}, ${moment}, ${kind}`;
+        const placing = kind === 'buy' ? engine.placeBuy(journal, broker, AAPL_BUY, inputs())
+          : engine.placeClose(journal, broker, position, { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true });
+        let settled = false;
+        void placing.finally(() => { settled = true; });
+        while (clock.sleeping === 0 && !settled) await new Promise(resolve => setImmediate(resolve));
+        assert.equal(settled, false, `the order waited for the request budget: ${label}`);
+        if (moment === 'waiting for the request budget') engage();
+        clock.advance(60_000);
+        const placed = await placing;
+        assert.equal(kind === 'buy' ? (placed as { verdict: { approved: boolean } }).verdict.approved : (placed as { approved: boolean }).approved, true, `approved before the switch: ${label}`);
+        assert.equal(placed.intent?.state, 'refused', label);
+        assert.equal(sent.length, 1, `only the first request was written: ${label}`);
+        cases++;
+      }
     }
   }
+  assert.equal(cases, ENGAGES.length * MOMENTS.length * 2);
 });
 
 // An order of unknown outcome is never resent. Two layers hold it: the journal refuses a second
@@ -316,7 +338,7 @@ for (const [name, steps] of RESEND_REPLAYS) {
     const lookups: Lookups = {
       lookupOpen: async ({ orderId }) => result === 'filled' ? { state: 'filled', orderId, positionId: 3384520392 } : { state: 'pending' },
       lookupClose: async () => result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
-      portfolio: async () => ({ cashCents: 0, heldOrderIds: [], positions: [] }),
+      portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
     };
     let journal: Journal = openJournal(path, () => NOW);
     const journals = [journal];
