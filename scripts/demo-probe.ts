@@ -53,7 +53,7 @@ for (const symbol of MARKET_DATA) {
     meta = await step(`instruments ${symbol}`, () => broker.instruments([id]));
     if (meta) console.log(`instruments ${symbol}: ${JSON.stringify(meta)}`);
     rate = await step(`rates ${symbol}`, () => broker.rates([id]));
-    if (rate) console.log(`rates ${symbol}: ${rate.map(item => `ask ${item.ask} bid ${item.bid} last ${item.lastExecution} at ${item.date}`).join('; ')}`);
+    if (rate) console.log(`rates ${symbol}: ${rate.map(item => `instrument ${item.instrumentId}${item.instrumentId === id ? ` (${symbol})` : ' (another instrument)'} ask ${item.ask} bid ${item.bid} last ${item.lastExecution} at ${item.date}`).join('; ')}`);
     daily = await step(`candles ${symbol}`, () => broker.candles(id, 'OneDay', 5));
     if (daily) console.log(`candles ${symbol} (daily, newest first): ${daily.map(item => `${item.fromDate.slice(0, 10)} o${item.open} h${item.high} l${item.low} c${item.close}`).join('; ')}`);
   }
