@@ -1,6 +1,7 @@
 // Polls eToro Demo market data, Finnhub company news and SEC EDGAR filings for the watchlist into
 // a SQLite file, for the given number of minutes. It reads only; it sends no order.
-//   node scripts/market-poll.ts [--minutes 5] [--db data/market.sqlite]
+//   node scripts/market-poll.ts [--minutes 5] [--db data/market.sqlite] [--broker-only]
+// --broker-only reads eToro alone: it never looks up the Finnhub key and calls neither news feed.
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -15,7 +16,7 @@ import { createFinnhub, FINNHUB_HOST } from '../src/news/finnhub.ts';
 import { createEdgar, SEC_HOST } from '../src/news/edgar.ts';
 import { WATCHLIST } from '../src/watchlist.ts';
 
-const { values } = parseArgs({ options: { minutes: { type: 'string', default: '5' }, db: { type: 'string', default: 'data/market.sqlite' } } });
+const { values } = parseArgs({ options: { minutes: { type: 'string', default: '5' }, db: { type: 'string', default: 'data/market.sqlite' }, 'broker-only': { type: 'boolean', default: false } } });
 const minutes = Number(values.minutes);
 if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('--minutes must be a positive number');
 
@@ -24,10 +25,12 @@ const vault = createVault(Entry);
 const readOnly = { read: vault.read, write: async (): Promise<never> => { throw new Error('The poller never writes'); } };
 const broker = createEtoroBroker({ send: createTransport(), vault: readOnly });
 const store = openMarketStore(values.db);
-const finnhubKey = readFinnhubKey(Entry, process.env);
+const brokerOnly = values['broker-only'];
+const finnhubKey = brokerOnly ? null : readFinnhubKey(Entry, process.env);
 const finnhub = finnhubKey ? createFinnhub({ getJson: createJsonGetter({ hosts: [FINNHUB_HOST] }), key: finnhubKey }) : null;
-const edgar = createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST] }) });
-if (!finnhub) console.log('No Finnhub key: US news is not polled this run.');
+const edgar = brokerOnly ? null : createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST] }) });
+if (brokerOnly) console.log('Broker only: no news or filings are polled this run.');
+else if (!finnhub) console.log('No Finnhub key: US news is not polled this run.');
 
 const startedAt = new Date().toISOString();
 const before = store.counts();
