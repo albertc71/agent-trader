@@ -1,0 +1,184 @@
+import https from 'node:https';
+import { randomUUID } from 'node:crypto';
+import { ORIGIN, budgetFor } from './routes.ts';
+import type { Budget, Method, Query } from './routes.ts';
+
+export const DEADLINE_MS = 10_000;
+export const MAX_BODY_BYTES = 1_048_576;
+export const DEFAULT_LIMITS: Record<Budget, number> = { trading: 20, data: 60 };
+const WINDOW_MS = 60_000;
+// eToro documents Retry-After on every 429; without one, a full window is the safe wait.
+const DEFAULT_RETRY_AFTER_MS = WINDOW_MS;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface Credentials {
+  app: string;
+  user: string;
+}
+
+export interface SendInput {
+  method: Method;
+  path: string;
+  query?: Query;
+  body?: unknown;
+  credentials: Credentials;
+  requestId?: string;
+}
+
+export type Send = (input: SendInput) => Promise<unknown>;
+
+export interface Clock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+}
+
+export const systemClock: Clock = {
+  now: () => Date.now(),
+  sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+};
+
+// Refused before anything reached the network, so no order can exist from this request.
+export class NotSentError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = 'NotSentError';
+  }
+}
+
+// eToro answered with a status outside 2xx, so the request was received and not carried out.
+export class BrokerStatusError extends Error {
+  readonly status: number;
+  readonly retryAfterMs: number | null;
+  readonly detail: string;
+  constructor(status: number, retryAfterMs: number | null, detail: string) {
+    super(`eToro answered HTTP ${status}`);
+    this.name = 'BrokerStatusError';
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+    this.detail = detail;
+  }
+}
+
+// No usable answer arrived (timeout, network failure, oversized or unreadable body), so whether
+// eToro carried out the request is unknown.
+export class BrokerUnconfirmedError extends Error {
+  constructor(reason: string) {
+    super(`eToro request unconfirmed: ${reason}`);
+    this.name = 'BrokerUnconfirmedError';
+  }
+}
+
+// At most `limit` sends start in any rolling minute, and none before a 429's Retry-After has passed.
+// Callers queue in arrival order.
+export function createBudget(limit: number, clock: Clock = systemClock) {
+  const started: number[] = [];
+  let pausedUntil = 0;
+  let queue: Promise<void> = Promise.resolve();
+  function acquire(): Promise<void> {
+    const turn = queue.then(async () => {
+      for (;;) {
+        const now = clock.now();
+        while (started.length > 0 && started[0] <= now - WINDOW_MS) started.shift();
+        const wait = Math.max(pausedUntil - now, started.length >= limit ? started[0] + WINDOW_MS - now : 0);
+        if (wait <= 0) { started.push(now); return; }
+        await clock.sleep(wait);
+      }
+    });
+    queue = turn.catch(() => undefined);
+    return turn;
+  }
+  function pauseFor(ms: number) { pausedUntil = Math.max(pausedUntil, clock.now() + ms); }
+  return { acquire, pauseFor };
+}
+
+export function retryAfterMs(header: string | string[] | undefined, now: number): number {
+  const value = Array.isArray(header) ? header[0] : header;
+  if (typeof value === 'string') {
+    if (/^\d{1,6}$/.test(value.trim())) return Number(value.trim()) * 1000;
+    const date = Date.parse(value);
+    if (Number.isFinite(date)) return Math.max(0, date - now);
+  }
+  return DEFAULT_RETRY_AFTER_MS;
+}
+
+type RequestFn = typeof https.request;
+
+interface TransportOptions {
+  request?: RequestFn;
+  clock?: Clock;
+  deadlineMs?: number;
+  limits?: Record<Budget, number>;
+}
+
+export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS }: TransportOptions = {}): Send {
+  const budgets = { trading: createBudget(limits.trading, clock), data: createBudget(limits.data, clock) };
+
+  function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let req: ReturnType<RequestFn> | undefined;
+      const finish = (error: Error | null, value?: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) { if (req) req.destroy(); reject(error); } else resolve(value);
+      };
+      const timer = setTimeout(() => finish(new BrokerUnconfirmedError('no answer within the deadline')), deadlineMs);
+      try {
+        req = request(url, { method, headers }, res => {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          res.on('data', (chunk: Buffer) => {
+            size += chunk.length;
+            if (size > MAX_BODY_BYTES) { res.destroy(); finish(new BrokerUnconfirmedError('answer larger than 1 MB')); return; }
+            chunks.push(chunk);
+          });
+          res.on('error', () => finish(new BrokerUnconfirmedError('answer interrupted')));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            const status = res.statusCode;
+            if (!Number.isInteger(status)) { finish(new BrokerUnconfirmedError('answer without a status')); return; }
+            if (status! < 200 || status! >= 300) {
+              const wait = status === 429 ? retryAfterMs(res.headers['retry-after'], clock.now()) : null;
+              finish(new BrokerStatusError(status!, wait, text.slice(0, 500)));
+              return;
+            }
+            if (text.trim() === '') { finish(null, null); return; }
+            try { finish(null, JSON.parse(text)); } catch { finish(new BrokerUnconfirmedError('answer is not JSON')); }
+          });
+        });
+        req.on('error', () => finish(new BrokerUnconfirmedError('connection failed')));
+        req.end(payload);
+      } catch {
+        finish(new BrokerUnconfirmedError('request could not start'));
+      }
+    });
+  }
+
+  return async function send({ method, path, query, body, credentials, requestId = randomUUID() }: SendInput): Promise<unknown> {
+    const budget = budgetFor({ method, path, query });
+    if (!budget) throw new NotSentError('eToro route not allowed');
+    if (!credentials || typeof credentials.app !== 'string' || !credentials.app ||
+        typeof credentials.user !== 'string' || !credentials.user) throw new NotSentError('eToro credentials unavailable');
+    if (typeof requestId !== 'string' || !UUID.test(requestId)) throw new NotSentError('Invalid request id');
+    const url = new URL(path, ORIGIN);
+    if (query) for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const headers: Record<string, string> = { 'x-api-key': credentials.app, 'x-user-key': credentials.user, 'x-request-id': requestId };
+    if (payload !== undefined) headers['content-type'] = 'application/json';
+    // A read is safe to repeat once after a 429; a write is never repeated here, because the
+    // caller's journal owns whether an order may be sent again.
+    for (let attempt = 0; ; attempt++) {
+      await budgets[budget].acquire();
+      try {
+        return await once(url, method, headers, payload);
+      } catch (error) {
+        if (error instanceof BrokerStatusError && error.status === 429) {
+          budgets[budget].pauseFor(error.retryAfterMs ?? DEFAULT_RETRY_AFTER_MS);
+          if (method === 'GET' && attempt === 0) continue;
+        }
+        throw error;
+      }
+    }
+  };
+}

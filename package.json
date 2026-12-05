@@ -1,0 +1,23 @@
+{
+  "name": "agent-trader",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-agent trader for eToro, starting with its Demo broker adapter",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\"",
+    "check": "tsc --noEmit",
+    "keys:store": "node scripts/store-keys.ts",
+    "probe:demo": "node scripts/demo-probe.ts"
+  },
+  "dependencies": {
+    "@napi-rs/keyring": "2.1.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
+  }
+}

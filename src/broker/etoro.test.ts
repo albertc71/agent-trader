@@ -1,0 +1,176 @@
+// Intent: the approved adapter spec - keep practice-desk's spelling tolerance, status ids (pending
+// 1,2,6,11; filled 3; partial 5; rejected 4; cancelled 7,8; terminal 9,10), closed-state-wins and both
+// positionID spellings; opens are limitIOC buys, leverage 1, settlementType real, orderCurrency usd,
+// with stopLossRate and takeProfitRate. Fixtures are eToro's live Demo answers recorded by practice-desk
+// on 5 Dec 2026, or eToro's reference examples where no live answer was recorded.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createEtoroBroker } from './etoro.ts';
+import { NotSentError } from './transport.ts';
+import type { SendInput } from './transport.ts';
+
+const READ = { app: 'example-public-key', user: 'example-demo-read-key' };
+const WRITE = { app: 'example-public-key', user: 'example-demo-write-key' };
+const REQUEST_ID = '9558c3ac-554e-4474-a30d-179c8131c3a9';
+
+function brokerAnswering(answer: (input: SendInput) => unknown) {
+  const calls: SendInput[] = [];
+  const broker = createEtoroBroker({
+    vault: { read: async () => READ, write: async () => WRITE },
+    send: async input => { calls.push(input); return answer(input); },
+  });
+  return { broker, calls };
+}
+
+// AAPL as the live Demo eligibility service answered it for a Demo Read key.
+const liveAapl = { instrumentId: 1001, symbol: 'AAPL', minPositionExposure: 10, maxUnitsPerOrder: 5841, allowOpenPosition: true,
+  allowClosePosition: true, allowEntryOrders: true, requiresW8Ben: true, unitsQuantityType: 'fractional', allowedOrderQuantityType: 'all',
+  leverageConfigs: [{ settlementType: 'real', direction: 'long', leverageValues: [1], isPotential: false, minPositionAmount: 10 }] };
+
+// The live Demo lookup of order 13902598, a filled 0.25-unit AAPL buy.
+const liveFilledBuy = { orderId: 13902598, status: { id: 3, name: 'Filled', errorCode: 0 }, action: 'open', transaction: 'buy', type: 'limitIOC',
+  asset: { symbol: 'AAPL', instrumentId: 1001, currency: 'usd', side: 'long', settlementType: 'REAL', leverage: 1 },
+  positionExecutions: [{ positionId: 3384520391, state: 'open', remainingUnits: 0.25, openingData: { orderId: 13902598, units: 0.25 } }] };
+const AAPL_ORDER = { orderId: 13902598, instrumentId: 1001, symbol: 'AAPL' };
+
+test('Spec opens: a buy is sent as a limitIOC buy at leverage 1, real settlement, USD, with stop and target, on the Write key', async () => {
+  const { broker, calls } = brokerAnswering(() => ({ token: '7f1da128-f516-4710-8474-915566c4b22e', orderId: 13902598, referenceId: REQUEST_ID }));
+  assert.deepEqual(await broker.open({ symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 }, REQUEST_ID),
+    { orderId: 13902598 });
+  assert.equal(calls[0].path, '/api/v2/trading/execution/demo/orders');
+  assert.equal(calls[0].requestId, REQUEST_ID);
+  assert.deepEqual(calls[0].credentials, WRITE);
+  assert.deepEqual(calls[0].body, { action: 'open', transaction: 'buy', instrumentId: 1001, settlementType: 'real', orderType: 'limitIOC', leverage: 1,
+    units: 0.25, limitRate: 238.5, orderCurrency: 'usd', stopLossRate: 233.73, takeProfitRate: 248.04, stopLossType: 'fixed' });
+});
+
+test('Spec opens: a buy without a stop below and a target above its limit is refused before sending', async () => {
+  const { broker, calls } = brokerAnswering(() => ({ orderId: 1 }));
+  await assert.rejects(broker.open({ symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 281, takeProfitRate: 248.04 }, REQUEST_ID), NotSentError);
+  await assert.rejects(broker.open({ symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 0 }, REQUEST_ID), NotSentError);
+  assert.equal(calls.length, 0);
+});
+
+test('Practice-desk lesson: a filled buy is confirmed whether its settlement and currency are upper or lower case', async () => {
+  const { broker } = brokerAnswering(() => liveFilledBuy);
+  assert.deepEqual(await broker.lookupOpen(AAPL_ORDER), { state: 'filled', orderId: 13902598, positionId: 3384520391 });
+});
+
+test('Spec status ids: open lookup states by status id', async () => {
+  const cases: [number, string][] = [[1, 'pending'], [2, 'pending'], [6, 'pending'], [11, 'pending'], [5, 'partial'], [4, 'rejected'], [7, 'cancelled'], [8, 'cancelled'], [99, 'unknown']];
+  for (const [id, state] of cases) {
+    const { broker } = brokerAnswering(() => ({ orderId: 13902598, status: { id }, positionExecutions: [] }));
+    assert.equal((await broker.lookupOpen(AAPL_ORDER)).state, state, `status ${id}`);
+  }
+  for (const id of [9, 10]) {
+    const { broker } = brokerAnswering(() => ({ ...liveFilledBuy, status: { id } }));
+    assert.deepEqual(await broker.lookupOpen(AAPL_ORDER), { state: 'partial-terminal', orderId: 13902598, positionId: 3384520391 }, `status ${id}`);
+  }
+});
+
+test('Practice-desk lesson: a closed execution wins over its remaining units', async () => {
+  const { broker } = brokerAnswering(() => ({ ...liveFilledBuy, positionExecutions: [{ ...liveFilledBuy.positionExecutions[0], state: 'closed' }] }));
+  assert.deepEqual(await broker.lookupOpen(AAPL_ORDER), { state: 'filled-closed', positionId: 3384520391 });
+});
+
+test('Spec lookups: an answer for another order or instrument is unknown', async () => {
+  const { broker } = brokerAnswering(() => liveFilledBuy);
+  assert.equal((await broker.lookupOpen({ ...AAPL_ORDER, orderId: 13902599 })).state, 'unknown');
+  assert.equal((await broker.lookupOpen({ ...AAPL_ORDER, instrumentId: 1002 })).state, 'unknown');
+});
+
+test('Spec lookups: an open is looked up by its order number', async () => {
+  const { broker, calls } = brokerAnswering(() => liveFilledBuy);
+  await broker.lookupOpen(AAPL_ORDER);
+  assert.equal(calls[0].path, '/api/v2/trading/info/demo/orders:lookup');
+  assert.deepEqual(calls[0].query, { orderId: '13902598' });
+  assert.deepEqual(calls[0].credentials, READ);
+});
+
+test('Spec status ids: close lookup states by status id', async () => {
+  const cases: [number, string][] = [[1, 'pending'], [11, 'pending'], [5, 'partial'], [4, 'rejected'], [7, 'cancelled'], [8, 'cancelled'], [9, 'terminal-partial'], [10, 'terminal-partial'], [99, 'unknown']];
+  for (const [statusID, state] of cases) {
+    const { broker } = brokerAnswering(() => ({ orderID: 13904638, statusID, positions: [] }));
+    assert.equal((await broker.lookupClose(13904638)).state, state, `status ${statusID}`);
+  }
+});
+
+test('Practice-desk lesson: a filled close is confirmed only once its position has left the portfolio', async () => {
+  let positions: unknown[] = [{ positionID: 3384520391, instrumentID: 1001 }];
+  const { broker } = brokerAnswering(input => input.path.endsWith('/pnl')
+    ? { clientPortfolio: { credit: 99930.14, ordersForOpen: [], orders: [], positions } }
+    : { orderID: 13904638, statusID: 3, positions: [{ positionID: 3384520391, units: 0.25, rate: 240.7, occurred: '2026-12-05T15:07:54.088Z' }] });
+  assert.deepEqual(await broker.lookupClose(13904638), { state: 'filled', positionId: 3384520391, remainingUnits: 1 });
+  positions = [];
+  assert.deepEqual(await broker.lookupClose(13904638), { state: 'filled', positionId: 3384520391, remainingUnits: 0 });
+});
+
+test('Spec closes: a close is sent on the v1 Demo route with its instrument and returns the close order number', async () => {
+  const { broker, calls } = brokerAnswering(() => ({ token: '7f1da128-f516-4710-8474-915566c4b22e', orderForClose: { orderID: 13904638, statusID: 1 } }));
+  assert.deepEqual(await broker.close(3384520391, 1001, REQUEST_ID), { orderId: 13904638 });
+  assert.equal(calls[0].path, '/api/v1/trading/execution/demo/market-close-orders/positions/3384520391');
+  assert.deepEqual(calls[0].body, { InstrumentID: 1001 });
+  assert.deepEqual(calls[0].credentials, WRITE);
+});
+
+test('Spec cancel and stop edits: both go on the Write key to their v2 Demo routes', async () => {
+  const { broker, calls } = brokerAnswering(input => input.method === 'DELETE' ? { token: '7f1da128-f516-4710-8474-915566c4b22e' }
+    : { operationId: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890', positionId: 3384520391, referenceId: REQUEST_ID });
+  await broker.cancel(13902598, REQUEST_ID);
+  await broker.editStops(3384520391, { stopLossRate: 233.73, takeProfitRate: 248.04 }, REQUEST_ID);
+  assert.deepEqual(calls.map(call => [call.method, call.path]), [['DELETE', '/api/v2/trading/execution/demo/orders/13902598'], ['PATCH', '/api/v2/trading/demo/positions/3384520391']]);
+  assert.deepEqual(calls[1].body, { stopLossRate: 233.73, stopLossType: 'fixed', takeProfitRate: 248.04 });
+  assert.ok(calls.every(call => call.credentials === WRITE));
+});
+
+test('Practice-desk lesson: the portfolio reads positionID or positionId and subtracts cash set aside for orders', async () => {
+  const { broker } = brokerAnswering(() => ({ clientPortfolio: { credit: 99930.14, ordersForOpen: [{ mirrorId: 0, amount: 60.35 }, { mirrorId: 7, amount: 500 }],
+    orders: [{ amount: 10.005 }], positions: [{ positionID: 3384520391, instrumentID: 1001, units: 0.25, openRate: 241.4, stopLossRate: 0, takeProfitRate: 0 },
+      { positionId: 3384520392, instrumentId: 1002 }] } }));
+  const portfolio = await broker.portfolio();
+  assert.equal(portfolio.cashCents, 9993014 - 7010 - 1001);
+  assert.deepEqual(portfolio.positions.map(position => position.positionId), [3384520391, 3384520392]);
+  assert.equal(portfolio.positions[0].instrumentId, 1001);
+});
+
+test('Practice-desk lesson: eligibility accepts both the documented and the live spellings', async () => {
+  const documented = { ...liveAapl, symbol: 'MSFT', instrumentId: 1004, unitsQuantityType: 'FractionalUnits', allowedOrderQuantityType: 'Both',
+    leverageConfigs: [{ settlementType: 'REAL', direction: 'LONG', leverageValues: [1], isPotential: false, minPositionAmount: 10 }] };
+  const { broker, calls } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [liveAapl, documented] }));
+  const [aapl, msft, vod] = await broker.eligibility(['AAPL', 'MSFT', 'VOD.L']);
+  assert.deepEqual(calls[0].body, { symbols: ['AAPL', 'MSFT', 'VOD.L'], currency: 'USD' });
+  assert.deepEqual(aapl, { symbol: 'AAPL', instrumentId: 1001, canOpen: true, canClose: true, fractionalUnits: true, maxUnits: 5841, minimumCents: 1000,
+    allowedOrderQuantityType: 'all', unitsQuantityType: 'fractional' });
+  assert.equal(msft.canOpen, true);
+  assert.equal(msft.fractionalUnits, true);
+  assert.equal(vod.canOpen, false);
+  assert.equal(vod.instrumentId, null);
+});
+
+test('Practice-desk lesson: two eligible leverage configurations leave the stock closed to new orders', async () => {
+  const config = liveAapl.leverageConfigs[0];
+  const { broker } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [{ ...liveAapl, leverageConfigs: [config, { ...config, minPositionAmount: 100 }] }] }));
+  assert.equal((await broker.eligibility(['AAPL']))[0].canOpen, false);
+});
+
+test('Spec market data: search keeps exact symbol matches, rates and candles keep their prices', async () => {
+  const { broker, calls } = brokerAnswering(input => {
+    if (input.path.endsWith('/search')) return { page: 1, pageSize: 2, totalItems: 2, items: [
+      { instrumentId: 2045, internalSymbolFull: 'VOD.L', displayname: 'Vodafone Group', exchangeID: 7, isOpen: true, currentRate: 67.75 },
+      { instrumentId: 9999, internalSymbolFull: 'VOD.L.X', displayname: 'Other', exchangeID: 7, isOpen: true, currentRate: 1 }] };
+    if (input.path.endsWith('/rates')) return { rates: [{ instrumentID: 2045, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z', priceRateID: 1 }] };
+    return { interval: 'OneDay', candles: [{ instrumentId: 2045, candles: [{ instrumentID: 2045, fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }] }] };
+  });
+  assert.deepEqual(await broker.search('VOD.L'), [{ instrumentId: 2045, symbol: 'VOD.L', displayName: 'Vodafone Group', exchangeId: 7, isOpen: true, currentRate: 67.75 }]);
+  assert.deepEqual(await broker.rates([2045]), [{ instrumentId: 2045, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z' }]);
+  assert.deepEqual(await broker.candles(2045, 'OneDay', 5), [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }]);
+  assert.deepEqual(calls.map(call => call.path), ['/api/v1/market-data/search', '/api/v1/market-data/instruments/rates', '/api/v1/market-data/instruments/2045/history/candles/desc/OneDay/5']);
+  assert.ok(calls.every(call => call.credentials === READ));
+});
+
+test('Spec keys: a missing Write key stops an order before it is sent', async () => {
+  const calls: SendInput[] = [];
+  const broker = createEtoroBroker({ vault: { read: async () => READ, write: async () => { throw new Error('missing'); } }, send: async input => { calls.push(input); return {}; } });
+  await assert.rejects(broker.cancel(13902598, REQUEST_ID), NotSentError);
+  assert.equal(calls.length, 0);
+});

@@ -1,0 +1,130 @@
+// Intent: the approved adapter spec's transport - x-api-key, x-user-key, UUID x-request-id, 10 s
+// timeout, 1 MB cap, honour 429 Retry-After, separate budgets for trading (20/min) and market data (60/min).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setImmediate as tick } from 'node:timers/promises';
+import { createTransport, BrokerStatusError, BrokerUnconfirmedError, NotSentError, retryAfterMs } from './transport.ts';
+import { routes } from './routes.ts';
+import { scriptedRequest, manualClock } from './test-request.ts';
+
+const credentials = { app: 'example-public-key', user: 'example-private-key' };
+const requestId = '9558c3ac-554e-4474-a30d-179c8131c3a9';
+const OK = { status: 200, body: '{"orderId":13902598}' };
+
+test('Spec transport: a request carries the key pair and request id and goes to the eToro origin', async () => {
+  const { request, sent } = scriptedRequest(() => OK);
+  const send = createTransport({ request });
+  assert.deepEqual(await send({ ...routes.open(), credentials, requestId, body: { action: 'open' } }), { orderId: 13902598 });
+  assert.equal(sent[0].url.href, 'https://public-api.etoro.com/api/v2/trading/execution/demo/orders');
+  assert.equal(sent[0].method, 'POST');
+  assert.equal(sent[0].headers['x-api-key'], 'example-public-key');
+  assert.equal(sent[0].headers['x-user-key'], 'example-private-key');
+  assert.equal(sent[0].headers['x-request-id'], requestId);
+  assert.equal(sent[0].body, '{"action":"open"}');
+});
+
+test('Spec transport: a generated request id is a UUID', async () => {
+  const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{}' }));
+  await createTransport({ request })({ ...routes.portfolio(), credentials });
+  assert.match(sent[0].headers['x-request-id'], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+});
+
+test('Spec transport: a disallowed route, missing keys or a malformed request id never reach the network', async () => {
+  const { request, sent } = scriptedRequest(() => OK);
+  const send = createTransport({ request });
+  await assert.rejects(send({ method: 'POST', path: '/api/v2/trading/execution/orders', credentials }), NotSentError);
+  await assert.rejects(send({ ...routes.portfolio(), credentials: { app: 'example-public-key', user: '' } }), NotSentError);
+  await assert.rejects(send({ ...routes.portfolio(), credentials, requestId: 'not-a-uuid' }), NotSentError);
+  assert.equal(sent.length, 0);
+});
+
+test('Spec transport: no answer within 10 seconds leaves the outcome unconfirmed', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { request } = scriptedRequest(() => 'hang');
+  const seen: { outcome: unknown } = { outcome: 'waiting' };
+  const pending = createTransport({ request })({ ...routes.portfolio(), credentials }).catch(error => { seen.outcome = error; });
+  await tick(); await tick();
+  t.mock.timers.tick(9_999);
+  await tick();
+  assert.ok(seen.outcome === 'waiting', 'still waiting at 9.999 s');
+  t.mock.timers.tick(1);
+  await pending;
+  assert.ok(Object(seen.outcome) instanceof BrokerUnconfirmedError);
+});
+
+test('Spec transport: an answer over 1 MB is refused and one of exactly 1 MB is read', async () => {
+  const exact = Buffer.from(`"${'a'.repeat(1_048_574)}"`);
+  const { request: atCap } = scriptedRequest(() => ({ status: 200, body: exact }));
+  assert.equal(((await createTransport({ request: atCap })({ ...routes.portfolio(), credentials })) as string).length, 1_048_574);
+  const { request: overCap } = scriptedRequest(() => ({ status: 200, body: Buffer.concat([exact, Buffer.from(' ')]) }));
+  await assert.rejects(createTransport({ request: overCap })({ ...routes.portfolio(), credentials }), BrokerUnconfirmedError);
+});
+
+test('Spec transport: an error status is a definite answer, a dropped connection is unconfirmed', async () => {
+  const { request: refused } = scriptedRequest(() => ({ status: 400, body: '{"errorCode":"InvalidLimitRate"}' }));
+  const error = await createTransport({ request: refused })({ ...routes.open(), credentials, body: {} }).catch(caught => caught);
+  assert.ok(error instanceof BrokerStatusError);
+  assert.equal(error.status, 400);
+  const { request: dropped } = scriptedRequest(() => 'network-error');
+  await assert.rejects(createTransport({ request: dropped })({ ...routes.open(), credentials, body: {} }), BrokerUnconfirmedError);
+});
+
+test('Spec transport: Retry-After is read as seconds or a date', () => {
+  assert.equal(retryAfterMs('7', 0), 7_000);
+  assert.equal(retryAfterMs('Sat, 05 Dec 2026 12:00:30 GMT', Date.parse('2026-12-05T12:00:00Z')), 30_000);
+});
+
+test('Spec transport: after a 429 a read waits for Retry-After and is repeated once; a write is not repeated', async () => {
+  const clock = manualClock();
+  let reads = 0;
+  const { request, sent } = scriptedRequest(entry => {
+    if (entry.method === 'GET') return ++reads === 1 ? { status: 429, headers: { 'retry-after': '5' } } : { status: 200, body: '{"ok":true}' };
+    return { status: 429, headers: { 'retry-after': '5' } };
+  });
+  const send = createTransport({ request, clock });
+  const read = send({ ...routes.portfolio(), credentials });
+  while (clock.sleeping === 0) await tick();
+  assert.equal(sent.length, 1);
+  clock.advance(4_999);
+  await tick();
+  assert.equal(sent.length, 1);
+  clock.advance(1);
+  assert.deepEqual(await read, { ok: true });
+  assert.equal(sent.length, 2);
+
+  const write = await send({ ...routes.open(), credentials, body: {} }).catch((error: BrokerStatusError) => error);
+  assert.ok(write instanceof BrokerStatusError);
+  assert.equal(write.status, 429);
+  assert.equal(write.retryAfterMs, 5_000);
+  assert.equal(sent.filter(entry => entry.method === 'POST').length, 1);
+});
+
+test('Spec transport: the 21st trading request in a minute waits while market data still goes', async () => {
+  const clock = manualClock();
+  const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{}' }));
+  const send = createTransport({ request, clock });
+  for (let i = 0; i < 20; i++) await send({ ...routes.eligibility(), credentials, body: {} });
+  const twentyFirst = send({ ...routes.eligibility(), credentials, body: {} });
+  await send({ ...routes.rates([1001]), credentials });
+  assert.equal(sent.length, 21);
+  assert.equal(sent[20].url.pathname, '/api/v1/market-data/instruments/rates');
+  clock.advance(59_999);
+  await tick();
+  assert.equal(sent.length, 21);
+  clock.advance(1);
+  await twentyFirst;
+  assert.equal(sent.length, 22);
+});
+
+test('Spec transport: the 61st market data request in a minute waits', async () => {
+  const clock = manualClock();
+  const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{}' }));
+  const send = createTransport({ request, clock });
+  for (let i = 0; i < 60; i++) await send({ ...routes.rates([1001]), credentials });
+  const sixtyFirst = send({ ...routes.rates([1001]), credentials });
+  await tick(); await tick();
+  assert.equal(sent.length, 60);
+  clock.advance(60_000);
+  await sixtyFirst;
+  assert.equal(sent.length, 61);
+});
