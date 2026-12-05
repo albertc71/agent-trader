@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as tick } from 'node:timers/promises';
-import { createTransport, BrokerStatusError, BrokerUnconfirmedError, NotSentError, retryAfterMs } from './transport.ts';
+import { createTransport, BrokerStatusError, BrokerUnconfirmedError, NotSentError, retryAfterMs, refusedBeforeExecution } from './transport.ts';
 import { routes } from './routes.ts';
 import { scriptedRequest, manualClock } from './test-request.ts';
 
@@ -60,13 +60,21 @@ test('Spec transport: an answer over 1 MB is refused and one of exactly 1 MB is 
   await assert.rejects(createTransport({ request: overCap })({ ...routes.portfolio(), credentials }), BrokerUnconfirmedError);
 });
 
-test('Spec transport: an error status is a definite answer, a dropped connection is unconfirmed', async () => {
+test('Spec transport: an error status comes back with its status, a dropped connection is unconfirmed', async () => {
   const { request: refused } = scriptedRequest(() => ({ status: 400, body: '{"errorCode":"InvalidLimitRate"}' }));
   const error = await createTransport({ request: refused })({ ...routes.open(), credentials, body: {} }).catch(caught => caught);
   assert.ok(error instanceof BrokerStatusError);
   assert.equal(error.status, 400);
   const { request: dropped } = scriptedRequest(() => 'network-error');
   await assert.rejects(createTransport({ request: dropped })({ ...routes.open(), credentials, body: {} }), BrokerUnconfirmedError);
+});
+
+// Intent: an unknown outcome is never resent, so only a status that proves eToro acted on nothing
+// may count as a refusal.
+test('Spec never resend: only a 4xx other than 408 and 409 proves the request was refused before execution', () => {
+  for (const status of [400, 401, 403, 404, 422, 429]) assert.equal(refusedBeforeExecution(new BrokerStatusError(status, null, '')), true, `HTTP ${status}`);
+  for (const status of [301, 304, 408, 409, 500, 502, 503, 504]) assert.equal(refusedBeforeExecution(new BrokerStatusError(status, null, '')), false, `HTTP ${status}`);
+  assert.equal(refusedBeforeExecution(new BrokerUnconfirmedError('connection failed')), false);
 });
 
 test('Spec transport: Retry-After is read as seconds or a date', () => {

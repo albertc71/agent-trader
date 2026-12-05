@@ -112,6 +112,86 @@ test('Spec journal: an eToro error answer is refused and frees the instrument', 
   journal.close();
 });
 
+test('Spec never resend: a 5xx, 408 or 409 answer leaves the order unknown and its stock locked', async t => {
+  for (const status of [500, 504, 408, 409]) {
+    const journal = openJournal(join(tempDir(t), `journal-${status}.sqlite`));
+    let sends = 0;
+    const { request } = scriptedRequest(() => { sends++; return { status, body: '{"errorCode":"Internal"}' }; });
+    const broker = createEtoroBroker({ send: createTransport({ request }), vault: keys });
+    const intent = await journal.submitOpen(broker, AAPL);
+    assert.equal(intent.state, 'unknown', `HTTP ${status}`);
+    assert.match(intent.detail!, new RegExp(`HTTP ${status}`));
+    await assert.rejects(journal.submitOpen(broker, AAPL), /unresolved intent already covers instrument:1001/);
+    assert.equal(sends, 1, `HTTP ${status}`);
+    journal.close();
+  }
+});
+
+// The live Demo close of position 3384520391 answered order 13904638.
+function closeBroker() {
+  const answers: { state: string; positionId?: number; remainingUnits?: number }[] = [];
+  let closes = 0;
+  return {
+    answers,
+    sends: () => closes,
+    close: async () => { closes++; return { orderId: 13904638 }; },
+    lookupOpen: async (): Promise<OpenState> => ({ state: 'unknown' }),
+    lookupClose: async () => (answers.shift() ?? { state: 'pending' }) as Awaited<ReturnType<Lookups['lookupClose']>>,
+    portfolio: async () => ({ cashCents: 0, positions: [] }),
+  };
+}
+
+test('Spec journal: a close is settled only by a fill of its own position with nothing left', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const broker = closeBroker();
+  const close = await journal.submitClose(broker, 3384520391, 1001);
+  assert.equal(close.state, 'accepted');
+  assert.equal(close.orderId, 13904638);
+  broker.answers.push({ state: 'filled', positionId: 3384520392, remainingUnits: 0 });
+  await journal.reconcile(broker);
+  assert.equal(journal.get(close.id)!.state, 'accepted');
+  assert.match(journal.get(close.id)!.detail!, /reports position 3384520392/);
+  broker.answers.push({ state: 'filled', positionId: 3384520391, remainingUnits: 1 });
+  await journal.reconcile(broker);
+  assert.equal(journal.get(close.id)!.state, 'partial');
+  assert.equal(journal.get(close.id)!.detail, null);
+  await assert.rejects(journal.submitClose(broker, 3384520391, 1001), /unresolved intent already covers position:3384520391/);
+  broker.answers.push({ state: 'filled', positionId: 3384520391, remainingUnits: 0 });
+  await journal.reconcile(broker);
+  assert.equal(journal.get(close.id)!.state, 'closed');
+  assert.equal(broker.sends(), 1);
+  journal.close();
+});
+
+test('Spec journal: a close that ended part-filled keeps its position locked and is not looked up again', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const broker = closeBroker();
+  const close = await journal.submitClose(broker, 3384520391, 1001);
+  broker.answers.push({ state: 'terminal-partial' });
+  await journal.reconcile(broker);
+  assert.equal(journal.get(close.id)!.state, 'terminal-partial');
+  const lookupsBefore = journal.get(close.id)!.lookups;
+  broker.answers.push({ state: 'filled', positionId: 3384520391, remainingUnits: 0 });
+  await journal.reconcile(broker);
+  assert.equal(journal.get(close.id)!.state, 'terminal-partial');
+  assert.equal(journal.get(close.id)!.lookups, lookupsBefore);
+  await assert.rejects(journal.submitClose(broker, 3384520391, 1001), /unresolved intent already covers position:3384520391/);
+  assert.equal(broker.sends(), 1);
+  journal.close();
+});
+
+test('Spec journal: a failed lookup note is cleared by the next good lookup', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const broker = closeBroker();
+  const close = await journal.submitClose(broker, 3384520391, 1001);
+  await journal.reconcile({ ...broker, lookupClose: async () => { throw new Error('ECONNRESET'); } });
+  assert.match(journal.get(close.id)!.detail!, /Lookup failed: ECONNRESET/);
+  await journal.reconcile(broker);
+  assert.equal(journal.get(close.id)!.state, 'pending');
+  assert.equal(journal.get(close.id)!.detail, null);
+  journal.close();
+});
+
 test('Spec journal: cancel and stop edits are settled by lookup, not by their acceptance', async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   let status = 6;
@@ -153,30 +233,43 @@ test('Spec journal: reconciliation runs every minute', async t => {
   journal.close();
 });
 
-// Rule: each saved intent reaches eToro at most once, and while an intent for an instrument is
-// unresolved no new order for that instrument is sent, whatever the order of submits, eToro
-// answers, lookups and restarts.
-type Step = 'submit:accepted' | 'submit:refused' | 'submit:lost' | 'submit:crash' | 'restart' | 'lookup:pending' | 'lookup:filled' | 'lookup:cancelled' | 'lookup:fails';
-const STEPS: Step[] = ['submit:accepted', 'submit:refused', 'submit:lost', 'submit:crash', 'restart', 'lookup:pending', 'lookup:filled', 'lookup:cancelled', 'lookup:fails'];
+// Rule: each saved intent reaches eToro at most once, and while an intent for a stock or position is
+// unresolved no new order for it is sent, whatever the order of submits, eToro answers, lookups and
+// restarts. Checked for opens and for closes.
+type Step = 'submit:accepted' | 'submit:refused' | 'submit:lost' | 'submit:5xx' | 'submit:crash' | 'restart'
+  | 'lookup:pending' | 'lookup:filled' | 'lookup:cancelled' | 'lookup:terminal' | 'lookup:fails';
+const STEPS: Step[] = ['submit:accepted', 'submit:refused', 'submit:lost', 'submit:5xx', 'submit:crash', 'restart',
+  'lookup:pending', 'lookup:filled', 'lookup:cancelled', 'lookup:terminal', 'lookup:fails'];
 const DEPTH = 3;
+const KINDS = ['open', 'close'] as const;
+type Kind = typeof KINDS[number];
+const POSITION = 3384520391;
 
-async function runSequence(path: string, sequence: Step[]) {
+async function runSequence(path: string, kind: Kind, sequence: Step[]) {
+  const label = `${kind}: ${sequence.join(' > ')}`;
   const sentIds: string[] = [];
   let lookupAnswer: Step = 'lookup:pending';
   let nextOrder = 13902598;
   const lookups: Lookups = {
     lookupOpen: async ({ orderId }) => {
       if (lookupAnswer === 'lookup:fails') throw new Error('ECONNRESET');
-      if (lookupAnswer === 'lookup:filled') return { state: 'filled', orderId, positionId: 3384520391 };
+      if (lookupAnswer === 'lookup:filled') return { state: 'filled', orderId, positionId: POSITION };
+      if (lookupAnswer === 'lookup:terminal') return { state: 'partial-terminal', orderId, positionId: POSITION };
       if (lookupAnswer === 'lookup:cancelled') return { state: 'cancelled', executed: false };
       return { state: 'pending' };
     },
-    lookupClose: async () => ({ state: 'unknown' }),
+    lookupClose: async () => {
+      if (lookupAnswer === 'lookup:fails') throw new Error('ECONNRESET');
+      if (lookupAnswer === 'lookup:filled') return { state: 'filled', positionId: POSITION, remainingUnits: 0 };
+      if (lookupAnswer === 'lookup:terminal') return { state: 'terminal-partial' };
+      if (lookupAnswer === 'lookup:cancelled') return { state: 'cancelled', executed: false };
+      return { state: 'pending' };
+    },
     portfolio: async () => ({ cashCents: 0, positions: [] }),
   };
   // Model of the rule, kept apart from the journal: each sent intent that may have made an order,
-  // and whether it has an order number a lookup can settle. The instrument is busy while any is open.
-  const model: { numbered: boolean; open: boolean }[] = [];
+  // and whether a lookup by order number can still settle it. The subject is busy while any is open.
+  const model: { settleable: boolean; open: boolean }[] = [];
   const busy = () => model.some(intent => intent.open);
   let journal = openJournal(path);
   const journals = [journal];
@@ -185,44 +278,53 @@ async function runSequence(path: string, sequence: Step[]) {
       const allowed = !busy();
       const before = sentIds.length;
       const outcome = step.slice('submit:'.length);
-      const broker = { open: async (_order: OpenOrder, requestId: string) => {
+      const answer = async (requestId: string) => {
         sentIds.push(requestId);
         if (outcome === 'accepted') return { orderId: nextOrder++ };
         if (outcome === 'refused') throw new BrokerStatusError(400, null, 'rejected');
+        if (outcome === '5xx') throw new BrokerStatusError(503, null, 'unavailable');
         if (outcome === 'lost') throw new BrokerUnconfirmedError('connection failed');
         return new Promise<never>(() => {});
-      } };
+      };
+      const submit = () => kind === 'open'
+        ? journal.submitOpen({ open: (_order: OpenOrder, requestId: string) => answer(requestId) }, AAPL)
+        : journal.submitClose({ close: (_position: number, _instrument: number, requestId: string) => answer(requestId) }, POSITION, 1001);
       if (outcome === 'crash') {
-        void journal.submitOpen(broker, AAPL).catch(() => undefined);
+        void submit().catch(() => undefined);
         await new Promise(resolve => setImmediate(resolve));
         journal = openJournal(path);
         journals.push(journal);
       } else {
-        await journal.submitOpen(broker, AAPL).catch(() => undefined);
+        await submit().catch(() => undefined);
       }
-      assert.equal(sentIds.length - before, allowed ? 1 : 0, `send allowed=${allowed} in ${sequence.join(' > ')}`);
-      if (allowed && outcome !== 'refused') model.push({ numbered: outcome === 'accepted', open: true });
+      assert.equal(sentIds.length - before, allowed ? 1 : 0, `send allowed=${allowed} in ${label}`);
+      if (allowed && outcome !== 'refused') model.push({ settleable: outcome === 'accepted', open: true });
     } else if (step === 'restart') {
       journal = openJournal(path);
       journals.push(journal);
     } else {
       lookupAnswer = step;
       await journal.reconcile(lookups);
-      // Only an intent with an order number can be settled by lookup.
-      if (step === 'lookup:filled' || step === 'lookup:cancelled') for (const intent of model) if (intent.numbered) intent.open = false;
+      for (const intent of model) {
+        if (!intent.settleable || !intent.open) continue;
+        if (step === 'lookup:filled' || step === 'lookup:cancelled') intent.open = false;
+        // An open that ended part-filled holds a position and is settled; a close that ended
+        // part-filled needs a person and is never settled by a later lookup.
+        if (step === 'lookup:terminal') { if (kind === 'open') intent.open = false; else intent.settleable = false; }
+      }
     }
-    assert.equal(new Set(sentIds).size, sentIds.length, `an intent was sent twice in ${sequence.join(' > ')}`);
+    assert.equal(new Set(sentIds).size, sentIds.length, `an intent was sent twice in ${label}`);
   }
   for (const item of journals) item.close();
 }
 
-test(`Formal verification (bounded, every sequence of ${DEPTH} steps over ${STEPS.length} events): an unresolved intent is never sent again`, async t => {
+test(`Formal verification (bounded, every sequence of ${DEPTH} steps over ${STEPS.length} events, for opens and closes): an unresolved intent is never sent again`, { timeout: 600_000 }, async t => {
   const dir = tempDir(t);
   let run = 0;
-  const walk = async (prefix: Step[]): Promise<void> => {
-    if (prefix.length === DEPTH) { await runSequence(join(dir, `run-${run++}.sqlite`), prefix); return; }
-    for (const step of STEPS) await walk([...prefix, step]);
+  const walk = async (kind: Kind, prefix: Step[]): Promise<void> => {
+    if (prefix.length === DEPTH) { await runSequence(join(dir, `run-${run++}.sqlite`), kind, prefix); return; }
+    for (const step of STEPS) await walk(kind, [...prefix, step]);
   };
-  await walk([]);
-  assert.equal(run, STEPS.length ** DEPTH);
+  for (const kind of KINDS) await walk(kind, []);
+  assert.equal(run, KINDS.length * STEPS.length ** DEPTH);
 });

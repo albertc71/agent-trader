@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { BrokerStatusError, NotSentError } from '../broker/transport.ts';
+import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/transport.ts';
 import type { EtoroBroker, OpenOrder } from '../broker/etoro.ts';
 
 // Every order intent is written to SQLite before it is sent, and an intent is sent exactly once:
@@ -12,12 +12,13 @@ export type IntentKind = 'open' | 'close' | 'cancel' | 'edit';
 
 // saved: written, send not answered yet. refused: eToro answered with an error or nothing was sent,
 // so no order exists. accepted: eToro took it and gave an order number where it has one.
-// unknown: no usable answer, so the order may or may not exist.
+// unknown: no usable answer, so the order may or may not exist. terminal-partial: a close eToro
+// ended part-filled, which a person reconciles in eToro, so it keeps holding its position.
 export type IntentState =
   | 'saved' | 'refused' | 'accepted' | 'unknown' | 'pending' | 'partial'
   | 'filled' | 'partial-terminal' | 'filled-closed' | 'rejected' | 'cancelled' | 'closed' | 'terminal-partial' | 'done';
 
-export const UNRESOLVED: readonly IntentState[] = ['saved', 'accepted', 'unknown', 'pending', 'partial'];
+export const UNRESOLVED: readonly IntentState[] = ['saved', 'accepted', 'unknown', 'pending', 'partial', 'terminal-partial'];
 
 export interface Intent {
   id: string;
@@ -69,20 +70,21 @@ function toIntent(row: Record<string, any>): Intent {
 
 export function openJournal(path: string, now: () => Date = () => new Date()) {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
 
   const stamp = () => now().toISOString();
   const insertEvent = db.prepare('INSERT INTO intent_events (intent_id, at, state, detail) VALUES (?, ?, ?, ?)');
   const getRow = db.prepare('SELECT * FROM intents WHERE id = ?');
 
-  function update(id: string, state: IntentState, fields: { orderId?: number; positionId?: number; detail?: string; lookup?: boolean } = {}) {
+  // detail: undefined keeps the saved text, null clears it.
+  function update(id: string, state: IntentState, fields: { orderId?: number; positionId?: number; detail?: string | null; lookup?: boolean } = {}) {
     const at = stamp();
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(`UPDATE intents SET state = ?, order_id = COALESCE(?, order_id), position_id = COALESCE(?, position_id),
-        detail = COALESCE(?, detail), lookups = lookups + ?, updated_at = ? WHERE id = ?`)
-        .run(state, fields.orderId ?? null, fields.positionId ?? null, fields.detail ?? null, fields.lookup ? 1 : 0, at, id);
+        detail = CASE WHEN ? THEN ? ELSE detail END, lookups = lookups + ?, updated_at = ? WHERE id = ?`)
+        .run(state, fields.orderId ?? null, fields.positionId ?? null, fields.detail === undefined ? 0 : 1, fields.detail ?? null, fields.lookup ? 1 : 0, at, id);
       insertEvent.run(id, at, state, fields.detail ?? null);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -117,14 +119,19 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
 
+    let result: { orderId?: number };
     try {
-      const result = await sendOnce(id);
-      update(id, 'accepted', { orderId: result.orderId });
+      result = await sendOnce(id);
     } catch (error) {
       if (error instanceof NotSentError) update(id, 'refused', { detail: error.message });
-      else if (error instanceof BrokerStatusError) update(id, 'refused', { detail: `HTTP ${error.status} ${error.detail}`.slice(0, 500) });
-      else update(id, 'unknown', { detail: error instanceof Error ? error.message : 'Unknown failure' });
+      else if (error instanceof BrokerStatusError) {
+        update(id, refusedBeforeExecution(error) ? 'refused' : 'unknown', { detail: `HTTP ${error.status} ${error.detail}`.slice(0, 500) });
+      } else update(id, 'unknown', { detail: error instanceof Error ? error.message : 'Unknown failure' });
+      return get(id)!;
     }
+    // Kept apart from the send's error handling: a failure to record an accepted order must not be
+    // mistaken for a failed send. The row then stays saved, which still blocks its subject.
+    update(id, 'accepted', { orderId: result.orderId });
     return get(id)!;
   }
 
@@ -138,33 +145,37 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     submit('edit', `position-stops:${positionId}`, { positionId, ...stops }, async requestId => { await broker.editStops(positionId, stops, requestId); return {}; });
 
   // Settles each unresolved intent by lookup. It never sends an order. An unknown open or close
-  // without an order number cannot be looked up and stays unknown for a person to reconcile.
+  // without an order number cannot be looked up, and a terminal-partial close needs a person; both
+  // stay unresolved for a person to reconcile in eToro.
   async function reconcile(broker: Lookups): Promise<Intent[]> {
     let portfolio: Awaited<ReturnType<Lookups['portfolio']>> | null = null;
     const loadPortfolio = async () => portfolio ??= await broker.portfolio();
     for (const intent of unresolved()) {
-      if (intent.state === 'saved') continue;
+      if (intent.state === 'saved' || intent.state === 'terminal-partial') continue;
       const payload = intent.payload as Record<string, any>;
       try {
         if (intent.kind === 'open' && intent.orderId) {
           const result = await broker.lookupOpen({ orderId: intent.orderId, instrumentId: payload.instrumentId, symbol: payload.symbol });
           const positionId = 'positionId' in result ? result.positionId : undefined;
-          update(intent.id, result.state === 'unknown' ? intent.state : result.state, { positionId, lookup: true });
+          update(intent.id, result.state === 'unknown' ? intent.state : result.state, { positionId, detail: null, lookup: true });
         } else if (intent.kind === 'close' && intent.orderId) {
           const result = await broker.lookupClose(intent.orderId);
-          if (result.state === 'filled') update(intent.id, result.remainingUnits === 0 ? 'closed' : 'partial', { positionId: result.positionId, lookup: true });
-          else update(intent.id, result.state === 'unknown' ? intent.state : result.state, { lookup: true });
+          if (result.state === 'filled' && result.positionId !== payload.positionId) {
+            update(intent.id, intent.state, { detail: `Close order ${intent.orderId} reports position ${result.positionId}`, lookup: true });
+          } else if (result.state === 'filled') {
+            update(intent.id, result.remainingUnits === 0 ? 'closed' : 'partial', { positionId: result.positionId, detail: null, lookup: true });
+          } else update(intent.id, result.state === 'unknown' ? intent.state : result.state, { detail: null, lookup: true });
         } else if (intent.kind === 'cancel') {
           // A cancel is settled by its order's own lookup: once that order ends, the cancel is done.
           const result = await broker.lookupOpen({ orderId: payload.orderId, instrumentId: payload.instrumentId, symbol: payload.symbol });
           const settled = !['pending', 'partial', 'unknown'].includes(result.state);
-          update(intent.id, settled ? 'done' : intent.state, { detail: settled ? `Order ${result.state}` : undefined, lookup: true });
+          update(intent.id, settled ? 'done' : intent.state, { detail: settled ? `Order ${result.state}` : null, lookup: true });
         } else if (intent.kind === 'edit') {
           const position = (await loadPortfolio()).positions.find(item => item.positionId === payload.positionId);
           if (!position) update(intent.id, 'done', { detail: 'Position no longer open', lookup: true });
           else if ((payload.stopLossRate === undefined || position.stopLossRate === payload.stopLossRate) &&
                    (payload.takeProfitRate === undefined || position.takeProfitRate === payload.takeProfitRate)) update(intent.id, 'done', { detail: 'Stops applied', lookup: true });
-          else update(intent.id, intent.state, { lookup: true });
+          else update(intent.id, intent.state, { detail: null, lookup: true });
         }
       } catch (error) {
         update(intent.id, intent.state, { detail: `Lookup failed: ${error instanceof Error ? error.message : 'unknown'}`, lookup: true });

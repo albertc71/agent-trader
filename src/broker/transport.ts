@@ -45,7 +45,8 @@ export class NotSentError extends Error {
   }
 }
 
-// eToro answered with a status outside 2xx, so the request was received and not carried out.
+// eToro answered with a status outside 2xx. Only some statuses prove the request was not carried
+// out; see refusedBeforeExecution.
 export class BrokerStatusError extends Error {
   readonly status: number;
   readonly retryAfterMs: number | null;
@@ -57,6 +58,13 @@ export class BrokerStatusError extends Error {
     this.retryAfterMs = retryAfterMs;
     this.detail = detail;
   }
+}
+
+// A 4xx answer is a client error eToro raises before acting on the request, so no order exists.
+// 408 (timeout) and 409 (conflict) can follow work already started, and a 3xx or 5xx says nothing
+// about what eToro did, so those leave the outcome unknown.
+export function refusedBeforeExecution(error: unknown): boolean {
+  return error instanceof BrokerStatusError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 409;
 }
 
 // No usable answer arrived (timeout, network failure, oversized or unreadable body), so whether
