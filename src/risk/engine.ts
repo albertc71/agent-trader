@@ -348,7 +348,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     // worked out from every reading by that time, not by arrival: the day's start is its earliest
     // reading and the pause stands while any of the day's readings is 2% under it, a peak counts
     // only against readings taken after it, and an older reading never replaces the latest. A
-    // reading later than every other one, the usual case, needs only the saved values.
+    // reading later than every other one, the usual case, needs only the saved values. Readings
+    // with the same time cannot be ordered, so the latest equity is the lowest of them, whichever
+    // arrived first, and only a strictly later reading lists the positions to close.
     const at = new Date(readAt).toISOString();
     const day = londonDate(new Date(readAt));
     const pauses = (start: number, low: number) => low * 10_000 <= start * (10_000 - bps(config.dayLossPausePct));
@@ -356,12 +358,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     let newest = false;
     const loss = store.transaction(() => {
       const state = store.lossState();
-      // The same time with the same equity is the same reading seen again; the same time with
-      // another equity cannot be ordered against it, so it is handled as a delayed reading.
-      const repeat = state.lastAt === at && state.lastCents === equity;
-      newest = repeat || state.lastAt === null || at > state.lastAt;
-      if (repeat) return store.lossState();
-      store.addReading(at, equity, 'reading');
+      // A reading already saved changes nothing, so its rules are not worked out again.
+      if (!store.addReading(at, equity, 'reading')) return store.lossState();
+      newest = state.lastAt === null || at > state.lastAt;
       if (newest) {
         if (state.day === null || day > state.day) { store.set('loss.day', day); store.set('loss.dayStart', equity); }
         else if (day === state.day && pauses(state.dayStartCents!, equity) && state.pausedDay !== day) store.set('loss.pausedDay', day);
@@ -375,9 +374,10 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       if (day === state.day) {
         const { firstCents, lowCents } = store.dayReadings(day)!;
         if (firstCents !== state.dayStartCents) store.set('loss.dayStart', firstCents);
-        if (pauses(firstCents, lowCents)) { if (state.pausedDay !== day) store.set('loss.pausedDay', day); } else if (state.pausedDay === day) store.clear('loss.pausedDay');
+        if (lowCents !== null && pauses(firstCents, lowCents)) { if (state.pausedDay !== day) store.set('loss.pausedDay', day); } else if (state.pausedDay === day) store.clear('loss.pausedDay');
       }
-      if (state.restartAt !== null && at < state.restartAt) return store.lossState();
+      if (state.restartAt !== null && at <= state.restartAt) return store.lossState();
+      if (at === state.lastAt && equity < state.lastCents!) store.set('loss.last', equity);
       const since = store.sinceRestart(state.restartAt);
       const peak = since.peakCents!;
       if (peak !== state.peakCents) store.set('loss.peak', peak);
