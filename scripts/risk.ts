@@ -89,7 +89,8 @@ switch (command) {
   case 'equity': {
     const account = readJson(rest[0]);
     const state = engine.markEquity(account);
-    console.log(`Equity ${dollars(account.equityCents)}: day ${state.day} start ${dollars(state.dayStartCents!)}, peak ${dollars(state.peakCents!)}, drawdown ${(state.drawdownBps / 100).toFixed(2)}%, buys paused on ${state.pausedDay ?? '-'}, halted ${state.halted}`);
+    console.log(`Reading ${dollars(account.equityCents)} read at ${account.at}; latest equity ${dollars(state.lastCents!)} read at ${state.lastAt}, which sets the drawdown and buy size`);
+    console.log(`Loss rules: day ${state.day} start ${dollars(state.dayStartCents!)}, peak ${dollars(state.peakCents!)}, drawdown ${(state.drawdownBps / 100).toFixed(2)}%, buys paused on ${state.pausedDay ?? '-'}, halted ${state.halted}`);
     if (state.closeAll.length > 0) console.log(`Close all: ${state.closeAll.map(item => `${item.symbol} position ${item.positionId}`).join(', ')}`);
     if (state.refreshPortfolio) console.log('Halted: this reading is not later than the latest one (older, read at the same time or already seen), so read the portfolio again for the positions to close');
     break;

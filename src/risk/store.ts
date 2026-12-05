@@ -26,6 +26,9 @@ export interface LossState {
   day: string | null;
   dayStartCents: number | null;
   peakCents: number | null;
+  // The highest equity read strictly before the latest reading since the restart, which the
+  // drawdown is measured from; none when no reading came before it.
+  drawdownPeakCents: number | null;
   // The latest portfolio reading by the time it was read, and that time.
   lastCents: number | null;
   lastAt: string | null;
@@ -68,7 +71,8 @@ CREATE TABLE IF NOT EXISTS equity_readings (
   cents INTEGER NOT NULL CHECK (cents > 0),
   source TEXT NOT NULL CHECK (source IN ('reading', 'restart'))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS equity_readings_once ON equity_readings (at, cents, source);
+DROP INDEX IF EXISTS equity_readings_once;
+CREATE UNIQUE INDEX IF NOT EXISTS equity_readings_seen_once ON equity_readings (at, cents) WHERE source = 'reading';
 CREATE INDEX IF NOT EXISTS equity_readings_source ON equity_readings (source, seq);
 CREATE INDEX IF NOT EXISTS equity_readings_day ON equity_readings (day, at);
 `;
@@ -189,7 +193,7 @@ export function openRiskStore(path: string) {
   const positiveCents = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
   const lossHalted = () => readLoss<boolean>('loss.halted', value => typeof value === 'boolean') === true;
   function lossState(): LossState {
-    const state = { day: readLoss<string>('loss.day', calendarDay), dayStartCents: readLoss<number>('loss.dayStart', positiveCents), peakCents: readLoss<number>('loss.peak', positiveCents),
+    const state = { day: readLoss<string>('loss.day', calendarDay), dayStartCents: readLoss<number>('loss.dayStart', positiveCents), peakCents: readLoss<number>('loss.peak', positiveCents), drawdownPeakCents: readLoss<number>('loss.drawdownPeak', positiveCents),
       lastCents: readLoss<number>('loss.last', positiveCents), lastAt: readLoss<string>('loss.lastAt', readingTime), restartAt: readLoss<string>('loss.restartAt', readingTime), pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
     if ((state.day === null) !== (state.dayStartCents === null)) throw new UnreadableStateError('Saved loss.day and loss.dayStart do not match');
     if (state.day !== null && state.peakCents === null) throw new UnreadableStateError('Saved loss.day has no saved peak');

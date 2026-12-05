@@ -140,9 +140,11 @@ const positiveId = (value: unknown): value is number => Number.isSafeInteger(val
 // Jev's scores are probabilities.
 const score = (value: unknown): value is number => typeof value === 'number' && value >= 0 && value <= 1;
 
-function drawdownBps(loss: LossState, equityCents: number) {
-  if (!loss.peakCents || loss.peakCents <= 0) return 0;
-  return Math.max(0, Math.floor((loss.peakCents - equityCents) * 10_000 / loss.peakCents));
+// A fall is measured from a peak read before the latest reading, never from one read at its time.
+function drawdownBps(loss: LossState) {
+  const peak = loss.drawdownPeakCents;
+  if (!peak || loss.lastCents === null) return 0;
+  return Math.max(0, Math.floor((peak - loss.lastCents) * 10_000 / peak));
 }
 
 const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
@@ -224,7 +226,7 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
   ({ config, now, loss }, sizeCents) => {
     if (loss.halted) return { block: `Halted after a ${config.drawdownHaltPct}% drawdown until restarted` };
     if (loss.pausedDay === londonDate(now)) return { block: `Buys paused after a ${config.dayLossPausePct}% day loss until the next day` };
-    if (drawdownBps(loss, loss.lastCents!) >= bps(config.drawdownHalvePct)) return { clamps: [{ sizeCents: Math.floor(sizeCents / 2), limit: `${config.drawdownHalvePct}% drawdown halves sizes` }] };
+    if (drawdownBps(loss) >= bps(config.drawdownHalvePct)) return { clamps: [{ sizeCents: Math.floor(sizeCents / 2), limit: `${config.drawdownHalvePct}% drawdown halves sizes` }] };
     return null;
   },
   // 8 order shape: the daily order count of buys and closes, the limit inside eToro's band, and leverage 1, so the
@@ -306,7 +308,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       if (loss.halted) throw new NotSentError(`Halted after a ${config.drawdownHaltPct}% drawdown until restarted`);
       if (loss.pausedDay === londonDate(now())) throw new NotSentError(`Buys paused after a ${config.dayLossPausePct}% day loss until the next day`);
       if (loss.lastCents === null) throw new NotSentError('Saved loss state cannot be read');
-      if (!approved.halved && drawdownBps(loss, loss.lastCents) >= bps(config.drawdownHalvePct)) throw new NotSentError(`A ${config.drawdownHalvePct}% drawdown now halves sizes; the buy needs a fresh check`);
+      if (!approved.halved && drawdownBps(loss) >= bps(config.drawdownHalvePct)) throw new NotSentError(`A ${config.drawdownHalvePct}% drawdown now halves sizes; the buy needs a fresh check`);
     };
   }
 
@@ -366,6 +368,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         else if (day === state.day && pauses(state.dayStartCents!, equity) && state.pausedDay !== day) store.set('loss.pausedDay', day);
         const peak = Math.max(state.peakCents ?? equity, equity);
         if (peak !== state.peakCents) store.set('loss.peak', peak);
+        if (state.peakCents !== null) store.set('loss.drawdownPeak', state.peakCents);
         store.set('loss.last', equity); store.set('loss.lastAt', at);
         if (!state.halted && halts(peak, equity)) store.set('loss.halted', true);
         return store.lossState();
@@ -378,6 +381,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       }
       if (state.restartAt !== null && at <= state.restartAt) return store.lossState();
       if (at === state.lastAt && equity < state.lastCents!) store.set('loss.last', equity);
+      if (at < state.lastAt! && equity > (state.drawdownPeakCents ?? 0)) store.set('loss.drawdownPeak', equity);
       const since = store.sinceRestart(state.restartAt);
       const peak = since.peakCents!;
       if (peak !== state.peakCents) store.set('loss.peak', peak);
@@ -387,7 +391,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       if (!state.halted && ((highest !== null && halts(highest, equity)) || (lowest !== null && halts(equity, lowest)))) store.set('loss.halted', true);
       return store.lossState();
     });
-    return { ...loss, drawdownBps: drawdownBps(loss, loss.lastCents!), closeAll: loss.halted && newest ? account.positions : [], refreshPortfolio: loss.halted && !newest };
+    return { ...loss, drawdownBps: drawdownBps(loss), closeAll: loss.halted && newest ? account.positions : [], refreshPortfolio: loss.halted && !newest };
   }
 
   // A person's restart after a halt: the halt clears, and the drawdown is measured from the equity
@@ -396,7 +400,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // still holds until the next day.
   function restart(equityCents: number) {
     if (!Number.isSafeInteger(equityCents) || equityCents <= 0) throw new RangeError('Equity must be a positive whole number of cents');
-    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents);
+    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents); store.clear('loss.drawdownPeak');
       const at = now().toISOString(); store.set('loss.lastAt', at); store.set('loss.restartAt', at); store.addReading(at, equityCents, 'restart'); });
   }
 
