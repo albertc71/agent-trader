@@ -213,6 +213,11 @@ test('Spec unsettled orders: two orders with the same broker payload, approved a
   const second = await engine.placeBuy(journal, { open: async () => { throw new Error('connection reset'); } }, VOD_BUY, capped(0.012715));
   assert.equal(second.intent?.state, 'unknown');
   assert.deepEqual(second.intent?.payload, first.intent?.payload);
+  // A later check approves the same payload again at the lower rate, and nothing is sent: the newest
+  // approval of that payload is not the unsettled order's cost.
+  const later = engine.check(VOD_BUY, { ...capped(0.006), pending: [] });
+  assert.equal(later.approved && later.costCents, 43_440);
+  assert.deepEqual(later.approved && later.order, second.intent?.payload);
   const barc = { ...vodStock(), symbol: 'BARC.L', instrumentId: 3002, quote: { ...vodStock().quote!, instrumentId: 3002 }, eligibility: { ...vodStock().eligibility!, instrumentId: 3002 } };
   const uk = { ...capped(0.012715), stock: barc, plan: { ...ukPlan(), ratings: { 'BARC.L': 'Buy' as const } } };
   uk.account.cashCents = 100_000;
@@ -229,6 +234,37 @@ test('Spec unsettled orders: an unsettled order the engine never approved blocks
   assert.equal(lost.state, 'unknown');
   const placed = await engine.placeBuy(journal, { open: async () => ({ orderId: 1 }) }, AAPL_BUY, inputs());
   assert.equal(blockedAt(placed.verdict), '6: Unsettled orders cannot be read from the journal');
+});
+
+test('Spec gate order: a journal that cannot be read blocks at gate 6, after the gates before it', async t => {
+  const { engine, dir, keep } = engineFor(t);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const unreadable = { ...journal, openExposure: () => { throw new Error('SQLITE_CORRUPT: database disk image is malformed'); } };
+  const closed = inputs();
+  closed.stock.exchangeOpen = false;
+  const broker = recordingBroker();
+  assert.equal(blockedAt((await engine.placeBuy(unreadable, broker, AAPL_BUY, closed)).verdict), '2: Exchange closed');
+  assert.equal(blockedAt((await engine.placeBuy(unreadable, broker, AAPL_BUY, inputs())).verdict), '6: Unsettled orders cannot be read from the journal');
+  assert.deepEqual(broker.sent, []);
+});
+
+test('Spec size caps: an open that the journal settles as filled while a buy is checked counts once, so the last position slot stays free', async t => {
+  const { engine, dir, keep } = engineFor(t);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const broker = recordingBroker();
+  assert.equal((await engine.placeBuy(journal, broker, { ...AAPL_BUY, notionalCents: 10_000 }, inputs())).intent?.state, 'accepted');
+  // A second connection, as reconcile in another process, records the AAPL open as filled just
+  // after each read of the journal; the account snapshot does not list its position yet.
+  const other = keep(new DatabaseSync(join(dir, 'journal.sqlite')));
+  const fill = () => { other.prepare("UPDATE intents SET state = 'filled' WHERE kind = 'open' AND state = 'accepted'").run(); };
+  const reconciling = { ...journal,
+    unresolved: () => { const read = journal.unresolved(); fill(); return read; },
+    openExposure: () => { const read = journal.openExposure(); fill(); return read; } };
+  const snapshot = account();
+  snapshot.positions = Array.from({ length: 6 }, (_, i) => heldPosition(i + 1));
+  const placed = await engine.placeBuy(reconciling, broker, MSFT_BUY, msftInputs(snapshot));
+  assert.equal(placed.intent?.state, 'accepted');
+  assert.deepEqual(broker.sent, ['open AAPL', 'open MSFT']);
 });
 
 test('Spec daily count: the 21st order in a day is blocked, and the next day orders resume', t => {
@@ -386,12 +422,11 @@ for (const [name, change, expected] of ADMISSIONS) {
     probe.exec('PRAGMA busy_timeout = 0');
     const probes: string[] = [];
     let other: Awaited<ReturnType<RiskEngine['placeBuy']>> | null = null;
-    const first: Pick<Journal, 'unresolved' | 'filledOpens' | 'submitOpen'> = {
-      unresolved: () => {
+    const first: Pick<Journal, 'openExposure' | 'submitOpen'> = {
+      openExposure: () => {
         try { probe.exec('BEGIN IMMEDIATE'); probe.exec('ROLLBACK'); probes.push('began'); } catch (error) { probes.push((error as Error).message); }
-        return journal.unresolved();
+        return journal.openExposure();
       },
-      filledOpens: () => journal.filledOpens(),
       submitOpen: async (sender, order) => {
         other = await otherEngine.placeBuy(otherJournal, broker, MSFT_BUY, msftInputs(snapshot));
         return journal.submitOpen(sender, order);
@@ -739,6 +774,28 @@ for (const [name, approvedAt, during, expected] of [
     assert.equal(sentTo(sent).length, expected === 'refused' ? 0 : 1);
   });
 }
+
+test('Spec loss rules: a portfolio reading older than the latest one cannot undo a 5% drawdown recorded while a full-size buy waits', { timeout: 5_000 }, async t => {
+  const { engine, journal, broker, sent, waitThenEngage, time } = await sharedClock(t, '2026-12-04T14:59:10Z');
+  time.advance(50_000);
+  engine.markEquity({ ...account(), equityCents: 10_000_000 }, new Date('2026-12-03T15:00:00Z'));
+  engine.markEquity({ ...account(), equityCents: 9_600_000 }, new Date('2026-12-04T08:00:00Z'));
+  const stale = () => { const input = inputs(); input.account.equityCents = 9_600_000; return input; };
+  const placing = engine.placeBuy(journal, broker, AAPL_BUY, stale());
+  const seen: { staleCheck?: ReturnType<RiskEngine['check']> } = {};
+  await waitThenEngage(() => {
+    // A reading taken at 15:00:05 shows US$94,900, 5.1% under the peak; then a check arrives with
+    // the snapshot read at 14:59:40, still at US$96,000.
+    engine.markEquity({ ...account(), at: '2026-12-04T15:00:05Z', equityCents: 9_490_000 });
+    seen.staleCheck = engine.check({ ...MSFT_BUY, notionalCents: 400_000 }, { ...msftInputs(stale().account), pending: [] });
+  }, 10_000);
+  const placed = await placing;
+  assert.equal(placed.verdict.clamps.length, 0);
+  assert.equal(placed.intent?.state, 'refused');
+  assert.equal(placed.intent?.detail, 'A 5% drawdown now halves sizes; the buy needs a fresh check');
+  assert.deepEqual(seen.staleCheck!.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[7, 400_000, 200_000]]);
+  assert.deepEqual(sentTo(sent), []);
+});
 
 // A buy and a close counted on 4 December that are still waiting for the request budget at
 // London midnight. December London time is UTC.
