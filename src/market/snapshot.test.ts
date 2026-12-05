@@ -11,6 +11,7 @@ import { openMarketStore } from './store.ts';
 import type { MarketStore } from './store.ts';
 import { buildSnapshot, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
 import { computeIndicators } from './indicators.ts';
+import { createEtoroBroker } from '../broker/etoro.ts';
 import type { Candle } from '../broker/etoro.ts';
 
 const AAPL = { symbol: 'AAPL', market: 'US' as const, cik: 320193 };
@@ -179,6 +180,38 @@ test('Spec snapshot: quotes are chosen by the moment they stand for, and one who
     // 61 s after 17:00:25 the chosen quote is stale; the 17:00:45 stamp would still have read fresh.
     const later = buildSnapshot(store, AAPL, new Date('2026-12-04T17:01:26.000Z'));
     assert.deepEqual([later.indicators!.price, later.buckets!.quote], [351, 'quote stale']);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Spec snapshot: a quote time eToro sends as a number or an object is a broken time, unlike a quote sent with no time', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  const MSFT = 1002;
+  let answer: unknown[] = [];
+  const broker = createEtoroBroker({ vault: { read: async () => ({ app: 'example-public-key', user: 'example-demo-read-key' }), write: async () => { throw new Error('read only'); } }, send: async () => ({ rates: answer }) });
+  try {
+    store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T16:00:00.000Z');
+    store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T17:00:05.000Z');
+    store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute, '2026-12-04T17:00:05.000Z');
+    store.putRates([{ instrumentId: ID, ask: 241.01, bid: 240.99, lastExecution: 351, date: '2026-12-04T17:00:25.000Z' }], '2026-12-04T17:00:30.000Z');
+    // 17:00:39 as epoch milliseconds, then as an object: neither is the text time eToro documents.
+    for (const [date, at] of [[1796403639000, '2026-12-04T17:00:40.000Z'], [{ seconds: 1796403639 }, '2026-12-04T17:00:41.000Z']] as const) {
+      answer = [{ instrumentID: ID, ask: 289.01, bid: 288.99, lastExecution: 399, date },
+        { instrumentID: MSFT, ask: 480.02, bid: 479.98, lastExecution: 480, date: '2026-12-04T17:00:39Z' }];
+      const rates = await broker.rates([ID, MSFT]);
+      assert.deepEqual(rates.map(rate => [rate.instrumentId, rate.lastExecution, rate.date]), [[ID, 399, ''], [MSFT, 480, '2026-12-04T17:00:39Z']]);
+      store.putRates(rates, at);
+    }
+    const snapshot = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:50.000Z'));
+    assert.deepEqual([snapshot.indicators!.price, snapshot.buckets!.quote], [351, 'quote fresh']);
+    assert.deepEqual([store.latestRate(MSFT, '2026-12-04T17:00:50.000Z')?.lastExecution, store.latestRate(MSFT, '2026-12-04T17:00:50.000Z')?.quotedAt], [480, '2026-12-04T17:00:39.000Z']);
+    // A quote with no time stands for the moment it was read.
+    answer = [{ instrumentID: ID, ask: 242.01, bid: 241.99, lastExecution: 352 }];
+    const untimed = await broker.rates([ID]);
+    assert.equal(untimed[0].date, null);
+    store.putRates(untimed, '2026-12-04T17:00:45.000Z');
+    const after = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:50.000Z'));
+    assert.deepEqual([after.indicators!.price, after.buckets!.quote], [352, 'quote fresh']);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

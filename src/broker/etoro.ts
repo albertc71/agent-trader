@@ -165,6 +165,8 @@ export interface Rate {
   ask: number;
   bid: number;
   lastExecution: number | null;
+  // null when eToro sent no time. A time sent as anything but text becomes '', which no date parser
+  // reads, so the quote counts as having a broken time rather than none.
   date: string | null;
 }
 
@@ -323,7 +325,7 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     return response.rates.map(record).filter((item): item is Record<string, any> => !!item && positiveInt(instrumentOf(item)) &&
       positiveNumber(item.ask) && positiveNumber(item.bid)).map(item => ({
       instrumentId: instrumentOf(item), ask: item.ask, bid: item.bid, lastExecution: optionalRate(item.lastExecution),
-      date: typeof item.date === 'string' ? item.date : null }));
+      date: item.date === undefined || item.date === null ? null : typeof item.date === 'string' ? item.date : '' }));
   }
 
   async function candles(instrumentId: number, interval: CandleInterval, count: number): Promise<CandleReply> {
