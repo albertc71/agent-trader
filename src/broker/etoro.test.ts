@@ -182,7 +182,9 @@ test('Spec market data: search keeps exact symbol matches, rates and candles kee
   });
   assert.deepEqual(await broker.search('VOD.L'), [{ instrumentId: 2045, symbol: 'VOD.L', displayName: 'Vodafone Group', exchangeId: 7, isOpen: true, isExchangeOpen: true, currentRate: 67.75 }]);
   assert.deepEqual(await broker.rates([2045]), [{ instrumentId: 2045, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z' }]);
-  assert.deepEqual(await broker.candles(2045, 'OneDay', 5), [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }]);
+  const candles = await broker.candles(2045, 'OneDay', 5);
+  assert.deepEqual([...candles], [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }]);
+  assert.equal(candles.rejected, 0);
   assert.deepEqual(calls[0].query, { fields: 'instrumentId,internalSymbolFull,displayname,exchangeID,isOpen,isExchangeOpen,currentRate', internalSymbolFull: 'VOD.L' });
   assert.deepEqual(calls.map(call => call.path), ['/api/v1/market-data/search', '/api/v1/market-data/instruments/rates', '/api/v1/market-data/instruments/2045/history/candles/desc/OneDay/5']);
   assert.ok(calls.every(call => call.credentials === READ));
@@ -191,7 +193,10 @@ test('Spec market data: search keeps exact symbol matches, rates and candles kee
 test('Spec market data: a candle whose date cannot be read is dropped, and the other bars are kept', async () => {
   const good = { instrumentID: 2045, fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 };
   const { broker } = brokerAnswering(() => ({ interval: 'OneDay', candles: [{ instrumentId: 2045, candles: [{ ...good, fromDate: 'not a date' }, good] }] }));
-  assert.deepEqual(await broker.candles(2045, 'OneDay', 5), [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }]);
+  const candles = await broker.candles(2045, 'OneDay', 5);
+  assert.deepEqual([...candles], [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }]);
+  // The answer says one bar was dropped, so the poller can log it as incomplete.
+  assert.equal(candles.rejected, 1);
 });
 
 test('Spec market data: instrument metadata keeps its id, symbol, exchange and price source', async () => {
