@@ -3,12 +3,12 @@
 // daily bars read on 5 Dec 2026 (around 345 to 352, daily ranges of 4 to 8, volumes of 4 to 50 million).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMarketStore } from './store.ts';
 import type { MarketStore } from './store.ts';
-import { buildSnapshot } from './snapshot.ts';
+import { buildSnapshot, UK_NEWS_NOTE } from './snapshot.ts';
 import type { Candle } from '../broker/etoro.ts';
 
 const AAPL = { symbol: 'AAPL', market: 'US' as const, cik: 320193 };
@@ -87,4 +87,53 @@ test('Formal replay: a snapshot rebuilt at its moment equals the one built then,
       assert.deepEqual(rebuilt, then, `case ${n}`);
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+// The fixture holds eToro Demo's AAPL and VOD.L bars read on 5 Dec 2026, cut at noon New York and
+// noon London on Friday 4 Dec; the quote, news item and filing are shaped as eToro, Finnhub and the
+// SEC return them.
+const bars = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
+
+test('Spec snapshot: the price is the last trade, else the bid-ask midpoint, and news and filings carry their age in minutes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T16:00:00.000Z');
+    store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T16:59:00.000Z');
+    store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute, '2026-12-04T16:59:00.000Z');
+    store.putSessionFlag(ID, true, 'search', '2026-12-04T16:58:00.000Z');
+    store.putRates([{ instrumentId: ID, ask: 239.21, bid: 239.19, lastExecution: 239.2, date: '2026-12-04T16:59:20.000Z' }], '2026-12-04T16:59:30.000Z');
+    store.putNews({ source: 'finnhub', externalId: '137000001', headline: 'Apple supplier raises forecast', summary: null, url: 'https://www.reuters.com/technology/apple-supplier/',
+      publisher: 'Reuters', publishedAt: '2026-12-04T16:48:00.000Z' }, 'AAPL', '2026-12-04T16:55:00.000Z');
+    store.putFiling({ accession: '0000320193-26-000101', cik: 320193, symbol: 'AAPL', form: '8-K', filedOn: '2026-12-03', acceptedAt: '2026-12-03T21:30:00.000Z',
+      description: 'Current report', url: 'https://www.sec.gov/Archives/edgar/data/320193/000032019326000101/aapl-8k.htm' }, '2026-12-04T10:00:00.000Z');
+    const noon = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:00.000Z'));
+    assert.equal(noon.indicators!.price, 239.2);
+    assert.equal(noon.session, 'open');
+    assert.equal(noon.buckets!.quote, 'quote fresh');
+    // 239.20 sits 3.25 under Thursday's 239.86 high, more than a quarter of the 7.47 ATR.
+    assert.equal(noon.buckets!.priorHigh, 'below prior-day high');
+    assert.deepEqual(noon.news, [{ headline: 'Apple supplier raises forecast', publisher: 'Reuters', url: 'https://www.reuters.com/technology/apple-supplier/', ageMinutes: 12, age: 'breaking, under 15 minutes old' }]);
+    assert.deepEqual(noon.filings, [{ headline: '8-K: Current report', publisher: 'SEC EDGAR', url: 'https://www.sec.gov/Archives/edgar/data/320193/000032019326000101/aapl-8k.htm', ageMinutes: 1170, age: 'earlier today or overnight' }]);
+
+    store.putRates([{ instrumentId: ID, ask: 239.31, bid: 239.25, lastExecution: null, date: '2026-12-04T17:00:10.000Z' }], '2026-12-04T17:00:15.000Z');
+    const later = buildSnapshot(store, AAPL, new Date('2026-12-04T17:01:30.000Z'));
+    assert.equal(later.indicators!.price, 239.28);
+    assert.equal(later.buckets!.quote, 'quote stale');
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Spec snapshot: a UK stock gets chart figures and the chart-and-plan-only note instead of news and filings', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    store.putInstrument('VOD.L', 7078, 'Vodafone Group PLC', '2026-12-04T08:00:00.000Z');
+    store.putCandles(7078, 'OneDay', bars.cases['VOD.L'].daily, '2026-12-04T11:59:00.000Z');
+    store.putCandles(7078, 'FiveMinutes', bars.cases['VOD.L'].fiveMinute, '2026-12-04T11:59:00.000Z');
+    const vod = buildSnapshot(store, { symbol: 'VOD.L', market: 'UK' }, new Date('2026-12-04T12:00:00.000Z'));
+    assert.equal(vod.news, UK_NEWS_NOTE);
+    assert.equal(vod.filings, UK_NEWS_NOTE);
+    assert.equal(vod.indicators!.priorClose, 68.95);
+    assert.equal(vod.buckets!.quote, 'no quote');
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

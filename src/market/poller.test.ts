@@ -38,7 +38,8 @@ const RATES = { 1001: { instrumentId: 1001, ask: 239.03, bid: 239.02, lastExecut
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-poller-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));
-  // Friday 4 Dec 2026, 15:00 London: the LSE is open and Nasdaq opened at 14:30.
+  // Friday 4 Dec 2026, 15:00 London. The stand-in's flags say Nasdaq is open and VOD.L's exchange is closed,
+  // so the test sees one open and one closed stock.
   const clock = manualClock(Date.parse('2026-12-04T15:00:00Z'));
   const open: Record<string, boolean | null> = { AAPL: true, 'VOD.L': false };
   const calls: string[] = [];
@@ -109,9 +110,10 @@ test('Spec trading hours: an open flag of false stops quotes, and order status 1
     await runFor(env, 60_000);
     const at = () => new Date(env.clock.now()).toISOString();
     assert.equal(sessionState(env.store, 1001, at()), 'open');
-    noteOrderState(env.store, 1001, { state: 'pending', statusId: 11 }, at());
-    assert.equal(sessionState(env.store, 1001, at()), 'closed');
+    // Another pending status says nothing about the exchange, so an open session stays open.
     noteOrderState(env.store, 1001, { state: 'pending', statusId: 1 }, at());
+    assert.equal(sessionState(env.store, 1001, at()), 'open');
+    noteOrderState(env.store, 1001, { state: 'pending', statusId: 11 }, at());
     assert.equal(sessionState(env.store, 1001, at()), 'closed');
     const before = env.calls.filter(call => call.startsWith('rates')).length;
     await runFor(env, 60_000);
