@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { openJournal } from '../orders/journal.ts';
 import type { Journal, Lookups } from '../orders/journal.ts';
@@ -796,6 +796,48 @@ test('Spec loss rules: a portfolio reading older than the latest one cannot undo
   assert.equal(placed.intent?.state, 'refused');
   assert.equal(placed.intent?.detail, 'A 5% drawdown now halves sizes; the buy needs a fresh check');
   assert.deepEqual(seen.staleCheck!.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[7, 400_000, 200_000]]);
+  assert.deepEqual(sentTo(sent), []);
+});
+
+// Two saved loss states that each halve sizes: US$90,000 against a US$95,000 drawdown peak, then
+// US$94,500 against a US$100,000 one. A second connection commits the second while the buy's
+// guard reads the first; read key by key, the old peak with the new equity is a 0.5% drawdown.
+test('Spec loss rules: a buy waiting for the request budget reads the loss state as one save, so a second connection saving another state that halves sizes mid-read never lets the full-size buy through', { timeout: 5_000 }, async t => {
+  const { store, dir, config, haltFile, clock, keep, journal, broker, sent, waitThenEngage, time } = await sharedClock(t, '2026-12-04T14:59:10Z');
+  // A 10% day-loss pause, so neither state pauses buys and only the halving can stop the buy.
+  const wide = { ...config, dayLossPausePct: 10 };
+  const engine = createRiskEngine({ config: wide, store, haltFile, now: () => clock.now });
+  const other = createRiskEngine({ config: wide, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile, now: () => clock.now });
+  time.advance(50_000);
+  engine.markEquity(reading('2026-12-03T15:00:00Z', 9_500_000));
+  engine.markEquity(reading('2026-12-04T08:00:00Z', 9_500_000));
+  const input = inputs();
+  input.account.equityCents = 9_500_000;
+  const placing = engine.placeBuy(journal, broker, AAPL_BUY, input);
+  const statement = StatementSync.prototype as unknown as Record<'get' | 'all', (this: StatementSync, ...args: unknown[]) => unknown>;
+  const plain = { get: statement.get, all: statement.all };
+  t.after(() => Object.assign(statement, plain));
+  let armed = false;
+  let committed = false;
+  const commitOther = () => {
+    armed = false;
+    other.markEquity(reading('2026-12-04T14:59:55Z', 9_450_000));
+    committed = true;
+  };
+  statement.get = function (...args) { const row = plain.get.apply(this, args); if (armed && args[0] === 'loss.drawdownPeak') commitOther(); return row; };
+  statement.all = function (...args) { const rows = plain.all.apply(this, args); if (armed && this.sourceSQL.includes("'loss.%'")) commitOther(); return rows; };
+  await waitThenEngage(() => {
+    engine.markEquity(reading('2026-12-04T14:59:50Z', 10_000_000));
+    engine.markEquity(reading('2026-12-04T14:59:50Z', 9_000_000));
+    assert.deepEqual([store.lossState().drawdownPeakCents, store.lossState().lastCents], [9_500_000, 9_000_000]);
+    armed = true;
+  }, 10_000);
+  const placed = await placing;
+  assert.equal(committed, true);
+  assert.deepEqual([store.lossState().drawdownPeakCents, store.lossState().lastCents], [10_000_000, 9_450_000]);
+  assert.equal(placed.verdict.clamps.length, 0);
+  assert.equal(placed.intent?.state, 'refused');
+  assert.equal(placed.intent?.detail, 'A 5% drawdown now halves sizes; the buy needs a fresh check');
   assert.deepEqual(sentTo(sent), []);
 });
 
