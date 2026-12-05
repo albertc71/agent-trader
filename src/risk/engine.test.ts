@@ -155,6 +155,12 @@ test('Spec pence: a London stock with no pence rate, or a rate that looks like d
 const UNREADABLE: [string, (input: CheckInputs) => void, string][] = [
   ['news that is not a list', input => { (input.stock as { news: unknown }).news = null; }, '5: News for the stock cannot be read'],
   ['a recent news item with no scores', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z' } as never]; }, '5: A news item on the stock has no readable scores'],
+  // Jev's scores are probabilities; one outside 0 to 1 is unreadable in either direction.
+  ['an entry_match over 1', input => { input.stock.entryMatch = 1.2; }, '5: Jev entry_match 1.2 is not a score from 0 to 1'],
+  ['an entry_match that is not finite', input => { input.stock.entryMatch = Number.POSITIVE_INFINITY; }, '5: Jev entry_match Infinity is not a score from 0 to 1'],
+  ['a news item contradicting below 0', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: -0.5, promotional: 0 }]; }, '5: A news item on the stock has no readable scores'],
+  ['a news item promotional below 0', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: 0, promotional: -0.1 }]; }, '5: A news item on the stock has no readable scores'],
+  ['a news item contradicting over 1', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: 1.5, promotional: 0 }]; }, '5: A news item on the stock has no readable scores'],
   ['a position with no stock', input => { input.account.positions = [{ positionId: 1, instrumentId: null, symbol: 'AAPL', valueCents: 70_000 }]; }, '6: A position or unsettled order has no readable stock or value'],
   ['an unsettled order with no value', input => { input.pending = [{ instrumentId: 1004, notionalCents: Number.NaN, orderId: null }]; }, '6: A position or unsettled order has no readable stock or value'],
   ['an unsettled order with a malformed order number', input => { input.pending = [{ instrumentId: 1004, notionalCents: 350_000, orderId: 0 }]; }, '6: A position or unsettled order has no readable stock or value'],
@@ -199,8 +205,9 @@ test('Spec unsettled orders: two orders with the same broker payload, approved a
   // eToro allows at most 1,000 VOD.L units, so both orders ask for 1,000 units at 72.4p.
   const capped = (usdPerQuoteUnit: number) => ({ account: account(), plan: ukPlan(),
     stock: { ...vodStock(), usdPerQuoteUnit, eligibility: { ...vodStock().eligibility!, maxUnits: 1000 } } });
-  // At a pound of US$0.60 the first costs US$434.40; eToro refuses it before it is sent.
-  const first = await engine.placeBuy(journal, { open: async () => { throw new NotSentError('Rejected by eToro'); } }, VOD_BUY, capped(0.006));
+  // At a pound of US$0.60 the first costs US$434.40; the stand-in broker refuses it locally, before
+  // anything is written to eToro.
+  const first = await engine.placeBuy(journal, { open: async () => { throw new NotSentError('Refused by the stand-in broker before the write'); } }, VOD_BUY, capped(0.006));
   assert.equal(first.intent?.state, 'refused');
   // At a pound of US$1.2715 the second costs US$920.566, rounded up to US$920.57; its answer is lost.
   const second = await engine.placeBuy(journal, { open: async () => { throw new Error('connection reset'); } }, VOD_BUY, capped(0.012715));
@@ -345,6 +352,63 @@ for (const kind of ['buy', 'close'] as const) {
     assert.equal((await second.placeClose(journal, broker, heldPosition(5), OPEN_MARKET(2006))).approved, false);
     assert.equal(store.ordersApprovedOn('2026-12-04'), 20);
     assert.equal(broker.sent.length, 20);
+  });
+}
+
+const MSFT_BUY: Proposal = { ...AAPL_BUY, symbol: 'MSFT', instrumentId: 1004 };
+const msftInputs = (snapshot: CheckInputs['account']) => {
+  const { stock } = inputs();
+  return { account: snapshot, plan: inputs().plan, stock: { ...stock, symbol: 'MSFT', instrumentId: 1004, quote: { ...stock.quote!, instrumentId: 1004 }, eligibility: { ...stock.eligibility!, instrumentId: 1004 } } };
+};
+
+// Both processes read the same account snapshot. The second sends its MSFT buy after the first's
+// AAPL buy is admitted and before the first's order is saved in the journal, so only the first's
+// reservation in the shared store can show it.
+const ADMISSIONS: [string, (snapshot: CheckInputs['account']) => void, { blocked: string } | { clampedTo: number }][] = [
+  ['the last of 8 position slots', snapshot => { snapshot.positions = Array.from({ length: 7 }, (_, i) => heldPosition(i)); }, { blocked: '6: 8 positions open, the most is 8' }],
+  // US$5,000 cash less the first buy's US$4,000 leaves US$1,000.
+  ['the cash left', snapshot => { snapshot.cashCents = 500_000; }, { clampedTo: 100_000 }],
+  // US$46,000 held plus the first buy's US$4,000 is the US$50,000 gross cap on US$100,000.
+  ['the gross headroom', snapshot => { snapshot.positions = [{ ...heldPosition(0), valueCents: 4_600_000 }]; }, { blocked: '6: Gross exposure is at 50% of equity' }],
+];
+
+for (const [name, change, expected] of ADMISSIONS) {
+  test(`Spec size caps: a buy admitted by one process holds ${name} against another process sharing the store before its order is saved`, async t => {
+    const { engine, config, haltFile, dir, keep, clock } = engineFor(t);
+    const otherEngine = createRiskEngine({ config, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile, now: () => clock.now });
+    const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+    const otherJournal = keep(openJournal(join(dir, 'journal.sqlite')));
+    const broker = recordingBroker();
+    const snapshot = account();
+    change(snapshot);
+    // A third connection tries to start a write while the first process reads the journal.
+    const probe = keep(new DatabaseSync(join(dir, 'risk.sqlite')));
+    probe.exec('PRAGMA busy_timeout = 0');
+    const probes: string[] = [];
+    let other: Awaited<ReturnType<RiskEngine['placeBuy']>> | null = null;
+    const first: Pick<Journal, 'unresolved' | 'filledOpens' | 'submitOpen'> = {
+      unresolved: () => {
+        try { probe.exec('BEGIN IMMEDIATE'); probe.exec('ROLLBACK'); probes.push('began'); } catch (error) { probes.push((error as Error).message); }
+        return journal.unresolved();
+      },
+      filledOpens: () => journal.filledOpens(),
+      submitOpen: async (sender, order) => {
+        other = await otherEngine.placeBuy(otherJournal, broker, MSFT_BUY, msftInputs(snapshot));
+        return journal.submitOpen(sender, order);
+      },
+    };
+    const placed = await engine.placeBuy(first, broker, AAPL_BUY, { account: snapshot, stock: inputs().stock, plan: inputs().plan });
+    assert.equal(placed.intent?.state, 'accepted');
+    assert.equal(probes.length, 1);
+    assert.match(probes[0], /database is locked/);
+    const second = other as Awaited<ReturnType<RiskEngine['placeBuy']>> | null;
+    if ('blocked' in expected) {
+      assert.equal(blockedAt(second!.verdict), expected.blocked);
+      assert.deepEqual(broker.sent, ['open AAPL']);
+    } else {
+      assert.deepEqual(second!.verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 400_000, expected.clampedTo]]);
+      assert.deepEqual(broker.sent, ['open MSFT', 'open AAPL']);
+    }
   });
 }
 
@@ -548,6 +612,19 @@ test('Spec unreadable saved state: a day saved without its starting equity, or a
   assert.equal(blockedAt(engine.check(AAPL_BUY, inputs())), '0: Engine error: Saved loss.pausedDay cannot be read');
 });
 
+test('Spec unreadable saved state: a day and its starting equity saved with no peak block every buy, while a readable halt still exempts a close', async t => {
+  const { engine, store, dir, keep } = engineFor(t);
+  store.set('loss.day', '2026-12-04');
+  store.set('loss.dayStart', 9_000_000);
+  assert.equal(blockedAt(engine.check(AAPL_BUY, inputs())), '0: Engine error: Saved loss.day has no saved peak');
+  store.set('loss.halted', true);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const broker = recordingBroker();
+  assert.equal((await engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001))).approved, true);
+  assert.equal(store.events(1)[0].limit, 'forced close');
+  assert.deepEqual(broker.sent, ['close 3384520391']);
+});
+
 test('Spec unreadable saved state: a fresh store, and one restarted before any equity was marked, still approve', t => {
   const { engine } = engineFor(t);
   assert.equal(engine.check(AAPL_BUY, inputs()).approved, true);
@@ -573,18 +650,17 @@ test('Spec daily count: a readable halt exempts a close at the limit even when o
 // A transport whose single trading slot a first write has already used, so the next order waits
 // for the request budget after the engine has approved it. waitThenEngage resolves once the order
 // is waiting, runs engage, and lets the wait end.
-async function budgetQueue() {
-  const clock = manualClock();
+async function budgetQueue(clock = manualClock()) {
   // eToro answers an open with orderId and a close with orderForClose.orderID.
   const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{"orderId":13902598,"orderForClose":{"orderID":13902599}}' }));
   const send = createTransport({ request, clock, limits: { trading: 1, data: 60 } });
   const credentials = { app: 'example-public-key', user: 'example-demo-write-key' };
   await send({ ...routes.eligibility(), credentials, body: {} });
   const broker = createEtoroBroker({ send, vault: { read: async () => credentials, write: async () => credentials } });
-  const waitThenEngage = async (engage: () => void) => {
+  const waitThenEngage = async (engage: () => void, waitMs = 60_000) => {
     while (clock.sleeping === 0) await new Promise(resolve => setImmediate(resolve));
     engage();
-    clock.advance(60_000);
+    clock.advance(waitMs);
   };
   return { broker, sent, waitThenEngage };
 }
@@ -614,6 +690,92 @@ test('Spec loss rules: a buy waiting for the request budget when a day-loss paus
     assert.equal(sent.length, 2);
   }
 });
+
+// An engine and a transport on one clock, so the minute an order waits for the request budget
+// passes for the engine too.
+async function sharedClock(t: Parameters<typeof engineFor>[0], start: string) {
+  const time = manualClock(Date.parse(start));
+  const made = engineFor(t, { get now() { return new Date(time.now()); } });
+  return { ...made, time, journal: made.keep(openJournal(join(made.dir, 'journal.sqlite'), () => new Date(time.now()))), ...(await budgetQueue(time)) };
+}
+
+const sentTo = (sent: { url: URL }[]) => sent.slice(1).map(item => item.url.pathname);
+
+test('Spec quote age: a buy approved with a 30 s old quote that then waits a minute for the request budget is not sent, and gives its slot back', { timeout: 5_000 }, async t => {
+  const { engine, store, journal, broker, sent, waitThenEngage } = await sharedClock(t, '2026-12-04T15:00:00Z');
+  const placing = engine.placeBuy(journal, broker, AAPL_BUY, inputs());
+  await waitThenEngage(() => undefined);
+  const placed = await placing;
+  assert.equal(placed.verdict.approved, true);
+  assert.equal(placed.intent?.state, 'refused');
+  // The quote from 14:59:30 is 90 s old at 15:01:00.
+  assert.equal(placed.intent?.detail, 'Quote is 90 s old at the write');
+  assert.deepEqual(sentTo(sent), []);
+  assert.equal(store.ordersApprovedOn('2026-12-04'), 0);
+});
+
+// Equity peaked at US$100,000 the day before and the day starts at US$96,000, a 4% drawdown.
+// US$94,900 during the wait is 5.1% under the peak but 1.15% under the day's start, so it halves
+// sizes without pausing buys.
+for (const [name, approvedAt, during, expected] of [
+  ['a buy approved at full size is not sent', 9_600_000, 9_490_000, 'refused'],
+  ['a buy already halved is still sent', 9_490_000, 9_480_000, 'accepted'],
+] as const) {
+  test(`Spec loss rules: when a 5% drawdown is recorded while a buy waits for the request budget, ${name}`, { timeout: 5_000 }, async t => {
+    // The budget's last trading request was at 14:59:10, so a buy at 15:00:00 waits 10 s.
+    const { engine, journal, broker, sent, waitThenEngage, time } = await sharedClock(t, '2026-12-04T14:59:10Z');
+    time.advance(50_000);
+    engine.markEquity({ ...account(), equityCents: 10_000_000 }, new Date('2026-12-03T15:00:00Z'));
+    engine.markEquity({ ...account(), equityCents: 9_600_000 }, new Date('2026-12-04T08:00:00Z'));
+    const input = inputs();
+    input.account.equityCents = approvedAt;
+    const placing = engine.placeBuy(journal, broker, AAPL_BUY, input);
+    await waitThenEngage(() => engine.markEquity({ ...account(), equityCents: during }), 10_000);
+    const placed = await placing;
+    assert.equal(placed.verdict.approved, true);
+    assert.equal(placed.verdict.clamps.some(clamp => clamp.gate === 7), approvedAt < 9_500_000);
+    assert.equal(placed.intent?.state, expected);
+    if (expected === 'refused') assert.equal(placed.intent?.detail, 'A 5% drawdown now halves sizes; the buy needs a fresh check');
+    assert.equal(sentTo(sent).length, expected === 'refused' ? 0 : 1);
+  });
+}
+
+// A buy and a close counted on 4 December that are still waiting for the request budget at
+// London midnight. December London time is UTC.
+for (const kind of ['buy', 'close'] as const) {
+  test(`Spec daily count: a ${kind} counted on one London day and still waiting at midnight is not sent, and the old day's slot is given back`, { timeout: 5_000 }, async t => {
+    const { engine, store, journal, broker, sent, waitThenEngage } = await sharedClock(t, '2026-12-04T23:59:30Z');
+    const input = inputs();
+    input.account.at = '2026-12-04T23:59:25Z';
+    input.stock.quote!.at = '2026-12-04T23:59:20Z';
+    const placing = kind === 'buy' ? engine.placeBuy(journal, broker, AAPL_BUY, input) : engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001));
+    await waitThenEngage(() => undefined);
+    const placed = await placing;
+    assert.equal(placed.intent?.state, 'refused');
+    assert.equal(placed.intent?.detail, 'Approved on 2026-12-04; on 2026-12-05 the order needs a fresh check');
+    assert.deepEqual(sentTo(sent), []);
+    assert.equal(store.ordersApprovedOn('2026-12-04'), 0);
+    assert.equal(store.ordersApprovedOn('2026-12-05'), 0);
+  });
+}
+
+for (const [name, engage, expected] of [
+  ['a restart lifts the halt while it waits, it is not sent', (engine: RiskEngine) => engine.restart(9_000_000), 'refused'],
+  ['the halt still holds when the wait ends, it is sent uncounted', () => undefined, 'accepted'],
+] as const) {
+  test(`Spec daily count: when a close forced by the 10% drawdown halt waits for the request budget and ${name}`, { timeout: 5_000 }, async t => {
+    const { engine, store, journal, broker, sent, waitThenEngage } = await sharedClock(t, '2026-12-04T15:00:00Z');
+    engine.markEquity(account());
+    engine.markEquity({ ...account(), equityCents: 9_000_000 });
+    const closing = engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001));
+    await waitThenEngage(() => engage(engine));
+    const closed = await closing;
+    assert.equal(closed.intent?.state, expected);
+    if (expected === 'refused') assert.equal(closed.intent?.detail, 'The halt this forced close was approved under has been lifted; the close needs a fresh check');
+    assert.equal(sentTo(sent).length, expected === 'refused' ? 0 : 1);
+    assert.equal(store.ordersApprovedOn('2026-12-04'), 0);
+  });
+}
 
 // Market inputs read for one stock must never approve an order for another.
 const MISMATCHED: [string, (input: CheckInputs) => void, string][] = [
