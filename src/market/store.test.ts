@@ -370,6 +370,38 @@ test('Spec replay: a forming version saved after the finished one, by a slower r
   } finally { fast.close(); slow.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+// The two orders that decide which version of a bar a snapshot takes, on a real file with two connections.
+// The first snapshot is saved between the versions, and the second version is written in that snapshot's
+// own millisecond, after it.
+test('Spec replay: a late forming version never replaces a finished one a saved snapshot sees, and a finished version written after a snapshot never changes it', () => {
+  const finished = { fromDate: '2026-12-04T14:30:00.000Z', open: 237.13, high: 237.23, low: 236.62, close: 237.06, volume: 1_850_000 };
+  const forming = { ...finished, high: 237.2, close: 236.9, volume: 1_400_000 };
+  // The fast reader asks at 14:35:01, after the bar ended; the slow one at 14:34:58, before it.
+  const orders = [
+    { name: 'finished first', first: ['fast', finished, '2026-12-04T14:35:01.000Z'], second: ['slow', forming, '2026-12-04T14:34:58.000Z'], closes: [237.06, 237.06] },
+    { name: 'forming first', first: ['slow', forming, '2026-12-04T14:34:58.000Z'], second: ['fast', finished, '2026-12-04T14:35:01.000Z'], closes: [236.9, 237.06] },
+  ] as const;
+  for (const order of orders) {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-trader-store-'));
+    const file = join(dir, 'market.sqlite');
+    const stores = { fast: openMarketStore(file), slow: openMarketStore(file) };
+    try {
+      const closes = (store: typeof stores.fast, at: string) => store.candles(1001, 'FiveMinutes', at).map(c => c.close);
+      const [firstBy, firstBar, firstAsked] = order.first;
+      const [secondBy, secondBar, secondAsked] = order.second;
+      stores[firstBy].putCandles(1001, 'FiveMinutes', [firstBar], '2026-12-04T14:35:01.500Z', firstAsked);
+      stores.fast.putSnapshot('AAPL', '2026-12-04T14:35:02.000Z', SNAPSHOT_RULES, () => closes(stores.fast, '2026-12-04T14:35:02.000Z'));
+      stores[secondBy].putCandles(1001, 'FiveMinutes', [secondBar], '2026-12-04T14:35:02.000Z', secondAsked);
+      stores.slow.putSnapshot('AAPL', '2026-12-04T14:35:03.000Z', SNAPSHOT_RULES, () => closes(stores.slow, '2026-12-04T14:35:03.000Z'));
+      for (const store of [stores.fast, stores.slow]) {
+        const saved = store.snapshots('AAPL');
+        assert.deepEqual(saved.map(row => row.data), order.closes.map(close => [close]), order.name);
+        for (const row of saved) store.readThrough(row.through, () => assert.deepEqual(closes(store, row.at), row.data, order.name));
+      }
+    } finally { stores.fast.close(); stores.slow.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 // The fixture is a file the write-counter version wrote with its own code: AAPL quotes A (read 16:59:30),
 // B (read 17:00:00, stamped 17:00:45 by eToro's clock), a snapshot at 17:00:10, then C (read in the
 // snapshot's millisecond, quoted 17:00:09) and D (read 17:00:20, stamped 17:05:00). That version stored
