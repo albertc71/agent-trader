@@ -38,7 +38,7 @@ test('Spec transport: a disallowed route, missing keys or a malformed request id
   assert.equal(sent.length, 0);
 });
 
-test('Spec transport: no answer within 10 seconds leaves the outcome unconfirmed', async t => {
+test('Spec transport: no answer within 10 seconds leaves the outcome unconfirmed', { timeout: 5_000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { request } = scriptedRequest(() => 'hang');
   const seen: { outcome: unknown } = { outcome: 'waiting' };
