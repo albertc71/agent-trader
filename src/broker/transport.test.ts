@@ -74,7 +74,7 @@ test('Spec transport: Retry-After is read as seconds or a date', () => {
   assert.equal(retryAfterMs('Sat, 05 Dec 2026 12:00:30 GMT', Date.parse('2026-12-05T12:00:00Z')), 30_000);
 });
 
-test('Spec transport: after a 429 a read waits for Retry-After and is repeated once; a write is not repeated', async () => {
+test('Spec transport: after a 429 a read waits for Retry-After and is repeated once; a write is not repeated', { timeout: 5_000 }, async () => {
   const clock = manualClock();
   let reads = 0;
   const { request, sent } = scriptedRequest(entry => {
@@ -99,7 +99,7 @@ test('Spec transport: after a 429 a read waits for Retry-After and is repeated o
   assert.equal(sent.filter(entry => entry.method === 'POST').length, 1);
 });
 
-test('Spec transport: the 21st trading request in a minute waits while market data still goes', async () => {
+test('Spec transport: the 21st trading request in a minute waits while market data still goes', { timeout: 5_000 }, async () => {
   const clock = manualClock();
   const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{}' }));
   const send = createTransport({ request, clock });
@@ -116,7 +116,7 @@ test('Spec transport: the 21st trading request in a minute waits while market da
   assert.equal(sent.length, 22);
 });
 
-test('Spec transport: the 61st market data request in a minute waits', async () => {
+test('Spec transport: the 61st market data request in a minute waits', { timeout: 5_000 }, async () => {
   const clock = manualClock();
   const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{}' }));
   const send = createTransport({ request, clock });

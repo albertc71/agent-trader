@@ -71,7 +71,7 @@ test('Spec journal journey: lost answers, a restart and reconciliation never sen
   journal.close();
 });
 
-test('Spec journal: an intent saved by a run that stopped before the answer is unknown after restart', async t => {
+test('Spec journal: an intent saved by a run that stopped before the answer is unknown after restart', { timeout: 5_000 }, async t => {
   const path = join(tempDir(t), 'journal.sqlite');
   const first = openJournal(path);
   let sends = 0;
@@ -87,7 +87,7 @@ test('Spec journal: an intent saved by a run that stopped before the answer is u
   second.close();
 });
 
-test('Spec journal: a second order for a stock while the first awaits its answer is not sent', async t => {
+test('Spec journal: a second order for a stock while the first awaits its answer is not sent', { timeout: 5_000 }, async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   let sends = 0;
   const answers: ((value: { orderId: number }) => void)[] = [];
