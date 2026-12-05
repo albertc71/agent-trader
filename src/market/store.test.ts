@@ -3,7 +3,7 @@
 // daily bars read on 5 Dec 2026.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -343,6 +343,37 @@ test('Spec replay: a file from before the write counter keeps its reads, and its
         assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[239.6, '2026-12-04T16:59:00.000Z']]);
       });
       assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[239.62, at]]);
+    } finally { store.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// The fixture is a file the write-counter version wrote with its own code: AAPL quotes A (read 16:59:30),
+// B (read 17:00:00, stamped 17:00:45 by eToro's clock), a snapshot at 17:00:10, then C (read in the
+// snapshot's millisecond, quoted 17:00:09) and D (read 17:00:20, stamped 17:05:00). That version stored
+// eToro's stamp as the quote's time and could store no empty one.
+test('Spec replay: a file from the write-counter version keeps its quote order and snapshot cutoffs, and each quote stands for no later than its read', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-store-'));
+  const file = join(dir, 'market.sqlite');
+  try {
+    const old = new DatabaseSync(file);
+    old.exec(readFileSync(new URL('../fixtures/market-with-write-counter.sql', import.meta.url), 'utf8'));
+    const written = old.prepare('SELECT ord, last FROM rates ORDER BY ord').all().map(row => [row.ord, row.last]);
+    const cutoff = (old.prepare('SELECT through FROM snapshots').get() as { through: number }).through;
+    old.close();
+    const store = openMarketStore(file);
+    try {
+      assert.deepEqual(store.db.prepare('SELECT ord, last FROM rates ORDER BY ord').all().map(row => [row.ord, row.last]), written);
+      assert.deepEqual(store.db.prepare('SELECT quoted_at FROM rates ORDER BY ord').all().map(row => row.quoted_at),
+        ['2026-12-04T16:59:20.000Z', '2026-12-04T17:00:00.000Z', '2026-12-04T17:00:09.000Z', null]);
+      const [saved] = store.snapshots('AAPL');
+      assert.equal(saved.through, cutoff);
+      // The snapshot's cutoff still leaves out C, read in its millisecond after it.
+      store.readThrough(saved.through, () => assert.equal(store.latestRate(1001, '2026-12-04T17:00:10.000Z')!.lastExecution, 350));
+      // B stands for its read at 17:00:00, so C is the newest quote; D's time is broken.
+      assert.deepEqual(observe(store.latestRate(1001, '2026-12-04T17:00:50.000Z')!), { price: 351, at: '2026-12-04T17:00:09.000Z', traded: true });
+      // A quote with a broken time can now be stored in the converted file.
+      store.putRates([{ instrumentId: 1001, ask: 242.01, bid: 241.99, lastExecution: 352, date: 'not a time' }], '2026-12-04T17:00:55.000Z');
+      assert.equal(store.latestRate(1001, '2026-12-04T17:01:00.000Z')!.lastExecution, 351);
     } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

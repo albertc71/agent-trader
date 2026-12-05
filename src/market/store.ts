@@ -139,11 +139,12 @@ const ADDED_COLUMNS: readonly [table: string, column: string, type: string][] = 
   ['instruments', 'ord', COUNTER], ['session_flags', 'ord', COUNTER], ['news_symbols', 'ord', COUNTER], ['filings', 'ord', COUNTER],
   ['snapshots', 'through', COUNTER], ['snapshots', 'rules', COUNTER], ['fetch_log', 'call_id', COUNTER], ['candles', 'asked_at', 'TEXT'],
 ];
+const RATES_TABLE = `CREATE TABLE rates (instrument_id INTEGER NOT NULL, fetched_at TEXT NOT NULL, quoted_at TEXT, ask REAL NOT NULL, bid REAL NOT NULL,
+  last REAL, quote_at TEXT, ord INTEGER NOT NULL, PRIMARY KEY (instrument_id, ord));`;
 const REKEYED: Readonly<Record<'rates' | 'candles', string>> = {
   rates: `
 ALTER TABLE rates RENAME TO rates_before_order;
-CREATE TABLE rates (instrument_id INTEGER NOT NULL, fetched_at TEXT NOT NULL, quoted_at TEXT, ask REAL NOT NULL, bid REAL NOT NULL,
-  last REAL, quote_at TEXT, ord INTEGER NOT NULL, PRIMARY KEY (instrument_id, ord));
+${RATES_TABLE}
 INSERT INTO rates SELECT instrument_id, fetched_at, NULL, ask, bid, last, quote_at,
   -ROW_NUMBER() OVER (PARTITION BY instrument_id ORDER BY fetched_at DESC) FROM rates_before_order;
 DROP TABLE rates_before_order;`,
@@ -155,6 +156,15 @@ INSERT INTO candles SELECT instrument_id, interval, from_date, fetched_at, open,
   -ROW_NUMBER() OVER (PARTITION BY instrument_id, interval, from_date ORDER BY fetched_at DESC) FROM candles_before_order;
 DROP TABLE candles_before_order;`,
 };
+// Files written with the write counter but before a quote's time could be marked unusable: quoted_at
+// held eToro's stamp, or the read time, and could not be empty. Rows keep their numbers, so snapshots
+// keep their cutoffs; the moment each stands for is filled in again below.
+const QUOTE_TIME_NULLABLE = `
+ALTER TABLE rates RENAME TO rates_before_quote_time;
+${RATES_TABLE}
+INSERT INTO rates (instrument_id, fetched_at, quoted_at, ask, bid, last, quote_at, ord)
+  SELECT instrument_id, fetched_at, NULL, ask, bid, last, quote_at, ord FROM rates_before_quote_time;
+DROP TABLE rates_before_quote_time;`;
 
 export interface NewsInput {
   source: string;
@@ -285,10 +295,13 @@ export function openMarketStore(path: string) {
 
   transaction(() => {
     db.exec(SCHEMA);
-    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some(row => row.name === column);
+    const columns = (table: string) => db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; notnull: number }[];
+    const has = (table: string, column: string) => columns(table).some(row => row.name === column);
     for (const table of ['rates', 'candles'] as const) {
-      if (has(table, 'ord')) continue;
-      db.exec(REKEYED[table]);
+      const rekey = !has(table, 'ord');
+      const quoteTimeRequired = table === 'rates' && !rekey && columns('rates').some(row => row.name === 'quoted_at' && row.notnull === 1);
+      if (!rekey && !quoteTimeRequired) continue;
+      db.exec(rekey ? REKEYED[table] : QUOTE_TIME_NULLABLE);
       // The moment each copied quote stands for comes from the same function new reads use, so the two agree.
       if (table === 'rates') {
         const fill = db.prepare('UPDATE rates SET quoted_at = ? WHERE instrument_id = ? AND ord = ?');
