@@ -79,9 +79,9 @@ export class BrokerUnconfirmedError extends Error {
   }
 }
 
-// At most `limit` sends start in any rolling minute, and none before a 429's Retry-After has passed.
-// Callers queue in arrival order.
-export function createBudget(limit: number, clock: Clock = systemClock) {
+// At most `limit` sends start in any rolling window (a minute unless given), and none before a 429's
+// Retry-After has passed. Callers queue in arrival order.
+export function createBudget(limit: number, clock: Clock = systemClock, windowMs = WINDOW_MS) {
   const started: number[] = [];
   let pausedUntil = 0;
   let queue: Promise<void> = Promise.resolve();
@@ -89,8 +89,8 @@ export function createBudget(limit: number, clock: Clock = systemClock) {
     const turn = queue.then(async () => {
       for (;;) {
         const now = clock.now();
-        while (started.length > 0 && started[0] <= now - WINDOW_MS) started.shift();
-        const wait = Math.max(pausedUntil - now, started.length >= limit ? started[0] + WINDOW_MS - now : 0);
+        while (started.length > 0 && started[0] <= now - windowMs) started.shift();
+        const wait = Math.max(pausedUntil - now, started.length >= limit ? started[0] + windowMs - now : 0);
         if (wait <= 0) { started.push(now); return; }
         await clock.sleep(wait);
       }
