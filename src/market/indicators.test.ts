@@ -3,14 +3,21 @@
 // eToro Demo's daily and 5-minute bars for AAPL and VOD.L read on 5 Dec 2026, cut to the bars that
 // had started by each case's moment. Expected figures were worked out from those bars with fixed
 // December session windows in UTC (New York 14:30-21:00, London 08:00-16:30), not by this code.
+// Each 5-minute bar is taken as read the moment it ended, or at the case's moment while it was still
+// forming, as the poller reads them every 5 minutes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { computeIndicators } from './indicators.ts';
 import type { Candle } from '../broker/etoro.ts';
+import type { StoredCandle } from './store.ts';
 
-const fixture = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as
+const readBy = (bars: readonly Candle[], moment: string): StoredCandle[] =>
+  bars.map(bar => ({ ...bar, fetchedAt: new Date(Math.min(Date.parse(bar.fromDate) + 300_000, Date.parse(moment))).toISOString() }));
+const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as
   { cases: Record<'AAPL' | 'VOD.L', { now: string; daily: Candle[]; fiveMinute: Candle[] }> };
+const fixture = { cases: Object.fromEntries(Object.entries(raw.cases).map(([symbol, item]) => [symbol, { ...item, fiveMinute: readBy(item.fiveMinute, item.now) }])) as
+  Record<'AAPL' | 'VOD.L', { now: string; daily: Candle[]; fiveMinute: StoredCandle[] }> };
 const close = (actual: number | null, expected: number, places = 4) =>
   assert.ok(actual !== null && Math.abs(actual - expected) < 10 ** -places, `${actual} is not ${expected}`);
 
@@ -108,20 +115,47 @@ test('Spec indicators: volume compares like with like - an earlier session missi
 
 test('Spec indicators: a 5-minute bar still forming is left out of today\'s side of the volume comparison', () => {
   // At 11:58 New York the 11:55 bar is still forming, so 29 finished bars meet earlier sessions cut at 11:50.
-  const { daily, fiveMinute } = fixture.cases.AAPL;
+  const { daily } = fixture.cases.AAPL;
+  const fiveMinute = readBy(raw.cases.AAPL.fiveMinute, '2026-12-04T16:58:00Z');
   const aapl = computeIndicators({ market: 'US', daily, fiveMinute, quote: null, now: new Date('2026-12-04T16:58:00Z') });
   assert.equal(aapl.volumeDays, 3);
   close(aapl.volumeRatio, 0.903318);
 });
 
-test('Spec indicators: a quote counts only when no older than the newest bar, and only an in-session quote widens the session range', () => {
+test('Spec indicators: a quote counts only when no older than the newest bar\'s close, and only an in-session quote widens the session range', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
   const at = (quote: { price: number; at: string }, moment = now) => computeIndicators({ market: 'US', daily, fiveMinute, quote, now: new Date(moment) });
   const older = at({ price: 400, at: '2026-12-04T14:00:00Z' });
   assert.deepEqual([older.price, older.sessionHigh], [239.40, 239.66]);
-  const newer = at({ price: 352, at: '2026-12-04T16:59:30Z' });
+  // 11:57 New York falls inside the 11:55 bar, whose close was read at 12:00: the bar is newer.
+  const midBar = at({ price: 352, at: '2026-12-04T16:57:00Z' });
+  assert.deepEqual([midBar.price, midBar.sessionHigh], [239.40, 239.66]);
+  const newer = at({ price: 352, at: '2026-12-04T17:00:20Z' }, '2026-12-04T17:00:30Z');
   assert.deepEqual([newer.price, newer.sessionHigh], [352, 352]);
+  // A quote stamped after now is no price.
+  const future = at({ price: 352, at: '2026-12-04T17:05:00Z' });
+  assert.deepEqual([future.price, future.sessionHigh], [239.40, 239.66]);
   // 17:00 New York is after the close: the quote is the price but not a regular-session trade.
   const late = at({ price: 353, at: '2026-12-04T22:00:00Z' }, '2026-12-04T22:30:00Z');
   assert.deepEqual([late.price, late.sessionHigh], [353, 239.66]);
+});
+
+test('Spec indicators: every 5-minute slot that has ended is needed for today\'s volume, read after it ended', () => {
+  const { now, daily } = fixture.cases['VOD.L'];
+  const bars = raw.cases['VOD.L'].fiveMinute;
+  // At noon London the 11:55 bar has just ended; without it the bars through 11:50 are not enough.
+  const lastMissing = computeIndicators({ market: 'UK', daily, fiveMinute: readBy(bars.filter(bar => bar.fromDate !== '2026-12-04T11:55:00.000Z'), now), quote: null, now: new Date(now) });
+  assert.deepEqual([lastMissing.volumeRatio, lastMissing.sessionComplete], [null, false]);
+  // The 11:55 bar as read at 11:57, while still forming, is not its finished volume.
+  const early = readBy(bars, now).map(bar => bar.fromDate === '2026-12-04T11:55:00.000Z' ? { ...bar, fetchedAt: '2026-12-04T11:57:00.000Z' } : bar);
+  const unfinished = computeIndicators({ market: 'UK', daily, fiveMinute: early, quote: null, now: new Date(now) });
+  assert.deepEqual([unfinished.volumeRatio, unfinished.sessionComplete], [null, false]);
+  assert.equal(computeIndicators({ market: 'UK', daily, fiveMinute: readBy(bars, now), quote: null, now: new Date(now) }).sessionComplete, true);
+});
+
+test('Spec indicators: without the opening bar the session open is unknown', () => {
+  const { now, daily } = fixture.cases.AAPL;
+  const fiveMinute = readBy(raw.cases.AAPL.fiveMinute.filter(bar => bar.fromDate !== '2026-12-04T14:30:00.000Z'), now);
+  const aapl = computeIndicators({ market: 'US', daily, fiveMinute, quote: null, now: new Date(now) });
+  assert.deepEqual([aapl.sessionOpen, aapl.gapAtr, aapl.sessionComplete], [null, null, false]);
 });

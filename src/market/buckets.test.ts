@@ -10,7 +10,7 @@ import type { Indicators } from './indicators.ts';
 const aapl: Indicators = {
   price: 352, priorHigh: 239.40, priorLow: 231.6, priorClose: 234.50, average20: 349, average50: 340, atr14: 6,
   dayMovePct: 2.35, dayMoveAtr: (352 - 234.50) / 6, sessionToday: true, sessionOpen: 234.52, sessionLow: 231.55, sessionHigh: 352,
-  gapAtr: (234.52 - 234.50) / 6, minutesSinceOpen: 95, volumeToday: 30_000_000, averageVolume20: 50_000_000, volumeDays: 20, volumeRatio: 1.5, completedDays: 300,
+  gapAtr: (234.52 - 234.50) / 6, minutesSinceOpen: 95, sessionComplete: true, volumeToday: 30_000_000, averageVolume20: 50_000_000, volumeDays: 20, volumeRatio: 1.5, completedDays: 300,
 };
 const at = (overrides: Partial<Indicators>) => bucketize({ indicators: { ...aapl, ...overrides }, session: 'open', quoteAgeMs: 5_000 });
 
@@ -102,4 +102,11 @@ test('Spec news age: tagged in whole minutes and as a bucket', () => {
   assert.equal(ageBucket(239), 'a few hours old');
   assert.equal(ageBucket(1439), 'earlier today or overnight');
   assert.equal(ageBucket(1440), 'more than a day old');
+});
+
+test('Spec buckets: a gap is called holding only with every bar since the open, while a trade back through the prior close shows it filled', () => {
+  const gapUp = { gapAtr: 0.6, sessionOpen: 238.10, minutesSinceOpen: 45 };
+  assert.equal(at({ ...gapUp, sessionLow: 347, sessionComplete: false }).gap, 'gap up, fill unknown');
+  assert.equal(at({ ...gapUp, sessionLow: 234.44, sessionComplete: false }).gap, 'gap up filled');
+  assert.equal(at({ gapAtr: -0.6, minutesSinceOpen: 45, sessionHigh: 346, sessionComplete: false }).gap, 'gap down, fill unknown');
 });

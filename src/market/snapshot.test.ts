@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMarketStore } from './store.ts';
 import type { MarketStore } from './store.ts';
-import { buildSnapshot, UK_NEWS_NOTE } from './snapshot.ts';
+import { buildSnapshot, FIVE_MINUTE_HISTORY, UK_NEWS_NOTE } from './snapshot.ts';
+import { computeIndicators } from './indicators.ts';
 import type { Candle } from '../broker/etoro.ts';
 
 const AAPL = { symbol: 'AAPL', market: 'US' as const, cik: 320193 };
@@ -139,4 +140,69 @@ test('Spec snapshot: a UK stock gets chart figures and the chart-and-plan-only n
     assert.equal(vod.indicators!.priorClose, 68.95);
     assert.equal(vod.buckets!.quote, 'no quote');
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Spec snapshot: a quote stamped well after it was read has a broken time and is not fresh', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T16:00:00.000Z');
+    store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T17:00:05.000Z');
+    store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute, '2026-12-04T17:00:05.000Z');
+    store.putRates([{ instrumentId: ID, ask: 242.01, bid: 241.99, lastExecution: 352, date: '2026-12-04T17:05:00.000Z' }], '2026-12-04T17:00:10.000Z');
+    const future = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:30.000Z'));
+    assert.equal(future.buckets!.quote, 'no quote');
+    assert.equal(future.indicators!.price, 239.40);
+    // Within a minute of the read, eToro's clock running ahead stands for the read itself, 20 s old.
+    store.putRates([{ instrumentId: ID, ask: 242.01, bid: 241.99, lastExecution: 352, date: '2026-12-04T17:00:50.000Z' }], '2026-12-04T17:00:20.000Z');
+    const ahead = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:40.000Z'));
+    assert.deepEqual([ahead.indicators!.price, ahead.buckets!.quote], [352, 'quote fresh']);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Spec snapshot: today\'s volume needs the 5-minute bar that just ended, read after it ended', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    const vod = { symbol: 'VOD.L', market: 'UK' as const };
+    const isLast = (bar: Candle) => Date.parse(bar.fromDate) === Date.parse('2026-12-04T11:55:00Z');
+    store.putInstrument('VOD.L', 7078, 'Vodafone Group PLC', '2026-12-04T08:00:00.000Z');
+    store.putCandles(7078, 'OneDay', bars.cases['VOD.L'].daily, '2026-12-04T11:56:00.000Z');
+    store.putCandles(7078, 'FiveMinutes', bars.cases['VOD.L'].fiveMinute.filter(bar => !isLast(bar)), '2026-12-04T11:56:00.000Z');
+    const read = () => buildSnapshot(store, vod, new Date('2026-12-04T12:00:30.000Z')).indicators!;
+    assert.deepEqual([read().volumeRatio, read().sessionComplete], [null, false]);
+    store.putCandles(7078, 'FiveMinutes', bars.cases['VOD.L'].fiveMinute.filter(isLast), '2026-12-04T11:57:00.000Z');
+    assert.deepEqual([read().volumeRatio, read().sessionComplete], [null, false]);
+    store.putCandles(7078, 'FiveMinutes', bars.cases['VOD.L'].fiveMinute.filter(isLast), '2026-12-04T12:00:05.000Z');
+    assert.equal(read().sessionComplete, true);
+    assert.notEqual(read().volumeRatio, null);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Intent: the chosen warm-up rule - Jev gets a volume label once 20 earlier sessions are stored,
+// however many incomplete sessions sit between them and today. AAPL's 3 Dec bars, eToro's whole UTC
+// day of near round-the-clock trading, stand in for each earlier November weekday (New York on
+// UTC-5, as in December); the newest four copies miss their 10:00 New York bar.
+test('Spec snapshot: the 5-minute history is read further back until 20 complete earlier sessions are found', () => {
+  const template = bars.cases.AAPL.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-03'));
+  const weekdays = [30, 27, 26, 25, 24, 23, 20, 19, 18, 17, 16, 13, 12, 11, 10, 9, 6, 5, 4, 3, 2];
+  const copies = (days: readonly number[]) => days.flatMap((day, index) => template
+    .map(bar => ({ ...bar, fromDate: `2026-11-${String(day).padStart(2, '0')}${bar.fromDate.slice(10)}` }))
+    .filter(bar => index >= 4 || Date.parse(bar.fromDate) !== Date.parse(`2026-11-${String(day).padStart(2, '0')}T15:00:00Z`)));
+  for (const [days, expected, label] of [[weekdays, 20, 'volume below usual'], [weekdays.slice(0, -1), 19, 'volume unknown']] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+    const store = openMarketStore(join(dir, 'market.sqlite'));
+    try {
+      store.putInstrument('AAPL', ID, 'Apple', '2026-11-01T00:00:00.000Z');
+      store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T17:00:05.000Z');
+      store.putCandles(ID, 'FiveMinutes', [...copies(days), ...bars.cases.AAPL.fiveMinute], '2026-12-04T17:00:05.000Z');
+      // The first 6,000 bars hold fewer than 20 complete earlier sessions.
+      const first = computeIndicators({ market: 'US', daily: store.candles(ID, 'OneDay', '2026-12-04T17:00:30.000Z', 300),
+        fiveMinute: store.candles(ID, 'FiveMinutes', '2026-12-04T17:00:30.000Z', FIVE_MINUTE_HISTORY), quote: null, now: new Date('2026-12-04T17:00:30.000Z') });
+      assert.ok(first.volumeDays < 20, String(first.volumeDays));
+      const snapshot = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:30.000Z'));
+      assert.equal(snapshot.indicators!.volumeDays, expected);
+      assert.equal(snapshot.buckets!.volume, label);
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
 });

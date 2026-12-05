@@ -57,9 +57,11 @@ function gapBucket(i: Indicators): string {
   if (Math.abs(i.gapAtr!) <= GAP_ATR) return 'no gap';
   const up = i.gapAtr! > 0;
   if (i.minutesSinceOpen === null || i.minutesSinceOpen < GAP_SETTLE_MINUTES) return up ? 'gap up, first 30 minutes' : 'gap down, first 30 minutes';
-  // A gap holds while the session has not traded back through the prior close.
-  if (up) return known(i.sessionLow, i.priorClose) && i.sessionLow! > i.priorClose! ? 'gap up holding after 30 minutes' : 'gap up filled';
-  return known(i.sessionHigh, i.priorClose) && i.sessionHigh! < i.priorClose! ? 'gap down holding after 30 minutes' : 'gap down filled';
+  // A gap holds while the session has not traded back through the prior close. A trade back through
+  // it shows the gap filled even with bars missing; that it held needs every bar since the open.
+  const held = up ? known(i.sessionLow, i.priorClose) && i.sessionLow! > i.priorClose! : known(i.sessionHigh, i.priorClose) && i.sessionHigh! < i.priorClose!;
+  const direction = up ? 'gap up' : 'gap down';
+  return !held ? `${direction} filled` : i.sessionComplete ? `${direction} holding after 30 minutes` : `${direction}, fill unknown`;
 }
 
 export function bucketize({ indicators: i, session, quoteAgeMs }: BucketInput): Buckets {
