@@ -2,7 +2,7 @@
 // read and write pairs separate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVault, storeKeys } from './secrets.ts';
+import { createVault, readFinnhubKey, storeFinnhubKey, storeKeys } from './secrets.ts';
 
 const NAMES = ['etoro-demo-read-api-key', 'etoro-demo-read-user-key', 'etoro-demo-write-api-key', 'etoro-demo-write-user-key'];
 
@@ -45,4 +45,17 @@ test('Spec keys: a missing or blank key stores nothing', () => {
   assert.throws(() => storeKeys(Entry, { ...KEYS, writeApi: '' }), /writeApi/);
   assert.throws(() => storeKeys(Entry, { ...KEYS, readUser: ' example-demo-read-key' }), /readUser/);
   assert.equal(store.size, 0);
+});
+
+// Intent: the approved market data part - US news uses the captain's Finnhub key; without one, news
+// is skipped and market data still runs.
+test('Spec Finnhub key: stored in its own agent-trader entry, read back, and an environment value wins for one run', () => {
+  const { Entry, store } = memoryEntries();
+  assert.equal(readFinnhubKey(Entry, {}), null);
+  assert.equal(storeFinnhubKey(Entry, 'example-finnhub-key'), 'finnhub-api-key');
+  assert.deepEqual([...store.keys()], ['agent-trader/finnhub-api-key']);
+  assert.equal(readFinnhubKey(Entry, {}), 'example-finnhub-key');
+  assert.equal(readFinnhubKey(Entry, { FINNHUB_API_KEY: 'example-run-key' }), 'example-run-key');
+  assert.equal(readFinnhubKey(Entry, { FINNHUB_API_KEY: '' }), 'example-finnhub-key');
+  assert.throws(() => storeFinnhubKey(Entry, ' example-finnhub-key'), /surrounding spaces/);
 });

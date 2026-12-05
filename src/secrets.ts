@@ -61,3 +61,19 @@ export function storeKeys(Entry: EntryConstructor, keys: KeySet): EntryName[] {
   }
   return written;
 }
+
+// The Finnhub key is read from FINNHUB_API_KEY when set, so a one-off run can be given it, and
+// otherwise from its own Credential Manager entry. Without either, US news is not polled.
+export const FINNHUB_ENTRY = 'finnhub-api-key';
+
+export function readFinnhubKey(Entry: EntryConstructor, env: Record<string, string | undefined>): string | null {
+  if (usable(env.FINNHUB_API_KEY)) return env.FINNHUB_API_KEY;
+  const stored = new Entry(SERVICE, FINNHUB_ENTRY).getPassword();
+  return usable(stored) ? stored : null;
+}
+
+export function storeFinnhubKey(Entry: EntryConstructor, key: string): string {
+  if (!usable(key)) throw new Error('The Finnhub key is missing or has surrounding spaces');
+  new Entry(SERVICE, FINNHUB_ENTRY).setPassword(key);
+  return FINNHUB_ENTRY;
+}
