@@ -1,10 +1,10 @@
 // Prints what the trader knows about each watchlist stock, built only from the SQLite file: the
 // numbers worked out in code, the named buckets Jev reads and recent news with its age in minutes.
-// With --replay it rebuilds every stored snapshot at its own time and reports any that differ.
+// With --replay it rebuilds every stored snapshot from the rows it saw and reports any that differ.
 //   node scripts/market-snapshot.ts [--db data/market.sqlite] [--at <ISO time>] [--replay]
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { openMarketStore } from '../src/market/store.ts';
-import { buildSnapshot } from '../src/market/snapshot.ts';
+import { buildSnapshot, replaySnapshot } from '../src/market/snapshot.ts';
 import { WATCHLIST } from '../src/watchlist.ts';
 
 const { values } = parseArgs({ options: { db: { type: 'string', default: 'data/market.sqlite' }, at: { type: 'string' }, replay: { type: 'boolean', default: false } } });
@@ -14,7 +14,7 @@ if (values.replay) {
   let same = 0, differ = 0;
   for (const stock of WATCHLIST) {
     for (const saved of store.snapshots(stock.symbol)) {
-      const rebuilt = JSON.parse(JSON.stringify(buildSnapshot(store, stock, new Date(saved.at))));
+      const rebuilt = JSON.parse(JSON.stringify(replaySnapshot(store, stock, saved)));
       if (isDeepStrictEqual(rebuilt, saved.data)) same++;
       else { differ++; console.log(`DIFFERS ${stock.symbol} at ${saved.at}`); }
     }

@@ -3,6 +3,7 @@ import type { Indicators } from './indicators.ts';
 import { ageBucket, ageMinutes, bucketize } from './buckets.ts';
 import type { Buckets, SessionState } from './buckets.ts';
 import { sessionState } from './sessions.ts';
+import { observe } from './store.ts';
 import type { MarketStore } from './store.ts';
 import { hasNewsFeed } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
@@ -13,12 +14,12 @@ import type { WatchedStock } from '../watchlist.ts';
 export const NEWS_WINDOW_MS = 24 * 60 * 60_000;
 export const FILINGS_WINDOW_MS = 7 * 24 * 60 * 60_000;
 // The first read of 5-minute history: enough for 21 sessions of eToro's near round-the-clock US
-// trading (about 280 bars a day). Gaps can leave fewer than 20 whole sessions in it, so the read
-// doubles until 20 whole earlier sessions are found or the history runs out.
+// trading (about 280 bars a day). Gaps can leave fewer than 20 whole sessions in it, so older pages,
+// each twice the size of the history read so far, are added until 20 whole earlier sessions are
+// found or the history runs out.
 export const FIVE_MINUTE_HISTORY = 6000;
-// eToro's clock and this computer's can differ by seconds; a quote stamped later than this after it
-// was read has a broken time and is not used.
-export const QUOTE_CLOCK_SLACK_MS = 60_000;
+// Quotes observed over this window before the snapshot can widen today's session low and high.
+const SESSION_QUOTES_MS = 24 * 60 * 60_000;
 export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 
 export interface TaggedItem {
@@ -41,6 +42,11 @@ export interface Snapshot {
   filings: TaggedItem[] | string;
 }
 
+// Rebuilds a saved snapshot from the rows it saw.
+export function replaySnapshot(store: MarketStore, stock: WatchedStock, saved: { at: string; through: number }): Snapshot {
+  return store.readThrough(saved.through, () => buildSnapshot(store, stock, new Date(saved.at)));
+}
+
 export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date): Snapshot {
   const at = now.toISOString();
   const instrumentId = store.instrumentId(stock.symbol, at);
@@ -57,22 +63,23 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   if (instrumentId === null) return { symbol: stock.symbol, market: stock.market, at, instrumentId, session: 'unknown', indicators: null, buckets: null, news, filings };
 
   const rate = store.latestRate(instrumentId, at);
-  // A quote stands for the moment it was quoted, but never later than the moment it was read.
-  const fetched = rate ? Date.parse(rate.fetchedAt) : NaN;
-  const quoted = rate && rate.date !== null ? Date.parse(rate.date) : fetched;
-  const quoteTime = Number.isFinite(quoted) && quoted <= fetched + QUOTE_CLOCK_SLACK_MS ? Math.min(quoted, fetched) : NaN;
-  const price = rate && Number.isFinite(quoteTime) ? (rate.lastExecution !== null && rate.lastExecution > 0 ? rate.lastExecution : (rate.ask + rate.bid) / 2) : null;
-  const quote = price !== null ? { price, at: new Date(quoteTime).toISOString() } : null;
+  const quote = rate ? observe(rate) : null;
+  const observations = store.observations(instrumentId, at, SESSION_QUOTES_MS);
   const session = sessionState(store, instrumentId, at);
   const daily = store.candles(instrumentId, 'OneDay', at, 300);
-  let limit = FIVE_MINUTE_HISTORY;
-  let indicators;
-  for (;;) {
-    const fiveMinute = store.candles(instrumentId, 'FiveMinutes', at, limit);
-    indicators = computeIndicators({ market: stock.market, daily, fiveMinute, quote, now });
-    if (indicators.volumeDays >= VOLUME_DAYS || fiveMinute.length < limit) break;
-    limit *= 2;
+  let asked = FIVE_MINUTE_HISTORY;
+  let fiveMinute = store.candles(instrumentId, 'FiveMinutes', at, asked);
+  let got = fiveMinute.length;
+  let indicators = computeIndicators({ market: stock.market, daily, fiveMinute, quote, observations, now });
+  // A short page means the history has run out. Each page reads only older bars, so no bar is read twice.
+  while (indicators.volumeDays < VOLUME_DAYS && got === asked) {
+    asked = fiveMinute.length;
+    const older = store.candles(instrumentId, 'FiveMinutes', at, asked, fiveMinute[0].fromDate);
+    got = older.length;
+    fiveMinute = [...older, ...fiveMinute];
+    indicators = computeIndicators({ market: stock.market, daily, fiveMinute, quote, observations, now });
   }
-  const buckets = bucketize({ indicators, session, quoteAgeMs: Number.isFinite(quoteTime) ? Math.max(0, now.getTime() - quoteTime) : null });
+  const quoteMs = quote ? Date.parse(quote.at) : NaN;
+  const buckets = bucketize({ indicators, session, quoteAgeMs: Number.isFinite(quoteMs) ? Math.max(0, now.getTime() - quoteMs) : null });
   return { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators, buckets, news, filings };
 }

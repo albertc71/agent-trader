@@ -6,30 +6,46 @@ import type { CandleInterval } from '../broker/routes.ts';
 // Everything the market data and news pollers read is kept here, stamped with the time it was read,
 // so a later run can rebuild exactly what the trader knew at any past moment. Candles are kept as
 // versions: a bar still forming changes between reads, and replay must see it as it was then.
+//
+// Each write also takes the next number of one counter kept in the file (ord), whichever connection
+// or process makes it. A snapshot records the counter as it read (through), and a replay reads only
+// rows numbered up to it, so no later write joins a past snapshot, even one stamped with the same
+// millisecond or an earlier one after the clock went back. The read times stay as they were observed,
+// and the newest version of anything is the one written last.
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS write_order (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  n INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO write_order (id, n) VALUES (1, 0);
 CREATE TABLE IF NOT EXISTS instruments (
   symbol TEXT PRIMARY KEY,
   instrument_id INTEGER NOT NULL,
   display_name TEXT,
-  resolved_at TEXT NOT NULL
+  resolved_at TEXT NOT NULL,
+  ord INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS session_flags (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   instrument_id INTEGER NOT NULL,
   open INTEGER,
   source TEXT NOT NULL,
-  at TEXT NOT NULL
+  at TEXT NOT NULL,
+  ord INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS session_flags_by_instrument ON session_flags (instrument_id, at);
 CREATE TABLE IF NOT EXISTS rates (
   instrument_id INTEGER NOT NULL,
   fetched_at TEXT NOT NULL,
+  -- The moment the quote stands for in eToro's clock, else the moment it was read.
+  quoted_at TEXT NOT NULL,
   ask REAL NOT NULL,
   bid REAL NOT NULL,
   last REAL,
   quote_at TEXT,
-  PRIMARY KEY (instrument_id, fetched_at)
+  ord INTEGER NOT NULL,
+  PRIMARY KEY (instrument_id, ord)
 );
 CREATE TABLE IF NOT EXISTS candles (
   instrument_id INTEGER NOT NULL,
@@ -41,7 +57,8 @@ CREATE TABLE IF NOT EXISTS candles (
   low REAL NOT NULL,
   close REAL NOT NULL,
   volume REAL,
-  PRIMARY KEY (instrument_id, interval, from_date, fetched_at)
+  ord INTEGER NOT NULL,
+  PRIMARY KEY (instrument_id, interval, from_date, ord)
 );
 CREATE TABLE IF NOT EXISTS news_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,6 +83,7 @@ CREATE TABLE IF NOT EXISTS news_symbols (
   item_id INTEGER NOT NULL REFERENCES news_items(id),
   symbol TEXT NOT NULL,
   first_seen_at TEXT NOT NULL,
+  ord INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (item_id, symbol)
 );
 CREATE TABLE IF NOT EXISTS filings (
@@ -77,7 +95,8 @@ CREATE TABLE IF NOT EXISTS filings (
   accepted_at TEXT,
   description TEXT,
   url TEXT NOT NULL,
-  first_seen_at TEXT NOT NULL
+  first_seen_at TEXT NOT NULL,
+  ord INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS fetch_log (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,9 +110,38 @@ CREATE TABLE IF NOT EXISTS snapshots (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   symbol TEXT NOT NULL,
   at TEXT NOT NULL,
-  data TEXT NOT NULL
+  data TEXT NOT NULL,
+  -- The write counter when it was built: it saw the rows numbered up to this.
+  through INTEGER NOT NULL
 );
 `;
+const INDEXES = `
+CREATE INDEX IF NOT EXISTS rates_by_quote ON rates (instrument_id, quoted_at);
+CREATE INDEX IF NOT EXISTS candles_by_read ON candles (instrument_id, interval, from_date, fetched_at, ord);
+`;
+// Files written before the write counter: their rows are numbered 0 or below and their snapshots
+// through 0, so an old snapshot sees every old row and no new one, as the old time cutoff kept it.
+// Rates and candles are copied into tables keyed by ord, numbered newest read highest, since their
+// old keys merged two reads stamped with the same millisecond.
+const ADDED_COLUMNS: readonly [table: string, column: string][] = [
+  ['instruments', 'ord'], ['session_flags', 'ord'], ['news_symbols', 'ord'], ['filings', 'ord'], ['snapshots', 'through'],
+];
+const REKEYED: Readonly<Record<'rates' | 'candles', string>> = {
+  rates: `
+ALTER TABLE rates RENAME TO rates_before_order;
+CREATE TABLE rates (instrument_id INTEGER NOT NULL, fetched_at TEXT NOT NULL, quoted_at TEXT NOT NULL, ask REAL NOT NULL, bid REAL NOT NULL,
+  last REAL, quote_at TEXT, ord INTEGER NOT NULL, PRIMARY KEY (instrument_id, ord));
+INSERT INTO rates SELECT instrument_id, fetched_at, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', quote_at), fetched_at), ask, bid, last, quote_at,
+  -ROW_NUMBER() OVER (PARTITION BY instrument_id ORDER BY fetched_at DESC) FROM rates_before_order;
+DROP TABLE rates_before_order;`,
+  candles: `
+ALTER TABLE candles RENAME TO candles_before_order;
+CREATE TABLE candles (instrument_id INTEGER NOT NULL, interval TEXT NOT NULL, from_date TEXT NOT NULL, fetched_at TEXT NOT NULL, open REAL NOT NULL,
+  high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL, ord INTEGER NOT NULL, PRIMARY KEY (instrument_id, interval, from_date, ord));
+INSERT INTO candles SELECT instrument_id, interval, from_date, fetched_at, open, high, low, close, volume,
+  -ROW_NUMBER() OVER (PARTITION BY instrument_id, interval, from_date ORDER BY fetched_at DESC) FROM candles_before_order;
+DROP TABLE candles_before_order;`,
+};
 
 export interface NewsInput {
   source: string;
@@ -142,6 +190,26 @@ export interface StoredRate extends Rate {
   fetchedAt: string;
 }
 
+// A quote's trade price, else its bid-ask midpoint, and the moment it stands for: when it was quoted,
+// or when it was read if that is earlier.
+export interface Observation {
+  price: number;
+  at: string;
+}
+
+// eToro's clock and this computer's can differ by seconds; a quote stamped later than this after it
+// was read has a broken time and is not used.
+export const QUOTE_CLOCK_SLACK_MS = 60_000;
+
+export function observe(rate: StoredRate): Observation {
+  const fetched = Date.parse(rate.fetchedAt);
+  const quoted = rate.date === null ? fetched : Date.parse(rate.date);
+  return {
+    price: rate.lastExecution !== null && rate.lastExecution > 0 ? rate.lastExecution : (rate.ask + rate.bid) / 2,
+    at: new Date(Number.isFinite(quoted) ? Math.min(quoted, fetched) : fetched).toISOString(),
+  };
+}
+
 // A bar as it stood at some moment, and when that version of it was read.
 export interface StoredCandle extends Candle {
   fetchedAt: string;
@@ -179,12 +247,19 @@ const INTERVAL_MS: Record<CandleInterval, number> = {
 export function openMarketStore(path: string) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-  db.exec(SCHEMA);
 
   function transaction<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE');
     try { const result = run(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
+
+  transaction(() => {
+    db.exec(SCHEMA);
+    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some(row => row.name === column);
+    for (const [table, column] of ADDED_COLUMNS) if (!has(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    for (const table of ['rates', 'candles'] as const) if (!has(table, 'ord')) db.exec(REKEYED[table]);
+    db.exec(INDEXES);
+  });
 
   // Files written before aliases were kept get the keys their stories were stored under, once:
   // user_version 1 marks a file whose aliases are complete.
@@ -196,58 +271,81 @@ export function openMarketStore(path: string) {
       PRAGMA user_version = 1;`);
   });
 
-  // A snapshot taken at T was built, under the write lock, from what was stored by T. Every write
-  // after it, from this connection or any other, is stamped after the newest snapshot, so on replay
-  // no write can join a snapshot it was not part of. Callers run this inside the write's transaction.
-  const newestSnapshot = db.prepare('SELECT MAX(at) AS at FROM snapshots');
-  function stampAfterSnapshots(at: string): string {
-    at = iso(at);
-    const newest = (newestSnapshot.get() as { at: string | null }).at;
-    return newest !== null && at <= newest ? new Date(Date.parse(newest) + 1).toISOString() : at;
+  // The next number of the file's write counter. Callers run it inside the write's transaction, so
+  // a number is visible only together with the rows written under it.
+  const bump = db.prepare('UPDATE write_order SET n = n + 1 WHERE id = 1 RETURNING n');
+  const nextOrd = () => (bump.get() as { n: number }).n;
+  const counter = db.prepare('SELECT n FROM write_order WHERE id = 1');
+  // Reads see rows numbered up to this; a replay narrows it to what its snapshot saw.
+  let through = Number.MAX_SAFE_INTEGER;
+  function readThrough<T>(n: number, read: () => T): T {
+    const outer = through;
+    through = n;
+    try { return read(); } finally { through = outer; }
   }
 
-  const instrumentRow = db.prepare('SELECT instrument_id, display_name FROM instruments WHERE symbol = ? AND resolved_at <= ?');
-  const putInstrument = db.prepare('INSERT INTO instruments (symbol, instrument_id, display_name, resolved_at) VALUES (?, ?, ?, ?) ON CONFLICT (symbol) DO NOTHING');
-  const latestCandle = db.prepare('SELECT fetched_at, open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY fetched_at DESC LIMIT 1');
-  const insertCandle = db.prepare('INSERT OR IGNORE INTO candles (instrument_id, interval, from_date, fetched_at, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const instrumentRow = db.prepare('SELECT instrument_id, display_name FROM instruments WHERE symbol = ? AND resolved_at <= ? AND ord <= ?');
+  const putInstrument = db.prepare('INSERT INTO instruments (symbol, instrument_id, display_name, resolved_at, ord) VALUES (?, ?, ?, ?, ?) ON CONFLICT (symbol) DO NOTHING');
+  const latestCandle = db.prepare('SELECT fetched_at, open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY ord DESC LIMIT 1');
+  const insertCandle = db.prepare('INSERT OR IGNORE INTO candles (instrument_id, interval, from_date, fetched_at, open, high, low, close, volume, ord) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  // A quote counts when it has a price and its time is no more than the slack after it was read.
+  const validQuote = `(last > 0 OR (ask > 0 AND bid > 0)) AND quoted_at <= strftime('%Y-%m-%dT%H:%M:%fZ', fetched_at, '+${QUOTE_CLOCK_SLACK_MS / 1000} seconds')`;
+  const toRate = (row: Record<string, any>): StoredRate => ({ instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at });
 
   return {
     // asOf leaves out an id resolved later, so a replayed snapshot sees only what was known then.
     instrumentId(symbol: string, asOf = '9999-12-31T23:59:59.999Z'): number | null {
       asOf = iso(asOf);
-      const row = instrumentRow.get(symbol, asOf) as { instrument_id: number } | undefined;
+      const row = instrumentRow.get(symbol, asOf, through) as { instrument_id: number } | undefined;
       return row ? row.instrument_id : null;
     },
     // The first id resolved for a symbol is kept: replacing it would make snapshots taken under it
     // rebuild without it.
     putInstrument(symbol: string, instrumentId: number, displayName: string | null, at: string) {
-      transaction(() => { putInstrument.run(symbol, instrumentId, displayName, stampAfterSnapshots(at)); });
+      transaction(() => { putInstrument.run(symbol, instrumentId, displayName, iso(at), nextOrd()); });
     },
 
     putSessionFlag(instrumentId: number, open: boolean | null, source: string, at: string) {
       transaction(() => {
-        db.prepare('INSERT INTO session_flags (instrument_id, open, source, at) VALUES (?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, stampAfterSnapshots(at));
+        db.prepare('INSERT INTO session_flags (instrument_id, open, source, at, ord) VALUES (?, ?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, iso(at), nextOrd());
       });
     },
-    // The newest flag that said open or closed; a search answering neither is kept but skipped here.
+    // The flag written last that said open or closed; a search answering neither is kept but skipped here.
     sessionFlag(instrumentId: number, asOf: string, only: { source?: string; open?: boolean } = {}): SessionFlag | null {
       asOf = iso(asOf);
-      const row = db.prepare(`SELECT seq, open, source, at FROM session_flags WHERE instrument_id = ? AND at <= ? AND open IS NOT NULL${only.source === undefined ? '' : ' AND source = ?'}${only.open === undefined ? '' : ' AND open = ?'} ORDER BY at DESC, seq DESC LIMIT 1`)
-        .get(instrumentId, asOf, ...(only.source === undefined ? [] : [only.source]), ...(only.open === undefined ? [] : [only.open ? 1 : 0])) as Record<string, any> | undefined;
+      const row = db.prepare(`SELECT seq, open, source, at FROM session_flags WHERE instrument_id = ? AND at <= ? AND ord <= ? AND open IS NOT NULL${only.source === undefined ? '' : ' AND source = ?'}${only.open === undefined ? '' : ' AND open = ?'} ORDER BY ord DESC, seq DESC LIMIT 1`)
+        .get(instrumentId, asOf, through, ...(only.source === undefined ? [] : [only.source]), ...(only.open === undefined ? [] : [only.open ? 1 : 0])) as Record<string, any> | undefined;
       return row ? { seq: row.seq, open: row.open === null ? null : row.open === 1, source: row.source, at: row.at } : null;
     },
 
     putRates(rates: readonly Rate[], at: string) {
       transaction(() => {
-        at = stampAfterSnapshots(at);
-        const insert = db.prepare('INSERT OR IGNORE INTO rates (instrument_id, fetched_at, ask, bid, last, quote_at) VALUES (?, ?, ?, ?, ?, ?)');
-        for (const rate of rates) insert.run(rate.instrumentId, at, rate.ask, rate.bid, rate.lastExecution, rate.date);
+        at = iso(at);
+        const ord = nextOrd();
+        const insert = db.prepare('INSERT INTO rates (instrument_id, fetched_at, quoted_at, ask, bid, last, quote_at, ord) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+        for (const rate of rates) {
+          const quoted = rate.date !== null && Number.isFinite(Date.parse(rate.date)) ? iso(rate.date) : at;
+          insert.run(rate.instrumentId, at, quoted, rate.ask, rate.bid, rate.lastExecution, rate.date, ord);
+        }
       });
     },
+    // The valid quote that stands for the newest moment, by eToro's own quote time, among those read
+    // by asOf: a later read repeating an older quote, or one with a broken time, does not hide it.
     latestRate(instrumentId: number, asOf: string): StoredRate | null {
       asOf = iso(asOf);
-      const row = db.prepare('SELECT * FROM rates WHERE instrument_id = ? AND fetched_at <= ? ORDER BY fetched_at DESC LIMIT 1').get(instrumentId, asOf) as Record<string, any> | undefined;
-      return row ? { instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at } : null;
+      const latest = new Date(Date.parse(asOf) + QUOTE_CLOCK_SLACK_MS).toISOString();
+      const row = db.prepare(`SELECT * FROM rates WHERE instrument_id = ? AND quoted_at <= ? AND fetched_at <= ? AND ord <= ? AND ${validQuote}
+        ORDER BY quoted_at DESC, ord DESC LIMIT 1`).get(instrumentId, latest, asOf, through) as Record<string, any> | undefined;
+      return row ? toRate(row) : null;
+    },
+    // Every valid quote read by asOf that was quoted within the window before it, oldest first, as
+    // observed trades for the session's low and high.
+    observations(instrumentId: number, asOf: string, sinceMs: number): Observation[] {
+      asOf = iso(asOf);
+      const since = new Date(Date.parse(asOf) - sinceMs).toISOString();
+      const latest = new Date(Date.parse(asOf) + QUOTE_CLOCK_SLACK_MS).toISOString();
+      return (db.prepare(`SELECT * FROM rates WHERE instrument_id = ? AND quoted_at >= ? AND quoted_at <= ? AND fetched_at <= ? AND ord <= ? AND ${validQuote}
+        ORDER BY quoted_at, ord`).all(instrumentId, since, latest, asOf, through) as Record<string, any>[]).map(row => observe(toRate(row)));
     },
 
     // Saves a candle when it differs from the newest saved version of the same bar, or when that
@@ -255,7 +353,8 @@ export function openMarketStore(path: string) {
     // moment it was read. Returns how many versions were added.
     putCandles(instrumentId: number, interval: CandleInterval, candles: readonly Candle[], at: string): number {
       return transaction(() => {
-        at = stampAfterSnapshots(at);
+        at = iso(at);
+        const ord = nextOrd();
         let added = 0;
         for (const candle of candles) {
           const from = iso(candle.fromDate);
@@ -263,21 +362,23 @@ export function openMarketStore(path: string) {
           const ends = Date.parse(from) + INTERVAL_MS[interval];
           const finishes = last !== undefined && Date.parse(last.fetched_at) < ends && Date.parse(at) >= ends;
           if (last && !finishes && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
-          added += Number(insertCandle.run(instrumentId, interval, from, at, candle.open, candle.high, candle.low, candle.close, candle.volume).changes);
+          added += Number(insertCandle.run(instrumentId, interval, from, at, candle.open, candle.high, candle.low, candle.close, candle.volume, ord).changes);
         }
         return added;
       });
     },
-    // Each bar as it stood at asOf, oldest first: its newest version read by then.
-    candles(instrumentId: number, interval: CandleInterval, asOf: string, limit = 1000): StoredCandle[] {
+    // Each bar as it stood at asOf, oldest first: its version written last among those read by then.
+    // before, when given, reads the next older page: bars that began before that bar date.
+    candles(instrumentId: number, interval: CandleInterval, asOf: string, limit = 1000, before?: string): StoredCandle[] {
       asOf = iso(asOf);
-      // The key order gives the newest bar dates first, starting at asOf because a bar read by then
-      // began by then, so the work stays within `limit` bars however much history lies after asOf.
+      const upTo = before === undefined ? asOf : new Date(Math.min(Date.parse(asOf), Date.parse(before) - 1)).toISOString();
+      // The key order gives the newest bar dates first, starting at upTo because a bar read by asOf
+      // began by then, so the work stays within `limit` bars however much history lies after it.
       const rows = db.prepare(`SELECT c.from_date, c.fetched_at, c.open, c.high, c.low, c.close, c.volume
-        FROM (SELECT DISTINCT from_date FROM candles WHERE instrument_id = ? AND interval = ? AND from_date <= ? AND fetched_at <= ? ORDER BY from_date DESC LIMIT ?) d
+        FROM (SELECT DISTINCT from_date FROM candles WHERE instrument_id = ? AND interval = ? AND from_date <= ? AND fetched_at <= ? AND ord <= ? ORDER BY from_date DESC LIMIT ?) d
         JOIN candles c ON c.instrument_id = ? AND c.interval = ? AND c.from_date = d.from_date
-          AND c.fetched_at = (SELECT MAX(fetched_at) FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ?)
-        ORDER BY c.from_date DESC`).all(instrumentId, interval, asOf, asOf, limit, instrumentId, interval, instrumentId, interval, asOf) as Record<string, any>[];
+          AND c.ord = (SELECT MAX(ord) FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ? AND ord <= ?)
+        ORDER BY c.from_date DESC`).all(instrumentId, interval, upTo, asOf, through, limit, instrumentId, interval, instrumentId, interval, asOf, through) as Record<string, any>[];
       return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume, fetchedAt: row.fetched_at }));
     },
     newestCandleDate(instrumentId: number, interval: CandleInterval): string | null {
@@ -290,7 +391,7 @@ export function openMarketStore(path: string) {
     // keys, unless the read matches two stored stories, when which one its keys belong to is unclear.
     putNews(item: NewsInput, symbol: string, at: string): { id: number; added: boolean } {
       return transaction(() => {
-        at = stampAfterSnapshots(at);
+        at = iso(at);
         const published = iso(item.publishedAt);
         const keys = { url: urlKey(item.url), headline: headlineKey(item.headline, published) };
         const aliases = [`id:${item.source}:${item.externalId}`, ...(keys.url ? [`url:${keys.url}`] : []), `headline:${keys.headline}`];
@@ -304,7 +405,7 @@ export function openMarketStore(path: string) {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(item.source, item.externalId, item.headline, item.summary, item.url, item.publisher, published, at, keys.url, keys.headline).lastInsertRowid);
         }
         if (matches.length <= 1) for (const alias of aliases) db.prepare('INSERT OR IGNORE INTO news_aliases (key, item_id) VALUES (?, ?)').run(alias, id);
-        db.prepare('INSERT OR IGNORE INTO news_symbols (item_id, symbol, first_seen_at) VALUES (?, ?, ?)').run(id, symbol, at);
+        db.prepare('INSERT OR IGNORE INTO news_symbols (item_id, symbol, first_seen_at, ord) VALUES (?, ?, ?, ?)').run(id, symbol, at, nextOrd());
         return { id, added: !existing };
       });
     },
@@ -313,21 +414,21 @@ export function openMarketStore(path: string) {
       asOf = iso(asOf);
       const since = new Date(Date.parse(asOf) - sinceMs).toISOString();
       return (db.prepare(`SELECT n.* FROM news_items n JOIN news_symbols s ON s.item_id = n.id
-        WHERE s.symbol = ? AND s.first_seen_at <= ? AND n.published_at >= ? AND n.published_at <= ? ORDER BY n.published_at DESC, n.id DESC`)
-        .all(symbol, asOf, since, asOf) as Record<string, any>[]).map(row => ({ id: row.id, source: row.source, headline: row.headline,
+        WHERE s.symbol = ? AND s.first_seen_at <= ? AND s.ord <= ? AND n.published_at >= ? AND n.published_at <= ? ORDER BY n.published_at DESC, n.id DESC`)
+        .all(symbol, asOf, through, since, asOf) as Record<string, any>[]).map(row => ({ id: row.id, source: row.source, headline: row.headline,
         summary: row.summary, url: row.url, publisher: row.publisher, publishedAt: row.published_at, firstSeenAt: row.first_seen_at }));
     },
 
     putFiling(filing: FilingInput, at: string): boolean {
-      return transaction(() => Number(db.prepare(`INSERT OR IGNORE INTO filings (accession, cik, symbol, form, filed_on, accepted_at, description, url, first_seen_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(filing.accession, filing.cik, filing.symbol, filing.form, filing.filedOn,
-        filing.acceptedAt === null ? null : iso(filing.acceptedAt), filing.description, filing.url, stampAfterSnapshots(at)).changes) === 1);
+      return transaction(() => Number(db.prepare(`INSERT OR IGNORE INTO filings (accession, cik, symbol, form, filed_on, accepted_at, description, url, first_seen_at, ord)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(filing.accession, filing.cik, filing.symbol, filing.form, filing.filedOn,
+        filing.acceptedAt === null ? null : iso(filing.acceptedAt), filing.description, filing.url, iso(at), nextOrd()).changes) === 1);
     },
     filings(symbol: string, asOf: string, sinceMs: number): StoredFiling[] {
       asOf = iso(asOf);
       const since = new Date(Date.parse(asOf) - sinceMs).toISOString();
-      return (db.prepare(`SELECT * FROM filings WHERE symbol = ? AND first_seen_at <= ? AND COALESCE(accepted_at, filed_on || 'T00:00:00.000Z') >= ?
-        ORDER BY COALESCE(accepted_at, filed_on || 'T00:00:00.000Z') DESC, accession DESC`).all(symbol, asOf, since) as Record<string, any>[]).map(row => ({
+      return (db.prepare(`SELECT * FROM filings WHERE symbol = ? AND first_seen_at <= ? AND ord <= ? AND COALESCE(accepted_at, filed_on || 'T00:00:00.000Z') >= ?
+        ORDER BY COALESCE(accepted_at, filed_on || 'T00:00:00.000Z') DESC, accession DESC`).all(symbol, asOf, through, since) as Record<string, any>[]).map(row => ({
         accession: row.accession, cik: row.cik, symbol: row.symbol, form: row.form, filedOn: row.filed_on, acceptedAt: row.accepted_at,
         description: row.description, url: row.url, firstSeenAt: row.first_seen_at }));
     },
@@ -336,15 +437,19 @@ export function openMarketStore(path: string) {
       at = iso(at);
       db.prepare('INSERT INTO fetch_log (at, source, target, ok, detail) VALUES (?, ?, ?, ?, ?)').run(at, source, target, ok ? 1 : 0, detail === null ? null : detail.slice(0, 500));
     },
-    // Builds and saves a snapshot under the write lock, so no write can land between what it read and
-    // the moment it is saved under.
+    // Builds a snapshot from the rows written so far and saves it with that point of the counter.
+    // Rows written while it builds have later numbers, so it needs no write lock to build.
     putSnapshot(symbol: string, at: string, build: () => unknown) {
       at = iso(at);
-      transaction(() => { db.prepare('INSERT INTO snapshots (symbol, at, data) VALUES (?, ?, ?)').run(symbol, at, JSON.stringify(build())); });
+      const seen = (counter.get() as { n: number }).n;
+      const data = JSON.stringify(readThrough(seen, build));
+      db.prepare('INSERT INTO snapshots (symbol, at, data, through) VALUES (?, ?, ?, ?)').run(symbol, at, data, seen);
     },
-    snapshots(symbol: string): { at: string; data: unknown }[] {
-      return (db.prepare('SELECT at, data FROM snapshots WHERE symbol = ? ORDER BY at, seq').all(symbol) as Record<string, any>[])
-        .map(row => ({ at: row.at, data: JSON.parse(row.data) }));
+    // Runs read with only the rows numbered up to n visible, as a snapshot saved through n saw them.
+    readThrough,
+    snapshots(symbol: string): { at: string; through: number; data: unknown }[] {
+      return (db.prepare('SELECT at, through, data FROM snapshots WHERE symbol = ? ORDER BY at, seq').all(symbol) as Record<string, any>[])
+        .map(row => ({ at: row.at, through: row.through, data: JSON.parse(row.data) }));
     },
     counts(): Record<string, number> {
       const result: Record<string, number> = {};

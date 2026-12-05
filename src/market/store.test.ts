@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openMarketStore } from './store.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { observe, openMarketStore } from './store.ts';
 import type { NewsInput } from './store.ts';
 import { parseCompanyNews } from '../news/finnhub.ts';
 
@@ -212,5 +213,120 @@ test('Spec news de-dup: a file from before news aliases gets them once when it o
     reopened.close();
     const again = openMarketStore(file);
     try { assert.equal(count(again), 0); } finally { again.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Review of the replay cutoff: a write kept its place after a snapshot by having its read time moved
+// later, which turned a bar read at 16:59:59.999 into one read at 17:00 and so finished. Writes now keep
+// the time they were read, and the file's write counter keeps them out of the snapshot.
+const AAPL_1655 = { fromDate: '2026-12-04T16:55:00Z', open: 238.98, high: 346, low: 238.94, close: 239.4, volume: 23730 };
+
+test('Spec replay: a bar read at 16:59:59.999 and stored after a 17:00 snapshot keeps its read time, stays unfinished and stays out of the snapshot', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    store.putSnapshot('AAPL', '2026-12-04T17:00:00.000Z', () => null);
+    store.putCandles(1001, 'FiveMinutes', [AAPL_1655], '2026-12-04T16:59:59.999Z');
+    const live = store.candles(1001, 'FiveMinutes', '2026-12-04T17:00:00.000Z');
+    assert.deepEqual(live.map(c => c.fetchedAt), ['2026-12-04T16:59:59.999Z']);
+    const [saved] = store.snapshots('AAPL');
+    assert.deepEqual(store.readThrough(saved.through, () => store.candles(1001, 'FiveMinutes', saved.at)), []);
+  } finally { cleanup(); }
+});
+
+test('Spec replay: two reads stored in the same millisecond are both kept, and the one written last is the newest', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const at = '2026-12-04T17:00:00.000Z';
+    store.putRates([{ instrumentId: 1001, ask: 239.43, bid: 236.40, lastExecution: 239.425, date: '2026-12-04T16:59:58.000Z' }], at);
+    store.putRates([{ instrumentId: 1001, ask: 239.53, bid: 239.52, lastExecution: 239.525, date: '2026-12-04T16:59:58.000Z' }], at);
+    store.putCandles(1001, 'FiveMinutes', [AAPL_1655], at);
+    store.putCandles(1001, 'FiveMinutes', [{ ...AAPL_1655, close: 346, volume: 21500 }], at);
+    assert.deepEqual([store.counts().rates, store.counts().candles], [2, 2]);
+    assert.equal(store.latestRate(1001, at)!.lastExecution, 239.525);
+    assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.volume]), [[346, 21500]]);
+  } finally { cleanup(); }
+});
+
+test('Spec replay: after the clock goes back, the flag, quote and bar written last are still the newest', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const at = '2026-12-04T17:00:00.000Z';
+    const back = '2026-12-04T16:59:55.000Z';
+    store.putSessionFlag(1001, true, 'search', at);
+    store.putSessionFlag(1001, false, 'search', back);
+    assert.equal(store.sessionFlag(1001, at)!.open, false);
+    store.putRates([{ instrumentId: 1001, ask: 239.43, bid: 236.40, lastExecution: 239.425, date: '2026-12-04T16:59:59.000Z' }], at);
+    store.putRates([{ instrumentId: 1001, ask: 239.53, bid: 239.52, lastExecution: 239.525, date: '2026-12-04T17:00:01.000Z' }], back);
+    assert.equal(store.latestRate(1001, at)!.lastExecution, 239.525);
+    store.putCandles(1001, 'FiveMinutes', [AAPL_1655], at);
+    store.putCandles(1001, 'FiveMinutes', [{ ...AAPL_1655, close: 346 }], back);
+    assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[346, back]]);
+  } finally { cleanup(); }
+});
+
+// Review of quote choice: the read that arrived last is not always the newest quote.
+test('Spec quotes: the newest valid quote is used even when a later read repeats an older quote or has a broken time or no price', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const quote = (lastExecution: number, date: string | null, ask = 239.43, bid = 236.40) => [{ instrumentId: 1001, ask, bid, lastExecution, date }];
+    store.putRates(quote(239.425, '2026-12-04T15:00:29.000Z'), '2026-12-04T15:00:30.000Z');
+    // A delayed answer repeating a quote from 19 seconds earlier.
+    store.putRates(quote(237.7, '2026-12-04T15:00:10.000Z'), '2026-12-04T15:01:00.000Z');
+    // A quote stamped four minutes after it was read, beyond the 60-second clock slack.
+    store.putRates(quote(399, '2026-12-04T15:05:00.000Z'), '2026-12-04T15:01:00.000Z');
+    // No trade price and no bid or ask.
+    store.putRates(quote(0, '2026-12-04T15:01:29.000Z', 0, 0), '2026-12-04T15:01:30.000Z');
+    const latest = store.latestRate(1001, '2026-12-04T15:01:30.000Z')!;
+    assert.equal(latest.lastExecution, 239.425);
+    assert.deepEqual(observe(latest), { price: 239.425, at: '2026-12-04T15:00:29.000Z' });
+    assert.deepEqual(store.observations(1001, '2026-12-04T15:01:30.000Z', 60 * 60_000).map(seen => seen.price), [237.7, 239.425]);
+  } finally { cleanup(); }
+});
+
+test('Spec replay: an older page of bars holds only bars that began before the page after it', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const bar = (day: string, close: number) => ({ fromDate: `2026-12-0${day}T00:00:00Z`, open: 350, high: 352, low: 344, close, volume: 52310000 });
+    store.putCandles(1001, 'OneDay', [bar('1', 231.34), bar('2', 232.80), bar('3', 236.40), bar('4', 239.02)], '2026-12-04T21:00:00.000Z');
+    const newest = store.candles(1001, 'OneDay', '2026-12-04T21:00:00.000Z', 2);
+    const older = store.candles(1001, 'OneDay', '2026-12-04T21:00:00.000Z', 2, newest[0].fromDate);
+    assert.deepEqual([...older, ...newest].map(c => c.close), [231.34, 232.80, 236.40, 239.02]);
+  } finally { cleanup(); }
+});
+
+test('Spec replay: a file from before the write counter keeps its reads, and its old snapshots see them and nothing written later', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-store-'));
+  const file = join(dir, 'market.sqlite');
+  try {
+    // The tables as an older version wrote them, keyed by read time, with a snapshot taken at 17:00.
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE instruments (symbol TEXT PRIMARY KEY, instrument_id INTEGER NOT NULL, display_name TEXT, resolved_at TEXT NOT NULL);
+      CREATE TABLE session_flags (seq INTEGER PRIMARY KEY AUTOINCREMENT, instrument_id INTEGER NOT NULL, open INTEGER, source TEXT NOT NULL, at TEXT NOT NULL);
+      CREATE TABLE rates (instrument_id INTEGER NOT NULL, fetched_at TEXT NOT NULL, ask REAL NOT NULL, bid REAL NOT NULL, last REAL, quote_at TEXT, PRIMARY KEY (instrument_id, fetched_at));
+      CREATE TABLE candles (instrument_id INTEGER NOT NULL, interval TEXT NOT NULL, from_date TEXT NOT NULL, fetched_at TEXT NOT NULL, open REAL NOT NULL, high REAL NOT NULL,
+        low REAL NOT NULL, close REAL NOT NULL, volume REAL, PRIMARY KEY (instrument_id, interval, from_date, fetched_at));
+      CREATE TABLE snapshots (seq INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL);
+      INSERT INTO instruments VALUES ('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
+      INSERT INTO session_flags (instrument_id, open, source, at) VALUES (1001, 1, 'search', '2026-12-04T16:55:00.000Z');
+      INSERT INTO rates VALUES (1001, '2026-12-04T16:59:55.000Z', 239.43, 236.40, 239.425, '2026-12-04T16:59:54.2487422Z');
+      INSERT INTO candles VALUES (1001, 'FiveMinutes', '2026-12-04T16:55:00.000Z', '2026-12-04T16:57:00.000Z', 238.98, 346, 238.94, 239.4, 23730);
+      INSERT INTO candles VALUES (1001, 'FiveMinutes', '2026-12-04T16:55:00.000Z', '2026-12-04T16:59:00.000Z', 238.98, 239.7, 238.94, 239.6, 390000);
+      INSERT INTO snapshots (symbol, at, data) VALUES ('AAPL', '2026-12-04T17:00:00.000Z', 'null');`);
+    old.close();
+    const store = openMarketStore(file);
+    try {
+      const at = '2026-12-04T17:00:00.000Z';
+      // A read in the same millisecond as the old snapshot, after the update.
+      store.putCandles(1001, 'FiveMinutes', [{ ...AAPL_1655, close: 239.62, volume: 400000 }], at);
+      const [saved] = store.snapshots('AAPL');
+      assert.equal(saved.through, 0);
+      store.readThrough(saved.through, () => {
+        assert.equal(store.instrumentId('AAPL', at), 1001);
+        assert.equal(store.sessionFlag(1001, at)!.open, true);
+        assert.deepEqual(observe(store.latestRate(1001, at)!), { price: 239.425, at: '2026-12-04T16:59:54.248Z' });
+        assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[239.6, '2026-12-04T16:59:00.000Z']]);
+      });
+      assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[239.62, at]]);
+    } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

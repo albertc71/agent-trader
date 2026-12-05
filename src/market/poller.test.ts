@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createPoller } from './poller.ts';
 import type { MarketBroker } from './poller.ts';
 import { openMarketStore } from './store.ts';
-import { buildSnapshot } from './snapshot.ts';
+import { buildSnapshot, replaySnapshot } from './snapshot.ts';
 import { noteOrderState, sessionState } from './sessions.ts';
 import { manualClock } from '../broker/test-request.ts';
 import { BrokerStatusError } from '../broker/transport.ts';
@@ -163,7 +163,7 @@ test('Spec replay: every stored snapshot is rebuilt the same from the store alon
     const saved = env.store.snapshots('AAPL');
     assert.equal(saved.length, 2);
     for (const snapshot of saved) {
-      const rebuilt = JSON.parse(JSON.stringify(buildSnapshot(env.store, STOCKS[0], new Date(snapshot.at))));
+      const rebuilt = JSON.parse(JSON.stringify(replaySnapshot(env.store, STOCKS[0], snapshot)));
       assert.ok(isDeepStrictEqual(rebuilt, snapshot.data), snapshot.at);
     }
     assert.equal(buildSnapshot(env.store, STOCKS[0], new Date(env.clock.now())).indicators!.sessionHigh, 361);
@@ -276,7 +276,7 @@ test('Spec polling: quotes keep their 30-second rhythm while the open-flag searc
   } finally { env.cleanup(); }
 });
 
-test('Spec replay: a write in the same millisecond as a snapshot, after it, through another connection or after a reopen, is stamped after it', () => {
+test('Spec replay: a write in the same millisecond as a snapshot, after it, through another connection or after a reopen, keeps its read time and stays out of the snapshot', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-cutoff-'));
   const file = join(dir, 'market.sqlite');
   const first = openMarketStore(file);
@@ -287,17 +287,21 @@ test('Spec replay: a write in the same millisecond as a snapshot, after it, thro
     first.putSnapshot('AAPL', at, () => buildSnapshot(first, STOCKS[0], new Date(at)));
     // Another connection, as another process or a poller started again would hold.
     noteOrderState(other, 1001, { state: 'pending', statusId: 11 }, at);
-    other.putRates([RATES[1001]], at);
+    other.putRates([{ ...RATES[1001], date: '2026-12-04T16:59:58.000Z' }], at);
     first.close();
     const reopened = openMarketStore(file);
     try {
       reopened.putCandles(1001, 'OneDay', DAILY[1001], at);
-      const later = '2026-12-04T17:00:00.001Z';
-      assert.deepEqual((reopened.db.prepare('SELECT at FROM session_flags').all() as { at: string }[]).map(row => row.at), [later]);
-      assert.deepEqual((reopened.db.prepare('SELECT DISTINCT fetched_at FROM candles').all() as { fetched_at: string }[]).map(row => row.fetched_at), [later]);
-      assert.equal(reopened.latestRate(1001, at), null);
+      assert.deepEqual((reopened.db.prepare('SELECT at FROM session_flags').all() as { at: string }[]).map(row => row.at), [at]);
+      assert.deepEqual((reopened.db.prepare('SELECT DISTINCT fetched_at FROM candles').all() as { fetched_at: string }[]).map(row => row.fetched_at), [at]);
+      // The writes count from that moment on: a snapshot built now sees the quote, status 11 and the bars.
+      assert.equal(reopened.latestRate(1001, at)!.lastExecution, RATES[1001].lastExecution);
+      const live = buildSnapshot(reopened, STOCKS[0], new Date(at));
+      assert.deepEqual([live.session, live.indicators!.priorClose], ['closed', 236.40]);
       const [saved] = reopened.snapshots('AAPL');
-      assert.ok(isDeepStrictEqual(JSON.parse(JSON.stringify(buildSnapshot(reopened, STOCKS[0], new Date(saved.at)))), saved.data));
+      const before = saved.data as { session: string; indicators: { priorClose: number | null; price: number | null } };
+      assert.deepEqual([before.session, before.indicators.priorClose, before.indicators.price], ['unknown', null, null]);
+      assert.ok(isDeepStrictEqual(JSON.parse(JSON.stringify(replaySnapshot(reopened, STOCKS[0], saved))), saved.data));
     } finally { reopened.close(); }
   } finally { other.close(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -349,7 +353,7 @@ test('Formal replay: snapshots rebuild the same whatever any writer stores in th
         poller.takeSnapshots();
         for (const stock of STOCKS) {
           for (const snapshot of store.snapshots(stock.symbol)) {
-            const rebuilt = JSON.parse(JSON.stringify(buildSnapshot(store, stock, new Date(snapshot.at))));
+            const rebuilt = JSON.parse(JSON.stringify(replaySnapshot(store, stock, snapshot)));
             assert.ok(isDeepStrictEqual(rebuilt, snapshot.data), `${order.join(' ')}: ${stock.symbol} at ${snapshot.at}`);
           }
         }
