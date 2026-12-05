@@ -73,7 +73,6 @@ test('Spec filings de-dup: a filing read twice is stored once', () => {
   } finally { cleanup(); }
 });
 
-// Review finding: moments written without milliseconds or with an offset compared wrongly as text.
 test('Spec replay: a moment written without milliseconds or with an offset is the same moment', () => {
   const { store, cleanup } = tempStore();
   try {
@@ -89,7 +88,6 @@ test('Spec replay: a moment written without milliseconds or with an offset is th
   } finally { cleanup(); }
 });
 
-// Review finding: a filing with only its filing date was compared as a bare date against a full moment.
 test('Spec filings: a filing with no acceptance time counts from midnight UTC of its filing date, and ties list the later accession first', () => {
   const { store, cleanup } = tempStore();
   try {
@@ -145,4 +143,40 @@ test('Formal news de-dup: a story fetched in any variation is stored once and li
       assert.deepEqual(linked, [...used].sort(), `case ${n}`);
     } finally { cleanup(); }
   }
+});
+
+test('Spec news de-dup: a story keeps every key it was read under, so a later read matching only a newer key is still the same story', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const at = '2026-12-05T10:00:00.000Z';
+    store.putNews(fitch, 'AAPL', at);
+    // Read again under another feed id with the same link but a reworded headline.
+    const reworded = 'Fitch: more sops needed for growth';
+    assert.equal(store.putNews({ ...fitch, externalId: '99999', headline: reworded }, 'MSFT', at).added, false);
+    // A third read has neither the first id nor a link; only the reworded headline ties it to the story.
+    assert.equal(store.putNews({ ...fitch, externalId: '99998', url: null, headline: reworded }, 'GOOGL', at).added, false);
+    assert.equal(store.counts().news_items, 1);
+    assert.equal(store.news('GOOGL', at, 3e12)[0].headline, fitch.headline);
+  } finally { cleanup(); }
+});
+
+test('Spec instrument ids: the first id kept for a symbol is never replaced, so earlier snapshots read the same instrument', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T15:00:00.000Z');
+    store.putInstrument('AAPL', 9999, 'Other', '2026-12-04T16:00:00.000Z');
+    assert.equal(store.instrumentId('AAPL'), 1001);
+    assert.equal(store.instrumentId('AAPL', '2026-12-04T15:30:00.000Z'), 1001);
+  } finally { cleanup(); }
+});
+
+test('Spec replay: a candle limit returns the newest bars as they stood at the moment asked', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const bar = (day: string, close: number) => ({ fromDate: `2026-12-0${day}T00:00:00Z`, open: 350, high: 352, low: 344, close, volume: 52310000 });
+    store.putCandles(1001, 'OneDay', [bar('1', 231.34), bar('2', 232.80), bar('3', 236.40)], '2026-12-04T15:00:00.000Z');
+    store.putCandles(1001, 'OneDay', [bar('3', 347), bar('4', 239.02)], '2026-12-04T21:00:00.000Z');
+    assert.deepEqual(store.candles(1001, 'OneDay', '2026-12-04T16:00:00.000Z', 2).map(c => [c.fromDate.slice(0, 10), c.close]), [['2026-12-02', 232.80], ['2026-12-03', 236.40]]);
+    assert.deepEqual(store.candles(1001, 'OneDay', '2026-12-04T21:00:00.000Z', 2).map(c => [c.fromDate.slice(0, 10), c.close]), [['2026-12-03', 347], ['2026-12-04', 239.02]]);
+  } finally { cleanup(); }
 });

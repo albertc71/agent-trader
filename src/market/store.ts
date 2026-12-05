@@ -57,6 +57,11 @@ CREATE TABLE IF NOT EXISTS news_items (
   headline_key TEXT NOT NULL UNIQUE,
   UNIQUE (source, external_id)
 );
+-- Every key a story has been seen under: its feed ids, its links and its headlines by day.
+CREATE TABLE IF NOT EXISTS news_aliases (
+  key TEXT PRIMARY KEY,
+  item_id INTEGER NOT NULL REFERENCES news_items(id)
+);
 CREATE TABLE IF NOT EXISTS news_symbols (
   item_id INTEGER NOT NULL REFERENCES news_items(id),
   symbol TEXT NOT NULL,
@@ -127,6 +132,7 @@ export interface StoredFiling extends FilingInput {
 }
 
 export interface SessionFlag {
+  seq: number;
   open: boolean | null;
   source: string;
   at: string;
@@ -164,6 +170,10 @@ export function openMarketStore(path: string) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  // Files written before aliases were kept get the keys their stories were stored under.
+  db.exec(`INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'id:' || source || ':' || external_id, id FROM news_items;
+    INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'url:' || url_key, id FROM news_items WHERE url_key IS NOT NULL;
+    INSERT OR IGNORE INTO news_aliases (key, item_id) SELECT 'headline:' || headline_key, id FROM news_items;`);
 
   function transaction<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE');
@@ -171,7 +181,7 @@ export function openMarketStore(path: string) {
   }
 
   const instrumentRow = db.prepare('SELECT instrument_id, display_name FROM instruments WHERE symbol = ? AND resolved_at <= ?');
-  const putInstrument = db.prepare('INSERT INTO instruments (symbol, instrument_id, display_name, resolved_at) VALUES (?, ?, ?, ?) ON CONFLICT (symbol) DO UPDATE SET instrument_id = excluded.instrument_id, display_name = excluded.display_name, resolved_at = excluded.resolved_at WHERE instrument_id <> excluded.instrument_id');
+  const putInstrument = db.prepare('INSERT INTO instruments (symbol, instrument_id, display_name, resolved_at) VALUES (?, ?, ?, ?) ON CONFLICT (symbol) DO NOTHING');
   const latestCandle = db.prepare('SELECT open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY fetched_at DESC LIMIT 1');
   const insertCandle = db.prepare('INSERT OR IGNORE INTO candles (instrument_id, interval, from_date, fetched_at, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
 
@@ -182,6 +192,8 @@ export function openMarketStore(path: string) {
       const row = instrumentRow.get(symbol, asOf) as { instrument_id: number } | undefined;
       return row ? row.instrument_id : null;
     },
+    // The first id resolved for a symbol is kept: replacing it would make snapshots taken under it
+    // rebuild without it.
     putInstrument(symbol: string, instrumentId: number, displayName: string | null, at: string) {
       at = iso(at);
       putInstrument.run(symbol, instrumentId, displayName, at);
@@ -192,10 +204,11 @@ export function openMarketStore(path: string) {
       db.prepare('INSERT INTO session_flags (instrument_id, open, source, at) VALUES (?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, at);
     },
     // The newest flag that said open or closed; a search answering neither is kept but skipped here.
-    sessionFlag(instrumentId: number, asOf: string): SessionFlag | null {
+    sessionFlag(instrumentId: number, asOf: string, only: { source?: string; open?: boolean } = {}): SessionFlag | null {
       asOf = iso(asOf);
-      const row = db.prepare('SELECT open, source, at FROM session_flags WHERE instrument_id = ? AND at <= ? AND open IS NOT NULL ORDER BY at DESC, seq DESC LIMIT 1').get(instrumentId, asOf) as Record<string, any> | undefined;
-      return row ? { open: row.open === null ? null : row.open === 1, source: row.source, at: row.at } : null;
+      const row = db.prepare(`SELECT seq, open, source, at FROM session_flags WHERE instrument_id = ? AND at <= ? AND open IS NOT NULL${only.source === undefined ? '' : ' AND source = ?'}${only.open === undefined ? '' : ' AND open = ?'} ORDER BY at DESC, seq DESC LIMIT 1`)
+        .get(instrumentId, asOf, ...(only.source === undefined ? [] : [only.source]), ...(only.open === undefined ? [] : [only.open ? 1 : 0])) as Record<string, any> | undefined;
+      return row ? { seq: row.seq, open: row.open === null ? null : row.open === 1, source: row.source, at: row.at } : null;
     },
 
     putRates(rates: readonly Rate[], at: string) {
@@ -229,10 +242,13 @@ export function openMarketStore(path: string) {
     // Each bar as it stood at asOf, oldest first: its newest version read by then.
     candles(instrumentId: number, interval: CandleInterval, asOf: string, limit = 1000): Candle[] {
       asOf = iso(asOf);
-      const rows = db.prepare(`SELECT from_date, open, high, low, close, volume FROM (
-          SELECT *, ROW_NUMBER() OVER (PARTITION BY from_date ORDER BY fetched_at DESC) AS version
-          FROM candles WHERE instrument_id = ? AND interval = ? AND fetched_at <= ?)
-        WHERE version = 1 ORDER BY from_date DESC LIMIT ?`).all(instrumentId, interval, asOf, limit) as Record<string, any>[];
+      // The newest bar dates come first from the key order, then each one's version as of asOf, so the
+      // work stays within `limit` bars however long the history grows.
+      const rows = db.prepare(`SELECT c.from_date, c.open, c.high, c.low, c.close, c.volume
+        FROM (SELECT DISTINCT from_date FROM candles WHERE instrument_id = ? AND interval = ? AND fetched_at <= ? ORDER BY from_date DESC LIMIT ?) d
+        JOIN candles c ON c.instrument_id = ? AND c.interval = ? AND c.from_date = d.from_date
+          AND c.fetched_at = (SELECT MAX(fetched_at) FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ?)
+        ORDER BY c.from_date DESC`).all(instrumentId, interval, asOf, limit, instrumentId, interval, instrumentId, interval, asOf) as Record<string, any>[];
       return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume }));
     },
     newestCandleDate(instrumentId: number, interval: CandleInterval): string | null {
@@ -240,21 +256,25 @@ export function openMarketStore(path: string) {
       return row.newest;
     },
 
-    // Stores a news item once and links it to the symbol. A story already stored under the same
-    // feed id, link or headline on the same day is not stored again; it only gains the symbol.
+    // Stores a news item once and links it to the symbol. A story already seen under the same feed
+    // id, link or headline on the same day is not stored again; it gains the symbol and this read's
+    // keys, unless the read matches two stored stories, when which one its keys belong to is unclear.
     putNews(item: NewsInput, symbol: string, at: string): { id: number; added: boolean } {
       at = iso(at);
       return transaction(() => {
         const published = iso(item.publishedAt);
         const keys = { url: urlKey(item.url), headline: headlineKey(item.headline, published) };
-        const existing = db.prepare('SELECT id FROM news_items WHERE (source = ? AND external_id = ?) OR url_key = ? OR headline_key = ? LIMIT 1')
-          .get(item.source, item.externalId, keys.url, keys.headline) as { id: number } | undefined;
+        const aliases = [`id:${item.source}:${item.externalId}`, ...(keys.url ? [`url:${keys.url}`] : []), `headline:${keys.headline}`];
+        const matches = db.prepare(`SELECT DISTINCT item_id FROM news_aliases WHERE key IN (${aliases.map(() => '?').join(', ')}) ORDER BY item_id`)
+          .all(...aliases) as { item_id: number }[];
+        const existing = matches.length > 0;
         let id: number;
-        if (existing) id = existing.id;
+        if (existing) id = matches[0].item_id;
         else {
           id = Number(db.prepare(`INSERT INTO news_items (source, external_id, headline, summary, url, publisher, published_at, first_seen_at, url_key, headline_key)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(item.source, item.externalId, item.headline, item.summary, item.url, item.publisher, published, at, keys.url, keys.headline).lastInsertRowid);
         }
+        if (matches.length <= 1) for (const alias of aliases) db.prepare('INSERT OR IGNORE INTO news_aliases (key, item_id) VALUES (?, ?)').run(alias, id);
         db.prepare('INSERT OR IGNORE INTO news_symbols (item_id, symbol, first_seen_at) VALUES (?, ?, ?)').run(id, symbol, at);
         return { id, added: !existing };
       });
