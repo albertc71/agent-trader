@@ -7,6 +7,7 @@ import type { Finnhub } from '../news/finnhub.ts';
 import { FeedStatusError } from '../news/http.ts';
 import { hasNewsFeed } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildSnapshot, SNAPSHOT_RULES } from './snapshot.ts';
 import { noteSearchFlag, sessionEvidence, sessionState } from './sessions.ts';
 import type { MarketStore } from './store.ts';
@@ -58,6 +59,13 @@ const FEED_LANE: readonly Job[] = ['daily', 'news', 'filings'];
 const SNAPSHOT_LANE: readonly Job[] = ['fiveMinute', 'snapshots'];
 const LANES = [SESSION_LANE, RATE_LANE, FEED_LANE, SNAPSHOT_LANE] as const;
 
+// Each call the poller makes gets the next number of this process. The number follows the call's async
+// work, so a request start inside it, a repeat after a 429 included, can name the call its result is
+// logged under.
+const calls = new AsyncLocalStorage<number>();
+let lastCall = 0;
+export const currentCall = (): number | null => calls.getStore() ?? null;
+
 export function createPoller({ broker, store, stocks, finnhub, edgar, clock = systemClock }: PollerOptions) {
   const nextRun = new Map<Job, number>();
   // When the rates job next also quotes stocks whose state is unknown: once every 5 minutes, on its own
@@ -69,13 +77,14 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   // is logged as failed with what was missing, and its usable part is still returned.
   async function attempt<T>(source: string, target: string, run: () => Promise<T>, describe: (value: T) => string, missing?: (value: T) => string | null): Promise<T | null> {
     const started = stamp();
+    const call = ++lastCall;
     try {
-      const value = await run();
+      const value = await calls.run(call, run);
       const gap = missing?.(value) ?? null;
-      store.log(source, target, gap === null, gap ?? describe(value), started);
+      store.log(source, target, gap === null, gap ?? describe(value), started, call);
       return value;
     } catch (error) {
-      store.log(source, target, false, reason(error), started);
+      store.log(source, target, false, reason(error), started, call);
       return null;
     }
   }

@@ -9,13 +9,15 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { createPoller } from './poller.ts';
+import { setImmediate as tick } from 'node:timers/promises';
+import { createPoller, currentCall } from './poller.ts';
 import type { MarketBroker } from './poller.ts';
 import { openMarketStore } from './store.ts';
 import { buildSnapshot, replaySnapshot, SNAPSHOT_RULES } from './snapshot.ts';
 import { noteOrderState, sessionState } from './sessions.ts';
-import { manualClock } from '../broker/test-request.ts';
-import { BrokerStatusError } from '../broker/transport.ts';
+import { manualClock, scriptedRequest } from '../broker/test-request.ts';
+import { BrokerStatusError, createTransport } from '../broker/transport.ts';
+import { createEtoroBroker } from '../broker/etoro.ts';
 import { FeedStatusError } from '../news/http.ts';
 import type { Candle, Instrument } from '../broker/etoro.ts';
 import type { CandleInterval } from '../broker/routes.ts';
@@ -248,6 +250,35 @@ test('Spec polling: a stock quoted twice in one answer is logged as failed and n
     assert.deepEqual({ ...row }, { ok: 0, detail: '2 quotes for 1001' });
     const stored = (env.store.db.prepare('SELECT instrument_id, last FROM rates').all() as Record<string, any>[]).map(rate => [rate.instrument_id, rate.last]);
     assert.deepEqual(stored, [[7078, 67.75]]);
+  } finally { env.cleanup(); }
+});
+
+test('Spec polling: each eToro request start, a repeat after a 429 included, names the call whose result the fetch log holds', { timeout: 10_000 }, async () => {
+  const env = setup();
+  try {
+    let reads = 0;
+    // eToro's rates answer for AAPL, after one 429 asking for a 5-second wait.
+    const { request } = scriptedRequest(() => ++reads === 1 ? { status: 429, headers: { 'retry-after': '5' } }
+      : { status: 200, body: JSON.stringify({ rates: [RATES[1001]] }) });
+    const starts: { attempt: number; call: number | null }[] = [];
+    const send = createTransport({ request, clock: env.clock, onRequestStart: start => starts.push({ attempt: start.attempt, call: currentCall() }) });
+    const credentials = { app: 'example-public-key', user: 'example-private-key' };
+    const broker = createEtoroBroker({ send, vault: { read: async () => credentials, write: async () => credentials } });
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
+    env.store.putSessionFlag(1001, true, 'search', '2026-12-04T15:00:00.000Z');
+    const poller = createPoller({ broker, store: env.store, stocks: [STOCKS[0]], finnhub: null, edgar: null, clock: env.clock });
+    const first = poller.pollRates(false);
+    while (env.clock.sleeping === 0) await tick();
+    env.clock.advance(5_000);
+    await first;
+    await poller.pollRates(false);
+    const logged = (env.store.db.prepare("SELECT call_id, ok FROM fetch_log WHERE target LIKE 'rates %' ORDER BY seq").all() as Record<string, any>[]).map(row => [row.call_id, row.ok]);
+    assert.equal(logged.length, 2);
+    const [[firstCall], [secondCall]] = logged;
+    assert.ok(firstCall > 0 && secondCall !== firstCall);
+    assert.deepEqual(logged, [[firstCall, 1], [secondCall, 1]]);
+    assert.deepEqual(starts, [{ attempt: 1, call: firstCall }, { attempt: 2, call: firstCall }, { attempt: 1, call: secondCall }]);
+    assert.equal(currentCall(), null);
   } finally { env.cleanup(); }
 });
 

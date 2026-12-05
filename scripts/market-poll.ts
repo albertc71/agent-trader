@@ -7,7 +7,8 @@
 // --news-only reads Finnhub news once for the US stocks and nothing else, and prints for each stock
 // how many items it read, how many were new and how many were seen again.
 // Every eToro request prints when it started, after waiting for its rate budget, repeats included;
-// the log lines after it give each call's result, under the time it was asked for.
+// the log lines after it give each call's result, under the time it was asked for. A start and the
+// result of the call it belongs to carry the same call number.
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -17,6 +18,7 @@ import { createTransport } from '../src/broker/transport.ts';
 import type { RequestStart } from '../src/broker/transport.ts';
 import { createEtoroBroker } from '../src/broker/etoro.ts';
 import { openMarketStore } from '../src/market/store.ts';
+import { currentCall } from '../src/market/poller.ts';
 import { runMarketPoll } from '../src/market/providers.ts';
 import type { PollMode } from '../src/market/providers.ts';
 import { createJsonGetter } from '../src/news/http.ts';
@@ -34,7 +36,7 @@ const mode: PollMode = chosen[0] ?? 'all';
 
 mkdirSync(dirname(values.db), { recursive: true });
 const store = openMarketStore(values.db);
-const brokerStarts: RequestStart[] = [];
+const brokerStarts: (RequestStart & { call: number | null })[] = [];
 // Each SEC request's start and the User-Agent it carried, to show the request rate and the header.
 const secStarts: { at: string; path: string; userAgent: string }[] = [];
 const make = {
@@ -42,7 +44,7 @@ const make = {
   broker: () => {
     const vault = createVault(Entry);
     const readOnly = { read: vault.read, write: async (): Promise<never> => { throw new Error('The poller never writes'); } };
-    return createEtoroBroker({ send: createTransport({ onRequestStart: start => brokerStarts.push(start) }), vault: readOnly });
+    return createEtoroBroker({ send: createTransport({ onRequestStart: start => brokerStarts.push({ ...start, call: currentCall() }) }), vault: readOnly });
   },
   finnhub: (key: string) => createFinnhub({ getJson: createJsonGetter({ hosts: [FINNHUB_HOST] }), key }),
   edgar: () => {
@@ -61,9 +63,9 @@ await runMarketPoll({ mode, minutes, make, store, stocks: WATCHLIST, say });
 
 const after = store.counts();
 say('Rows added: ' + Object.keys(after).map(table => `${table} +${after[table] - before[table]}`).join(', '));
-for (const start of brokerStarts) say(`${new Date(start.at).toISOString()} etoro request start ${start.method} ${start.path}${start.attempt > 1 ? ` (attempt ${start.attempt})` : ''}`);
-const log = store.db.prepare('SELECT at, source, target, ok, detail FROM fetch_log WHERE at >= ? ORDER BY seq').all(startedAt) as Record<string, any>[];
-for (const row of log) say(`${row.at} ${row.ok ? 'ok  ' : 'FAIL'} ${row.source} ${row.target}: ${row.detail ?? ''}`);
+for (const start of brokerStarts) say(`${new Date(start.at).toISOString()} call ${start.call ?? '-'} etoro request start ${start.method} ${start.path}${start.attempt > 1 ? ` (attempt ${start.attempt})` : ''}`);
+const log = store.db.prepare('SELECT at, source, target, ok, detail, call_id FROM fetch_log WHERE at >= ? ORDER BY seq').all(startedAt) as Record<string, any>[];
+for (const row of log) say(`${row.at} ${row.call_id ? `call ${row.call_id} ` : ''}${row.ok ? 'ok  ' : 'FAIL'} ${row.source} ${row.target}: ${row.detail ?? ''}`);
 // The open flags this run recorded, which decide which stocks are quoted every 30 seconds.
 const flags = store.db.prepare(`SELECT f.at, i.symbol, f.open, f.source FROM session_flags f JOIN instruments i ON i.instrument_id = f.instrument_id
   WHERE f.at >= ? ORDER BY f.seq`).all(startedAt) as Record<string, any>[];

@@ -105,7 +105,9 @@ CREATE TABLE IF NOT EXISTS fetch_log (
   source TEXT NOT NULL,
   target TEXT NOT NULL,
   ok INTEGER NOT NULL,
-  detail TEXT
+  detail TEXT,
+  -- The number the poller gave the call, which its request starts carry too; 0 for a row that is no call.
+  call_id INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS snapshots (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,7 +132,7 @@ CREATE INDEX IF NOT EXISTS candles_by_read ON candles (instrument_id, interval, 
 // Rates and candles are copied into tables keyed by ord, numbered newest read highest, since their
 // old keys merged two reads stamped with the same millisecond.
 const ADDED_COLUMNS: readonly [table: string, column: string][] = [
-  ['instruments', 'ord'], ['session_flags', 'ord'], ['news_symbols', 'ord'], ['filings', 'ord'], ['snapshots', 'through'], ['snapshots', 'rules'],
+  ['instruments', 'ord'], ['session_flags', 'ord'], ['news_symbols', 'ord'], ['filings', 'ord'], ['snapshots', 'through'], ['snapshots', 'rules'], ['fetch_log', 'call_id'],
 ];
 const REKEYED: Readonly<Record<'rates' | 'candles', string>> = {
   rates: `
@@ -463,9 +465,9 @@ export function openMarketStore(path: string) {
         description: row.description, url: row.url, firstSeenAt: row.first_seen_at }));
     },
 
-    log(source: string, target: string, ok: boolean, detail: string | null, at: string) {
+    log(source: string, target: string, ok: boolean, detail: string | null, at: string, call = 0) {
       at = iso(at);
-      db.prepare('INSERT INTO fetch_log (at, source, target, ok, detail) VALUES (?, ?, ?, ?, ?)').run(at, source, target, ok ? 1 : 0, detail === null ? null : detail.slice(0, 500));
+      db.prepare('INSERT INTO fetch_log (at, source, target, ok, detail, call_id) VALUES (?, ?, ?, ?, ?, ?)').run(at, source, target, ok ? 1 : 0, detail === null ? null : detail.slice(0, 500), call);
     },
     // Builds a snapshot from the rows written so far and saves it with that point of the counter.
     // Rows written while it builds have later numbers, so it needs no write lock to build.
