@@ -342,33 +342,49 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     if (!Number.isSafeInteger(equity) || equity <= 0) throw new RangeError('Equity must be a positive whole number of cents');
     const readAt = typeof account.at === 'string' ? Date.parse(account.at) : NaN;
     if (!Number.isFinite(readAt)) throw new RangeError('The account reading has no readable time');
+    // A reading from after the engine's clock cannot be placed among today's, so it is refused.
+    if (readAt > now().getTime()) throw new RangeError('The account reading is dated after the current time');
     // Readings can arrive out of order, so each is saved by the time it was read and the rules are
     // worked out from every reading by that time, not by arrival: the day's start is its earliest
-    // reading, the pause looks at all of the day's readings against it, a peak counts only against
-    // readings taken after it, and an older reading never replaces the latest.
+    // reading and the pause stands while any of the day's readings is 2% under it, a peak counts
+    // only against readings taken after it, and an older reading never replaces the latest. A
+    // reading later than every other one, the usual case, needs only the saved values.
     const at = new Date(readAt).toISOString();
     const day = londonDate(new Date(readAt));
+    const pauses = (start: number, low: number) => low * 10_000 <= start * (10_000 - bps(config.dayLossPausePct));
+    const halts = (high: number, low: number) => (high - low) * 10_000 >= high * bps(config.drawdownHaltPct);
     let newest = false;
     const loss = store.transaction(() => {
       const state = store.lossState();
+      // The same time with the same equity is the same reading seen again; the same time with
+      // another equity cannot be ordered against it, so it is handled as a delayed reading.
+      const repeat = state.lastAt === at && state.lastCents === equity;
+      newest = repeat || state.lastAt === null || at > state.lastAt;
+      if (repeat) return store.lossState();
       store.addReading(at, equity, 'reading');
+      if (newest) {
+        if (state.day === null || day > state.day) { store.set('loss.day', day); store.set('loss.dayStart', equity); }
+        else if (day === state.day && pauses(state.dayStartCents!, equity) && state.pausedDay !== day) store.set('loss.pausedDay', day);
+        const peak = Math.max(state.peakCents ?? equity, equity);
+        if (peak !== state.peakCents) store.set('loss.peak', peak);
+        store.set('loss.last', equity); store.set('loss.lastAt', at);
+        if (!state.halted && halts(peak, equity)) store.set('loss.halted', true);
+        return store.lossState();
+      }
       if (state.day === null || day > state.day) { store.set('loss.day', day); state.day = day; }
       if (day === state.day) {
         const { firstCents, lowCents } = store.dayReadings(day)!;
         if (firstCents !== state.dayStartCents) store.set('loss.dayStart', firstCents);
-        if (lowCents * 10_000 <= firstCents * (10_000 - bps(config.dayLossPausePct)) && state.pausedDay !== day) store.set('loss.pausedDay', day);
+        if (pauses(firstCents, lowCents)) { if (state.pausedDay !== day) store.set('loss.pausedDay', day); } else if (state.pausedDay === day) store.clear('loss.pausedDay');
       }
       if (state.restartAt !== null && at < state.restartAt) return store.lossState();
       const since = store.sinceRestart(state.restartAt);
       const peak = since.peakCents!;
       if (peak !== state.peakCents) store.set('loss.peak', peak);
-      newest = state.lastAt === null || at >= state.lastAt;
-      if (newest) { store.set('loss.last', equity); store.set('loss.lastAt', at); }
       // Each pair of readings is judged when the later of the two arrives: this reading against the
-      // highest taken up to it, and the lowest taken from it on against this one.
-      const highest = since.highestUpTo(at)!, lowest = since.lowestFrom(at)!;
-      const halts = (high: number, low: number) => (high - low) * 10_000 >= high * bps(config.drawdownHaltPct);
-      if (!state.halted && (halts(highest, equity) || halts(equity, lowest))) store.set('loss.halted', true);
+      // highest taken before it, and the lowest taken after it against this one.
+      const highest = since.highestBefore(at), lowest = since.lowestAfter(at);
+      if (!state.halted && ((highest !== null && halts(highest, equity)) || (lowest !== null && halts(equity, lowest)))) store.set('loss.halted', true);
       return store.lossState();
     });
     return { ...loss, drawdownBps: drawdownBps(loss, loss.lastCents!), closeAll: loss.halted && newest ? account.positions : [], refreshPortfolio: loss.halted && !newest };

@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS equity_readings (
   cents INTEGER NOT NULL CHECK (cents > 0),
   source TEXT NOT NULL CHECK (source IN ('reading', 'restart'))
 );
-CREATE INDEX IF NOT EXISTS equity_readings_at ON equity_readings (at);
+CREATE UNIQUE INDEX IF NOT EXISTS equity_readings_once ON equity_readings (at, cents, source);
+CREATE INDEX IF NOT EXISTS equity_readings_source ON equity_readings (source, seq);
 CREATE INDEX IF NOT EXISTS equity_readings_day ON equity_readings (day, at);
 `;
 
@@ -93,6 +94,7 @@ export function openRiskStore(path: string) {
     return row ? JSON.parse(row.value) : undefined;
   };
   const set = (key: string, value: unknown) => { writeState.run(key, JSON.stringify(value)); };
+  const clear = (key: string) => { db.prepare('DELETE FROM risk_state WHERE key = ?').run(key); };
 
   const insertEvent = db.prepare(`INSERT INTO risk_events (at, day, kind, gate, gate_name, limit_name, symbol, before_cents, after_cents, detail)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -140,27 +142,30 @@ export function openRiskStore(path: string) {
   }
   // Every equity reading by the time the portfolio was read, and each restart with the equity it
   // set, so the loss rules can be worked out again from all readings whatever order they arrive in.
-  // Times are ISO strings from toISOString, so they sort as text.
-  const insertReading = db.prepare('INSERT INTO equity_readings (at, day, cents, source) VALUES (?, ?, ?, ?)');
-  const addReading = (at: string, cents: number, source: 'reading' | 'restart') => Number(insertReading.run(at, londonDate(new Date(at)), cents, source).lastInsertRowid);
+  // Times are ISO strings from toISOString, so they sort as text. The same reading seen again, as
+  // when each check passes the same portfolio, is kept once.
+  const insertReading = db.prepare('INSERT OR IGNORE INTO equity_readings (at, day, cents, source) VALUES (?, ?, ?, ?)');
+  const addReading = (at: string, cents: number, source: 'reading' | 'restart') => { insertReading.run(at, londonDate(new Date(at)), cents, source); };
   // The day's first reading by read time, and its lowest.
   const dayReadings = (day: string) => {
     const first = db.prepare("SELECT cents FROM equity_readings WHERE day = ? AND source = 'reading' ORDER BY at, seq LIMIT 1").get(day) as { cents: number } | undefined;
     const low = db.prepare("SELECT MIN(cents) AS n FROM equity_readings WHERE day = ? AND source = 'reading'").get(day) as { n: number | null };
     return first ? { firstCents: first.cents, lowCents: low.n! } : null;
   };
-  // Readings that count toward the peak and the halt: those since the latest restart, by both when
-  // they were read and when they were saved, with the restart's own equity as the first of them.
+  // Readings that count toward the peak and the halt: those read since the latest restart, with the
+  // restart's own equity as the first of them. A reading saved before the restart was read before
+  // it too, as no reading is dated after the time it is saved.
+  // A fall is a later reading under an earlier one, so readings with the same time never pair.
   const restartSeq = () => (db.prepare("SELECT MAX(seq) AS n FROM equity_readings WHERE source = 'restart'").get() as { n: number | null }).n ?? 0;
   function sinceRestart(restartAt: string | null) {
     const since = restartAt ?? '';
     const seq = restartSeq();
     const one = (sql: string, ...args: (string | number)[]) => (db.prepare(sql).get(since, seq, ...args) as { n: number | null }).n;
-    const where = 'at >= ? AND seq >= ?';
+    const where = "((source = 'reading' AND at >= ?) OR seq = ?)";
     return {
       peakCents: one(`SELECT MAX(cents) AS n FROM equity_readings WHERE ${where}`),
-      highestUpTo: (at: string) => one(`SELECT MAX(cents) AS n FROM equity_readings WHERE ${where} AND at <= ?`, at),
-      lowestFrom: (at: string) => one(`SELECT MIN(cents) AS n FROM equity_readings WHERE ${where} AND source = 'reading' AND at >= ?`, at),
+      highestBefore: (at: string) => one(`SELECT MAX(cents) AS n FROM equity_readings WHERE ${where} AND at < ?`, at),
+      lowestAfter: (at: string) => one(`SELECT MIN(cents) AS n FROM equity_readings WHERE ${where} AND source = 'reading' AND at > ?`, at),
     };
   }
 
@@ -239,7 +244,7 @@ export function openRiskStore(path: string) {
     });
   }
 
-  return { get, set, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, clear, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 
