@@ -423,7 +423,9 @@ export function openMarketStore(path: string) {
         return added;
       });
     },
-    // Each bar as it stood at asOf, oldest first: its version written last among those read by then.
+    // Each bar as it stood at asOf, oldest first: among the versions read by then, the one written last
+    // that was asked for after the bar ended, else the one written last. A forming version stored after
+    // a finished one, as from a slower reader, is kept for replay but does not replace the finished bar.
     // before, when given, reads the next older page: bars that began before that bar date.
     candles(instrumentId: number, interval: CandleInterval, asOf: string, limit = 1000, before?: string): StoredCandle[] {
       asOf = iso(asOf);
@@ -433,8 +435,9 @@ export function openMarketStore(path: string) {
       const rows = db.prepare(`SELECT c.from_date, c.fetched_at, COALESCE(c.asked_at, c.fetched_at) AS asked_at, c.open, c.high, c.low, c.close, c.volume
         FROM (SELECT DISTINCT from_date FROM candles WHERE instrument_id = ? AND interval = ? AND from_date <= ? AND fetched_at <= ? AND ord <= ? ORDER BY from_date DESC LIMIT ?) d
         JOIN candles c ON c.instrument_id = ? AND c.interval = ? AND c.from_date = d.from_date
-          AND c.ord = (SELECT MAX(ord) FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ? AND ord <= ?)
-        ORDER BY c.from_date DESC`).all(instrumentId, interval, upTo, asOf, through, limit, instrumentId, interval, instrumentId, interval, asOf, through) as Record<string, any>[];
+          AND c.ord = (SELECT ord FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ? AND ord <= ?
+            ORDER BY COALESCE(asked_at, fetched_at) >= strftime('%Y-%m-%dT%H:%M:%fZ', from_date, ?) DESC, ord DESC LIMIT 1)
+        ORDER BY c.from_date DESC`).all(instrumentId, interval, upTo, asOf, through, limit, instrumentId, interval, instrumentId, interval, asOf, through, `+${INTERVAL_MS[interval] / 1000} seconds`) as Record<string, any>[];
       return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume, fetchedAt: row.fetched_at, askedAt: row.asked_at }));
     },
     newestCandleDate(instrumentId: number, interval: CandleInterval): string | null {

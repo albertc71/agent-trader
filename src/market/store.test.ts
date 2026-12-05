@@ -258,8 +258,11 @@ test('Spec replay: after the clock goes back, the flag and bar written last are 
     // The second quote was read at 16:59:55 by this computer's clock, so it stands for 16:59:55 and the
     // first, read at 17:00 and quoted at 16:59:59, is the newer one.
     assert.deepEqual(observe(store.latestRate(1001, at)!), { price: 239.425, at: '2026-12-04T16:59:59.000Z', traded: true });
-    store.putCandles(1001, 'FiveMinutes', [AAPL_1655], at);
-    store.putCandles(1001, 'FiveMinutes', [{ ...AAPL_1655, close: 346 }], back);
+    // The 16:50 bar ended before both reads, so both versions are finished and the one written last is
+    // the newest, whatever the clock said.
+    const bar1650 = { ...AAPL_1655, fromDate: '2026-12-04T16:50:00.000Z' };
+    store.putCandles(1001, 'FiveMinutes', [bar1650], at);
+    store.putCandles(1001, 'FiveMinutes', [{ ...bar1650, close: 346 }], back);
     assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[346, back]]);
   } finally { cleanup(); }
 });
@@ -345,6 +348,26 @@ test('Spec replay: a file from before the write counter keeps its reads, and its
       assert.deepEqual(store.candles(1001, 'FiveMinutes', at).map(c => [c.close, c.fetchedAt]), [[239.62, at]]);
     } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Spec replay: a forming version saved after the finished one, by a slower reader on another connection, is kept but does not replace the finished bar', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-store-'));
+  const file = join(dir, 'market.sqlite');
+  const fast = openMarketStore(file);
+  const slow = openMarketStore(file);
+  try {
+    const finished = { fromDate: '2026-12-04T14:30:00.000Z', open: 237.13, high: 237.23, low: 236.62, close: 237.06, volume: 1_850_000 };
+    const forming = { ...finished, high: 237.2, close: 236.9, volume: 1_400_000 };
+    // The fast reader asked at 14:35:01, after the bar ended; the slow one asked at 14:34:58, before it.
+    fast.putCandles(1001, 'FiveMinutes', [finished], '2026-12-04T14:35:02.000Z', '2026-12-04T14:35:01.000Z');
+    assert.equal(slow.putCandles(1001, 'FiveMinutes', [forming], '2026-12-04T14:35:03.000Z', '2026-12-04T14:34:58.000Z'), 1);
+    assert.equal(fast.db.prepare('SELECT COUNT(*) AS n FROM candles').get()!.n, 2);
+    for (const store of [fast, slow]) {
+      assert.deepEqual(store.candles(1001, 'FiveMinutes', '2026-12-04T14:35:10.000Z').map(c => [c.close, c.volume, c.askedAt]), [[237.06, 1_850_000, '2026-12-04T14:35:01.000Z']]);
+    }
+    // Each version is visible from the moment its answer arrived: neither was at 14:35:01.
+    assert.deepEqual(fast.candles(1001, 'FiveMinutes', '2026-12-04T14:35:01.000Z'), []);
+  } finally { fast.close(); slow.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 // The fixture is a file the write-counter version wrote with its own code: AAPL quotes A (read 16:59:30),
