@@ -192,6 +192,59 @@ test('Spec journal: a failed lookup note is cleared by the next good lookup', as
   journal.close();
 });
 
+test('Spec journal: what is sent is the saved intent, even if the caller changes its object while the send waits', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{"orderId":13902598}' }));
+  const slowKeys = { read: keys.read, write: async () => { await new Promise(resolve => setImmediate(resolve)); return keys.write(); } };
+  const broker = createEtoroBroker({ send: createTransport({ request }), vault: slowKeys });
+  const order = { ...AAPL };
+  const pending = journal.submitOpen(broker, order);
+  order.limitRate = 999;
+  order.instrumentId = 1002;
+  const intent = await pending;
+  const body = JSON.parse(sent[0].body);
+  assert.equal(body.limitRate, 238.5);
+  assert.equal(body.instrumentId, 1001);
+  assert.deepEqual(intent.payload, AAPL);
+  const edit = await journal.submitEdit(broker, 3384520391, { stopLossRate: 233.73, positionId: 1 } as { stopLossRate: number });
+  assert.deepEqual(edit.payload, { positionId: 3384520391, stopLossRate: 233.73 });
+  assert.equal(sent[1].url.pathname, '/api/v2/trading/demo/positions/3384520391');
+  journal.close();
+});
+
+test('Spec journal journey: a close, a cancel and a stop edit each reach eToro once and are settled by lookup after a restart', async t => {
+  const path = join(tempDir(t), 'journal.sqlite');
+  // Answers shaped as eToro's live Demo close and lookups recorded on 5 Dec 2026, and its
+  // documented cancel and stop-edit answers.
+  const { request, sent } = scriptedRequest(({ method, url }) => {
+    if (method === 'POST') return { status: 200, body: '{"token":"7f1da128-f516-4710-8474-915566c4b22e","orderForClose":{"orderID":13904638,"statusID":1}}' };
+    if (method === 'DELETE') return { status: 200, body: '{"token":"7f1da128-f516-4710-8474-915566c4b22e"}' };
+    if (method === 'PATCH') return 'network-error';
+    if (url.pathname.endsWith('/close-orders/13904638')) return { status: 200, body: JSON.stringify({ orderID: 13904638, statusID: 3,
+      positions: [{ positionID: 3384520391, units: 0.25, rate: 240.7, occurred: '2026-12-05T15:07:54.088Z' }] }) };
+    if (url.pathname.endsWith('/orders:lookup')) return { status: 200, body: JSON.stringify({ orderId: 13902599, status: { id: 7 }, positionExecutions: [] }) };
+    if (url.pathname.endsWith('/pnl')) return { status: 200, body: JSON.stringify({ clientPortfolio: { credit: 99930.14, ordersForOpen: [], orders: [],
+      positions: [{ positionID: 3384520392, instrumentID: 1004, units: 0.5, openRate: 410.2, stopLossRate: 401.99, takeProfitRate: 426.6 }] } }) };
+    return { status: 404, body: '' };
+  });
+  const broker = createEtoroBroker({ send: createTransport({ request }), vault: keys });
+  const first = openJournal(path);
+  const close = await first.submitClose(broker, 3384520391, 1001);
+  const cancel = await first.submitCancel(broker, { orderId: 13902599, instrumentId: 1004, symbol: 'MSFT' });
+  const edit = await first.submitEdit(broker, 3384520392, { stopLossRate: 401.99 });
+  assert.deepEqual([close.state, cancel.state, edit.state], ['accepted', 'accepted', 'unknown']);
+  const writes = () => sent.filter(item => item.method !== 'GET');
+  assert.deepEqual(writes().map(item => [item.method, item.headers['x-request-id']]), [['POST', close.id], ['DELETE', cancel.id], ['PATCH', edit.id]]);
+  first.close();
+
+  const second = openJournal(path);
+  assert.deepEqual(second.unresolved().map(intent => intent.id), [close.id, cancel.id, edit.id]);
+  await second.reconcile(broker);
+  assert.deepEqual([close.id, cancel.id, edit.id].map(id => second.get(id)!.state), ['closed', 'done', 'done']);
+  assert.equal(writes().length, 3);
+  second.close();
+});
+
 test('Spec journal: cancel and stop edits are settled by lookup, not by their acceptance', async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   let status = 6;
@@ -235,7 +288,9 @@ test('Spec journal: reconciliation runs every minute', async t => {
 
 // Rule: each saved intent reaches eToro at most once, and while an intent for a stock or position is
 // unresolved no new order for it is sent, whatever the order of submits, eToro answers, lookups and
-// restarts. Checked for opens and for closes.
+// restarts. Checked for opens and for closes. Here each answer arrives before the next step; the
+// spec check replays at the end of this file cover answers that arrive late, with an open and a
+// close in flight together.
 type Step = 'submit:accepted' | 'submit:refused' | 'submit:lost' | 'submit:5xx' | 'submit:crash' | 'restart'
   | 'lookup:pending' | 'lookup:filled' | 'lookup:cancelled' | 'lookup:terminal' | 'lookup:fails';
 const STEPS: Step[] = ['submit:accepted', 'submit:refused', 'submit:lost', 'submit:5xx', 'submit:crash', 'restart',
@@ -328,3 +383,64 @@ test(`Formal verification (bounded, every sequence of ${DEPTH} steps over ${STEP
   for (const kind of KINDS) await walk(kind, []);
   assert.equal(run, KINDS.length * STEPS.length ** DEPTH);
 });
+
+// Spec check replays. A written spec of the journal's ordering rule (two subjects, answers that
+// arrive late and in any order, restarts, lookups) was explored over every order of events up to
+// 7 steps. With each safeguard removed it found the shortest order below that sends a second live
+// order; these replay those orders, and one where a resend is allowed, on the real journal.
+// "sent" or "held" is the spec's answer for that submit.
+const REPLAYS: [string, string[]][] = [
+  ['a 5xx answer keeps the stock locked', ['submit S sent', 'answer S 5xx', 'submit S held']],
+  ['a send still awaiting its answer keeps the stock locked', ['submit S sent', 'submit S held']],
+  ['a restart during a send keeps the stock locked', ['submit S sent', 'restart', 'submit S held']],
+  ['a close that ended part-filled keeps its position locked', ['submit P sent', 'answer P accepted', 'lookup terminal', 'submit P held']],
+  ['a filled order frees its stock while a close is still waiting', ['submit S sent', 'submit P sent', 'answer S accepted', 'lookup filled', 'submit S sent', 'submit P held']],
+];
+
+for (const [name, steps] of REPLAYS) {
+  test(`Spec check replay: ${name}`, { timeout: 5_000 }, async t => {
+    const path = join(tempDir(t), 'journal.sqlite');
+    const waiting: Record<'S' | 'P', { resolve: (value: { orderId: number }) => void; reject: (error: Error) => void }[]> = { S: [], P: [] };
+    const sends = { S: 0, P: 0 };
+    const deferred = (subject: 'S' | 'P') => {
+      sends[subject]++;
+      return new Promise<{ orderId: number }>((resolve, reject) => { waiting[subject].push({ resolve, reject }); });
+    };
+    const broker = { open: () => deferred('S'), close: () => deferred('P') };
+    let result = 'pending';
+    const lookups: Lookups = {
+      lookupOpen: async ({ orderId }) => result === 'filled' ? { state: 'filled', orderId, positionId: 3384520391 }
+        : result === 'terminal' ? { state: 'partial-terminal', orderId, positionId: 3384520391 } : { state: 'pending' },
+      lookupClose: async () => result === 'filled' ? { state: 'filled', positionId: 3384520391, remainingUnits: 0 }
+        : result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
+      portfolio: async () => ({ cashCents: 0, positions: [] }),
+    };
+    let journal = openJournal(path);
+    const journals = [journal];
+    const settling: Promise<unknown>[] = [];
+    for (const step of steps) {
+      const [verb, a, b] = step.split(' ');
+      if (verb === 'submit') {
+        const subject = a as 'S' | 'P';
+        const before = sends[subject];
+        settling.push((subject === 'S' ? journal.submitOpen(broker, AAPL) : journal.submitClose(broker, 3384520391, 1001)).catch(() => undefined));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(sends[subject] - before, b === 'sent' ? 1 : 0, step);
+      } else if (verb === 'answer') {
+        const answer = waiting[a as 'S' | 'P'].shift()!;
+        if (b === 'accepted') answer.resolve({ orderId: a === 'S' ? 13902598 : 13904638 });
+        else if (b === '5xx') answer.reject(new BrokerStatusError(503, null, 'unavailable'));
+        else if (b === '4xx') answer.reject(new BrokerStatusError(400, null, 'rejected'));
+        else answer.reject(new BrokerUnconfirmedError('connection failed'));
+        await new Promise(resolve => setImmediate(resolve));
+      } else if (verb === 'restart') {
+        journal = openJournal(path);
+        journals.push(journal);
+      } else {
+        result = a;
+        await journal.reconcile(lookups);
+      }
+    }
+    for (const item of journals) item.close();
+  });
+}

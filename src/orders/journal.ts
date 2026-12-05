@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/transport.ts';
 import type { EtoroBroker, OpenOrder } from '../broker/etoro.ts';
 
-// Every order intent is written to SQLite before it is sent, and an intent is sent exactly once:
-// the journal has no way to send a saved intent again. Its outcome is settled only by looking the
+// Every order intent is written to SQLite before it is sent, and what is sent is the saved copy, so
+// a caller changing its own object later cannot send something other than what was saved. An
+// intent is sent at most once: the journal has no way to send a saved intent again, and one left
+// saved by a stopped run becomes unknown, never resent. Its outcome is settled only by looking the
 // order up by its number. While an intent is unresolved, the journal refuses a new intent for the
 // same instrument, position or order, so a caller cannot resend it under a new id either.
 
@@ -107,7 +109,9 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
 
   // Saves the intent, sends it once, and records the answer. The subject names what it acts on,
   // such as instrument:1001, position:3384520391 or order:13902598.
-  async function submit(kind: IntentKind, subject: string, payload: unknown, sendOnce: (requestId: string) => Promise<{ orderId?: number }>): Promise<Intent> {
+  async function submit<T>(kind: IntentKind, subject: string, payload: T, sendOnce: (requestId: string, saved: T) => Promise<{ orderId?: number }>): Promise<Intent> {
+    const text = JSON.stringify(payload);
+    const saved = JSON.parse(text) as T;
     const id = randomUUID();
     const at = stamp();
     db.exec('BEGIN IMMEDIATE');
@@ -115,14 +119,14 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
       const busy = db.prepare(`SELECT id FROM intents WHERE subject = ? AND state IN (${placeholders}) LIMIT 1`).get(subject, ...UNRESOLVED);
       if (busy) throw new NotSentError(`An unresolved intent already covers ${subject}`);
       db.prepare('INSERT INTO intents (id, kind, subject, payload, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(id, kind, subject, JSON.stringify(payload), 'saved', at, at);
+        .run(id, kind, subject, text, 'saved', at, at);
       insertEvent.run(id, at, 'saved', null);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
 
     let result: { orderId?: number };
     try {
-      result = await sendOnce(id);
+      result = await sendOnce(id, saved);
     } catch (error) {
       if (error instanceof NotSentError) update(id, 'refused', { detail: error.message });
       else if (error instanceof BrokerStatusError) {
@@ -136,18 +140,27 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return get(id)!;
   }
 
-  const submitOpen = (broker: Pick<EtoroBroker, 'open'>, order: OpenOrder) =>
-    submit('open', `instrument:${order.instrumentId}`, order, requestId => broker.open(order, requestId));
+  // Each builds its payload from named fields only; the subject and the send both read that payload.
+  const submitOpen = (broker: Pick<EtoroBroker, 'open'>, order: OpenOrder) => {
+    const { symbol, instrumentId, units, limitRate, stopLossRate, takeProfitRate } = order;
+    return submit('open', `instrument:${instrumentId}`, { symbol, instrumentId, units, limitRate, stopLossRate, takeProfitRate },
+      (requestId, saved) => broker.open(saved, requestId));
+  };
   const submitClose = (broker: Pick<EtoroBroker, 'close'>, positionId: number, instrumentId: number) =>
-    submit('close', `position:${positionId}`, { positionId, instrumentId }, requestId => broker.close(positionId, instrumentId, requestId));
-  const submitCancel = (broker: Pick<EtoroBroker, 'cancel'>, target: { orderId: number; instrumentId: number; symbol?: string }) =>
-    submit('cancel', `order:${target.orderId}`, target, async requestId => { await broker.cancel(target.orderId, requestId); return {}; });
+    submit('close', `position:${positionId}`, { positionId, instrumentId }, (requestId, saved) => broker.close(saved.positionId, saved.instrumentId, requestId));
+  const submitCancel = (broker: Pick<EtoroBroker, 'cancel'>, target: { orderId: number; instrumentId: number; symbol?: string }) => {
+    const { orderId, instrumentId, symbol } = target;
+    return submit('cancel', `order:${orderId}`, { orderId, instrumentId, symbol },
+      async (requestId, saved) => { await broker.cancel(saved.orderId, requestId); return {}; });
+  };
   const submitEdit = (broker: Pick<EtoroBroker, 'editStops'>, positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }) =>
-    submit('edit', `position-stops:${positionId}`, { positionId, ...stops }, async requestId => { await broker.editStops(positionId, stops, requestId); return {}; });
+    submit('edit', `position-stops:${positionId}`, { positionId, stopLossRate: stops.stopLossRate, takeProfitRate: stops.takeProfitRate },
+      async (requestId, saved) => { await broker.editStops(saved.positionId, { stopLossRate: saved.stopLossRate, takeProfitRate: saved.takeProfitRate }, requestId); return {}; });
 
   // Settles each unresolved intent by lookup. It never sends an order. An unknown open or close
-  // without an order number cannot be looked up, and a terminal-partial close needs a person; both
-  // stay unresolved for a person to reconcile in eToro.
+  // without an order number cannot be looked up, and a terminal-partial close is not looked up
+  // again; both stay unresolved and keep their stock or position locked, because the journal has
+  // no way to mark them settled. A person checks them in eToro.
   async function reconcile(broker: Lookups): Promise<Intent[]> {
     let portfolio: Awaited<ReturnType<Lookups['portfolio']>> | null = null;
     const loadPortfolio = async () => portfolio ??= await broker.portfolio();
@@ -185,7 +198,7 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return unresolved();
   }
 
-  return { submit, submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, get, close: () => db.close() };
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, get, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;
