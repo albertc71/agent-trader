@@ -181,8 +181,8 @@ export function openRiskStore(path: string) {
   // Each value is either never saved or in the shape markEquity and restart write: a real calendar
   // day, whole positive cents, and a day saved only together with the equity it started at and a
   // peak. A peak without a day is what a restart before any reading leaves.
-  const readLoss = <T>(key: string, valid: (value: unknown) => boolean): T | null => {
-    const value = get(key);
+  const readLoss = <T>(key: string, valid: (value: unknown) => boolean, read: (key: string) => unknown = get): T | null => {
+    const value = read(key);
     if (value === undefined) return null;
     if (!valid(value)) throw new UnreadableStateError(`Saved ${key} cannot be read`);
     return value as T;
@@ -191,10 +191,16 @@ export function openRiskStore(path: string) {
     !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
   const readingTime = (value: unknown) => typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value;
   const positiveCents = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
-  const lossHalted = () => readLoss<boolean>('loss.halted', value => typeof value === 'boolean') === true;
+  const lossHalted = (read: (key: string) => unknown = get) => readLoss<boolean>('loss.halted', value => typeof value === 'boolean', read) === true;
+  // The latest time of any saved reading or restart.
+  const latestReadingAt = () => (db.prepare('SELECT MAX(at) AS at FROM equity_readings').get() as { at: string | null }).at;
+  // All the loss keys come from one statement, so a reader outside a transaction never pairs keys
+  // from two commits, such as one commit's drawdown peak with the next one's latest equity.
   function lossState(): LossState {
-    const state = { day: readLoss<string>('loss.day', calendarDay), dayStartCents: readLoss<number>('loss.dayStart', positiveCents), peakCents: readLoss<number>('loss.peak', positiveCents), drawdownPeakCents: readLoss<number>('loss.drawdownPeak', positiveCents),
-      lastCents: readLoss<number>('loss.last', positiveCents), lastAt: readLoss<string>('loss.lastAt', readingTime), restartAt: readLoss<string>('loss.restartAt', readingTime), pausedDay: readLoss<string>('loss.pausedDay', calendarDay), halted: lossHalted() };
+    const saved = new Map((db.prepare("SELECT key, value FROM risk_state WHERE key LIKE 'loss.%'").all() as { key: string; value: string }[]).map(row => [row.key, row.value]));
+    const read = (key: string): unknown => { const text = saved.get(key); return text === undefined ? undefined : JSON.parse(text); };
+    const state = { day: readLoss<string>('loss.day', calendarDay, read), dayStartCents: readLoss<number>('loss.dayStart', positiveCents, read), peakCents: readLoss<number>('loss.peak', positiveCents, read), drawdownPeakCents: readLoss<number>('loss.drawdownPeak', positiveCents, read),
+      lastCents: readLoss<number>('loss.last', positiveCents, read), lastAt: readLoss<string>('loss.lastAt', readingTime, read), restartAt: readLoss<string>('loss.restartAt', readingTime, read), pausedDay: readLoss<string>('loss.pausedDay', calendarDay, read), halted: lossHalted(read) };
     if ((state.day === null) !== (state.dayStartCents === null)) throw new UnreadableStateError('Saved loss.day and loss.dayStart do not match');
     if (state.day !== null && state.peakCents === null) throw new UnreadableStateError('Saved loss.day has no saved peak');
     // markEquity and restart save the latest equity with its time, and a restart with both.
@@ -251,7 +257,7 @@ export function openRiskStore(path: string) {
     });
   }
 
-  return { get, set, clear, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, clear, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 

@@ -400,8 +400,14 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // still holds until the next day.
   function restart(equityCents: number) {
     if (!Number.isSafeInteger(equityCents) || equityCents <= 0) throw new RangeError('Equity must be a positive whole number of cents');
-    store.transaction(() => { store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents); store.clear('loss.drawdownPeak');
-      const at = now().toISOString(); store.set('loss.lastAt', at); store.set('loss.restartAt', at); store.addReading(at, equityCents, 'restart'); });
+    store.transaction(() => {
+      // Every saved reading must lie at or before the restart, or one read after it would bring back
+      // the old peak; a clock set back is refused rather than moving the boundary.
+      const at = now().toISOString();
+      const latest = store.latestReadingAt();
+      if (latest !== null && at < latest) throw new RangeError(`The restart time ${at} is before the latest saved reading, read at ${latest}`);
+      store.set('loss.halted', false); store.set('loss.peak', equityCents); store.set('loss.last', equityCents); store.clear('loss.drawdownPeak');
+      store.set('loss.lastAt', at); store.set('loss.restartAt', at); store.addReading(at, equityCents, 'restart'); });
   }
 
   function logBlock(at: Date, gate: number, reason: string, symbol: string, sizeCents: number, detail: string | null = null) {
