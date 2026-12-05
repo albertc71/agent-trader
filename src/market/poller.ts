@@ -106,16 +106,22 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
 
   // Quotes every 30 s for stocks whose exchange is open, and on the 5-minute round for stocks whose
   // state is unknown. A stock whose exchange is closed gets none. The log names each stock with the
-  // state that put it in the batch and the flag that decided it.
+  // state that put it in the batch and the flag that decided it. A stock quoted more than once in one
+  // answer is logged as failed and none of its quotes is stored, since none can be told to be the one.
   async function pollRates(includeUnknown: boolean) {
     const now = stamp();
     const batch = resolved().map(item => ({ ...item, ...sessionEvidence(store, item.id, now) })).filter(({ state }) => state === 'open' || (includeUnknown && state === 'unknown'));
     if (batch.length === 0) return;
     const ids = batch.map(item => item.id);
     const target = `rates ${batch.map(({ stock, id, state, flag }) => `${stock.symbol} ${id} ${state}${flag ? ` (${flag.source} at ${flag.at})` : ''}`).join(', ')}`;
-    const rates = await attempt('etoro', target, () => broker.rates(ids), items => `${items.length} quotes`,
-      items => { const absent = ids.filter(id => !items.some(rate => rate.instrumentId === id)); return absent.length > 0 ? `no quote for ${absent.join(',')}` : null; });
-    if (rates) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId)), stamp());
+    const quotes = (items: readonly { instrumentId: number }[], id: number) => items.filter(rate => rate.instrumentId === id).length;
+    const rates = await attempt('etoro', target, () => broker.rates(ids), items => `${items.length} quotes`, items => {
+      const absent = ids.filter(id => quotes(items, id) === 0);
+      const gaps = [...(absent.length > 0 ? [`no quote for ${absent.join(',')}`] : []),
+        ...ids.filter(id => quotes(items, id) > 1).map(id => `${quotes(items, id)} quotes for ${id}`)];
+      return gaps.length > 0 ? gaps.join('; ') : null;
+    });
+    if (rates) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId) && quotes(rates, rate.instrumentId) === 1), stamp());
   }
 
   // The first read of a stock takes the full 1,000 bars; later reads take what is missing plus two.

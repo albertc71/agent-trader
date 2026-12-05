@@ -235,6 +235,22 @@ test('Spec polling: an answer missing part of what was asked is logged as failed
   } finally { env.cleanup(); }
 });
 
+test('Spec polling: a stock quoted twice in one answer is logged as failed and not stored, and the other stocks in the answer are', async () => {
+  const env = setup();
+  try {
+    // Two different AAPL quotes in one answer: neither can be told to be the right one.
+    const broker: MarketBroker = { search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }],
+      rates: async () => [RATES[1001], { ...RATES[1001], lastExecution: 239.1, ask: 239.11, bid: 239.09 }, RATES[7078]], candles: async () => reply([]) };
+    const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
+    await poller.refreshSessions();
+    await poller.pollRates(false);
+    const row = env.store.db.prepare("SELECT ok, detail FROM fetch_log WHERE target LIKE 'rates %'").get() as Record<string, any>;
+    assert.deepEqual({ ...row }, { ok: 0, detail: '2 quotes for 1001' });
+    const stored = (env.store.db.prepare('SELECT instrument_id, last FROM rates').all() as Record<string, any>[]).map(rate => [rate.instrument_id, rate.last]);
+    assert.deepEqual(stored, [[7078, 67.75]]);
+  } finally { env.cleanup(); }
+});
+
 test('Spec polling: a refusal is logged by its HTTP status only, never the provider\'s error text', async () => {
   const env = setup();
   try {
