@@ -141,7 +141,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
       if (!items) continue;
       const at = stamp();
       const added = items.filter(item => store.putNews(item, stock.symbol, at).added).length;
-      store.log('store', `news ${stock.symbol}`, true, `${added} new of ${items.length}`, at);
+      store.log('store', `news ${stock.symbol}`, true, `${added} new, ${items.length - added} seen again, of ${items.length} read`, at);
     }
   }
 
