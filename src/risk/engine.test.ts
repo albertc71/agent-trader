@@ -19,6 +19,7 @@ import { createSpendCap } from './spend.ts';
 import { openRiskStore } from './store.ts';
 import type { RiskStore } from './store.ts';
 import { createRiskEngine } from './engine.ts';
+import { loadRiskConfig } from './config.ts';
 import { AAPL_BUY, NOW, VOD_BUY, VOD_NOW, account, engineFor, inputs, ukPlan, vodAccount, vodStock } from './test-inputs.ts';
 import type { CheckInputs, Proposal, RiskEngine } from './engine.ts';
 
@@ -960,6 +961,15 @@ test('Spec loss rules: two different equities read at the same time give the sam
     input.account = reading('2026-12-04T09:00:00Z', 10_000_000);
     assert.deepEqual(engine.check(AAPL_BUY, input).clamps.filter(clamp => clamp.gate === 7), [], `${order}`);
   }
+  for (const order of [[10_000_000, 9_400_000], [9_400_000, 10_000_000]]) {
+    const { engine, store } = engineFor(t);
+    // With no reading before them, the two 08:00 readings are not a fall from a peak.
+    for (const equity of order) engine.markEquity(reading('2026-12-04T08:00:00Z', equity));
+    const input = inputs();
+    input.account = reading('2026-12-04T08:00:00Z', 9_400_000);
+    assert.equal(store.lossState().lastCents, 9_400_000, `${order}`);
+    assert.deepEqual(engine.check(AAPL_BUY, input).clamps.filter(clamp => clamp.gate === 7), [], `${order}`);
+  }
   for (const order of [[10_000_000, 9_750_000], [9_750_000, 10_000_000]]) {
     const { engine, store } = engineFor(t);
     // US$97,500 is 2.5% under US$100,000, but both opened the day at 08:00, so neither is a fall.
@@ -968,6 +978,32 @@ test('Spec loss rules: two different equities read at the same time give the sam
     engine.markEquity(reading('2026-12-04T09:00:00Z', 9_790_000));
     assert.equal(store.lossState().pausedDay, '2026-12-04', `${order}`);
   }
+});
+
+test('Spec loss rules: of several restarts saved at the same time, the last sets the peak', t => {
+  const restartAt = '2026-12-04T14:00:00.000Z';
+  const clock = { now: new Date(restartAt) };
+  const { engine, store } = engineFor(t, clock);
+  for (const equity of [10_000_000, 9_000_000, 10_000_000]) engine.restart(equity);
+  clock.now = new Date('2026-12-04T14:01:00Z');
+  engine.markEquity(reading('2026-12-04T14:00:30Z', 9_900_000));
+  // Read at 14:00:10 and arriving late, US$90,000 is 10% under the last restart's US$100,000.
+  engine.markEquity(reading('2026-12-04T14:00:10Z', 9_000_000));
+  assert.equal(store.lossHalted(), true);
+});
+
+test('Spec loss rules: a reading already saved is answered from the saved state without working the history out again', t => {
+  const { store, dir } = engineFor(t);
+  const asked: string[] = [];
+  const counted: RiskStore = { ...store, dayReadings: day => { asked.push('day'); return store.dayReadings(day); }, sinceRestart: at => { asked.push('since'); return store.sinceRestart(at); } };
+  const engine = createRiskEngine({ config: loadRiskConfig(), store: counted, haltFile: join(dir, 'none'), now: () => NOW });
+  engine.markEquity(reading('2026-12-04T14:00:00Z', 10_000_000));
+  // Read earlier, this one arrives late and is worked out from the history once.
+  const older = engine.markEquity({ ...reading('2026-12-04T12:00:00Z', 9_900_000), positions: [heldPosition(0)] });
+  assert.deepEqual(asked, ['day', 'since']);
+  const replayed = engine.markEquity({ ...reading('2026-12-04T12:00:00Z', 9_900_000), positions: [heldPosition(0)] });
+  assert.deepEqual(asked, ['day', 'since']);
+  assert.deepEqual({ ...replayed, closeAll: older.closeAll }, older);
 });
 
 test('Spec loss rules: a reading with the restart\'s own time belongs to before the restart, so it never brings back the old peak', t => {
