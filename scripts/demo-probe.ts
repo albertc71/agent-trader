@@ -55,7 +55,7 @@ for (const symbol of MARKET_DATA) {
     rate = await step(`rates ${symbol}`, () => broker.rates([id]));
     if (rate) console.log(`rates ${symbol}: ${rate.map(item => `instrument ${item.instrumentId}${item.instrumentId === id ? ` (${symbol})` : ' (another instrument)'} ask ${item.ask} bid ${item.bid} last ${item.lastExecution} at ${item.date}`).join('; ')}`);
     daily = await step(`candles ${symbol}`, () => broker.candles(id, 'OneDay', 5));
-    if (daily) console.log(`candles ${symbol} (daily, newest first): ${daily.map(item => `${item.fromDate.slice(0, 10)} o${item.open} h${item.high} l${item.low} c${item.close}`).join('; ')}`);
+    if (daily) console.log(`candles ${symbol} (daily, newest first): ${daily.bars.map(item => `${item.fromDate.slice(0, 10)} o${item.open} h${item.high} l${item.low} c${item.close}`).join('; ')}`);
   }
   const gaps = marketDataGaps(symbol, { search: found, eligibilityId, instruments: meta, rates: rate, candles: daily });
   out[`market data ${symbol}`] = { complete: gaps.length === 0, gaps };

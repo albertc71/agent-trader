@@ -178,7 +178,10 @@ export interface Candle {
 }
 
 // The bars of a candles answer, and how many of its bars were dropped as unreadable.
-export type CandleReply = Candle[] & { rejected?: number };
+export interface CandleReply {
+  bars: Candle[];
+  rejected: number;
+}
 
 export interface Instrument {
   instrumentId: number;
@@ -327,11 +330,11 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     const response = record(await send({ ...routes.candles(instrumentId, interval, count), credentials: await vault.read() }));
     if (!response || !Array.isArray(response.candles)) throw new TypeError('Incomplete candles');
     const group = response.candles.map(record).find(item => item && instrumentOf(item) === instrumentId);
-    if (!group || !Array.isArray(group.candles)) return [];
+    if (!group || !Array.isArray(group.candles)) return { bars: [], rejected: 0 };
     const readable = group.candles.map(record).filter((item): item is Record<string, any> => !!item && typeof item.fromDate === 'string' && Number.isFinite(Date.parse(item.fromDate)) &&
       [item.open, item.high, item.low, item.close].every(positiveNumber)).map(item => ({
       fromDate: item.fromDate, open: item.open, high: item.high, low: item.low, close: item.close, volume: optionalRate(item.volume) }));
-    return Object.assign(readable, { rejected: group.candles.length - readable.length });
+    return { bars: readable, rejected: group.candles.length - readable.length };
   }
 
   return { portfolio, eligibility, open, lookupOpen, close, lookupClose, cancel, editStops, search, instruments, rates, candles };

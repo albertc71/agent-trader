@@ -34,6 +34,8 @@ const DAILY: Record<number, Candle[]> = {
     { fromDate: '2026-12-03T00:00:00Z', open: 69.65, high: 69.65, low: 68.65, close: 68.95, volume: 16757848 },
   ],
 };
+// A candles answer holding these bars, after dropping the given number whose date could not be read.
+const reply = (bars: Candle[], rejected = 0) => ({ bars, rejected });
 const RATES = { 1001: { instrumentId: 1001, ask: 239.03, bid: 239.02, lastExecution: 239.025, date: '2026-12-04T20:59:54.2487422Z' },
   7078: { instrumentId: 7078, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-04T16:29:01.3069247Z' } };
 
@@ -54,8 +56,7 @@ function setup() {
     async rates(ids) { calls.push(`rates ${ids.join(',')}`); return ids.map(id => RATES[id as 1001 | 7078]); },
     async candles(id: number, interval: CandleInterval, count: number) {
       calls.push(`candles ${id} ${interval} ${count}`);
-      if (interval === 'FiveMinutes') return [];
-      return DAILY[id].slice(0, count);
+      return reply(interval === 'FiveMinutes' ? [] : DAILY[id].slice(0, count));
     },
   };
   const news: string[] = [];
@@ -143,7 +144,7 @@ test('Spec polling: a failed call is logged and the other stocks are still read'
   try {
     const failing = createPoller({
       broker: { search: async symbol => { if (symbol === 'AAPL') throw new Error('connection failed'); return [{ instrumentId: 7078, symbol, displayName: null, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }]; },
-        rates: async ids => ids.map(id => RATES[id as 1001 | 7078]), candles: async () => [] },
+        rates: async ids => ids.map(id => RATES[id as 1001 | 7078]), candles: async () => reply([]) },
       store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock,
     });
     await failing.runDue();
@@ -185,7 +186,7 @@ test('Spec polling: quotes keep their 30-second rhythm while a news read hangs',
     const broker: MarketBroker = {
       search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: symbol === 'AAPL', isExchangeOpen: null, currentRate: null }],
       rates: async ids => { rates.push(env.clock.now()); return ids.map(id => RATES[id as 1001 | 7078]); },
-      candles: async () => [],
+      candles: async () => reply([]),
     };
     const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: hanging, edgar: null, clock: env.clock });
     const start = env.clock.now();
@@ -206,7 +207,7 @@ test('Spec polling: an answer missing part of what was asked is logged as failed
         : [7078, 7079].map(instrumentId => ({ instrumentId, symbol, displayName: null, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null })),
       rates: async () => [RATES[1001]],
       // eToro's VOD.L 11:55 bar, with one more bar in the answer whose date could not be read.
-      candles: async id => id === 7078 ? Object.assign([{ fromDate: '2026-12-04T11:55:00Z', open: 67.80, high: 67.80, low: 67.7, close: 67.80, volume: 139202 }], { rejected: 1 }) : [],
+      candles: async id => id === 7078 ? reply([{ fromDate: '2026-12-04T11:55:00Z', open: 67.80, high: 67.80, low: 67.7, close: 67.80, volume: 139202 }], 1) : reply([]),
     };
     env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-04T14:00:00.000Z');
     const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
@@ -238,7 +239,7 @@ test('Spec polling: a refusal is logged by its HTTP status only, never the provi
   try {
     const echo = 'invalid token=d4k2example in request /company-news?token=d4k2example';
     const poller = createPoller({
-      broker: { search: async () => { throw new BrokerStatusError(429, null, echo); }, rates: async () => [], candles: async () => [] },
+      broker: { search: async () => { throw new BrokerStatusError(429, null, echo); }, rates: async () => [], candles: async () => reply([]) },
       store: env.store, stocks: STOCKS, finnhub: { companyNews: async () => { throw new FeedStatusError(401, echo); } },
       edgar: { recentFilings: async () => { throw new FeedStatusError(403, echo); } }, clock: env.clock,
     });
@@ -264,7 +265,7 @@ test('Spec polling: quotes keep their 30-second rhythm while the open-flag searc
     const broker: MarketBroker = {
       search: () => hang,
       rates: async ids => { rates.push(env.clock.now()); return ids.map(id => RATES[id as 1001 | 7078]); },
-      candles: async () => [],
+      candles: async () => reply([]),
     };
     const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
     const start = env.clock.now();
@@ -335,7 +336,7 @@ test('Formal replay: snapshots rebuild the same whatever any writer stores in th
         const broker: MarketBroker = {
           search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: (call++ % 2) === 0, isExchangeOpen: null, currentRate: null }],
           rates: async ids => ids.map(id => ({ ...RATES[id as 1001 | 7078], lastExecution: 345 + (call++) / 100, date: new Date(clock.now()).toISOString() })),
-          candles: async (id, interval) => interval === 'OneDay' ? DAILY[id] : [{ fromDate: '2026-12-04T16:55:00Z', open: 236.01, high: 346 + (call++) / 100, low: 235.8, close: 236.08, volume: 23730 + call }],
+          candles: async (id, interval) => reply(interval === 'OneDay' ? DAILY[id] : [{ fromDate: '2026-12-04T16:55:00Z', open: 236.01, high: 346 + (call++) / 100, low: 235.8, close: 236.08, volume: 23730 + call }]),
         };
         const poller = createPoller({ broker, store, stocks: STOCKS, finnhub: null, edgar: null, clock });
         const second = createPoller({ broker, store: other, stocks: STOCKS, finnhub: null, edgar: null, clock });

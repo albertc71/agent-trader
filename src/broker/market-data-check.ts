@@ -1,11 +1,11 @@
-import type { Candle, Instrument, Rate } from './etoro.ts';
+import type { CandleReply, Instrument, Rate } from './etoro.ts';
 
 export interface MarketDataRead {
   search: Instrument[] | null;
   eligibilityId: number | null;
   instruments: Record<string, unknown>[] | null;
   rates: Rate[] | null;
-  candles: Candle[] | null;
+  candles: CandleReply | null;
 }
 
 // Lists what keeps a stock's market data from backing a claim about it, such as its price unit:
@@ -24,6 +24,8 @@ export function marketDataGaps(symbol: string, read: MarketDataRead): string[] {
   if (meta.length === 0) gaps.push(`no metadata for ${id}`);
   else if (meta.some(item => typeof item.symbol === 'string' && item.symbol.toLowerCase() !== symbol.toLowerCase())) gaps.push(`metadata for ${id} names another symbol`);
   if (!(read.rates ?? []).some(item => item.instrumentId === id)) gaps.push(`no quote for ${id}`);
-  if (!read.candles || read.candles.length === 0) gaps.push(`no candles for ${id}`);
+  if (!read.candles || read.candles.bars.length === 0) gaps.push(`no candles for ${id}`);
+  // Bars kept from an answer that also held unreadable ones are usable, but the answer is not whole.
+  if (read.candles && read.candles.rejected > 0) gaps.push(`${read.candles.rejected} unreadable candles for ${id}`);
   return gaps;
 }
