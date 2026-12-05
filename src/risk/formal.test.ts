@@ -216,12 +216,14 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
       const proposal = { ...AAPL_BUY };
       const failing = CONDITIONS.filter((_, bit) => pattern & (1 << bit));
       for (const [, apply] of failing) apply(input, proposal);
-      // Each case restarts a second before NOW, so the reading that halts, taken at NOW, follows it.
-      clock.now = new Date(NOW.getTime() - 1_000);
+      // Each case restarts a millisecond after the last case's reading, as a person's restart comes
+      // after the readings saved before it, and the reading that halts is taken a millisecond later.
+      const restartAt = NOW.getTime() - 1_000 + pattern * 2;
+      clock.now = new Date(restartAt);
       engine.restart(input.account.equityCents);
-      clock.now = NOW;
+      clock.now = new Date(restartAt + 1);
       const halting = failing.some(([name]) => name.startsWith('halted'));
-      if (halting) engine.markEquity({ ...input.account, at: NOW.toISOString(), equityCents: Math.floor(input.account.equityCents * 0.9) });
+      if (halting) engine.markEquity({ ...input.account, at: clock.now.toISOString(), equityCents: Math.floor(input.account.equityCents * 0.9) });
       assert.equal(store.lossHalted(), halting, `halt recorded: ${source}`);
       const label = `${source}, failing: ${failing.map(([name]) => name).join(', ') || 'none'}`;
       const verdict = engine.check(proposal, input);

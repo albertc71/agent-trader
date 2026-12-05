@@ -933,6 +933,57 @@ test('Spec loss rules: two different equities read at the same time cannot be or
   assert.equal(tied.halted, true);
   assert.deepEqual(tied.closeAll, []);
   assert.equal(tied.refreshPortfolio, true);
+  // Neither the first snapshot replayed nor one with the same equity and other holdings lists
+  // positions again; a strictly later portfolio does.
+  for (const positions of [[heldPosition(0)], [heldPosition(0), heldPosition(1)]]) {
+    const replayed = engine.markEquity({ ...reading('2026-12-04T14:00:00Z', 9_000_000), positions });
+    assert.deepEqual(replayed.closeAll, [], `${positions.length} positions`);
+    assert.equal(replayed.refreshPortfolio, true, `${positions.length} positions`);
+  }
+  const fresh = engine.markEquity({ ...reading('2026-12-04T14:05:00Z', 8_900_000), positions: [heldPosition(0), heldPosition(1)] });
+  assert.equal(fresh.closeAll.length, 2);
+});
+
+test('Spec loss rules: two different equities read at the same time give the same buy decision in either arrival order, and a strictly later reading decides afresh', t => {
+  for (const order of [[10_000_000, 9_400_000], [9_400_000, 10_000_000]]) {
+    const { engine, store } = engineFor(t);
+    engine.markEquity(reading('2026-12-03T15:00:00Z', 10_000_000));
+    // The day's opening read twice at 08:00: US$94,000 is 6% under the US$100,000 peak of the day before.
+    for (const equity of order) engine.markEquity(reading('2026-12-04T08:00:00Z', equity));
+    const input = inputs();
+    input.account = reading('2026-12-04T08:00:00Z', 9_400_000);
+    const tied = engine.check(AAPL_BUY, input);
+    assert.equal(store.lossState().lastCents, 9_400_000, `${order}`);
+    assert.equal(store.lossState().pausedDay, null, `${order}`);
+    assert.equal(tied.approved, true, `${order}`);
+    assert.deepEqual(tied.clamps.filter(clamp => clamp.gate === 7).map(clamp => clamp.limit), ['5% drawdown halves sizes'], `${order}`);
+    input.account = reading('2026-12-04T09:00:00Z', 10_000_000);
+    assert.deepEqual(engine.check(AAPL_BUY, input).clamps.filter(clamp => clamp.gate === 7), [], `${order}`);
+  }
+  for (const order of [[10_000_000, 9_750_000], [9_750_000, 10_000_000]]) {
+    const { engine, store } = engineFor(t);
+    // US$97,500 is 2.5% under US$100,000, but both opened the day at 08:00, so neither is a fall.
+    for (const equity of order) engine.markEquity(reading('2026-12-04T08:00:00Z', equity));
+    assert.equal(store.lossState().pausedDay, null, `${order}`);
+    engine.markEquity(reading('2026-12-04T09:00:00Z', 9_790_000));
+    assert.equal(store.lossState().pausedDay, '2026-12-04', `${order}`);
+  }
+});
+
+test('Spec loss rules: a reading with the restart\'s own time belongs to before the restart, so it never brings back the old peak', t => {
+  const restartAt = '2026-12-04T14:00:00.000Z';
+  const clock = { now: new Date(restartAt) };
+  const { engine, store } = engineFor(t, clock);
+  engine.markEquity(reading(restartAt, 10_000_000));
+  engine.restart(9_000_000);
+  engine.markEquity(reading(restartAt, 9_950_000));
+  clock.now = new Date('2026-12-04T14:01:00Z');
+  engine.markEquity(reading('2026-12-04T14:00:30Z', 9_100_000));
+  // Read at 14:00:10 and arriving late, US$90,000 is 10% under the US$100,000 read at the restart's time.
+  engine.markEquity(reading('2026-12-04T14:00:10Z', 9_000_000));
+  assert.equal(store.lossHalted(), false);
+  assert.equal(store.lossState().peakCents, 9_100_000);
+  assert.equal(store.lossState().lastCents, 9_100_000);
 });
 
 test('Spec loss rules: a portfolio dated after the engine\'s clock is refused, so today\'s readings still set the day start and pause buys', t => {
@@ -1127,8 +1178,8 @@ test('Spec preview: previews of buys and closes change neither the day\'s order 
   const before = store.lossState();
   for (let i = 0; i < 21; i++) store.preview(() => engine.check({ ...AAPL_BUY, notionalCents: 10_000 }, inputs()));
   for (let i = 0; i < 21; i++) store.preview(() => engine.checkClose(heldPosition(i), OPEN_MARKET(2001 + i)));
-  // 3% under the day's first reading: inside the preview it pauses buys.
-  const down = () => ({ ...inputs(), account: { ...account(), equityCents: 9_700_000 } });
+  // 3% under the day's first reading, read later: inside the preview it pauses buys.
+  const down = () => ({ ...inputs(), account: { ...account(), at: '2026-12-04T14:59:50Z', equityCents: 9_700_000 } });
   assert.equal(blockedAt(store.preview(() => engine.check(AAPL_BUY, down()))), '7: Buys paused after a 2% day loss until the next day');
   assert.deepEqual(store.events(), []);
   assert.equal(store.ordersApprovedOn('2026-12-04'), 0);
