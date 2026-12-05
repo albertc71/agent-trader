@@ -34,6 +34,8 @@ export const VOD_BUY: Proposal = { side: 'buy', symbol: 'VOD.L', instrumentId: 3
 export const vodStock = (): StockInputs => ({ ...stock(), symbol: 'VOD.L', instrumentId: 3001, quote: { instrumentId: 3001, ask: 72.36, bid: 72.3, at: '2026-12-04T10:59:40Z' },
   usdPerQuoteUnit: 0.012715, eligibility: { instrumentId: 3001, minimumCents: 1000, maxUnits: 10_000, fractionalUnits: true } });
 export const VOD_NOW = new Date('2026-12-04T11:00:00Z');
+// The portfolio as read 20 s before VOD_NOW.
+export const vodAccount = (): AccountInputs => ({ ...account(), at: '2026-12-04T10:59:40Z' });
 export const ukPlan = (): Plan => ({ ...plan(), market: 'uk' });
 
 export const plan = (): Plan => ({ date: '2026-12-04', market: 'us', ratings: { AAPL: 'Buy', MSFT: 'Overweight', NVDA: 'Hold', 'VOD.L': 'Buy' } });

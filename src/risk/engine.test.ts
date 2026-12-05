@@ -19,7 +19,7 @@ import { createSpendCap } from './spend.ts';
 import { openRiskStore } from './store.ts';
 import type { RiskStore } from './store.ts';
 import { createRiskEngine } from './engine.ts';
-import { AAPL_BUY, NOW, VOD_BUY, VOD_NOW, account, engineFor, inputs, ukPlan, vodStock } from './test-inputs.ts';
+import { AAPL_BUY, NOW, VOD_BUY, VOD_NOW, account, engineFor, inputs, ukPlan, vodAccount, vodStock } from './test-inputs.ts';
 import type { CheckInputs, Proposal, RiskEngine } from './engine.ts';
 
 const blockedAt = (verdict: { approved: boolean; gate?: number; reason?: string }) => verdict.approved ? 'approved' : `${verdict.gate}: ${verdict.reason}`;
@@ -132,7 +132,7 @@ test('Spec cash: cash promised to unsettled orders is not available to a new buy
 
 test('Spec pence: a London buy is sized in dollars through the pence rate, with its limit, stop and target in pence', t => {
   const { engine } = engineFor(t, { now: VOD_NOW });
-  const verdict = engine.check(VOD_BUY, { ...inputs(), stock: vodStock(), plan: ukPlan() });
+  const verdict = engine.check(VOD_BUY, { ...inputs(), account: vodAccount(), stock: vodStock(), plan: ukPlan() });
   assert.equal(verdict.approved, true);
   if (!verdict.approved) return;
   // One share at 72.4p costs 72.4 x 0.012715 = US$0.920566; US$3,000 buys 3,258.864655 units.
@@ -144,7 +144,7 @@ test('Spec pence: a London buy is sized in dollars through the pence rate, with 
 
 test('Spec pence: a London stock with no pence rate, or a rate that looks like dollars, is blocked', t => {
   const { engine } = engineFor(t, { now: VOD_NOW });
-  const input = { ...inputs(), stock: vodStock(), plan: ukPlan() };
+  const input = { ...inputs(), account: vodAccount(), stock: vodStock(), plan: ukPlan() };
   input.stock.usdPerQuoteUnit = null;
   assert.equal(blockedAt(engine.check(VOD_BUY, input)), '8: No readable dollar rate for the quote\'s price unit');
   input.stock.usdPerQuoteUnit = 1.2715;
@@ -190,7 +190,7 @@ test('Spec unsettled orders: placeBuy costs each unsettled order at the dollars 
   const { engine, dir, keep } = engineFor(t, { now: VOD_NOW });
   const journal = keep(openJournal(join(dir, 'journal.sqlite')));
   const broker = { open: async () => { throw new Error('connection reset'); } };
-  const uk = { account: account(), stock: vodStock(), plan: ukPlan() };
+  const uk = { account: vodAccount(), stock: vodStock(), plan: ukPlan() };
   // The answer is lost, so the VOD.L order stays unsettled at US$3,000.
   assert.equal((await engine.placeBuy(journal, broker, VOD_BUY, uk)).intent?.state, 'unknown');
   uk.account.cashCents = 450_000;
@@ -203,7 +203,7 @@ test('Spec unsettled orders: two orders with the same broker payload, approved a
   const { engine, dir, keep } = engineFor(t, { now: VOD_NOW });
   const journal = keep(openJournal(join(dir, 'journal.sqlite')));
   // eToro allows at most 1,000 VOD.L units, so both orders ask for 1,000 units at 72.4p.
-  const capped = (usdPerQuoteUnit: number) => ({ account: account(), plan: ukPlan(),
+  const capped = (usdPerQuoteUnit: number) => ({ account: vodAccount(), plan: ukPlan(),
     stock: { ...vodStock(), usdPerQuoteUnit, eligibility: { ...vodStock().eligibility!, maxUnits: 1000 } } });
   // At a pound of US$0.60 the first costs US$434.40; the stand-in broker refuses it locally, before
   // anything is written to eToro.
@@ -320,7 +320,7 @@ test('Spec daily count: after a 10% drawdown halt every close is sent past the l
   const journal = keep(openJournal(join(dir, 'journal.sqlite'), () => clock.now));
   const broker = recordingBroker();
   await sendUnfilledBuys(engine, journal, broker, 20);
-  engine.markEquity({ ...account(), equityCents: 9_000_000 });
+  engine.markEquity({ ...account(), at: '2026-12-04T14:59:50Z', equityCents: 9_000_000 });
   for (let i = 0; i < 3; i++) assert.equal((await engine.placeClose(journal, broker, heldPosition(i), OPEN_MARKET(2001 + i))).approved, true);
   assert.deepEqual(broker.sent.slice(20), ['close 3384520391', 'close 3384520392', 'close 3384520393']);
   assert.equal(store.ordersApprovedOn('2026-12-04'), 20);
@@ -450,7 +450,7 @@ for (const [name, change, expected] of ADMISSIONS) {
 test('Spec loss rules: a 2% day loss pauses buys until the next London day', t => {
   const { engine, clock } = engineFor(t);
   clock.now = new Date('2026-12-04T08:00:00Z');
-  engine.markEquity(account());
+  engine.markEquity({ ...account(), at: '2026-12-04T07:59:40Z' });
   clock.now = NOW;
   const input = inputs();
   input.account.equityCents = 9_800_000;
@@ -703,8 +703,8 @@ async function budgetQueue(clock = manualClock()) {
 
 test('Spec loss rules: a buy waiting for the request budget when a day-loss pause or a drawdown halt is recorded, or the loss state becomes unreadable, is not sent; a close during the halt still is', { timeout: 5_000 }, async t => {
   const STOPS: [string, (engine: RiskEngine, store: RiskStore) => void, RegExp][] = [
-    ['2% day loss', engine => engine.markEquity({ ...account(), equityCents: 9_800_000 }), /^Buys paused after a 2% day loss/],
-    ['10% drawdown', engine => engine.markEquity({ ...account(), equityCents: 9_000_000 }), /^Halted after a 10% drawdown/],
+    ['2% day loss', engine => engine.markEquity({ ...account(), at: '2026-12-04T14:59:50Z', equityCents: 9_800_000 }), /^Buys paused after a 2% day loss/],
+    ['10% drawdown', engine => engine.markEquity({ ...account(), at: '2026-12-04T14:59:50Z', equityCents: 9_000_000 }), /^Halted after a 10% drawdown/],
     ['unreadable loss state', (_, store) => store.set('loss.peak', -1), /^Saved loss state cannot be read/],
   ];
   for (const [name, stop, reason] of STOPS) {
@@ -766,7 +766,7 @@ for (const [name, approvedAt, during, expected] of [
     const input = inputs();
     input.account.equityCents = approvedAt;
     const placing = engine.placeBuy(journal, broker, AAPL_BUY, input);
-    await waitThenEngage(() => engine.markEquity({ ...account(), equityCents: during }), 10_000);
+    await waitThenEngage(() => engine.markEquity({ ...account(), at: '2026-12-04T14:59:55Z', equityCents: during }), 10_000);
     const placed = await placing;
     assert.equal(placed.verdict.approved, true);
     assert.equal(placed.verdict.clamps.some(clamp => clamp.gate === 7), approvedAt < 9_500_000);
@@ -785,9 +785,9 @@ test('Spec loss rules: a portfolio reading older than the latest one cannot undo
   const placing = engine.placeBuy(journal, broker, AAPL_BUY, stale());
   const seen: { staleCheck?: ReturnType<RiskEngine['check']> } = {};
   await waitThenEngage(() => {
-    // A reading taken at 15:00:05 shows US$94,900, 5.1% under the peak; then a check arrives with
+    // A reading taken at 14:59:55 shows US$94,900, 5.1% under the peak; then a check arrives with
     // the snapshot read at 14:59:40, still at US$96,000.
-    engine.markEquity({ ...account(), at: '2026-12-04T15:00:05Z', equityCents: 9_490_000 });
+    engine.markEquity({ ...account(), at: '2026-12-04T14:59:55Z', equityCents: 9_490_000 });
     seen.staleCheck = engine.check({ ...MSFT_BUY, notionalCents: 400_000 }, { ...msftInputs(stale().account), pending: [] });
   }, 10_000);
   const placed = await placing;
@@ -841,9 +841,9 @@ test('Spec loss rules: a reading taken before a restart that arrives after it do
   engine.markEquity(reading('2026-12-04T14:00:00Z', 9_000_000));
   assert.equal(store.lossHalted(), true);
   engine.restart(9_000_000);
+  clock.now = new Date('2026-12-04T15:03:00Z');
   engine.markEquity(reading('2026-12-04T15:01:00Z', 9_050_000));
   engine.markEquity(reading('2026-12-04T13:00:00Z', 10_000_000));
-  clock.now = new Date('2026-12-04T15:03:00Z');
   const input = inputs();
   input.account = reading('2026-12-04T15:02:00Z', 9_000_000);
   input.stock.quote!.at = '2026-12-04T15:02:50Z';
@@ -867,8 +867,8 @@ test('Spec loss rules: the day starts at its earliest reading by read time, so a
   assert.equal(placed.intent?.detail, 'Buys paused after a 2% day loss until the next day');
   assert.deepEqual(sentTo(sent), []);
   const next = inputs();
-  next.account = reading('2026-12-04T15:00:20Z', 9_650_000);
-  next.stock.quote!.at = '2026-12-04T15:00:30Z';
+  next.account = reading('2026-12-04T15:00:05Z', 9_650_000);
+  next.stock.quote!.at = '2026-12-04T15:00:08Z';
   assert.equal(blockedAt(engine.check(AAPL_BUY, next)), '7: Buys paused after a 2% day loss until the next day');
 });
 
@@ -903,6 +903,55 @@ test('Spec loss rules: when an older reading reveals a halt, no close list comes
   const fresh = engine.markEquity({ ...reading('2026-12-04T14:05:00Z', 9_050_000), positions: held });
   assert.deepEqual(fresh.closeAll.map(position => position.positionId), held.map(position => position.positionId));
   assert.equal(fresh.refreshPortfolio, false);
+});
+
+test('Spec loss rules: a pause from a provisional day start is lifted when an earlier reading shows the day lost no 2%, and the same readings in order never pause', t => {
+  for (const order of ['delayed', 'in order'] as const) {
+    const { engine, store } = engineFor(t);
+    const readings = [reading('2026-12-04T09:00:00Z', 10_000_000), reading('2026-12-04T10:00:00Z', 9_750_000)];
+    // US$97,500 is 2.5% under US$100,000 but over the US$90,000 read at 08:00, the day's real start.
+    const early = reading('2026-12-04T08:00:00Z', 9_000_000);
+    for (const item of order === 'delayed' ? [...readings, early] : [early, ...readings]) engine.markEquity(item);
+    assert.equal(store.lossState().pausedDay, null, order);
+    const input = inputs();
+    input.account = reading('2026-12-04T14:59:40Z', 9_750_000);
+    assert.equal(engine.check(AAPL_BUY, input).approved, true, order);
+  }
+});
+
+test('Spec loss rules: two different equities read at the same time cannot be ordered, so neither halts on the other nor gives the close list', t => {
+  for (const [first, second] of [[9_000_000, 10_000_000], [10_000_000, 9_000_000]]) {
+    const { engine, store } = engineFor(t);
+    engine.markEquity(reading('2026-12-04T14:00:00Z', first));
+    engine.markEquity(reading('2026-12-04T14:00:00Z', second));
+    assert.equal(store.lossHalted(), false, `${first} then ${second}`);
+  }
+  const { engine } = engineFor(t);
+  engine.markEquity(reading('2026-12-04T08:00:00Z', 10_000_000));
+  assert.equal(engine.markEquity({ ...reading('2026-12-04T14:00:00Z', 9_000_000), positions: [heldPosition(0)] }).closeAll.length, 1);
+  const tied = engine.markEquity({ ...reading('2026-12-04T14:00:00Z', 8_900_000), positions: [heldPosition(1)] });
+  assert.equal(tied.halted, true);
+  assert.deepEqual(tied.closeAll, []);
+  assert.equal(tied.refreshPortfolio, true);
+});
+
+test('Spec loss rules: a portfolio dated after the engine\'s clock is refused, so today\'s readings still set the day start and pause buys', t => {
+  const { engine } = engineFor(t);
+  const tomorrow = inputs();
+  tomorrow.account = reading('2026-12-05T09:00:00Z', 9_700_000);
+  assert.throws(() => engine.markEquity(tomorrow.account), /dated after the current time/);
+  assert.equal(blockedAt(engine.check(AAPL_BUY, tomorrow)), '0: Engine error: The account reading is dated after the current time');
+  engine.markEquity(reading('2026-12-04T08:00:00Z', 10_000_000));
+  const input = inputs();
+  input.account = reading('2026-12-04T14:59:40Z', 9_750_000);
+  assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '7: Buys paused after a 2% day loss until the next day');
+});
+
+test('Spec loss rules: the same portfolio reading passed to several checks is saved once', t => {
+  const { engine, dir } = engineFor(t);
+  for (let i = 0; i < 3; i++) engine.check(AAPL_BUY, inputs());
+  const db = new DatabaseSync(join(dir, 'risk.sqlite'), { readOnly: true });
+  try { assert.equal((db.prepare('SELECT COUNT(*) AS n FROM equity_readings').get() as { n: number }).n, 1); } finally { db.close(); }
 });
 
 test('Spec unreadable saved state: a saved restart time of null, or a latest equity saved without its time, blocks every buy', t => {
@@ -944,7 +993,7 @@ for (const [name, engage, expected] of [
   test(`Spec daily count: when a close forced by the 10% drawdown halt waits for the request budget and ${name}`, { timeout: 5_000 }, async t => {
     const { engine, store, journal, broker, sent, waitThenEngage } = await sharedClock(t, '2026-12-04T15:00:00Z');
     engine.markEquity(account());
-    engine.markEquity({ ...account(), equityCents: 9_000_000 });
+    engine.markEquity({ ...account(), at: '2026-12-04T14:59:50Z', equityCents: 9_000_000 });
     const closing = engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001));
     await waitThenEngage(() => engage(engine));
     const closed = await closing;

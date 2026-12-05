@@ -202,7 +202,8 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
     open.push(store, journal);
     const haltFile = source === 'unreadable halt file' ? join(dir, 'HALT\0') : join(dir, `${source}-HALT`);
     const unreadable: RiskStore = { ...store, get: key => { if (key === 'killSwitch') throw new Error('database is locked'); return store.get(key); } };
-    const engine = createRiskEngine({ config, store: source === 'unreadable switch' ? unreadable : store, haltFile, now: () => NOW });
+    const clock = { now: NOW };
+    const engine = createRiskEngine({ config, store: source === 'unreadable switch' ? unreadable : store, haltFile, now: () => clock.now });
     // With the switch off and every condition passing, the same buy is approved: the check below
     // is not met by an engine that refuses everything.
     const offStore = openRiskStore(join(dir, `${source}-off.sqlite`));
@@ -215,8 +216,10 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
       const proposal = { ...AAPL_BUY };
       const failing = CONDITIONS.filter((_, bit) => pattern & (1 << bit));
       for (const [, apply] of failing) apply(input, proposal);
+      // Each case restarts a second before NOW, so the reading that halts, taken at NOW, follows it.
+      clock.now = new Date(NOW.getTime() - 1_000);
       engine.restart(input.account.equityCents);
-      // The restart is at NOW, so the reading that halts is taken at NOW, not before it.
+      clock.now = NOW;
       const halting = failing.some(([name]) => name.startsWith('halted'));
       if (halting) engine.markEquity({ ...input.account, at: NOW.toISOString(), equityCents: Math.floor(input.account.equityCents * 0.9) });
       assert.equal(store.lossHalted(), halting, `halt recorded: ${source}`);
