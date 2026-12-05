@@ -12,7 +12,10 @@
     "check": "tsc --noEmit",
     "keys:store": "node scripts/store-keys.ts",
     "probe:demo": "node scripts/demo-probe.ts",
-    "risk": "node scripts/risk.ts"
+    "risk": "node scripts/risk.ts",
+    "keys:store-finnhub": "node scripts/store-finnhub-key.ts",
+    "market:poll": "node scripts/market-poll.ts",
+    "market:snapshot": "node scripts/market-snapshot.ts"
   },
   "dependencies": {
     "@napi-rs/keyring": "2.1.2"
