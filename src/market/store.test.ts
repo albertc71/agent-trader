@@ -217,9 +217,6 @@ test('Spec news de-dup: a file from before news aliases gets them once when it o
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// Review of the replay cutoff: a write kept its place after a snapshot by having its read time moved
-// later, which turned a bar read at 16:59:59.999 into one read at 17:00 and so finished. Writes now keep
-// the time they were read, and the file's write counter keeps them out of the snapshot.
 const AAPL_1655 = { fromDate: '2026-12-04T16:55:00Z', open: 238.98, high: 346, low: 238.94, close: 239.4, volume: 23730 };
 
 test('Spec replay: a bar read at 16:59:59.999 and stored after a 17:00 snapshot keeps its read time, stays unfinished and stays out of the snapshot', () => {
@@ -284,7 +281,6 @@ test('Spec replay: after the clock goes back, a bar read again unchanged is kept
   } finally { cleanup(); }
 });
 
-// Review of quote choice: the read that arrived last is not always the newest quote.
 test('Spec quotes: the newest valid quote is used even when a later read repeats an older quote or has a broken time or no price', () => {
   const { store, cleanup } = tempStore();
   try {

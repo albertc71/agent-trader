@@ -87,8 +87,8 @@ test('Spec indicators: a daily bar dated today is the session in progress, so Th
   assert.deepEqual([during.priorHigh, during.priorLow, during.priorClose, during.sessionToday, during.completedDays], [237.80, 231.93, 236.40, true, 60]);
 });
 
-// Review of the gap evidence: the daily bar's open (236.52) can be an extended-hours trade, so with no
-// regular-session 5-minute bars the open and the gap are unknown.
+// The daily bar's open (236.52) can be an extended-hours trade, so with no regular-session 5-minute bars
+// the open and the gap are unknown.
 test('Spec indicators: with only the daily bar for today the session open and the gap are unknown', () => {
   const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z', traded: true }, now: new Date('2026-12-04T20:00:00Z') });
   assert.deepEqual([during.sessionOpen, during.gapAtr], [null, null]);
@@ -148,8 +148,8 @@ test('Spec indicators: a quote counts as the price only when no older than the n
   assert.deepEqual([late.price, late.sessionHigh], [353, 239.66]);
 });
 
-// Review of the gap evidence: AAPL opened at 237.13 on 4 Dec, above the prior close of 236.40, and its
-// lowest bar read was 236.62 at 10:50 New York. Without that bar, a quote of 236.30 at 10:52 is the
+// AAPL opened at 237.13 on 4 Dec, above the prior close of 236.40, and its lowest bar read was 236.62
+// at 10:50 New York. Without that bar, a quote of 236.30 at 10:52 is the
 // only evidence the gap filled, and a newer quote is the price.
 test('Spec indicators: a quote in a slot whose bar is missing still counts in the session low, so a trade back through the prior close is seen', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;

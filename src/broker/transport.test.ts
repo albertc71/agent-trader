@@ -107,8 +107,6 @@ test('Spec transport: after a 429 a read waits for Retry-After and is repeated o
   assert.equal(sent.filter(entry => entry.method === 'POST').length, 1);
 });
 
-// Review of the request log: the poller logged when it asked, not when a request left after waiting
-// for its budget, and missed the repeat after a 429.
 test('Spec transport: each request start is reported after its budget wait, repeats included, by path without the query', { timeout: 5_000 }, async () => {
   const clock = manualClock();
   let reads = 0;

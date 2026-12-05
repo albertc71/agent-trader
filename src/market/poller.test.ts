@@ -325,8 +325,6 @@ test('Spec polling: quotes keep their 30-second rhythm while the open-flag searc
   } finally { env.cleanup(); }
 });
 
-// Review of the snapshot cadence: snapshots waited behind the feed reads, which waited for the searches,
-// and stocks of unknown state were quoted only after a search round finished.
 test('Spec polling: with ids kept, snapshots come every 5 minutes and unknown stocks are quoted every 5 minutes while searches and a news read hang', async () => {
   const env = setup();
   try {
