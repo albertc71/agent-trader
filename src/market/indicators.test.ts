@@ -84,7 +84,14 @@ const friday: Candle = { fromDate: '2026-12-04T00:00:00Z', open: 236.52, high: 2
 
 test('Spec indicators: a daily bar dated today is the session in progress, so Thursday stays the prior day', () => {
   const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z' }, now: new Date('2026-12-04T20:00:00Z') });
-  assert.deepEqual([during.priorHigh, during.priorLow, during.priorClose, during.sessionToday, during.sessionOpen, during.completedDays], [237.80, 231.93, 236.40, true, 236.52, 60]);
+  assert.deepEqual([during.priorHigh, during.priorLow, during.priorClose, during.sessionToday, during.completedDays], [237.80, 231.93, 236.40, true, 60]);
+});
+
+// Review of the gap evidence: the daily bar's open (236.52) can be an extended-hours trade, so with no
+// regular-session 5-minute bars the open and the gap are unknown.
+test('Spec indicators: with only the daily bar for today the session open and the gap are unknown', () => {
+  const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z' }, now: new Date('2026-12-04T20:00:00Z') });
+  assert.deepEqual([during.sessionOpen, during.gapAtr], [null, null]);
 });
 
 test('Spec indicators: on Saturday no session is in progress and Friday is the prior day', () => {
@@ -122,14 +129,15 @@ test('Spec indicators: a 5-minute bar still forming is left out of today\'s side
   close(aapl.volumeRatio, 0.903318);
 });
 
-test('Spec indicators: a quote counts only when no older than the newest bar\'s close, and only an in-session quote widens the session range', () => {
+test('Spec indicators: a quote counts as the price only when no older than the newest bar\'s close, and any in-session quote widens the session range', () => {
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
   const at = (quote: { price: number; at: string }, moment = now) => computeIndicators({ market: 'US', daily, fiveMinute, quote, now: new Date(moment) });
   const older = at({ price: 400, at: '2026-12-04T14:00:00Z' });
   assert.deepEqual([older.price, older.sessionHigh], [239.40, 239.66]);
-  // 11:57 New York falls inside the 11:55 bar, whose close was read at 12:00: the bar is newer.
+  // 11:57 New York falls inside the 11:55 bar, whose close was read at 12:00: the bar is the newer
+  // price, but the quote was still a trade in the session.
   const midBar = at({ price: 352, at: '2026-12-04T16:57:00Z' });
-  assert.deepEqual([midBar.price, midBar.sessionHigh], [239.40, 239.66]);
+  assert.deepEqual([midBar.price, midBar.sessionHigh], [239.40, 352]);
   const newer = at({ price: 352, at: '2026-12-04T17:00:20Z' }, '2026-12-04T17:00:30Z');
   assert.deepEqual([newer.price, newer.sessionHigh], [352, 352]);
   // A quote stamped after now is no price.
@@ -138,6 +146,20 @@ test('Spec indicators: a quote counts only when no older than the newest bar\'s 
   // 17:00 New York is after the close: the quote is the price but not a regular-session trade.
   const late = at({ price: 353, at: '2026-12-04T22:00:00Z' }, '2026-12-04T22:30:00Z');
   assert.deepEqual([late.price, late.sessionHigh], [353, 239.66]);
+});
+
+// Review of the gap evidence: AAPL opened at 237.13 on 4 Dec, above the prior close of 236.40, and its
+// lowest bar read was 236.62 at 10:50 New York. Without that bar, a quote of 236.30 at 10:52 is the
+// only evidence the gap filled, and a newer quote is the price.
+test('Spec indicators: a quote in a slot whose bar is missing still counts in the session low, so a trade back through the prior close is seen', () => {
+  const { now, daily, fiveMinute } = fixture.cases.AAPL;
+  const without = fiveMinute.filter(bar => bar.fromDate !== '2026-12-04T15:50:00.000Z');
+  const quote = { price: 239.3, at: '2026-12-04T17:00:00.000Z' };
+  const filled = computeIndicators({ market: 'US', daily, fiveMinute: without, quote, observations: [{ price: 236.3, at: '2026-12-04T15:52:00.000Z' }, quote], now: new Date(now) });
+  assert.deepEqual([filled.price, filled.sessionOpen, filled.priorClose, filled.sessionLow, filled.sessionComplete], [239.3, 237.13, 236.40, 236.3, false]);
+  // Without that quote the lowest trade seen is the 10:05 bar's 236.62, above the prior close.
+  const unseen = computeIndicators({ market: 'US', daily, fiveMinute: without, quote, observations: [quote], now: new Date(now) });
+  assert.equal(unseen.sessionLow, 236.62);
 });
 
 test('Spec indicators: every 5-minute slot that has ended is needed for today\'s volume, read after it ended', () => {

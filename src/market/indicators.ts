@@ -56,6 +56,9 @@ export interface IndicatorInput {
   fiveMinute: readonly StoredCandle[];
   // The newest quote: its last trade, or its bid-ask midpoint, and the moment it stands for.
   quote: { price: number; at: string } | null;
+  // Every quote observed recently, newest or not: each one inside today's regular session is a trade
+  // the session's low and high include, even in a slot whose bar is missing.
+  observations?: readonly { price: number; at: string }[];
   now: Date;
 }
 
@@ -93,7 +96,7 @@ function trueRanges(daily: readonly Candle[]): number[] {
   return ranges;
 }
 
-export function computeIndicators({ market, daily, fiveMinute, quote, now }: IndicatorInput): Indicators {
+export function computeIndicators({ market, daily, fiveMinute, quote, observations = [], now }: IndicatorInput): Indicators {
   const hours = REGULAR_SESSION[market];
   const local = localTime(now, hours.zone);
   const today = local.date;
@@ -113,17 +116,22 @@ export function computeIndicators({ market, daily, fiveMinute, quote, now }: Ind
   const todayBars = sessions.get(today) ?? [];
   const intraday = todayBars.map(bar => bar.candle);
 
-  // A quote counts only when it is no older than the newest bar's close, which stands for the moment
-  // the bar ended or, while it was still forming, the moment its version was read; or from today
-  // when only a daily bar is in progress. A quote stamped after now is no price. Only a quote inside
-  // today's regular session can widen the session's low and high.
+  // A quote counts as the price only when it is no older than the newest bar's close, which stands
+  // for the moment the bar ended or, while it was still forming, the moment its version was read; or
+  // from today when only a daily bar is in progress. A quote stamped after now is no price.
   const quoteMs = quote && quote.price > 0 ? Date.parse(quote.at) : NaN;
   const quoteTime = Number.isFinite(quoteMs) && quoteMs <= now.getTime() ? localTime(quote!.at, hours.zone) : null;
   const newestBar = intraday.length > 0 ? intraday[intraday.length - 1] : null;
   const closeAt = (bar: StoredCandle) => Math.min(Date.parse(bar.fromDate) + BAR_MS, Date.parse(bar.fetchedAt));
   const quoteCurrent = quoteTime !== null && (newestBar ? quoteMs >= closeAt(newestBar) : current ? quoteTime.date === today : true);
   const price = quoteCurrent ? quote!.price : newestBar ? newestBar.close : current ? current.close : null;
-  const quoteInSession = quoteCurrent && quoteTime!.date === today && quoteTime!.minute >= hours.open && quoteTime!.minute < hours.close;
+  const inSession = (at: string) => {
+    if (!(Date.parse(at) <= now.getTime())) return false;
+    const time = localTime(at, hours.zone);
+    return time.date === today && time.minute >= hours.open && time.minute < hours.close;
+  };
+  // Trades seen today in regular hours, whichever price was picked as current.
+  const sessionTrades = [...observations, ...(quote ? [quote] : [])].filter(seen => seen.price > 0 && inSession(seen.at)).map(seen => seen.price);
   const average20 = lastMean(complete.map(candle => candle.close), 20);
   const average50 = lastMean(complete.map(candle => candle.close), 50);
   const atr14 = lastMean(trueRanges(complete), 14);
@@ -141,13 +149,14 @@ export function computeIndicators({ market, daily, fiveMinute, quote, now }: Ind
   const finished = todayBars.filter(bar => bar.minute < hours.open + 5 * elapsed);
   const sessionComplete = finished.length === elapsed && continuous(finished);
 
-  // Without the opening bar the first bar read is not the open.
-  const sessionOpen = intraday.length > 0 ? (todayBars[0].minute === hours.open ? intraday[0].open : null) : current ? current.open : null;
+  // Only the regular session's opening bar gives the open: the first bar read is not it, and the daily
+  // bar's open can be an extended-hours trade.
+  const sessionOpen = todayBars.length > 0 && todayBars[0].minute === hours.open ? intraday[0].open : null;
   const sessionToday = current !== null || intraday.length > 0;
   const sessionLows = intraday.length > 0 ? intraday.map(candle => candle.low) : current ? [current.low] : [];
   const sessionHighs = intraday.length > 0 ? intraday.map(candle => candle.high) : current ? [current.high] : [];
-  const sessionLow = sessionToday ? Math.min(...sessionLows, ...(quoteInSession ? [price!] : [])) : null;
-  const sessionHigh = sessionToday ? Math.max(...sessionHighs, ...(quoteInSession ? [price!] : [])) : null;
+  const sessionLow = sessionToday ? Math.min(...sessionLows, ...sessionTrades) : null;
+  const sessionHigh = sessionToday ? Math.max(...sessionHighs, ...sessionTrades) : null;
   const nowMinute = Math.min(local.minute, hours.close);
   const minutesSinceOpen = intraday.length > 0 ? Math.max(0, nowMinute - hours.open) : null;
 
