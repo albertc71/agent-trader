@@ -273,7 +273,7 @@ test('Spec replay: after the clock goes back, a bar read again unchanged is kept
     const at = '2026-12-04T16:59:57.000Z';
     store.putSnapshot('AAPL', at, SNAPSHOT_RULES, () => store.candles(1001, 'FiveMinutes', at));
     const [saved] = store.snapshots('AAPL');
-    assert.deepEqual(saved.data, [{ ...AAPL_1655, fromDate: '2026-12-04T16:55:00.000Z', fetchedAt: '2026-12-04T16:59:55.000Z' }]);
+    assert.deepEqual(saved.data, [{ ...AAPL_1655, fromDate: '2026-12-04T16:55:00.000Z', fetchedAt: '2026-12-04T16:59:55.000Z', askedAt: '2026-12-04T16:59:55.000Z' }]);
     assert.deepEqual(store.readThrough(saved.through, () => store.candles(1001, 'FiveMinutes', saved.at)), saved.data);
     // Read again at 17:00:10 with the clock right, the bar is finished and later reads see that version.
     store.putCandles(1001, 'FiveMinutes', [AAPL_1655], '2026-12-04T17:00:10.000Z');

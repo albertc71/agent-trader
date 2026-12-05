@@ -59,6 +59,9 @@ CREATE TABLE IF NOT EXISTS candles (
   close REAL NOT NULL,
   volume REAL,
   ord INTEGER NOT NULL,
+  -- When the request that read this version was sent; NULL in a file from before it was kept, where
+  -- the read time stands in. Only a version asked for after its bar ended shows the bar finished.
+  asked_at TEXT,
   PRIMARY KEY (instrument_id, interval, from_date, ord)
 );
 CREATE TABLE IF NOT EXISTS news_items (
@@ -131,8 +134,10 @@ CREATE INDEX IF NOT EXISTS candles_by_read ON candles (instrument_id, interval, 
 // through 0, so an old snapshot sees every old row and no new one, as the old time cutoff kept it.
 // Rates and candles are copied into tables keyed by ord, numbered newest read highest, since their
 // old keys merged two reads stamped with the same millisecond.
-const ADDED_COLUMNS: readonly [table: string, column: string][] = [
-  ['instruments', 'ord'], ['session_flags', 'ord'], ['news_symbols', 'ord'], ['filings', 'ord'], ['snapshots', 'through'], ['snapshots', 'rules'], ['fetch_log', 'call_id'],
+const COUNTER = 'INTEGER NOT NULL DEFAULT 0';
+const ADDED_COLUMNS: readonly [table: string, column: string, type: string][] = [
+  ['instruments', 'ord', COUNTER], ['session_flags', 'ord', COUNTER], ['news_symbols', 'ord', COUNTER], ['filings', 'ord', COUNTER],
+  ['snapshots', 'through', COUNTER], ['snapshots', 'rules', COUNTER], ['fetch_log', 'call_id', COUNTER], ['candles', 'asked_at', 'TEXT'],
 ];
 const REKEYED: Readonly<Record<'rates' | 'candles', string>> = {
   rates: `
@@ -233,9 +238,11 @@ export function observe(rate: StoredRate): Observation {
   return { price: traded ? rate.lastExecution! : (rate.ask + rate.bid) / 2, at: rate.quotedAt, traded };
 }
 
-// A bar as it stood at some moment, and when that version of it was read.
+// A bar as it stood at some moment: when that version's answer arrived, and when its request was sent.
+// The bar was finished only if the request was sent after the bar ended.
 export interface StoredCandle extends Candle {
   fetchedAt: string;
+  askedAt: string;
 }
 
 // Two reports of one story often differ only in case, punctuation or tracking parameters, so
@@ -279,7 +286,6 @@ export function openMarketStore(path: string) {
   transaction(() => {
     db.exec(SCHEMA);
     const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some(row => row.name === column);
-    for (const [table, column] of ADDED_COLUMNS) if (!has(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
     for (const table of ['rates', 'candles'] as const) {
       if (has(table, 'ord')) continue;
       db.exec(REKEYED[table]);
@@ -289,6 +295,8 @@ export function openMarketStore(path: string) {
         for (const row of db.prepare('SELECT instrument_id, ord, fetched_at, quote_at FROM rates').all() as Record<string, any>[]) fill.run(representedTime(row.quote_at, row.fetched_at), row.instrument_id, row.ord);
       }
     }
+    // After the copies above, which build their tables without the later columns.
+    for (const [table, column, type] of ADDED_COLUMNS) if (!has(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
     db.exec(INDEXES);
   });
 
@@ -317,8 +325,8 @@ export function openMarketStore(path: string) {
 
   const instrumentRow = db.prepare('SELECT instrument_id, display_name FROM instruments WHERE symbol = ? AND resolved_at <= ? AND ord <= ?');
   const putInstrument = db.prepare('INSERT INTO instruments (symbol, instrument_id, display_name, resolved_at, ord) VALUES (?, ?, ?, ?, ?) ON CONFLICT (symbol) DO NOTHING');
-  const latestCandle = db.prepare('SELECT fetched_at, open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY ord DESC LIMIT 1');
-  const insertCandle = db.prepare('INSERT OR IGNORE INTO candles (instrument_id, interval, from_date, fetched_at, open, high, low, close, volume, ord) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const latestCandle = db.prepare('SELECT fetched_at, COALESCE(asked_at, fetched_at) AS asked_at, open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY ord DESC LIMIT 1');
+  const insertCandle = db.prepare('INSERT OR IGNORE INTO candles (instrument_id, interval, from_date, fetched_at, asked_at, open, high, low, close, volume, ord) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   // A quote counts when it has a price and a time it can stand for.
   const validQuote = 'quoted_at IS NOT NULL AND (last > 0 OR (ask > 0 AND bid > 0))';
   const toRate = (row: Record<string, any>): StoredRate => ({ instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at, quotedAt: row.quoted_at });
@@ -379,22 +387,25 @@ export function openMarketStore(path: string) {
     },
 
     // Saves a candle when it differs from the newest saved version of the same bar, when that version
-    // was read before the bar ended and this one after (readers tell a finished bar by the moment it
-    // was read), or when that version was read later than this one, as after the clock went back: a
-    // reader at this read's moment cannot see it. Returns how many versions were added.
-    putCandles(instrumentId: number, interval: CandleInterval, candles: readonly Candle[], at: string): number {
+    // was asked for before the bar ended and this one after (readers tell a finished bar by the moment
+    // its request was sent, since an answer can arrive after the close yet describe the bar before it),
+    // or when that version was read later than this one, as after the clock went back: a reader at this
+    // read's moment cannot see it. `at` is when the answer arrived, `asked` when its request was sent.
+    // Returns how many versions were added.
+    putCandles(instrumentId: number, interval: CandleInterval, candles: readonly Candle[], at: string, asked: string = at): number {
       return transaction(() => {
         at = iso(at);
+        asked = iso(asked);
         const ord = nextOrd();
         let added = 0;
         for (const candle of candles) {
           const from = iso(candle.fromDate);
           const last = latestCandle.get(instrumentId, interval, from) as Record<string, any> | undefined;
           const ends = Date.parse(from) + INTERVAL_MS[interval];
-          const finishes = last !== undefined && Date.parse(last.fetched_at) < ends && Date.parse(at) >= ends;
+          const finishes = last !== undefined && Date.parse(last.asked_at) < ends && Date.parse(asked) >= ends;
           const visible = last !== undefined && Date.parse(last.fetched_at) <= Date.parse(at);
           if (last && visible && !finishes && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
-          added += Number(insertCandle.run(instrumentId, interval, from, at, candle.open, candle.high, candle.low, candle.close, candle.volume, ord).changes);
+          added += Number(insertCandle.run(instrumentId, interval, from, at, asked, candle.open, candle.high, candle.low, candle.close, candle.volume, ord).changes);
         }
         return added;
       });
@@ -406,12 +417,12 @@ export function openMarketStore(path: string) {
       const upTo = before === undefined ? asOf : new Date(Math.min(Date.parse(asOf), Date.parse(before) - 1)).toISOString();
       // The key order gives the newest bar dates first, starting at upTo because a bar read by asOf
       // began by then, so the work stays within `limit` bars however much history lies after it.
-      const rows = db.prepare(`SELECT c.from_date, c.fetched_at, c.open, c.high, c.low, c.close, c.volume
+      const rows = db.prepare(`SELECT c.from_date, c.fetched_at, COALESCE(c.asked_at, c.fetched_at) AS asked_at, c.open, c.high, c.low, c.close, c.volume
         FROM (SELECT DISTINCT from_date FROM candles WHERE instrument_id = ? AND interval = ? AND from_date <= ? AND fetched_at <= ? AND ord <= ? ORDER BY from_date DESC LIMIT ?) d
         JOIN candles c ON c.instrument_id = ? AND c.interval = ? AND c.from_date = d.from_date
           AND c.ord = (SELECT MAX(ord) FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ? AND ord <= ?)
         ORDER BY c.from_date DESC`).all(instrumentId, interval, upTo, asOf, through, limit, instrumentId, interval, instrumentId, interval, asOf, through) as Record<string, any>[];
-      return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume, fetchedAt: row.fetched_at }));
+      return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume, fetchedAt: row.fetched_at, askedAt: row.asked_at }));
     },
     newestCandleDate(instrumentId: number, interval: CandleInterval): string | null {
       const row = db.prepare('SELECT MAX(from_date) AS newest FROM candles WHERE instrument_id = ? AND interval = ?').get(instrumentId, interval) as { newest: string | null };

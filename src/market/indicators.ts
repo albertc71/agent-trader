@@ -118,12 +118,12 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const intraday = todayBars.map(bar => bar.candle);
 
   // A quote counts as the price only when it is no older than the newest bar's close, which stands
-  // for the moment the bar ended or, while it was still forming, the moment its version was read; or
+  // for the moment the bar ended or, while it was still forming, the moment its version was asked for; or
   // from today when only a daily bar is in progress. A quote stamped after now is no price.
   const quoteMs = quote && quote.price > 0 ? Date.parse(quote.at) : NaN;
   const quoteTime = Number.isFinite(quoteMs) && quoteMs <= now.getTime() ? localTime(quote!.at, hours.zone) : null;
   const newestBar = intraday.length > 0 ? intraday[intraday.length - 1] : null;
-  const closeAt = (bar: StoredCandle) => Math.min(Date.parse(bar.fromDate) + BAR_MS, Date.parse(bar.fetchedAt));
+  const closeAt = (bar: StoredCandle) => Math.min(Date.parse(bar.fromDate) + BAR_MS, Date.parse(bar.askedAt));
   const quoteCurrent = quoteTime !== null && (newestBar ? quoteMs >= closeAt(newestBar) : current ? quoteTime.date === today : true);
   const price = quoteCurrent ? quote!.price : newestBar ? newestBar.close : current ? current.close : null;
   const inSession = (at: string) => {
@@ -140,11 +140,11 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const dayMove = price !== null && priorClose !== null ? price - priorClose : null;
 
   // Volume and the gap need every slot of a session: an earlier session counts only with every slot
-  // of its regular hours, and today only with every slot that has ended, each read after it ended.
+  // of its regular hours, and today only with every slot that has ended, each asked for after it ended.
   // The oldest day in a 1,000-bar read usually starts part-way through, and a missing bar or one read
   // while still forming would understate the volume or hide a trade back through the prior close.
   const continuous = (bars: readonly { minute: number; candle: StoredCandle }[]) => bars.every((bar, i) => bar.minute === hours.open + 5 * i &&
-    bar.candle.volume !== null && Date.parse(bar.candle.fetchedAt) >= Date.parse(bar.candle.fromDate) + BAR_MS);
+    bar.candle.volume !== null && Date.parse(bar.candle.askedAt) >= Date.parse(bar.candle.fromDate) + BAR_MS);
   const slots = (hours.close - hours.open) / 5;
   const elapsed = Math.max(0, Math.min(slots, Math.floor((local.minute - hours.open) / 5)));
   const finished = todayBars.filter(bar => bar.minute < hours.open + 5 * elapsed);

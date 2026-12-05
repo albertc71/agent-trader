@@ -3,7 +3,7 @@
 // eToro Demo's daily and 5-minute bars for AAPL and VOD.L read on 5 Dec 2026, cut to the bars that
 // had started by each case's moment. Expected figures were worked out from those bars with fixed
 // December session windows in UTC (New York 14:30-21:00, London 08:00-16:30), not by this code.
-// Each 5-minute bar is taken as read the moment it ended, or at the case's moment while it was still
+// Each 5-minute bar is taken as asked for and read the moment it ended, or at the case's moment while it was still
 // forming, as the poller reads them every 5 minutes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,8 +12,10 @@ import { computeIndicators } from './indicators.ts';
 import type { Candle } from '../broker/etoro.ts';
 import type { StoredCandle } from './store.ts';
 
-const readBy = (bars: readonly Candle[], moment: string): StoredCandle[] =>
-  bars.map(bar => ({ ...bar, fetchedAt: new Date(Math.min(Date.parse(bar.fromDate) + 300_000, Date.parse(moment))).toISOString() }));
+const readBy = (bars: readonly Candle[], moment: string): StoredCandle[] => bars.map(bar => {
+  const read = new Date(Math.min(Date.parse(bar.fromDate) + 300_000, Date.parse(moment))).toISOString();
+  return { ...bar, fetchedAt: read, askedAt: read };
+});
 const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as
   { cases: Record<'AAPL' | 'VOD.L', { now: string; daily: Candle[]; fiveMinute: Candle[] }> };
 const fixture = { cases: Object.fromEntries(Object.entries(raw.cases).map(([symbol, item]) => [symbol, { ...item, fiveMinute: readBy(item.fiveMinute, item.now) }])) as
@@ -169,7 +171,7 @@ test('Spec indicators: every 5-minute slot that has ended is needed for today\'s
   const lastMissing = computeIndicators({ market: 'UK', daily, fiveMinute: readBy(bars.filter(bar => bar.fromDate !== '2026-12-04T11:55:00.000Z'), now), quote: null, now: new Date(now) });
   assert.deepEqual([lastMissing.volumeRatio, lastMissing.sessionComplete], [null, false]);
   // The 11:55 bar as read at 11:57, while still forming, is not its finished volume.
-  const early = readBy(bars, now).map(bar => bar.fromDate === '2026-12-04T11:55:00.000Z' ? { ...bar, fetchedAt: '2026-12-04T11:57:00.000Z' } : bar);
+  const early = readBy(bars, now).map(bar => bar.fromDate === '2026-12-04T11:55:00.000Z' ? { ...bar, fetchedAt: '2026-12-04T11:57:00.000Z', askedAt: '2026-12-04T11:57:00.000Z' } : bar);
   const unfinished = computeIndicators({ market: 'UK', daily, fiveMinute: early, quote: null, now: new Date(now) });
   assert.deepEqual([unfinished.volumeRatio, unfinished.sessionComplete], [null, false]);
   assert.equal(computeIndicators({ market: 'UK', daily, fiveMinute: readBy(bars, now), quote: null, now: new Date(now) }).sessionComplete, true);

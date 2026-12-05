@@ -281,6 +281,28 @@ test('Spec snapshot: today\'s volume needs the 5-minute bar that just ended, rea
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('Spec snapshot: a 5-minute bar asked for before it ended stays unfinished even when the answer arrives after it ended', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    const vod = { symbol: 'VOD.L', market: 'UK' as const };
+    const isLast = (bar: Candle) => Date.parse(bar.fromDate) === Date.parse('2026-12-04T11:55:00Z');
+    store.putInstrument('VOD.L', 7078, 'Vodafone Group PLC', '2026-12-04T08:00:00.000Z');
+    store.putCandles(7078, 'OneDay', bars.cases['VOD.L'].daily, '2026-12-04T11:56:00.000Z');
+    store.putCandles(7078, 'FiveMinutes', bars.cases['VOD.L'].fiveMinute.filter(bar => !isLast(bar)), '2026-12-04T11:56:00.000Z');
+    // Asked at 11:59:58, two seconds before the bar ended; the answer arrived at 12:00:02.
+    store.putCandles(7078, 'FiveMinutes', bars.cases['VOD.L'].fiveMinute.filter(isLast), '2026-12-04T12:00:02.000Z', '2026-12-04T11:59:58.000Z');
+    const read = (at: string) => buildSnapshot(store, vod, new Date(at)).indicators!;
+    assert.deepEqual([read('2026-12-04T12:00:30.000Z').volumeRatio, read('2026-12-04T12:00:30.000Z').sessionComplete], [null, false]);
+    // The answer joins snapshots only from the moment it arrived.
+    assert.equal(store.candles(7078, 'FiveMinutes', '2026-12-04T12:00:01.000Z').some(isLast), false);
+    // The same bar asked for again after it ended is kept as the finished version.
+    assert.equal(store.putCandles(7078, 'FiveMinutes', bars.cases['VOD.L'].fiveMinute.filter(isLast), '2026-12-04T12:00:06.000Z', '2026-12-04T12:00:05.000Z'), 1);
+    assert.equal(read('2026-12-04T12:00:30.000Z').sessionComplete, true);
+    assert.notEqual(read('2026-12-04T12:00:30.000Z').volumeRatio, null);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 // Intent: the chosen warm-up rule - Jev gets a volume label once 20 earlier sessions are stored,
 // however many incomplete sessions sit between them and today. AAPL's 3 Dec bars, eToro's whole UTC
 // day of near round-the-clock trading, stand in for each earlier November weekday (New York on

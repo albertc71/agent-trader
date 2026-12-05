@@ -138,12 +138,13 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     const now = stamp();
     for (const { stock, id } of resolved()) {
       const newest = store.newestCandleDate(id, interval);
+      const asked = stamp();
       if (newest !== null && onlyTrading && sessionState(store, id, now) === 'closed') continue;
       const count = newest === null ? MAX_CANDLES : Math.min(MAX_CANDLES, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
       const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, () => broker.candles(id, interval as CandleInterval, count), reply => `${reply.bars.length} bars`,
         reply => reply.rejected > 0 ? `${reply.rejected} unreadable bars dropped, ${reply.bars.length} kept` : reply.bars.length === 0 ? 'no bars for this instrument' : null);
       if (candles && candles.bars.length > 0) {
-        const added = store.putCandles(id, interval, candles.bars, stamp());
+        const added = store.putCandles(id, interval, candles.bars, stamp(), asked);
         store.log('store', `candles ${stock.symbol} ${interval}`, true, `${added} new versions`, stamp());
       }
     }
