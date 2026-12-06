@@ -79,6 +79,8 @@ test('Spec Claude CLI args: passes tools off, no setting sources, strict mcp, no
     '--model', 'haiku',
     '--system-prompt', 'sys prompt',
   ]);
+  const withSchema = claudeArgs('sys prompt', 'opus', { type: 'object' });
+  assert.deepEqual(withSchema.slice(-2), ['--json-schema', '{"type":"object"}']);
 });
 
 test('Spec Claude CLI state & send: verifies claude.ai firstParty sign-in and parses JSON result', async () => {

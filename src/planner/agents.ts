@@ -197,9 +197,9 @@ export async function runTradingAgentsPipeline(input: {
     `You are the Portfolio Manager in TradingAgents v0.7.1 for the ${input.market.toUpperCase()} session on ${input.date}.`,
     NO_WEB_NOTE,
     'This plan only permits orders and never places one.',
-    'Return ONLY a single JSON object with marketView, noTradeReasons, and stocks keyed by symbol:',
+    'Return ONLY a single JSON object with keys marketView (non-empty string), noTradeReasons (string array), and stocks (object keyed by symbol).',
+    'Each stock entry MUST include non-empty thesis, non-empty invalidation, rating, conviction (-1 to 1), entryCondition, and positionSharePct (0 to 5, 0 unless rating is Buy or Overweight):',
     `ratings: ${JSON.stringify(RATINGS)}, entryCondition: ${JSON.stringify(ENTRY_CONDITIONS)},`,
-    `conviction: -1 to 1, positionSharePct: 0 to ${MAX_POSITION_SHARE_PCT} (0 unless rating is Buy or Overweight).`,
     `Include every symbol in ${JSON.stringify(symbols)}.`,
   ].join(' ');
 
@@ -273,6 +273,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
             system: spec.system,
             request: spec.request,
             model: config.cliModels[spec.role],
+            outputSchema: spec.outputSchema,
             maxOutputBytes: config.maxOutputBytes,
             timeoutMs: config.timeoutMs,
             signal: options.signal,

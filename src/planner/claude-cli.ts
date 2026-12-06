@@ -22,6 +22,7 @@ export interface ClaudeCliSendSpec {
   request: string;
   model: string;
   maxOutputBytes: number;
+  outputSchema?: Record<string, unknown>;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -99,8 +100,8 @@ export function installedClaude(env: NodeJS.ProcessEnv = process.env, configDir?
   return { command: ['claude'], env: { ...kept, CLAUDE_CONFIG_DIR: configDir } };
 }
 
-export function claudeArgs(system: string, model: string): string[] {
-  return [
+export function claudeArgs(system: string, model: string, outputSchema?: Record<string, unknown>): string[] {
+  const args = [
     '-p',
     '--output-format', 'json',
     '--tools', '',
@@ -110,6 +111,8 @@ export function claudeArgs(system: string, model: string): string[] {
     '--model', model,
     '--system-prompt', system,
   ];
+  if (outputSchema) args.push('--json-schema', JSON.stringify(outputSchema));
+  return args;
 }
 
 async function inScratch<T>(work: (cwd: string) => Promise<T>): Promise<T> {
@@ -298,7 +301,7 @@ function readResult(run: Finished, spec: ClaudeCliSendSpec): ClaudeCliResult {
     result = null;
   }
   if (!result) throw new ClaudeCliError(`Claude Code stopped without an answer (exit code ${run.code})`);
-  if (result.is_error === true || result.subtype !== 'success' || typeof result.result !== 'string') {
+  if (result.is_error === true || result.subtype !== 'success') {
     const apiError = word(result.api_error);
     if (apiError === 'no_credential' || apiError === 'authentication_failed') {
       throw new ClaudeCliError(`Claude Code is not signed in; ${SIGN_IN}`);
@@ -312,7 +315,11 @@ function readResult(run: Finished, spec: ClaudeCliSendSpec): ClaudeCliResult {
   }
   if (run.code !== 0) throw new ClaudeCliError(`Claude Code stopped with exit code ${run.code}`);
   if (result.stop_reason === 'max_tokens') throw new ClaudeCliError("the reply was cut off at Claude's output limit");
-  const text = result.result;
+  // With --json-schema, claude -p may return the validated object in structured_output with empty result text.
+  const text = result.structured_output !== undefined
+    ? JSON.stringify(result.structured_output)
+    : (typeof result.result === 'string' ? result.result : '');
+  if (!text) throw new ClaudeCliError('Claude Code stopped without an answer');
   if (Buffer.byteLength(text, 'utf8') > spec.maxOutputBytes) {
     throw new ClaudeCliError(`the reply is over ${spec.maxOutputBytes} bytes`);
   }
@@ -338,7 +345,7 @@ export async function sendWithClaudeCli(program: ClaudeProgram, spec: ClaudeCliS
   const limits = spec.signal ? AbortSignal.any([spec.signal, timeout.signal]) : timeout.signal;
   const stdoutLimit = spec.maxOutputBytes * 6 + 256 * 1024;
   try {
-    const run = await inScratch(cwd => runProgram(program, claudeArgs(spec.system, spec.model), {
+    const run = await inScratch(cwd => runProgram(program, claudeArgs(spec.system, spec.model, spec.outputSchema), {
       cwd,
       stdin: spec.request,
       signal: limits,
