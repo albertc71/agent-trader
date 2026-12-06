@@ -66,6 +66,7 @@ export function storeKeys(Entry: EntryConstructor, keys: KeySet): EntryName[] {
 // otherwise from its own Credential Manager entry. Without either, US news is not polled.
 export const FINNHUB_ENTRY = 'finnhub-api-key';
 export const TYPESAFE_ENTRY = 'typesafe-api-key';
+export const ANTHROPIC_ENTRY = 'anthropic-api-key';
 
 function readKey(Entry: EntryConstructor, envValue: string | undefined, entryName: string): string | null {
   if (usable(envValue)) return envValue;
@@ -79,21 +80,20 @@ function storeKey(Entry: EntryConstructor, entryName: string, label: string, key
   return entryName;
 }
 
-export function readFinnhubKey(Entry: EntryConstructor, env: Record<string, string | undefined>): string | null {
-  return readKey(Entry, env.FINNHUB_API_KEY, FINNHUB_ENTRY);
-}
+export const readFinnhubKey = (Entry: EntryConstructor, env: Record<string, string | undefined>) =>
+  readKey(Entry, env.FINNHUB_API_KEY, FINNHUB_ENTRY);
+export const storeFinnhubKey = (Entry: EntryConstructor, key: string) =>
+  storeKey(Entry, FINNHUB_ENTRY, 'Finnhub', key);
 
-export function storeFinnhubKey(Entry: EntryConstructor, key: string): string {
-  return storeKey(Entry, FINNHUB_ENTRY, 'Finnhub', key);
-}
+export const readTypesafeKey = (Entry: EntryConstructor, env: Record<string, string | undefined>) =>
+  readKey(Entry, env.TYPESAFE_API_KEY, TYPESAFE_ENTRY);
+export const storeTypesafeKey = (Entry: EntryConstructor, key: string) =>
+  storeKey(Entry, TYPESAFE_ENTRY, 'TypeSafe', key);
 
-export function readTypesafeKey(Entry: EntryConstructor, env: Record<string, string | undefined>): string | null {
-  return readKey(Entry, env.TYPESAFE_API_KEY, TYPESAFE_ENTRY);
-}
-
-export function storeTypesafeKey(Entry: EntryConstructor, key: string): string {
-  return storeKey(Entry, TYPESAFE_ENTRY, 'TypeSafe', key);
-}
+export const readAnthropicKey = (Entry: EntryConstructor, env: Record<string, string | undefined>) =>
+  readKey(Entry, env.ANTHROPIC_API_KEY, ANTHROPIC_ENTRY);
+export const storeAnthropicKey = (Entry: EntryConstructor, key: string) =>
+  storeKey(Entry, ANTHROPIC_ENTRY, 'Anthropic API', key);
 
 // A program given a secret may have its output kept private, so the exit code alone must say what
 // went wrong: 2 no value arrived, 3 the value has surrounding spaces, 4 the Credential Manager write
@@ -112,24 +112,9 @@ function copyKey(Entry: EntryConstructor, raw: string | undefined, envName: stri
   }
 }
 
-export function copyFinnhubKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
-  return copyKey(Entry, raw, 'FINNHUB_API_KEY', FINNHUB_ENTRY, 'Finnhub');
-}
-
-export function copyTypesafeKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
-  return copyKey(Entry, raw, 'TYPESAFE_API_KEY', TYPESAFE_ENTRY, 'TypeSafe');
-}
-
-export const ANTHROPIC_ENTRY = 'anthropic-api-key';
-
-export function readAnthropicKey(Entry: EntryConstructor, env: Record<string, string | undefined>): string | null {
-  return readKey(Entry, env.ANTHROPIC_API_KEY, ANTHROPIC_ENTRY);
-}
-
-export function storeAnthropicKey(Entry: EntryConstructor, key: string): string {
-  return storeKey(Entry, ANTHROPIC_ENTRY, 'Anthropic API', key);
-}
-
-export function copyAnthropicKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
-  return copyKey(Entry, raw, 'ANTHROPIC_API_KEY', ANTHROPIC_ENTRY, 'Anthropic API');
-}
+export const copyFinnhubKey = (Entry: EntryConstructor, raw: string | undefined) =>
+  copyKey(Entry, raw, 'FINNHUB_API_KEY', FINNHUB_ENTRY, 'Finnhub');
+export const copyTypesafeKey = (Entry: EntryConstructor, raw: string | undefined) =>
+  copyKey(Entry, raw, 'TYPESAFE_API_KEY', TYPESAFE_ENTRY, 'TypeSafe');
+export const copyAnthropicKey = (Entry: EntryConstructor, raw: string | undefined) =>
+  copyKey(Entry, raw, 'ANTHROPIC_API_KEY', ANTHROPIC_ENTRY, 'Anthropic API');

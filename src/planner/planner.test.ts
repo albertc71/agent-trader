@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseRiskConfig, loadRiskConfig } from '../risk/config.ts';
+import { loadRiskConfig } from '../risk/config.ts';
 import { londonDate, openRiskStore } from '../risk/store.ts';
 import { createSpendCap } from '../risk/spend.ts';
 import { copyAnthropicKey } from '../secrets.ts';
@@ -11,7 +12,7 @@ import type { Snapshot } from '../market/snapshot.ts';
 import { loadPlannerConfig, parsePlannerConfig } from './config.ts';
 import { ENTRY_CONDITIONS, extractJsonObject, parseSessionPlan } from './schema.ts';
 import { openPlannerStore } from './store.ts';
-import { sendWithClaudeApi, SpendCapError, worstCaseMicros } from './claude-api.ts';
+import { ClaudeApiError, sendWithClaudeApi, SpendCapError, worstCaseMicros } from './claude-api.ts';
 import { buildJevFallbackPlan } from './jev-fallback.ts';
 import { buildAnalystContext, runSessionPlan, runTradingAgentsPipeline } from './agents.ts';
 import { admitEscalation, dueScheduledMarkets } from './scheduler.ts';
@@ -76,9 +77,14 @@ function makeSnapshot(symbol: string, market: 'US' | 'UK', overrides: Partial<Sn
   };
 }
 
-test('Spec config: default config/planner.json loads and invalid config is rejected', () => {
+test('Spec config: default config/planner.json uses 5.5 API models and invalid config is rejected', () => {
   const cfg = loadPlannerConfig();
   assert.equal(cfg.mode, 'claude-cli');
+  assert.deepEqual(cfg.apiModels, {
+    analyst: 'claude-haiku-5-5',
+    researcher: 'claude-sonnet-5-5',
+    manager: 'claude-opus-5-5',
+  });
   assert.equal(cfg.schedule.ukTime, '07:30');
   assert.equal(cfg.schedule.usTime, '14:00');
   assert.equal(cfg.schedule.maxJevEscalationsPerDay, 4);
@@ -86,7 +92,13 @@ test('Spec config: default config/planner.json loads and invalid config is rejec
   assert.throws(() => parsePlannerConfig({ ...cfg, schedule: { ...cfg.schedule, ukTime: '25:00' } }), /HH:MM/);
 });
 
-test('Spec schema: extracts fenced JSON, validates menu/bounds, and zeroes share for Hold/Underweight/Sell', () => {
+test('Spec schema: fixed 4-entry menu, validates bounds, and zeroes share for Hold/Underweight/Sell', () => {
+  assert.deepEqual(ENTRY_CONDITIONS, [
+    'breakout_above_prior_high',
+    'pullback_to_20_avg',
+    'gap_holding_after_30_minutes',
+    'none',
+  ]);
   const raw = '```json\n' + JSON.stringify({
     marketView: 'Constructive US open.',
     noTradeReasons: ['NVDA: extended'],
@@ -140,7 +152,7 @@ test('Spec schema: extracts fenced JSON, validates menu/bounds, and zeroes share
     marketView: 'x',
     noTradeReasons: [],
     stocks: {
-      AAPL: { rating: 'Buy', conviction: 0.5, thesis: 't', entryCondition: 'custom_condition', invalidation: 'i', positionSharePct: 2 },
+      AAPL: { rating: 'Buy', conviction: 0.5, thesis: 't', entryCondition: 'pullback_to_50_avg', invalidation: 'i', positionSharePct: 2 },
     },
   }, {
     date: '2026-12-07', market: 'us', generatedAt: '2026-12-07T14:00:00.000Z', trigger: 'manual', mode: 'jev-only', symbols: ['AAPL'],
@@ -148,78 +160,128 @@ test('Spec schema: extracts fenced JSON, validates menu/bounds, and zeroes share
   }), /entryCondition/);
 });
 
-test('Spec Claude API & spend cap: counts tokens/cost, settles into RiskStore, and blocks over US$3/day before calling API', async () => {
+test('Spec Claude API & spend cap: uses 5.5 rates, sends structured output_config, rejects max_tokens/unpriced, and enforces US$3/day cap', async () => {
   await withTempDir(async (dir) => {
     const riskConfig = loadRiskConfig();
     const riskStore = openRiskStore(path.join(dir, 'risk.sqlite'));
-    const now = () => new Date('2026-12-07T14:00:00.000Z');
-    const spendCap = createSpendCap({ config: riskConfig, store: riskStore, now });
+    try {
+      const now = () => new Date('2026-12-07T14:00:00.000Z');
+      const spendCap = createSpendCap({ config: riskConfig, store: riskStore, now });
 
-    let apiCalls = 0;
-    const res = await sendWithClaudeApi({
-      apiKey: 'sk-ant-test-key',
-      spendCap,
-      model: 'claude-haiku-4-5',
-      system: 'sys',
-      request: 'req',
-      maxOutputTokens: 1000,
-      purpose: 'planner:us:chart-analyst',
-      createClient: () => ({
-        messages: {
-          async create() {
-            apiCalls += 1;
-            return {
-              model: 'claude-haiku-4-5',
-              content: [{ type: 'text', text: 'analyst summary' }],
-              usage: { input_tokens: 1000, output_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
-            };
-          },
-        },
-      }),
-    });
-
-    assert.equal(apiCalls, 1);
-    assert.equal(res.text, 'analyst summary');
-    assert.equal(res.usage.costMicros, 2800);
-    assert.equal(spendCap.spentToday(), 2800);
-
-    // Exhaust remaining budget up to US$3.00 so next worst-case reservation is refused before network.
-    const capMicros = Math.round(riskConfig.aiDailySpendCapUsd * 1_000_000);
-    spendCap.record(capMicros - 2800, 'fill-to-cap');
-    await assert.rejects(
-      () => sendWithClaudeApi({
+      let apiCalls = 0;
+      let seenOutputConfig: unknown = null;
+      const schema = { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false };
+      const res = await sendWithClaudeApi({
         apiKey: 'sk-ant-test-key',
         spendCap,
-        model: 'claude-opus-4-5',
+        model: 'claude-haiku-5-5',
         system: 'sys',
         request: 'req',
-        maxOutputTokens: 1000,
-        purpose: 'planner:us:portfolio-manager',
+        maxOutputTokens: 4096,
+        purpose: 'planner:us:technical-analyst:AAPL',
+        outputSchema: schema,
         createClient: () => ({
           messages: {
-            async create() {
+            async create(params) {
               apiCalls += 1;
-              return { content: [{ type: 'text', text: 'should not run' }] };
+              seenOutputConfig = params.output_config;
+              return {
+                model: 'claude-haiku-5-5',
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: '{"summary":"ok","keyPoints":[]}' }],
+                usage: { input_tokens: 1000, output_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+              };
             },
           },
         }),
-      }),
-      SpendCapError,
-    );
-    assert.equal(apiCalls, 1);
-    assert.ok(worstCaseMicros('claude-opus-4-5', 'sys', 'req', 1000) > 0);
-    riskStore.close();
+      });
+
+      assert.equal(apiCalls, 1);
+      // Haiku 5.5 published rate: 1000 * $0.10/1M + 500 * $0.50/1M = 100 + 250 = 350 micro-dollars.
+      assert.equal(res.usage.costMicros, 350);
+      assert.equal(spendCap.spentToday(), 350);
+      assert.deepEqual(seenOutputConfig, { effort: 'low', format: { type: 'json_schema', schema } });
+
+      // Unpriced model is refused before any API call.
+      await assert.rejects(
+        () => sendWithClaudeApi({
+          apiKey: 'sk-ant-test-key',
+          spendCap,
+          model: 'claude-haiku-4-5',
+          system: 'sys',
+          request: 'req',
+          maxOutputTokens: 1024,
+          purpose: 'unpriced',
+        }),
+        ClaudeApiError,
+      );
+
+      // max_tokens stop_reason is treated as a failed call.
+      await assert.rejects(
+        () => sendWithClaudeApi({
+          apiKey: 'sk-ant-test-key',
+          spendCap,
+          model: 'claude-sonnet-5-5',
+          system: 'sys',
+          request: 'req',
+          maxOutputTokens: 4096,
+          purpose: 'truncated',
+          createClient: () => ({
+            messages: {
+              async create() {
+                return {
+                  model: 'claude-sonnet-5-5',
+                  stop_reason: 'max_tokens',
+                  content: [{ type: 'text', text: '{"summary":"cut' }],
+                  usage: { input_tokens: 100, output_tokens: 4096 },
+                };
+              },
+            },
+          }),
+        }),
+        /output limit/,
+      );
+
+      // Exhaust remaining budget up to US$3.00 so next worst-case reservation is refused before network.
+      const capMicros = Math.round(riskConfig.aiDailySpendCapUsd * 1_000_000);
+      spendCap.record(capMicros - spendCap.spentToday(), 'fill-to-cap');
+      const callsBefore = apiCalls;
+      await assert.rejects(
+        () => sendWithClaudeApi({
+          apiKey: 'sk-ant-test-key',
+          spendCap,
+          model: 'claude-opus-5-5',
+          system: 'sys',
+          request: 'req',
+          maxOutputTokens: 4096,
+          purpose: 'planner:us:portfolio-manager',
+          createClient: () => ({
+            messages: {
+              async create() {
+                apiCalls += 1;
+                return { content: [{ type: 'text', text: 'should not run' }] };
+              },
+            },
+          }),
+        }),
+        SpendCapError,
+      );
+      assert.equal(apiCalls, callsBefore);
+      assert.ok(worstCaseMicros('claude-opus-5-5', 'sys', 'req', 4096) > 0);
+    } finally {
+      riskStore.close();
+    }
   });
 });
 
-test('Spec TradingAgents pipeline: runs 3 analysts -> bull/bear -> research manager -> portfolio manager and strips URLs', async () => {
-  const snapshots = [makeSnapshot('AAPL', 'US')];
+test('Spec TradingAgents pipeline: runs 3 analysts + bull/bear + research manager per stock, then 1 portfolio manager, stripping URLs', async () => {
+  const snapshots = [makeSnapshot('AAPL', 'US'), makeSnapshot('MSFT', 'US')];
   const ctx = buildAnalystContext(snapshots);
   assert.ok(!ctx.includes('https://example.com/secret-web'));
   assert.ok(ctx.includes('Apple ships update'));
   assert.ok(ctx.includes('"ageMinutes": 25'));
 
-  const calls: { role: string; name: string }[] = [];
+  const calls: { role: string; name: string; hasSchema: boolean }[] = [];
   const plan = await runTradingAgentsPipeline({
     date: '2026-12-07',
     market: 'us',
@@ -229,7 +291,7 @@ test('Spec TradingAgents pipeline: runs 3 analysts -> bull/bear -> research mana
     snapshots,
     caller: {
       async call(spec) {
-        calls.push({ role: spec.role, name: spec.name });
+        calls.push({ role: spec.role, name: spec.name, hasSchema: Boolean(spec.outputSchema) });
         if (spec.name === 'portfolio-manager') {
           return {
             text: JSON.stringify({
@@ -244,80 +306,145 @@ test('Spec TradingAgents pipeline: runs 3 analysts -> bull/bear -> research mana
                   invalidation: 'Below 197 prior close.',
                   positionSharePct: 3.5,
                 },
+                MSFT: {
+                  rating: 'Hold',
+                  conviction: 0.1,
+                  thesis: 'Waiting for pullback.',
+                  entryCondition: 'pullback_to_20_avg',
+                  invalidation: 'Below 194.',
+                  positionSharePct: 0,
+                },
               },
             }),
             usage: { inputTokens: 50, outputTokens: 40, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0 },
           };
         }
         return {
-          text: `${spec.name} report`,
+          text: JSON.stringify({ summary: `${spec.name} report`, keyPoints: ['point 1'] }),
           usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0 },
         };
       },
     },
   });
 
-  assert.equal(calls.length, 7);
-  assert.deepEqual(calls.slice(0, 3).map(c => c.role), ['analyst', 'analyst', 'analyst']);
-  assert.deepEqual(calls.slice(3, 6).map(c => c.role), ['researcher', 'researcher', 'researcher']);
-  assert.equal(calls[6].role, 'manager');
-  assert.equal(plan.usage.calls, 7);
+  // 2 stocks * 6 per-stock calls + 1 portfolio manager = 13 calls, every call with a structured schema.
+  assert.equal(calls.length, 13);
+  assert.ok(calls.every(c => c.hasSchema));
+  assert.deepEqual(
+    calls.slice(0, 6).map(c => c.name),
+    [
+      'technical-analyst:AAPL',
+      'news-analyst:AAPL',
+      'fundamentals-analyst:AAPL',
+      'bull-researcher:AAPL',
+      'bear-researcher:AAPL',
+      'research-manager:AAPL',
+    ],
+  );
+  assert.deepEqual(
+    calls.slice(6, 12).map(c => c.name),
+    [
+      'technical-analyst:MSFT',
+      'news-analyst:MSFT',
+      'fundamentals-analyst:MSFT',
+      'bull-researcher:MSFT',
+      'bear-researcher:MSFT',
+      'research-manager:MSFT',
+    ],
+  );
+  assert.equal(calls[12].name, 'portfolio-manager');
+  assert.equal(plan.usage.calls, 13);
   assert.equal(plan.stocks.AAPL.rating, 'Overweight');
-  assert.ok(ENTRY_CONDITIONS.includes(plan.stocks.AAPL.entryCondition));
+  assert.equal(plan.stocks.MSFT.rating, 'Hold');
 });
 
-test('Spec fallback & schedule: falls back to jev-only when claude-cli is off, schedules 07:30 UK / 14:00 US, and caps Jev escalations at 4/day', async () => {
+test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule, schedules 07:30 UK / 14:00 US, and CLI refuses out-of-window scheduled runs', async () => {
   await withTempDir(async (dir) => {
     const cfg = loadPlannerConfig();
     const store = openPlannerStore(path.join(dir, 'planner.sqlite'));
-    const snapshots = [makeSnapshot('AAPL', 'US')];
+    try {
+      const snapshots = [makeSnapshot('AAPL', 'US')];
 
-    const fallbackPlan = await runSessionPlan({
-      config: cfg,
-      store,
-      market: 'us',
-      trigger: 'scheduled',
-      snapshots,
-      jevSignals: { AAPL: { symbol: 'AAPL', entryMatch: 0.85, contradicts: 0.1, promotional: 0.1 } },
-      now: () => new Date('2026-12-07T14:05:00.000Z'),
-      checkCliState: async () => ({ state: 'off', account: null, note: 'not signed in' }),
-    });
-    assert.equal(fallbackPlan.mode, 'jev-only');
-    assert.equal(fallbackPlan.fallbackFrom, 'claude-cli');
-    assert.equal(fallbackPlan.stocks.AAPL.rating, 'Overweight');
-    assert.equal(store.latestPlan('2026-12-07', 'us')?.mode, 'jev-only');
+      const fallbackPlan = await runSessionPlan({
+        config: cfg,
+        store,
+        market: 'us',
+        trigger: 'scheduled',
+        snapshots,
+        jevSignals: { AAPL: { symbol: 'AAPL', entryMatch: 0.85, contradicts: 0.1, promotional: 0.1 } },
+        now: () => new Date('2026-12-07T14:05:00.000Z'),
+        checkCliState: async () => ({ state: 'off', account: null, note: 'not signed in' }),
+      });
+      assert.equal(fallbackPlan.mode, 'jev-only');
+      assert.equal(fallbackPlan.fallbackFrom, 'claude-cli');
+      assert.equal(fallbackPlan.stocks.AAPL.rating, 'Overweight');
+      assert.equal(store.latestPlan('2026-12-07', 'us')?.mode, 'jev-only');
 
-    // 07:30 UK on Monday 2026-12-07 (GMT = UTC)
-    assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-07T07:35:00.000Z')), ['uk']);
-    // US already has a scheduled plan on 2026-12-07, so 14:05 is not due again
-    assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-07T14:05:00.000Z')), []);
-    // Next day 14:05 UTC is due for US
-    assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-08T14:05:00.000Z')), ['us']);
-    // Weekend is never due
-    assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-06T14:05:00.000Z')), []);
+      // Gap entry requires at least 30 minutes since open.
+      const earlyGapPlan = buildJevFallbackPlan({
+        date: '2026-12-07',
+        market: 'us',
+        generatedAt: '2026-12-07T14:05:00.000Z',
+        trigger: 'manual',
+        snapshots: [makeSnapshot('AAPL', 'US', {
+          indicators: { ...makeSnapshot('AAPL', 'US').indicators!, minutesSinceOpen: 20 },
+          buckets: { ...makeSnapshot('AAPL', 'US').buckets!, priorHigh: 'below prior-day high', average20: 'above 20-day average', gap: 'gap up, first 30 minutes' },
+        })],
+      });
+      assert.equal(earlyGapPlan.stocks.AAPL.entryCondition, 'none');
 
-    // Jev escalation 4/day cap
-    for (let i = 1; i <= 4; i++) {
-      const adm = admitEscalation(store, cfg, new Date('2026-12-07T15:00:00.000Z'), `alert-${i}`);
-      assert.equal(adm.admitted, true);
-      assert.equal(adm.count, i);
+      const heldGapPlan = buildJevFallbackPlan({
+        date: '2026-12-07',
+        market: 'us',
+        generatedAt: '2026-12-07T14:35:00.000Z',
+        trigger: 'manual',
+        snapshots: [makeSnapshot('AAPL', 'US', {
+          indicators: { ...makeSnapshot('AAPL', 'US').indicators!, minutesSinceOpen: 35 },
+          buckets: { ...makeSnapshot('AAPL', 'US').buckets!, priorHigh: 'below prior-day high', average20: 'above 20-day average', gap: 'gap up holding after 30 minutes' },
+        })],
+      });
+      assert.equal(heldGapPlan.stocks.AAPL.entryCondition, 'gap_holding_after_30_minutes');
+
+      // 07:30 UK on Monday 2026-12-07 (GMT = UTC)
+      assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-07T07:35:00.000Z')), ['uk']);
+      // US already has a scheduled plan on 2026-12-07, so 14:05 is not due again
+      assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-07T14:05:00.000Z')), []);
+      // Next day 14:05 UTC is due for US
+      assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-08T14:05:00.000Z')), ['us']);
+      // Weekend is never due
+      assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-06T14:05:00.000Z')), []);
+
+      // CLI refuses --trigger scheduled outside schedule window and saves nothing.
+      const cliOut = spawnSync(
+        process.execPath,
+        ['scripts/plan.ts', 'run', '--market', 'us', '--mode', 'jev-only', '--trigger', 'scheduled', '--data', dir, '--now', '2026-12-07T09:00:00.000Z'],
+        { encoding: 'utf8' },
+      );
+      assert.equal(cliOut.status, 2);
+      assert.match(cliOut.stderr, /outside schedule window/);
+
+      // Jev escalation 4/day cap
+      for (let i = 1; i <= 4; i++) {
+        const adm = admitEscalation(store, cfg, new Date('2026-12-07T15:00:00.000Z'), `alert-${i}`);
+        assert.equal(adm.admitted, true);
+        assert.equal(adm.count, i);
+      }
+      const fifth = admitEscalation(store, cfg, new Date('2026-12-07T16:00:00.000Z'), 'alert-5');
+      assert.equal(fifth.admitted, false);
+      assert.equal(fifth.count, 4);
+
+      const emptyPlan = buildJevFallbackPlan({
+        date: londonDate(new Date('2026-12-07T07:30:00.000Z')),
+        market: 'uk',
+        generatedAt: '2026-12-07T07:30:00.000Z',
+        trigger: 'manual',
+        snapshots: [makeSnapshot('VOD.L', 'UK', { indicators: null, buckets: null })],
+      });
+      assert.equal(emptyPlan.stocks['VOD.L'].rating, 'Hold');
+      assert.equal(emptyPlan.stocks['VOD.L'].positionSharePct, 0);
+    } finally {
+      store.close();
     }
-    const fifth = admitEscalation(store, cfg, new Date('2026-12-07T16:00:00.000Z'), 'alert-5');
-    assert.equal(fifth.admitted, false);
-    assert.equal(fifth.count, 4);
-
-    // Build Jev fallback without signals on incomplete snapshot
-    const emptyPlan = buildJevFallbackPlan({
-      date: londonDate(new Date('2026-12-07T07:30:00.000Z')),
-      market: 'uk',
-      generatedAt: '2026-12-07T07:30:00.000Z',
-      trigger: 'manual',
-      snapshots: [makeSnapshot('VOD.L', 'UK', { indicators: null, buckets: null })],
-    });
-    assert.equal(emptyPlan.stocks['VOD.L'].rating, 'Hold');
-    assert.equal(emptyPlan.stocks['VOD.L'].positionSharePct, 0);
-
-    store.close();
   });
 });
 
@@ -334,4 +461,12 @@ test('Spec Anthropic key copy: handles empty, whitespace, trailing newline, and 
   const ok = copyAnthropicKey(FakeEntry, 'sk-ant-123\r\n');
   assert.equal(ok.code, 0);
   assert.equal(saved['anthropic-api-key'], 'sk-ant-123');
+
+  class FailingEntry {
+    getPassword() { return null; }
+    setPassword() { throw new Error('vault locked'); }
+  }
+  const fail = copyAnthropicKey(FailingEntry, 'sk-ant-secret-456');
+  assert.equal(fail.code, 4);
+  assert.ok(!fail.message.includes('sk-ant-secret-456'));
 });

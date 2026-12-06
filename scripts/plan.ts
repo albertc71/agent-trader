@@ -82,7 +82,14 @@ try {
     console.log(plan ? JSON.stringify(plan, null, 2) : `No ${market.toUpperCase()} plan saved for ${today}.`);
   } else if (command === 'run') {
     let admitted = true;
-    if (trigger === 'jev-escalation') {
+    if (trigger === 'scheduled') {
+      const due = dueScheduledMarkets(plannerStore, config, now());
+      if (!due.includes(market)) {
+        console.error(`Scheduled ${market.toUpperCase()} run refused: outside schedule window or already completed for ${londonDate(now())}`);
+        process.exitCode = 2;
+        admitted = false;
+      }
+    } else if (trigger === 'jev-escalation') {
       const admission = admitEscalation(plannerStore, config, now(), values.reason);
       if (!admission.admitted) {
         console.error(`Jev escalation refused: ${admission.count} of ${admission.limit} used on ${admission.day}`);

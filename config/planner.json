@@ -7,14 +7,14 @@
     "manager": "opus"
   },
   "apiModels": {
-    "analyst": "claude-haiku-4-5",
-    "researcher": "claude-sonnet-4-5",
-    "manager": "claude-opus-4-5"
+    "analyst": "claude-haiku-5-5",
+    "researcher": "claude-sonnet-5-5",
+    "manager": "claude-opus-5-5"
   },
   "maxOutputTokens": {
-    "analyst": 1024,
-    "researcher": 1536,
-    "manager": 2048
+    "analyst": 4096,
+    "researcher": 4096,
+    "manager": 8192
   },
   "schedule": {
     "ukTime": "07:30",

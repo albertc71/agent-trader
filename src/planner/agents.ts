@@ -23,6 +23,7 @@ export interface AgentCall {
   name: string;
   system: string;
   request: string;
+  outputSchema: Record<string, unknown>;
 }
 
 export interface AgentCaller {
@@ -36,6 +37,49 @@ export interface AgentCaller {
       costMicros: number;
     };
   }>;
+}
+
+const ROLE_REPORT_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string' },
+    keyPoints: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['summary', 'keyPoints'],
+  additionalProperties: false,
+};
+
+export function sessionPlanJsonSchema(symbols: string[]): Record<string, unknown> {
+  const stockEntrySchema = {
+    type: 'object',
+    properties: {
+      rating: { type: 'string', enum: [...RATINGS] },
+      conviction: { type: 'number', minimum: -1, maximum: 1 },
+      thesis: { type: 'string' },
+      entryCondition: { type: 'string', enum: [...ENTRY_CONDITIONS] },
+      invalidation: { type: 'string' },
+      positionSharePct: { type: 'number', minimum: 0, maximum: MAX_POSITION_SHARE_PCT },
+    },
+    required: ['rating', 'conviction', 'thesis', 'entryCondition', 'invalidation', 'positionSharePct'],
+    additionalProperties: false,
+  };
+  const stockProperties: Record<string, unknown> = {};
+  for (const symbol of symbols) stockProperties[symbol] = stockEntrySchema;
+  return {
+    type: 'object',
+    properties: {
+      marketView: { type: 'string' },
+      noTradeReasons: { type: 'array', items: { type: 'string' } },
+      stocks: {
+        type: 'object',
+        properties: stockProperties,
+        required: symbols,
+        additionalProperties: false,
+      },
+    },
+    required: ['marketView', 'noTradeReasons', 'stocks'],
+    additionalProperties: false,
+  };
 }
 
 // Analysts receive only code-computed numbers, buckets, and dated news/filings (without open-web
@@ -82,7 +126,6 @@ export async function runTradingAgentsPipeline(input: {
   jevSignals?: Record<string, JevSignal>;
 }): Promise<SessionPlan> {
   const symbols = input.snapshots.map(s => s.symbol);
-  const context = buildAnalystContext(input.snapshots, input.jevSignals);
   const usage = emptyUsage();
 
   const invoke = async (call: AgentCall): Promise<string> => {
@@ -91,73 +134,72 @@ export async function runTradingAgentsPipeline(input: {
     return res.text;
   };
 
-  // Stage 1: 3 Analysts (Haiku)
-  const [chartReport, newsReport, regimeReport] = await Promise.all([
-    invoke({
-      role: 'analyst',
-      name: 'chart-analyst',
-      system: `You are the Chart & Technical Analyst in TradingAgents v0.7.1 for the ${input.market.toUpperCase()} session on ${input.date}. ${NO_WEB_NOTE} Summarize each symbol's trend, prior-day levels, averages, ATR, gap, volume ratio, and buckets concisely.`,
-      request: `Market snapshots:\n${context}`,
-    }),
-    invoke({
-      role: 'analyst',
-      name: 'news-analyst',
-      system: `You are the News & Filings Analyst in TradingAgents v0.7.1 for the ${input.market.toUpperCase()} session on ${input.date}. ${NO_WEB_NOTE} Summarize dated news and SEC filings (or note chart-and-plan-only for UK) and flag any contradicting or promotional risk.`,
-      request: `Market snapshots:\n${context}`,
-    }),
-    invoke({
-      role: 'analyst',
-      name: 'regime-analyst',
-      system: `You are the Market Regime Analyst in TradingAgents v0.7.1 for the ${input.market.toUpperCase()} session on ${input.date}. ${NO_WEB_NOTE} Assess overall session state, volatility, breadth across the watchlist, and data completeness.`,
-      request: `Market snapshots:\n${context}`,
-    }),
-  ]);
+  // Per stock: 3 analysts (Haiku) -> bull/bear round -> research manager (Sonnet).
+  const stockBriefs: string[] = [];
+  for (const snap of input.snapshots) {
+    const stockContext = buildAnalystContext([snap], input.jevSignals);
+    const [technicalReport, newsReport, fundamentalsReport] = await Promise.all([
+      invoke({
+        role: 'analyst',
+        name: `technical-analyst:${snap.symbol}`,
+        system: `You are the Technical Analyst in TradingAgents v0.7.1 for ${snap.symbol} (${input.market.toUpperCase()} session on ${input.date}). ${NO_WEB_NOTE} Return JSON matching {"summary": string, "keyPoints": string[]} covering trend, prior-day levels, averages, ATR, gap, volume ratio, and buckets.`,
+        request: `Market snapshot:\n${stockContext}`,
+        outputSchema: ROLE_REPORT_SCHEMA,
+      }),
+      invoke({
+        role: 'analyst',
+        name: `news-analyst:${snap.symbol}`,
+        system: `You are the News Analyst in TradingAgents v0.7.1 for ${snap.symbol} (${input.market.toUpperCase()} session on ${input.date}). ${NO_WEB_NOTE} Return JSON matching {"summary": string, "keyPoints": string[]} covering dated news (or chart-and-plan-only for UK) and contradicting or promotional risk.`,
+        request: `Market snapshot:\n${stockContext}`,
+        outputSchema: ROLE_REPORT_SCHEMA,
+      }),
+      invoke({
+        role: 'analyst',
+        name: `fundamentals-analyst:${snap.symbol}`,
+        system: `You are the Fundamentals Analyst in TradingAgents v0.7.1 for ${snap.symbol} (${input.market.toUpperCase()} session on ${input.date}). ${NO_WEB_NOTE} Return JSON matching {"summary": string, "keyPoints": string[]} covering SEC filings, session completeness, volatility, and data quality from the snapshot.`,
+        request: `Market snapshot:\n${stockContext}`,
+        outputSchema: ROLE_REPORT_SCHEMA,
+      }),
+    ]);
 
-  const analystBundle = `=== CHART ANALYST ===\n${chartReport}\n\n=== NEWS ANALYST ===\n${newsReport}\n\n=== REGIME ANALYST ===\n${regimeReport}`;
+    const analystBundle = `=== ${snap.symbol} TECHNICAL ===\n${technicalReport}\n\n=== ${snap.symbol} NEWS ===\n${newsReport}\n\n=== ${snap.symbol} FUNDAMENTALS ===\n${fundamentalsReport}`;
 
-  // Stage 2: Bull / Bear Researchers + Research Manager (Sonnet)
-  const [bullCase, bearCase] = await Promise.all([
-    invoke({
+    const [bullCase, bearCase] = await Promise.all([
+      invoke({
+        role: 'researcher',
+        name: `bull-researcher:${snap.symbol}`,
+        system: `You are the Bull Researcher in TradingAgents v0.7.1 for ${snap.symbol}. ${NO_WEB_NOTE} Return JSON matching {"summary": string, "keyPoints": string[]} with the strongest evidence-based bullish thesis and setups.`,
+        request: analystBundle,
+        outputSchema: ROLE_REPORT_SCHEMA,
+      }),
+      invoke({
+        role: 'researcher',
+        name: `bear-researcher:${snap.symbol}`,
+        system: `You are the Bear Researcher in TradingAgents v0.7.1 for ${snap.symbol}. ${NO_WEB_NOTE} Return JSON matching {"summary": string, "keyPoints": string[]} with the strongest risks, invalidations, missing data, and reasons not to trade.`,
+        request: analystBundle,
+        outputSchema: ROLE_REPORT_SCHEMA,
+      }),
+    ]);
+
+    const researchBrief = await invoke({
       role: 'researcher',
-      name: 'bull-researcher',
-      system: `You are the Bull Researcher in TradingAgents v0.7.1. ${NO_WEB_NOTE} Present the strongest evidence-based bullish thesis and setups for each symbol from the analyst reports.`,
-      request: analystBundle,
-    }),
-    invoke({
-      role: 'researcher',
-      name: 'bear-researcher',
-      system: `You are the Bear Researcher in TradingAgents v0.7.1. ${NO_WEB_NOTE} Present the strongest risks, invalidations, missing data, and reasons not to trade for each symbol from the analyst reports.`,
-      request: analystBundle,
-    }),
-  ]);
+      name: `research-manager:${snap.symbol}`,
+      system: `You are the Research Manager in TradingAgents v0.7.1 for ${snap.symbol}. ${NO_WEB_NOTE} Weigh the Bull and Bear cases against the analyst reports and return JSON matching {"summary": string, "keyPoints": string[]}.`,
+      request: `${analystBundle}\n\n=== BULL ===\n${bullCase}\n\n=== BEAR ===\n${bearCase}`,
+      outputSchema: ROLE_REPORT_SCHEMA,
+    });
+    stockBriefs.push(`=== ${snap.symbol} RESEARCH BRIEF ===\n${researchBrief}`);
+  }
 
-  const researchBrief = await invoke({
-    role: 'researcher',
-    name: 'research-manager',
-    system: `You are the Research Manager in TradingAgents v0.7.1. ${NO_WEB_NOTE} Weigh the Bull and Bear cases against the analyst reports and produce a balanced per-symbol recommendation.`,
-    request: `${analystBundle}\n\n=== BULL RESEARCHER ===\n${bullCase}\n\n=== BEAR RESEARCHER ===\n${bearCase}`,
-  });
-
-  // Stage 3: Portfolio Manager (Opus) -> strict structured JSON session plan
+  // One Portfolio Manager per session (Opus) -> strict structured JSON session plan.
+  const pmSchema = sessionPlanJsonSchema(symbols);
   const pmSystem = [
     `You are the Portfolio Manager in TradingAgents v0.7.1 for the ${input.market.toUpperCase()} session on ${input.date}.`,
     NO_WEB_NOTE,
     'This plan only permits orders and never places one.',
-    'Return ONLY a single JSON object (no prose outside JSON) with this exact shape:',
-    `{`,
-    `  "marketView": "<concise session market view>",`,
-    `  "noTradeReasons": ["<reason>", ...],`,
-    `  "stocks": {`,
-    `    "<SYMBOL>": {`,
-    `      "rating": one of ${JSON.stringify(RATINGS)},`,
-    `      "conviction": number from -1 to 1,`,
-    `      "thesis": "<concise thesis>",`,
-    `      "entryCondition": one of ${JSON.stringify(ENTRY_CONDITIONS)},`,
-    `      "invalidation": "<clear invalidation trigger>",`,
-    `      "positionSharePct": number from 0 to ${MAX_POSITION_SHARE_PCT} (must be 0 unless rating is Buy or Overweight)`,
-    `    }`,
-    `  }`,
-    `}`,
+    'Return ONLY a single JSON object with marketView, noTradeReasons, and stocks keyed by symbol:',
+    `ratings: ${JSON.stringify(RATINGS)}, entryCondition: ${JSON.stringify(ENTRY_CONDITIONS)},`,
+    `conviction: -1 to 1, positionSharePct: 0 to ${MAX_POSITION_SHARE_PCT} (0 unless rating is Buy or Overweight).`,
     `Include every symbol in ${JSON.stringify(symbols)}.`,
   ].join(' ');
 
@@ -165,7 +207,8 @@ export async function runTradingAgentsPipeline(input: {
     role: 'manager',
     name: 'portfolio-manager',
     system: pmSystem,
-    request: `Symbols: ${symbols.join(', ')}\n\n=== RESEARCH MANAGER BRIEF ===\n${researchBrief}`,
+    request: `Symbols: ${symbols.join(', ')}\n\n${stockBriefs.join('\n\n')}`,
+    outputSchema: pmSchema,
   });
 
   const parsedJson = extractJsonObject(pmReply);
@@ -189,7 +232,6 @@ export interface RunSessionPlanOptions {
   jevSignals?: Record<string, JevSignal>;
   now?: () => Date;
   signal?: AbortSignal;
-  // Optional overrides for testing or custom wiring:
   claudeProgram?: ClaudeProgram | null;
   checkCliState?: typeof claudeState;
   sendCli?: (program: ClaudeProgram, spec: ClaudeCliSendSpec) => Promise<{
@@ -281,6 +323,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
           request: spec.request,
           maxOutputTokens: config.maxOutputTokens[spec.role],
           purpose: `planner:${market}:${spec.name}`,
+          outputSchema: spec.outputSchema,
           timeoutMs: config.timeoutMs,
           signal: options.signal,
         };

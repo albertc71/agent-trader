@@ -7,10 +7,7 @@ import type { PlannerMode } from './config.ts';
 export const ENTRY_CONDITIONS = [
   'breakout_above_prior_high',
   'pullback_to_20_avg',
-  'pullback_to_50_avg',
-  'gap_and_hold_above_prior_close',
-  'rebound_from_prior_low',
-  'trend_continuation_above_averages',
+  'gap_holding_after_30_minutes',
   'none',
 ] as const;
 export type EntryCondition = typeof ENTRY_CONDITIONS[number];

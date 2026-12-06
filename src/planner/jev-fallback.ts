@@ -13,24 +13,16 @@ export interface JevSignal {
 
 function pickEntryCondition(snapshot: Snapshot): EntryCondition {
   const b = snapshot.buckets;
+  const ind = snapshot.indicators;
   if (!b) return 'none';
   if (b.priorHigh === 'above prior-day high' || b.priorHigh === 'just below prior-day high') {
     return 'breakout_above_prior_high';
   }
-  if (b.gap.startsWith('gap up') && !b.gap.includes('filled')) {
-    return 'gap_and_hold_above_prior_close';
+  if (ind?.minutesSinceOpen !== null && ind?.minutesSinceOpen !== undefined && ind.minutesSinceOpen >= 30 && b.gap.startsWith('gap up holding after 30 minutes')) {
+    return 'gap_holding_after_30_minutes';
   }
   if (b.average20 === 'near 20-day average') {
     return 'pullback_to_20_avg';
-  }
-  if (b.average50 === 'near 50-day average') {
-    return 'pullback_to_50_avg';
-  }
-  if (b.priorLow === 'just above prior-day low') {
-    return 'rebound_from_prior_low';
-  }
-  if (b.trend === '20-day average above 50-day average' && b.average20 === 'above 20-day average') {
-    return 'trend_continuation_above_averages';
   }
   return 'none';
 }

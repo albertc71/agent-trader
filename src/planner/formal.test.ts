@@ -6,11 +6,9 @@ import path from 'node:path';
 import { loadRiskConfig, RATINGS } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { createSpendCap } from '../risk/spend.ts';
-import type { Snapshot } from '../market/snapshot.ts';
 import { openPlannerStore } from './store.ts';
 import { sendWithClaudeApi, SpendCapError } from './claude-api.ts';
-import { buildJevFallbackPlan } from './jev-fallback.ts';
-import { ENTRY_CONDITIONS, MAX_POSITION_SHARE_PCT } from './schema.ts';
+import { emptyUsage, ENTRY_CONDITIONS, MAX_POSITION_SHARE_PCT, parseSessionPlan } from './schema.ts';
 
 function mulberry32(seed: number) {
   let a = seed >>> 0;
@@ -29,6 +27,13 @@ function withTempDir<T>(fn: (dir: string) => Promise<T> | T): Promise<T> {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 }
+
+// Published 5.5 rates from OFTS-17 (test-owned expected charges, independent of claude-api.ts).
+const PUBLISHED_RATES = {
+  'claude-haiku-5-5': { in: 0.10, out: 0.50 },
+  'claude-sonnet-5-5': { in: 2.00, out: 10.00 },
+  'claude-opus-5-5': { in: 4.00, out: 20.00 },
+} as const;
 
 test('Formal verification (bounded, 1 to 10 escalation attempts across reopens and day boundaries): at most 4 Jev escalations admitted per London day', async () => {
   await withTempDir((dir) => {
@@ -68,21 +73,22 @@ test('Formal verification (property, seed 20261206, 100 call sequences): paid AP
   const rng = mulberry32(20261206);
   const riskConfig = loadRiskConfig();
   const capMicros = Math.round(riskConfig.aiDailySpendCapUsd * 1_000_000);
-  const models = ['claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-opus-4-5'] as const;
+  const models = ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'] as const;
 
   await withTempDir(async (dir) => {
     for (let trial = 0; trial < 100; trial++) {
       const riskStore = openRiskStore(path.join(dir, `risk-${trial}.sqlite`));
       try {
         const spendCap = createSpendCap({ config: riskConfig, store: riskStore, now: () => new Date('2026-12-07T14:00:00.000Z') });
-        const steps = 10 + Math.floor(rng() * 20);
+        const steps = 15 + Math.floor(rng() * 25);
         for (let s = 0; s < steps; s++) {
           const model = models[Math.floor(rng() * models.length)];
-          const maxOutputTokens = 256 + Math.floor(rng() * 8192);
-          const request = 'x'.repeat(100 + Math.floor(rng() * 4000));
+          const maxOutputTokens = 2048 + Math.floor(rng() * 12288);
+          const request = 'x'.repeat(100 + Math.floor(rng() * 8000));
           let called = false;
+          let expectedCharge = 0;
           try {
-            await sendWithClaudeApi({
+            const res = await sendWithClaudeApi({
               apiKey: 'sk-ant-test',
               spendCap,
               model,
@@ -94,17 +100,21 @@ test('Formal verification (property, seed 20261206, 100 call sequences): paid AP
                 messages: {
                   async create() {
                     called = true;
+                    const inTok = 200;
                     const outTok = Math.min(maxOutputTokens, 50 + Math.floor(rng() * maxOutputTokens));
+                    expectedCharge = Math.ceil(inTok * PUBLISHED_RATES[model].in + outTok * PUBLISHED_RATES[model].out);
                     return {
                       model,
+                      stop_reason: 'end_turn',
                       content: [{ type: 'text', text: 'ok' }],
-                      usage: { input_tokens: 200, output_tokens: outTok, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+                      usage: { input_tokens: inTok, output_tokens: outTok, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
                     };
                   },
                 },
               }),
             });
             assert.equal(called, true);
+            assert.equal(res.usage.costMicros, expectedCharge);
           } catch (error) {
             assert.ok(error instanceof SpendCapError);
             assert.equal(called, false, 'API client must never be called when spend cap refuses');
@@ -118,76 +128,48 @@ test('Formal verification (property, seed 20261206, 100 call sequences): paid AP
   });
 });
 
-test('Formal verification (property, seed 20261206, 500 generated snapshots): session plan invariants hold for all ratings, convictions, shares, and entry conditions', () => {
+test('Formal verification (property, seed 20261206, 500 raw plans): parseSessionPlan refuses invalid inputs and enforces rating, conviction, share, and entry menu bounds', () => {
   const rng = mulberry32(20261206);
-  const trends = ['20-day average above 50-day average', '20-day average at or below 50-day average', 'trend unknown'];
-  const highs = ['above prior-day high', 'just below prior-day high', 'below prior-day high', 'prior-day high unknown'];
-  const moves = ['up sharply on the day', 'up on the day', 'flat on the day', 'down on the day', 'down sharply on the day'];
+  const candidateRatings = [...RATINGS, 'StrongBuy', '', null, 123];
+  const candidateEntries = [...ENTRY_CONDITIONS, 'pullback_to_50_avg', 'custom', '', null];
+  const envelope = {
+    date: '2026-12-07',
+    market: 'us' as const,
+    generatedAt: '2026-12-07T14:00:00.000Z',
+    trigger: 'manual' as const,
+    mode: 'claude-api' as const,
+    symbols: ['AAPL'],
+    usage: emptyUsage(),
+  };
 
   for (let i = 0; i < 500; i++) {
-    const snap: Snapshot = {
-      symbol: i % 2 === 0 ? 'AAPL' : 'VOD.L',
-      market: i % 2 === 0 ? 'US' : 'UK',
-      at: '2026-12-07T14:00:00.000Z',
-      instrumentId: 1001,
-      session: 'open',
-      indicators: rng() < 0.1 ? null : {
-        price: 150,
-        priorHigh: 149,
-        priorLow: 145,
-        priorClose: 147,
-        average20: 146,
-        average50: 142,
-        atr14: 3,
-        sessionOpen: 148,
-        sessionHigh: 151,
-        sessionLow: 147,
-        sessionToday: true,
-        sessionComplete: true,
-        minutesSinceOpen: 40,
-        dayMovePct: 1,
-        dayMoveAtr: 0.5,
-        gapAtr: 0.2,
-        volumeRatio: 1.1,
-        volumeToday: 1100000,
-        averageVolume20: 1000000,
-        volumeDays: 20,
-        completedDays: 50,
+    const rating = candidateRatings[Math.floor(rng() * candidateRatings.length)];
+    const conviction = rng() < 0.2 ? (rng() < 0.5 ? -1.5 : 1.5) : (rng() * 2 - 1);
+    const positionSharePct = rng() < 0.2 ? (rng() < 0.5 ? -1 : 7) : rng() * 5;
+    const entryCondition = candidateEntries[Math.floor(rng() * candidateEntries.length)];
+    const thesis = rng() < 0.1 ? '   ' : 'Momentum thesis';
+    const invalidation = rng() < 0.1 ? '' : 'Below prior low';
+    const marketView = rng() < 0.1 ? '' : 'Neutral session';
+    const raw = {
+      marketView,
+      noTradeReasons: rng() < 0.1 ? 'not-an-array' : ['none'],
+      stocks: {
+        AAPL: { rating, conviction, thesis, entryCondition, invalidation, positionSharePct },
       },
-      buckets: rng() < 0.1 ? null : {
-        session: 'market open',
-        quote: rng() < 0.15 ? 'no quote' : 'quote fresh',
-        priorHigh: highs[Math.floor(rng() * highs.length)],
-        priorLow: 'above prior-day low',
-        average20: rng() < 0.3 ? 'near 20-day average' : 'above 20-day average',
-        average50: 'above 50-day average',
-        trend: trends[Math.floor(rng() * trends.length)],
-        dayMove: moves[Math.floor(rng() * moves.length)],
-        gap: 'no gap',
-        volume: 'volume about usual',
-        volatility: 'normal volatility',
-      },
-      news: [],
-      filings: [],
     };
-    const entryMatch = rng() < 0.2 ? null : rng();
-    const contradicts = rng();
-    const promotional = rng();
-    const plan = buildJevFallbackPlan({
-      date: '2026-12-07',
-      market: snap.market === 'US' ? 'us' : 'uk',
-      generatedAt: '2026-12-07T14:00:00.000Z',
-      trigger: 'manual',
-      snapshots: [snap],
-      jevSignals: { [snap.symbol]: { symbol: snap.symbol, entryMatch, contradicts, promotional } },
-    });
-    const entry = plan.stocks[snap.symbol];
-    assert.ok((RATINGS as readonly string[]).includes(entry.rating));
-    assert.ok(entry.conviction >= -1 && entry.conviction <= 1);
-    assert.ok(entry.positionSharePct >= 0 && entry.positionSharePct <= MAX_POSITION_SHARE_PCT);
-    if (entry.rating !== 'Buy' && entry.rating !== 'Overweight') {
-      assert.equal(entry.positionSharePct, 0);
+
+    try {
+      const plan = parseSessionPlan(raw, envelope);
+      const entry = plan.stocks.AAPL;
+      assert.ok((RATINGS as readonly string[]).includes(entry.rating));
+      assert.ok(entry.conviction >= -1 && entry.conviction <= 1);
+      assert.ok(entry.positionSharePct >= 0 && entry.positionSharePct <= MAX_POSITION_SHARE_PCT);
+      if (entry.rating !== 'Buy' && entry.rating !== 'Overweight') {
+        assert.equal(entry.positionSharePct, 0);
+      }
+      assert.ok((ENTRY_CONDITIONS as readonly string[]).includes(entry.entryCondition));
+    } catch (error) {
+      assert.ok(error instanceof TypeError || error instanceof RangeError);
     }
-    assert.ok((ENTRY_CONDITIONS as readonly string[]).includes(entry.entryCondition));
   }
 });

@@ -11,21 +11,44 @@ export interface ModelRates {
   outputPerMillionUsd: number;
   cacheWritePerMillionUsd: number;
   cacheReadPerMillionUsd: number;
+  longPromptThreshold?: number;
+  longInputPerMillionUsd?: number;
+  longOutputPerMillionUsd?: number;
+  longCacheWritePerMillionUsd?: number;
+  longCacheReadPerMillionUsd?: number;
 }
 
-// List rates in USD per 1M tokens for Anthropic models; unknown models fall back to Opus rates
-// so worst-case reservations never undercount spend.
+// Published rates in USD per 1M tokens for OFTS-17's 5.5 models; unpriced models are refused.
 const MODEL_RATES: Record<string, ModelRates> = {
-  haiku: { inputPerMillionUsd: 0.80, outputPerMillionUsd: 4.00, cacheWritePerMillionUsd: 1.00, cacheReadPerMillionUsd: 0.08 },
-  sonnet: { inputPerMillionUsd: 3.00, outputPerMillionUsd: 15.00, cacheWritePerMillionUsd: 3.75, cacheReadPerMillionUsd: 0.30 },
-  opus: { inputPerMillionUsd: 15.00, outputPerMillionUsd: 75.00, cacheWritePerMillionUsd: 18.75, cacheReadPerMillionUsd: 1.50 },
+  'claude-haiku-5-5': {
+    inputPerMillionUsd: 0.10,
+    outputPerMillionUsd: 0.50,
+    cacheWritePerMillionUsd: 0.125,
+    cacheReadPerMillionUsd: 0.01,
+    longPromptThreshold: 100_000,
+    longInputPerMillionUsd: 0.50,
+    longOutputPerMillionUsd: 2.50,
+    longCacheWritePerMillionUsd: 0.625,
+    longCacheReadPerMillionUsd: 0.05,
+  },
+  'claude-sonnet-5-5': {
+    inputPerMillionUsd: 2.00,
+    outputPerMillionUsd: 10.00,
+    cacheWritePerMillionUsd: 2.50,
+    cacheReadPerMillionUsd: 0.20,
+  },
+  'claude-opus-5-5': {
+    inputPerMillionUsd: 4.00,
+    outputPerMillionUsd: 20.00,
+    cacheWritePerMillionUsd: 5.00,
+    cacheReadPerMillionUsd: 0.40,
+  },
 };
 
 export function ratesForModel(model: string): ModelRates {
-  const lower = model.toLowerCase();
-  if (lower.includes('haiku')) return MODEL_RATES.haiku;
-  if (lower.includes('sonnet')) return MODEL_RATES.sonnet;
-  return MODEL_RATES.opus;
+  const rates = Object.hasOwn(MODEL_RATES, model) ? MODEL_RATES[model] : undefined;
+  if (!rates) throw new ClaudeApiError(`Unpriced Anthropic model: ${model}`);
+  return rates;
 }
 
 // Micro-dollars = tokens * ratePerMillionUsd (since 1 USD = 1_000_000 micro-dollars).
@@ -39,11 +62,19 @@ export function costMicrosForUsage(
   },
 ): number {
   const rates = ratesForModel(model);
+  const cacheWrite = usage.cacheCreationInputTokens ?? 0;
+  const cacheRead = usage.cacheReadInputTokens ?? 0;
+  const promptTokens = usage.inputTokens + cacheWrite + cacheRead;
+  const useLong = rates.longPromptThreshold !== undefined && promptTokens > rates.longPromptThreshold;
+  const inRate = useLong ? (rates.longInputPerMillionUsd ?? rates.inputPerMillionUsd) : rates.inputPerMillionUsd;
+  const outRate = useLong ? (rates.longOutputPerMillionUsd ?? rates.outputPerMillionUsd) : rates.outputPerMillionUsd;
+  const cwRate = useLong ? (rates.longCacheWritePerMillionUsd ?? rates.cacheWritePerMillionUsd) : rates.cacheWritePerMillionUsd;
+  const crRate = useLong ? (rates.longCacheReadPerMillionUsd ?? rates.cacheReadPerMillionUsd) : rates.cacheReadPerMillionUsd;
   const total =
-    usage.inputTokens * rates.inputPerMillionUsd +
-    usage.outputTokens * rates.outputPerMillionUsd +
-    (usage.cacheCreationInputTokens ?? 0) * rates.cacheWritePerMillionUsd +
-    (usage.cacheReadInputTokens ?? 0) * rates.cacheReadPerMillionUsd;
+    usage.inputTokens * inRate +
+    usage.outputTokens * outRate +
+    cacheWrite * cwRate +
+    cacheRead * crRate;
   return Math.ceil(total);
 }
 
@@ -62,10 +93,15 @@ export interface MessagesClient {
         max_tokens: number;
         system: string;
         messages: { role: 'user'; content: string }[];
+        output_config?: {
+          effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null;
+          format?: { type: 'json_schema'; schema: Record<string, unknown> } | null;
+        };
       },
       options?: { signal?: AbortSignal },
     ): Promise<{
       model?: string;
+      stop_reason?: string | null;
       content: { type: string; text?: string }[];
       usage?: {
         input_tokens?: number;
@@ -85,6 +121,8 @@ export interface ClaudeApiSendSpec {
   request: string;
   maxOutputTokens: number;
   purpose: string;
+  outputSchema?: Record<string, unknown>;
+  effort?: 'low' | 'medium' | 'high';
   timeoutMs?: number;
   signal?: AbortSignal;
   createClient?: (apiKey: string) => MessagesClient;
@@ -125,6 +163,10 @@ export async function sendWithClaudeApi(spec: ClaudeApiSendSpec): Promise<Claude
         max_tokens: spec.maxOutputTokens,
         system: spec.system,
         messages: [{ role: 'user', content: spec.request }],
+        output_config: {
+          effort: spec.effort ?? 'low',
+          ...(spec.outputSchema ? { format: { type: 'json_schema', schema: spec.outputSchema } } : {}),
+        },
       },
       spec.signal ? { signal: spec.signal } : undefined,
     );
@@ -140,6 +182,13 @@ export async function sendWithClaudeApi(spec: ClaudeApiSendSpec): Promise<Claude
     });
     spec.spendCap.settle(reservation.reservationId, costMicros);
     settled = true;
+
+    if (response.stop_reason === 'max_tokens') {
+      throw new ClaudeApiError("the reply was cut off at Claude's output limit");
+    }
+    if (response.stop_reason === 'refusal') {
+      throw new ClaudeApiError('Claude refused the planning request');
+    }
 
     const text = response.content
       .filter((block): block is { type: 'text'; text: string } => block.type === 'text' && 'text' in block && typeof block.text === 'string')
