@@ -32,7 +32,9 @@ const haltFile = join(values.data, 'HALT');
 const engine = createRiskEngine({ config, store, haltFile, now });
 const spend = createSpendCap({ config, store, now });
 const dollars = (cents: number) => `US$${(cents / 100).toFixed(2)}`;
-const readJson = (path: string | undefined) => { if (!path) throw new Error('A JSON file is required'); return JSON.parse(readFileSync(path, 'utf8')); };
+// The saved pause day is history once the London day has moved on, so buys are paused only when it is today.
+const pauseStatus = (pausedDay: string | null) => `buys ${pausedDay === londonDate(now()) ? 'PAUSED today' : 'not paused today'} (last pause ${pausedDay ?? '-'})`;
+const readJson =(path: string | undefined) => { if (!path) throw new Error('A JSON file is required'); return JSON.parse(readFileSync(path, 'utf8')); };
 
 function printEvents(count: number, events = engine.events(count)) {
   for (const event of [...events].reverse()) {
@@ -47,7 +49,7 @@ switch (command) {
     const switchState = engine.killSwitch();
     console.log(`Kill switch: ${switchState.on ? `ON (${switchState.reasons.join('; ')})` : 'off'}`);
     const loss = store.lossState();
-    console.log(`Loss rules: day ${loss.day ?? '-'} start ${loss.dayStartCents === null ? '-' : dollars(loss.dayStartCents)}, high-water mark ${loss.peakCents === null ? '-' : dollars(loss.peakCents)}, drawdown measured from ${loss.drawdownPeakCents === null ? '- (no earlier reading)' : dollars(loss.drawdownPeakCents)}, buys paused on ${loss.pausedDay ?? '-'}, halted ${loss.halted}`);
+    console.log(`Loss rules: day ${loss.day ?? '-'} start ${loss.dayStartCents === null ? '-' : dollars(loss.dayStartCents)}, high-water mark ${loss.peakCents === null ? '-' : dollars(loss.peakCents)}, drawdown measured from ${loss.drawdownPeakCents === null ? '- (no earlier reading)' : dollars(loss.drawdownPeakCents)}, ${pauseStatus(loss.pausedDay)}, halted ${loss.halted}`);
     console.log(`Orders approved today: ${store.ordersApprovedOn(londonDate(now()))} of ${config.maxOrdersPerDay}, forced closes not counted`);
     console.log(`AI spend today: US$${(spend.spentToday() / 1e6).toFixed(4)} of US$${config.aiDailySpendCapUsd}`);
     console.log('Latest clamp journal rows:');
@@ -92,7 +94,7 @@ switch (command) {
     console.log(`Reading given: ${dollars(account.equityCents)} read at ${account.at}`);
     console.log(`Latest equity: ${dollars(state.lastCents!)} read at ${state.lastAt}, the equity the ${config.drawdownHalvePct}% halving is judged on`);
     console.log(`Drawdown: ${(state.drawdownBps / 100).toFixed(2)}% ${state.drawdownPeakCents === null ? 'with no earlier reading to measure it from' : `from ${dollars(state.drawdownPeakCents)}, the highest equity read before the latest since the restart`}`);
-    console.log(`Loss rules: day ${state.day} start ${dollars(state.dayStartCents!)}, high-water mark ${dollars(state.peakCents!)}, buys paused on ${state.pausedDay ?? '-'}, halted ${state.halted}`);
+    console.log(`Loss rules: day ${state.day} start ${dollars(state.dayStartCents!)}, high-water mark ${dollars(state.peakCents!)}, ${pauseStatus(state.pausedDay)}, halted ${state.halted}`);
     if (state.closeAll.length > 0) console.log(`Close all: ${state.closeAll.map(item => `${item.symbol} position ${item.positionId}`).join(', ')}`);
     if (state.refreshPortfolio) console.log('Halted: this reading is not later than the latest one (older, read at the same time or already seen), so read the portfolio again for the positions to close');
     break;
