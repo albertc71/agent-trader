@@ -48,6 +48,7 @@ const now = values.now ? () => new Date(values.now!) : () => new Date();
 if (values.now && !Number.isFinite(now().getTime())) throw new RangeError('--now must be an ISO time');
 
 const config = loadPlannerConfig(values.config);
+const riskConfig = loadRiskConfig(values['risk-config']);
 if (values.mode) {
   if (!(PLANNER_MODES as readonly string[]).includes(values.mode)) {
     throw new RangeError(`--mode must be one of ${PLANNER_MODES.join(', ')}`);
@@ -75,7 +76,7 @@ try {
     const today = londonDate(now());
     console.log(`Planner mode: ${config.mode} (fallbackToJev: ${config.fallbackToJev})`);
     console.log(`Claude CLI: ${cli.state} (${cli.account ?? 'none'}) - ${cli.note}`);
-    console.log(`Jev escalations today (${today}): ${plannerStore.escalationsOn(today)} of ${config.schedule.maxJevEscalationsPerDay}`);
+    console.log(`Jev escalations today (${today}): ${plannerStore.escalationsOn(today)} of ${riskConfig.maxEscalationsPerDay}`);
     console.log(`Due scheduled markets now: ${dueScheduledMarkets(plannerStore, config, now()).join(', ') || 'none'}`);
   } else if (command === 'schedule') {
     const due = dueScheduledMarkets(plannerStore, config, now());
@@ -94,7 +95,7 @@ try {
         admitted = false;
       }
     } else if (trigger === 'jev-escalation') {
-      const admission = admitEscalation(plannerStore, config, now(), values.reason);
+      const admission = admitEscalation(plannerStore, riskConfig.maxEscalationsPerDay, now(), values.reason);
       if (!admission.admitted) {
         console.error(`Jev escalation refused: ${admission.count} of ${admission.limit} used on ${admission.day}`);
         process.exitCode = 2;
@@ -103,7 +104,6 @@ try {
     }
     if (admitted) {
       const marketStore = openMarketStore(marketDbPath);
-      const riskConfig = loadRiskConfig(values['risk-config']);
       const riskStore = openRiskStore(join(values.data, 'risk.sqlite'));
       const spendCap = createSpendCap({ config: riskConfig, store: riskStore, now });
       try {

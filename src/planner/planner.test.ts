@@ -88,7 +88,6 @@ test('Spec config: default config/planner.json uses 5.5 API models, jevFallbackC
   });
   assert.equal(cfg.schedule.ukTime, '07:30');
   assert.equal(cfg.schedule.usTime, '14:00');
-  assert.equal(cfg.schedule.maxJevEscalationsPerDay, 4);
   assert.throws(() => parsePlannerConfig({ ...cfg, mode: 'unknown' }), /Planner mode/);
   assert.throws(() => parsePlannerConfig({ ...cfg, schedule: { ...cfg.schedule, ukTime: '25:00' } }), /HH:MM/);
 });
@@ -449,15 +448,37 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
       assert.equal(cliOut.status, 2);
       assert.match(cliOut.stderr, /outside schedule window/);
 
-      // Jev escalation 4/day cap
-      for (let i = 1; i <= 4; i++) {
-        const adm = admitEscalation(store, cfg, new Date('2026-12-07T15:00:00.000Z'), `alert-${i}`);
+      // Jev escalation cap comes from risk config's maxEscalationsPerDay.
+      const riskCfg = loadRiskConfig();
+      for (let i = 1; i <= riskCfg.maxEscalationsPerDay; i++) {
+        const adm = admitEscalation(store, riskCfg.maxEscalationsPerDay, new Date('2026-12-07T15:00:00.000Z'), `alert-${i}`);
         assert.equal(adm.admitted, true);
         assert.equal(adm.count, i);
       }
-      const fifth = admitEscalation(store, cfg, new Date('2026-12-07T16:00:00.000Z'), 'alert-5');
+      const fifth = admitEscalation(store, riskCfg.maxEscalationsPerDay, new Date('2026-12-07T16:00:00.000Z'), 'alert-5');
       assert.equal(fifth.admitted, false);
-      assert.equal(fifth.count, 4);
+      assert.equal(fifth.count, riskCfg.maxEscalationsPerDay);
+
+      // CLI honors a custom risk config limit (maxEscalationsPerDay: 2 -> refuses 3rd escalation).
+      const customRiskDir = path.join(dir, 'risk-limit-2');
+      fs.mkdirSync(customRiskDir, { recursive: true });
+      const customRiskPath = path.join(customRiskDir, 'risk.json');
+      fs.writeFileSync(customRiskPath, JSON.stringify({ ...riskCfg, maxEscalationsPerDay: 2 }), 'utf8');
+      for (let i = 1; i <= 2; i++) {
+        const escOk = spawnSync(
+          process.execPath,
+          ['scripts/plan.ts', 'run', '--market', 'us', '--mode', 'jev-only', '--trigger', 'jev-escalation', '--reason', `r-${i}`, '--symbol', 'AAPL', '--risk-config', customRiskPath, '--data', customRiskDir, '--now', '2026-12-07T15:00:00.000Z'],
+          { encoding: 'utf8' },
+        );
+        assert.equal(escOk.status, 0);
+      }
+      const esc3 = spawnSync(
+        process.execPath,
+        ['scripts/plan.ts', 'run', '--market', 'us', '--mode', 'jev-only', '--trigger', 'jev-escalation', '--reason', 'r-3', '--symbol', 'AAPL', '--risk-config', customRiskPath, '--data', customRiskDir, '--now', '2026-12-07T15:00:00.000Z'],
+        { encoding: 'utf8' },
+      );
+      assert.equal(esc3.status, 2);
+      assert.match(esc3.stderr, /2 of 2 used/);
 
       const emptyPlan = buildJevFallbackPlan({
         date: londonDate(new Date('2026-12-07T07:30:00.000Z')),

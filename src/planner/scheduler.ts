@@ -56,6 +56,6 @@ export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, 
   return due;
 }
 
-export function admitEscalation(store: PlannerStore, config: PlannerConfig, at: Date, reason: string): EscalationAdmission {
-  return store.admitJevEscalation(at, reason, config.schedule.maxJevEscalationsPerDay);
+export function admitEscalation(store: PlannerStore, maxEscalationsPerDay: number, at: Date, reason: string): EscalationAdmission {
+  return store.admitJevEscalation(at, reason, maxEscalationsPerDay);
 }

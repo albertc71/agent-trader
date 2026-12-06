@@ -23,7 +23,6 @@ export interface ScheduleConfig {
   usTime: string;
   timeZone: string;
   windowMinutes: number;
-  maxJevEscalationsPerDay: number;
 }
 
 export interface PlannerConfig {
@@ -82,7 +81,7 @@ function parseTokens(value: unknown): RoleTokens {
 
 function parseSchedule(value: unknown): ScheduleConfig {
   const obj = asObject(value, 'schedule');
-  const allowed = new Set(['ukTime', 'usTime', 'timeZone', 'windowMinutes', 'maxJevEscalationsPerDay']);
+  const allowed = new Set(['ukTime', 'usTime', 'timeZone', 'windowMinutes']);
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) throw new TypeError(`Unknown schedule key ${key}`);
   }
@@ -100,15 +99,11 @@ function parseSchedule(value: unknown): ScheduleConfig {
   if (typeof obj.windowMinutes !== 'number' || !Number.isInteger(obj.windowMinutes) || obj.windowMinutes < 1 || obj.windowMinutes > 180) {
     throw new RangeError('schedule.windowMinutes must be a whole number from 1 to 180');
   }
-  if (typeof obj.maxJevEscalationsPerDay !== 'number' || !Number.isInteger(obj.maxJevEscalationsPerDay) || obj.maxJevEscalationsPerDay < 0 || obj.maxJevEscalationsPerDay > 20) {
-    throw new RangeError('schedule.maxJevEscalationsPerDay must be a whole number from 0 to 20');
-  }
   return {
     ukTime: obj.ukTime,
     usTime: obj.usTime,
     timeZone: obj.timeZone,
     windowMinutes: obj.windowMinutes,
-    maxJevEscalationsPerDay: obj.maxJevEscalationsPerDay,
   };
 }
 

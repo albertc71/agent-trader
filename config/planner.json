@@ -21,8 +21,7 @@
     "ukTime": "07:30",
     "usTime": "14:00",
     "timeZone": "Europe/London",
-    "windowMinutes": 30,
-    "maxJevEscalationsPerDay": 4
+    "windowMinutes": 30
   },
   "timeoutMs": 120000,
   "maxOutputBytes": 262144
