@@ -187,6 +187,8 @@ export function createTradingService(options: TradingServiceOptions) {
   let lastReconcileAt: string | null = null;
   let lastError: string | null = null;
   let running = false;
+  let valuationErrorLogged = false;
+  let startPromise: Promise<void> | null = null;
   let tickPromise: Promise<void> | null = null;
   let reconcilePromise: Promise<Intent[]> | null = null;
   const plannerInFlight = new Map<'uk' | 'us', Promise<void>>();
@@ -240,7 +242,7 @@ export function createTradingService(options: TradingServiceOptions) {
     return cachedGbpUsd.rate;
   }
 
-  function usdPerQuoteUnitFor(stock: WatchedStock, gbpUsd: number | null): number | null {
+  function usdPerQuoteUnitFor(stock: Pick<WatchedStock, 'market'>, gbpUsd: number | null): number | null {
     if (stock.market === 'US') return 1;
     if (gbpUsd === null || gbpUsd <= 0) return null;
     // London (.L) stocks are quoted in pence, so 1 pence = (GBP/USD) / 100 dollars.
@@ -301,7 +303,7 @@ export function createTradingService(options: TradingServiceOptions) {
       const stock = stocks.find(s => s.symbol === symbol);
       const isUk = symbol.toUpperCase().endsWith('.L');
       const isUs = stock?.market === 'US' || (!isUnknownSymbol && !symbol.includes('.'));
-      const unitRate = isUnknownSymbol ? null : isUk ? (gbpUsd && gbpUsd > 0 ? Number((gbpUsd / 100).toFixed(10)) : null) : isUs ? 1 : null;
+      const unitRate = isUnknownSymbol ? null : isUk ? usdPerQuoteUnitFor({ market: 'UK' }, gbpUsd) : isUs ? 1 : null;
       const storedRate = pos.instrumentId ? marketStore.latestRate(pos.instrumentId, at) : null;
       const currentPrice = storedRate
         ? observe(storedRate).price
@@ -400,6 +402,45 @@ export function createTradingService(options: TradingServiceOptions) {
     }
   }
 
+  async function tryEarlyExitForPosition(params: {
+    heldPos: HeldPosition;
+    today: string;
+    at: string;
+    snapshotsBySymbol: Map<string, Snapshot>;
+    label: string;
+  }) {
+    const { heldPos, today, at, snapshotsBySymbol, label } = params;
+    if (loopStore.isEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId)) return;
+    if (riskEngine.killSwitch().on) return;
+    const instId = heldPos.instrumentId ?? marketStore.instrumentId(heldPos.symbol);
+    if (!instId) return;
+    const snap = snapshotsBySymbol.get(heldPos.symbol);
+    const elig = eligibilityBySymbol.get(heldPos.symbol);
+    if (snap?.session !== 'open' || elig?.canClose !== true) return;
+    try {
+      const exitResult = await placeEarlyExitThroughRiskEngine({
+        action: { symbol: heldPos.symbol, blockBuy: true, proposeEarlyExit: true, requestReplan: false },
+        riskEngine,
+        journal,
+        broker,
+        position: heldPos,
+        market: {
+          instrumentId: instId,
+          exchangeOpen: true,
+          currentlyTradable: true,
+        },
+      });
+      if (exitResult.placed) {
+        if (exitResult.closeResult.approved) {
+          loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
+        }
+        loopStore.logEvent(at, 'early-exit', heldPos.symbol, label, JSON.stringify(exitResult.closeResult));
+      }
+    } catch (error) {
+      loopStore.logEvent(at, 'error', heldPos.symbol, `${label} failed`, error instanceof Error ? error.message : 'unknown');
+    }
+  }
+
   async function screenNewsWithJev(account: AccountInputs, snapshotsBySymbol: Map<string, Snapshot>) {
     if (!jevScreener) return;
     const now = nowDate();
@@ -459,35 +500,15 @@ export function createTradingService(options: TradingServiceOptions) {
 
       if (recorded.action.proposeEarlyExit) {
         const heldPos = account.positions.find(p => p.symbol === recorded.action.symbol) ?? null;
-        const instId = heldPos?.instrumentId ?? marketStore.instrumentId(recorded.action.symbol);
-        const snap = snapshotsBySymbol.get(recorded.action.symbol);
-        const elig = eligibilityBySymbol.get(recorded.action.symbol);
-        if (heldPos && instId) {
+        if (heldPos) {
           loopStore.addPendingEarlyExit(today, heldPos.symbol, heldPos.positionId, at);
-          if (snap?.session === 'open' && elig?.canClose === true) {
-            try {
-              const exitResult = await placeEarlyExitThroughRiskEngine({
-                action: recorded.action,
-                riskEngine,
-                journal,
-                broker,
-                position: heldPos,
-                market: {
-                  instrumentId: instId,
-                  exchangeOpen: true,
-                  currentlyTradable: true,
-                },
-              });
-              if (exitResult.placed) {
-                if (exitResult.closeResult.approved) {
-                  loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
-                }
-                loopStore.logEvent(at, 'early-exit', heldPos.symbol, 'Placed early exit on contradicting news', JSON.stringify(exitResult.closeResult));
-              }
-            } catch (error) {
-              loopStore.logEvent(at, 'error', heldPos.symbol, 'Early exit failed', error instanceof Error ? error.message : 'unknown');
-            }
-          }
+          await tryEarlyExitForPosition({
+            heldPos,
+            today,
+            at,
+            snapshotsBySymbol,
+            label: 'Placed early exit on contradicting news',
+          });
         }
       }
 
@@ -618,8 +639,12 @@ export function createTradingService(options: TradingServiceOptions) {
 
         if (!valuationComplete) {
           lastError = 'Incomplete position valuation in USD; skipping equity mark and new buys';
-          loopStore.logEvent(at, 'error', null, lastError);
+          if (!valuationErrorLogged) {
+            loopStore.logEvent(at, 'error', null, lastError);
+            valuationErrorLogged = true;
+          }
         } else {
+          valuationErrorLogged = false;
           const equityResult = riskEngine.markEquity(account);
           if (equityResult.closeAll.length > 0) {
             for (const pos of equityResult.closeAll) {
@@ -653,37 +678,17 @@ export function createTradingService(options: TradingServiceOptions) {
         await screenNewsWithJev(account, snapshotsBySymbol);
 
         // Retry any blocked same-day early exits only for the specific positionId held when news arrived,
-        // and only when the exchange is open and close-eligible so closed markets do not flood logs.
+        // and only when the exchange is open, close-eligible, and kill switch is off.
         for (const pending of loopStore.pendingEarlyExits(today)) {
           const heldPos = account.positions.find(p => p.symbol === pending.symbol && p.positionId === pending.positionId);
-          if (!heldPos || loopStore.isEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId)) continue;
-          const instId = heldPos.instrumentId ?? marketStore.instrumentId(heldPos.symbol);
-          if (!instId) continue;
-          const snap = snapshotsBySymbol.get(heldPos.symbol);
-          const elig = eligibilityBySymbol.get(heldPos.symbol);
-          if (snap?.session !== 'open' || elig?.canClose !== true) continue;
-          try {
-            const exitResult = await placeEarlyExitThroughRiskEngine({
-              action: { symbol: heldPos.symbol, blockBuy: true, proposeEarlyExit: true, requestReplan: false },
-              riskEngine,
-              journal,
-              broker,
-              position: heldPos,
-              market: {
-                instrumentId: instId,
-                exchangeOpen: true,
-                currentlyTradable: true,
-              },
-            });
-            if (exitResult.placed) {
-              if (exitResult.closeResult.approved) {
-                loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
-              }
-              loopStore.logEvent(at, 'early-exit', heldPos.symbol, 'Retried early exit on contradicting news', JSON.stringify(exitResult.closeResult));
-            }
-          } catch (error) {
-            loopStore.logEvent(at, 'error', heldPos.symbol, 'Early exit retry failed', error instanceof Error ? error.message : 'unknown');
-          }
+          if (!heldPos) continue;
+          await tryEarlyExitForPosition({
+            heldPos,
+            today,
+            at,
+            snapshotsBySymbol,
+            label: 'Retried early exit on contradicting news',
+          });
         }
 
         const plans = {
@@ -793,24 +798,34 @@ export function createTradingService(options: TradingServiceOptions) {
     if (running) return;
     running = true;
     startedAt = nowIso();
+    startPromise = (async () => {
+      try {
+        // Crash/restart recovery: reconcile any unresolved intents from the SQLite journal before new ticks.
+        await runReconcile();
+        if (!running) return;
+        await refreshMetadataIfNeeded(true);
+        if (!running) return;
 
-    // Crash/restart recovery: reconcile any unresolved intents from the SQLite journal before new ticks.
-    await runReconcile();
-    await refreshMetadataIfNeeded(true);
+        reconciler = startReconciler(journal, reconcilingBroker, reconcileIntervalMs, () => {
+          lastReconcileAt = nowIso();
+        });
 
-    reconciler = startReconciler(journal, reconcilingBroker, reconcileIntervalMs, () => {
-      lastReconcileAt = nowIso();
-    });
-
-    await tick();
-    tickTimer = setInterval(() => {
-      tick().catch(() => undefined);
-    }, tickIntervalMs);
-    tickTimer.unref();
+        await tick();
+        if (!running) return;
+        tickTimer = setInterval(() => {
+          tick().catch(() => undefined);
+        }, tickIntervalMs);
+        tickTimer.unref();
+      } finally {
+        startPromise = null;
+      }
+    })();
+    return startPromise;
   }
 
   async function flush() {
     await Promise.allSettled([
+      startPromise,
       tickPromise,
       reconcilePromise,
       ...plannerInFlight.values(),
@@ -827,7 +842,7 @@ export function createTradingService(options: TradingServiceOptions) {
       reconciler.stop();
       reconciler = null;
     }
-    await Promise.allSettled([tickPromise, reconcilePromise]);
+    await Promise.allSettled([startPromise, tickPromise, reconcilePromise]);
   }
 
   function setKillSwitch(on: boolean, reason = 'dashboard') {

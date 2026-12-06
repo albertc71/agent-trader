@@ -2,7 +2,7 @@
 // Jev lane, planner, strategy rules, sizer, risk engine, broker adapter, SQLite journal, minute
 // reconciliation, and the local dashboard. Nothing starts at sign-in or runs in the background.
 import { mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Entry } from '@napi-rs/keyring';
 import { createEtoroBroker } from '../src/broker/etoro.ts';
@@ -45,7 +45,7 @@ if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderC
 }
 
 const dataDir = values.data;
-if (values.fixtures && dataDir === 'data') {
+if (values.fixtures && resolve(dataDir) === resolve('data')) {
   throw new Error('--fixtures requires an explicit --data folder other than "data"');
 }
 mkdirSync(dataDir, { recursive: true });

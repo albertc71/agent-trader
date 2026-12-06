@@ -323,20 +323,22 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     await dashboard.close();
     journal.close();
 
-    // Turn kill switch OFF via riskEngine, put AAPL in unknown state (simulating a crash mid-send),
-    // reopen journal & service, and verify AAPL is never resent on restart.
+    // Turn kill switch OFF, create a fresh orders-restart.sqlite containing ONLY an unknown AAPL intent
+    // (with its saved cost bound in riskStore), and verify restart never resends it even though no filled
+    // position exists in the journal or portfolio.
     service.setKillSwitch(false, 'restart-test');
-    journal2 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
-    await journal2.submitOpen(
+    const restartOrdersPath = join(dir, 'orders-restart.sqlite');
+    journal2 = openJournal(restartOrdersPath, () => new Date(nowMs));
+    const unknownIntent = await journal2.submitOpen(
       { open: async () => { throw new Error('network timeout'); } },
       { symbol: 'AAPL', instrumentId: 1001, units: 1, limitRate: 205, stopLossRate: 200.9, takeProfitRate: 213.2 },
     );
-    assert.equal(journal2.unresolved().length, 1);
-    assert.equal(journal2.unresolved()[0].state, 'unknown');
+    assert.equal(unknownIntent.state, 'unknown');
+    riskStore.bindIntentCost(unknownIntent.id, 10_000, new Date(nowMs), null);
     journal2.close();
     journal2 = null;
 
-    journal3 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+    journal3 = openJournal(restartOrdersPath, () => new Date(nowMs));
     const service2 = createTradingService({
       broker: recordedBroker,
       journal: journal3,
@@ -363,7 +365,7 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     assert.equal(journal3.unresolved().length, 1);
     assert.equal(journal3.unresolved()[0].state, 'unknown');
 
-    // Even a direct placeBuy for AAPL is blocked at Gate 6 by the unknown journal intent.
+    // Even a direct placeBuy for AAPL is blocked at Gate 6 by the unknown journal intent (not unreadable-pending).
     const directBlocked = await service2.riskEngine.placeBuy(
       journal3,
       recordedBroker,
@@ -387,7 +389,10 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
       },
     );
     assert.equal(directBlocked.verdict.approved, false);
-    if (!directBlocked.verdict.approved) assert.equal(directBlocked.verdict.gate, 6);
+    if (!directBlocked.verdict.approved) {
+      assert.equal(directBlocked.verdict.gate, 6);
+      assert.doesNotMatch(directBlocked.verdict.reason, /could not be read/i);
+    }
     assert.equal(openCalls, 1);
 
     await service2.flush();

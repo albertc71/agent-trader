@@ -250,12 +250,6 @@ export function openJevStore(dbPath: string) {
     }));
   }
 
-  function earlyExitSymbolsOn(day: string): string[] {
-    return (db.prepare(
-      "SELECT DISTINCT symbol FROM news_screens WHERE london_date = ? AND proposed_exit = 1 AND symbol != 'none'",
-    ).all(day) as { symbol: string }[]).map(row => row.symbol);
-  }
-
   function close() {
     db.close();
   }
@@ -269,7 +263,6 @@ export function openJevStore(dbPath: string) {
     latestChartScreen,
     recentNewsScreens,
     recentChartScreens,
-    earlyExitSymbolsOn,
     close,
   };
 }

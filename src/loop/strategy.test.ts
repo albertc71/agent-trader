@@ -112,6 +112,8 @@ test('Spec sizer: conviction times 5% per-stock cap', () => {
   assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 1.5 }), 50_000);
   assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 0 }), 0);
   assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: -0.5 }), 0);
+  assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 0.8, maxOrderCents: 1_000 }), 1_000);
+  assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 0.1, maxOrderCents: 10_000 }), 5_000);
 });
 
 test('Spec chart conditions: matches each EntryCondition against code buckets', () => {
