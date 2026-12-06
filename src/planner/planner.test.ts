@@ -77,9 +77,10 @@ function makeSnapshot(symbol: string, market: 'US' | 'UK', overrides: Partial<Sn
   };
 }
 
-test('Spec config: default config/planner.json uses 5.5 API models and invalid config is rejected', () => {
+test('Spec config: default config/planner.json uses 5.5 API models, jevFallbackCanPermitBuys=false, and invalid config is rejected', () => {
   const cfg = loadPlannerConfig();
   assert.equal(cfg.mode, 'claude-cli');
+  assert.equal(cfg.jevFallbackCanPermitBuys, false);
   assert.deepEqual(cfg.apiModels, {
     analyst: 'claude-haiku-5-5',
     researcher: 'claude-sonnet-5-5',
@@ -468,28 +469,49 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
       assert.equal(emptyPlan.stocks['VOD.L'].rating, 'Hold');
       assert.equal(emptyPlan.stocks['VOD.L'].positionSharePct, 0);
 
-      // With jevFallbackCanPermitBuys=false (default) and no Jev signal, even an aligned chart holds.
+      // With jevFallbackCanPermitBuys=false (default) and no Jev signal, even an aligned chart holds
+      // with the setting's reason, while a non-aligned chart gets the chart-alignment reason.
       const safeHoldPlan = buildJevFallbackPlan({
         date: '2026-12-07',
         market: 'us',
         generatedAt: '2026-12-07T14:05:00.000Z',
         trigger: 'manual',
-        snapshots,
+        snapshots: [
+          ...snapshots,
+          makeSnapshot('MSFT', 'US', {
+            buckets: { ...makeSnapshot('MSFT', 'US').buckets!, trend: '20-day average at or below 50-day average' },
+          }),
+        ],
       });
       assert.equal(safeHoldPlan.stocks.AAPL.rating, 'Hold');
       assert.equal(safeHoldPlan.stocks.AAPL.positionSharePct, 0);
+      assert.ok(safeHoldPlan.noTradeReasons.some(r => r.includes('AAPL: jevFallbackCanPermitBuys is off')));
+      assert.ok(safeHoldPlan.noTradeReasons.some(r => r.includes('MSFT: chart buckets do not align')));
 
-      // With jevFallbackCanPermitBuys=true, aligned chart buckets rate Overweight without a plan-time Jev signal.
-      const optInBuyPlan = await runSessionPlan({
-        config: { ...cfg, mode: 'jev-only', jevFallbackCanPermitBuys: true },
+      // With jevFallbackCanPermitBuys=true, both claude-cli and claude-api fallbacks pass allowBuys.
+      const cliFallbackOptIn = await runSessionPlan({
+        config: { ...cfg, mode: 'claude-cli', jevFallbackCanPermitBuys: true },
         market: 'us',
         trigger: 'manual',
         snapshots,
         now: () => new Date('2026-12-07T14:05:00.000Z'),
+        checkCliState: async () => ({ state: 'off', account: null, note: 'not signed in' }),
       });
-      assert.equal(optInBuyPlan.stocks.AAPL.rating, 'Overweight');
-      assert.equal(optInBuyPlan.stocks.AAPL.entryCondition, 'breakout_above_prior_high');
-      assert.ok(optInBuyPlan.stocks.AAPL.positionSharePct > 0);
+      assert.equal(cliFallbackOptIn.fallbackFrom, 'claude-cli');
+      assert.equal(cliFallbackOptIn.stocks.AAPL.rating, 'Overweight');
+
+      const apiFallbackOptIn = await runSessionPlan({
+        config: { ...cfg, mode: 'claude-api', jevFallbackCanPermitBuys: true },
+        market: 'us',
+        trigger: 'manual',
+        snapshots,
+        apiKey: null,
+        now: () => new Date('2026-12-07T14:05:00.000Z'),
+      });
+      assert.equal(apiFallbackOptIn.fallbackFrom, 'claude-api');
+      assert.equal(apiFallbackOptIn.stocks.AAPL.rating, 'Overweight');
+      assert.equal(apiFallbackOptIn.stocks.AAPL.entryCondition, 'breakout_above_prior_high');
+      assert.ok(apiFallbackOptIn.stocks.AAPL.positionSharePct > 0);
     } finally {
       store.close();
     }

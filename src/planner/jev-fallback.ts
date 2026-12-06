@@ -87,9 +87,9 @@ export function buildJevFallbackPlan(input: {
       noTradeReasons.push(`${snap.symbol}: downtrend with sharp daily drop`);
     } else {
       noTradeReasons.push(
-        allowBuys
-          ? `${snap.symbol}: chart buckets do not align for a buy`
-          : `${snap.symbol}: jevFallbackCanPermitBuys is off and no qualifying Jev signal was supplied`,
+        b.trend === '20-day average above 50-day average' && entryCondition !== 'none' && !allowBuys
+          ? `${snap.symbol}: jevFallbackCanPermitBuys is off and no qualifying Jev signal was supplied`
+          : `${snap.symbol}: chart buckets do not align for a buy`,
       );
     }
 
