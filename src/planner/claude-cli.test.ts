@@ -42,7 +42,7 @@ const HELP_TEXT = [
   '  --model <model>              Model',
 ].join('\n');
 
-test('Spec PACK-45 env isolation: strips API keys, cloud providers, and session vars, disables auto-memory', () => {
+test('Spec Claude CLI env isolation: strips API keys, cloud providers, and session vars, disables auto-memory', () => {
   const cleaned = claudeEnv({
     PATH: 'C:\\Windows\\System32',
     ANTHROPIC_API_KEY: 'secret',
@@ -67,7 +67,7 @@ test('Spec PACK-45 env isolation: strips API keys, cloud providers, and session 
   }
 });
 
-test('Spec PACK-45 args: passes tools off, no setting sources, strict mcp, no session persistence', () => {
+test('Spec Claude CLI args: passes tools off, no setting sources, strict mcp, no session persistence', () => {
   const args = claudeArgs('sys prompt', 'haiku');
   assert.deepEqual(args, [
     '-p',
@@ -81,7 +81,7 @@ test('Spec PACK-45 args: passes tools off, no setting sources, strict mcp, no se
   ]);
 });
 
-test('Spec PACK-45 state & send: verifies claude.ai firstParty sign-in and parses JSON result', async () => {
+test('Spec Claude CLI state & send: verifies claude.ai firstParty sign-in and parses JSON result', async () => {
   await withTempDir(async (dir) => {
     const seenEnvFile = path.join(dir, 'seen-env.json');
     const program = writeStandIn(dir, `
@@ -136,7 +136,7 @@ test('Spec PACK-45 state & send: verifies claude.ai firstParty sign-in and parse
   });
 });
 
-test('Spec PACK-45 refusal: rejects non-claude.ai authMethod, max_tokens truncation, and error subtypes', async () => {
+test('Spec Claude CLI refusal: rejects non-claude.ai authMethod, max_tokens truncation, and error subtypes', async () => {
   await withTempDir(async (dir) => {
     const apiKeyProgram = writeStandIn(dir, `
       const args = process.argv.slice(2);

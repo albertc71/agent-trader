@@ -1,6 +1,6 @@
 // The Claude subscription route: runs the installed claude CLI once per agent call with tools off,
-// no setting sources, no tool servers, no saved session, and no auto memory, matching Packdeck's
-// PACK-45 pattern. Never reads, copies, or stores a Claude credential; auth status is asked of claude.
+// no setting sources, no tool servers, no saved session, and no auto memory, isolating it from any
+// API-key or cloud-provider environment. Never reads, copies, or stores a Claude credential; auth status is asked of claude.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';

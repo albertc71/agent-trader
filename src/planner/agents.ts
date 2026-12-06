@@ -54,11 +54,11 @@ export function sessionPlanJsonSchema(symbols: string[]): Record<string, unknown
     type: 'object',
     properties: {
       rating: { type: 'string', enum: [...RATINGS] },
-      conviction: { type: 'number', minimum: -1, maximum: 1 },
+      conviction: { type: 'number' },
       thesis: { type: 'string' },
       entryCondition: { type: 'string', enum: [...ENTRY_CONDITIONS] },
       invalidation: { type: 'string' },
-      positionSharePct: { type: 'number', minimum: 0, maximum: MAX_POSITION_SHARE_PCT },
+      positionSharePct: { type: 'number' },
     },
     required: ['rating', 'conviction', 'thesis', 'entryCondition', 'invalidation', 'positionSharePct'],
     additionalProperties: false,

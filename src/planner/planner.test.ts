@@ -14,7 +14,7 @@ import { ENTRY_CONDITIONS, extractJsonObject, parseSessionPlan } from './schema.
 import { openPlannerStore } from './store.ts';
 import { ClaudeApiError, sendWithClaudeApi, SpendCapError, worstCaseMicros } from './claude-api.ts';
 import { buildJevFallbackPlan } from './jev-fallback.ts';
-import { buildAnalystContext, runSessionPlan, runTradingAgentsPipeline } from './agents.ts';
+import { buildAnalystContext, runSessionPlan, runTradingAgentsPipeline, sessionPlanJsonSchema } from './agents.ts';
 import { admitEscalation, dueScheduledMarkets } from './scheduler.ts';
 
 function withTempDir<T>(fn: (dir: string) => Promise<T> | T): Promise<T> {
@@ -356,6 +356,22 @@ test('Spec TradingAgents pipeline: runs 3 analysts + bull/bear + research manage
   assert.equal(plan.usage.calls, 13);
   assert.equal(plan.stocks.AAPL.rating, 'Overweight');
   assert.equal(plan.stocks.MSFT.rating, 'Hold');
+
+  // Structured output schemas sent directly to Anthropic must not include unsupported numeric
+  // constraint keywords (minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf).
+  const unsupported = new Set(['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf']);
+  const walk = (node: unknown, pathLabel: string) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach((item, idx) => walk(item, `${pathLabel}[${idx}]`));
+      return;
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      assert.ok(!unsupported.has(k), `unsupported structured-output keyword ${k} at ${pathLabel}`);
+      walk(v, `${pathLabel}.${k}`);
+    }
+  };
+  walk(sessionPlanJsonSchema(['AAPL', 'MSFT']), 'sessionPlanJsonSchema');
 });
 
 test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule, schedules 07:30 UK / 14:00 US, and CLI refuses out-of-window scheduled runs', async () => {

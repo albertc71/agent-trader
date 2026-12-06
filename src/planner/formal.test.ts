@@ -28,7 +28,7 @@ function withTempDir<T>(fn: (dir: string) => Promise<T> | T): Promise<T> {
   });
 }
 
-// Published 5.5 rates from OFTS-17 (test-owned expected charges, independent of claude-api.ts).
+// Anthropic's published 5.5 rates (test-owned expected charges, independent of claude-api.ts).
 const PUBLISHED_RATES = {
   'claude-haiku-5-5': { in: 0.10, out: 0.50 },
   'claude-sonnet-5-5': { in: 2.00, out: 10.00 },
@@ -80,11 +80,11 @@ test('Formal verification (property, seed 20261206, 100 call sequences): paid AP
       const riskStore = openRiskStore(path.join(dir, `risk-${trial}.sqlite`));
       try {
         const spendCap = createSpendCap({ config: riskConfig, store: riskStore, now: () => new Date('2026-12-07T14:00:00.000Z') });
-        const steps = 15 + Math.floor(rng() * 25);
+        const steps = 30 + Math.floor(rng() * 40);
         for (let s = 0; s < steps; s++) {
           const model = models[Math.floor(rng() * models.length)];
-          const maxOutputTokens = 2048 + Math.floor(rng() * 12288);
-          const request = 'x'.repeat(100 + Math.floor(rng() * 8000));
+          const maxOutputTokens = 4096 + Math.floor(rng() * 12289);
+          const request = 'x'.repeat(200 + Math.floor(rng() * 8000));
           let called = false;
           let expectedCharge = 0;
           try {
@@ -101,7 +101,7 @@ test('Formal verification (property, seed 20261206, 100 call sequences): paid AP
                   async create() {
                     called = true;
                     const inTok = 200;
-                    const outTok = Math.min(maxOutputTokens, 50 + Math.floor(rng() * maxOutputTokens));
+                    const outTok = Math.min(maxOutputTokens, Math.floor(maxOutputTokens * (0.4 + 0.6 * rng())));
                     expectedCharge = Math.ceil(inTok * PUBLISHED_RATES[model].in + outTok * PUBLISHED_RATES[model].out);
                     return {
                       model,

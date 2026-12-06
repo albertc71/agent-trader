@@ -18,7 +18,7 @@ export interface ModelRates {
   longCacheReadPerMillionUsd?: number;
 }
 
-// Published rates in USD per 1M tokens for OFTS-17's 5.5 models; unpriced models are refused.
+// Anthropic's published 5.5 model rates in USD per 1M tokens; unpriced models are refused.
 const MODEL_RATES: Record<string, ModelRates> = {
   'claude-haiku-5-5': {
     inputPerMillionUsd: 0.10,
