@@ -26,7 +26,7 @@ const sent: string[] = [];
 const broker = { open: async (order: { symbol: string }) => { sent.push(`open ${order.symbol}`); return { orderId: 1 }; }, close: async (positionId: number) => { sent.push(`close ${positionId}`); return { orderId: 2 }; } };
 
 parentPort!.postMessage('ready');
-Atomics.wait(flags, 1, 0, 10_000);
+if (Atomics.wait(flags, 1, 0, 10_000) === 'timed-out') throw new Error('The start signal never came');
 let state: string;
 if (kind === 'buy') {
   const result = await engine.placeBuy(journal, broker, who === 0 ? AAPL_BUY : MSFT_BUY, who === 0 ? inputs() : msftInputs(account()));

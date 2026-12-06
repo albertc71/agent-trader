@@ -402,15 +402,31 @@ for (const kind of ['buy', 'close'] as const) {
     const shared = new SharedArrayBuffer(8);
     const flags = new Int32Array(shared);
     const workers = ([0, 1] as const).map(who => new Worker(LAST_SLOT_WORKER, { workerData: { dir, kind, who, shared, meetMs: 300 } }));
-    const ready = workers.map(worker => once(worker, 'message'));
-    const results = workers.map(worker => new Promise<{ state: string; sent: string[] }>((resolve, reject) => {
-      worker.once('error', reject);
-      worker.on('message', message => { if (message !== 'ready') resolve(message); });
-    }));
-    await Promise.all(ready);
-    Atomics.store(flags, 1, 1); Atomics.notify(flags, 1);
-    const done = await Promise.all(results);
-    await Promise.all(workers.map(worker => worker.terminate()));
+    // A worker that fails or exits early rejects its promises from the start, so the other is
+    // always stopped, and both release the database files, before the scratch folder is removed.
+    const answered = new Set<Worker>();
+    const failed = new Promise<never>((_, reject) => {
+      for (const worker of workers) {
+        worker.once('error', reject);
+        worker.once('exit', () => { if (!answered.has(worker)) reject(new Error('worker exited before its result')); });
+        worker.on('message', message => { if (message !== 'ready') answered.add(worker); });
+      }
+    });
+    const messages = workers.map(worker => {
+      const seen: Promise<unknown>[] = [];
+      const waiting: ((message: unknown) => void)[] = [];
+      for (let i = 0; i < 2; i++) seen.push(new Promise(resolve => waiting.push(resolve)));
+      worker.on('message', message => waiting.shift()?.(message));
+      return seen;
+    });
+    let done: { state: string; sent: string[] }[];
+    try {
+      await Promise.race([Promise.all(messages.map(seen => seen[0])), failed]);
+      Atomics.store(flags, 1, 1); Atomics.notify(flags, 1);
+      done = await Promise.race([Promise.all(messages.map(seen => seen[1])), failed]) as { state: string; sent: string[] }[];
+    } finally {
+      await Promise.all(workers.map(worker => worker.terminate()));
+    }
     const states = done.map(result => result.state).sort();
     assert.equal(states[0], 'accepted');
     assert.equal(states[1], 'blocked 8: 20 orders approved today, the most is 20');
@@ -1396,6 +1412,13 @@ test('Spec unsettled orders: a portfolio listing a filled buy by its position ID
   const input = msftInputs(snapshot);
   input.stock.quote!.at = '2026-12-04T15:00:20Z';
   const broker = recordingBroker();
+  // Control: the same holdings with the AAPL position under another ID are not the fill, which then
+  // keeps its own slot, so the eighth is taken and the buy is refused with nothing sent.
+  const strangers = msftInputs({ ...snapshot, positions: [{ ...snapshot.positions[0], positionId: 3384520999 }, ...others] });
+  strangers.stock.quote!.at = '2026-12-04T15:00:20Z';
+  const refused = await engine.placeBuy(journal, broker, MSFT_BUY, strangers);
+  assert.equal(blockedAt(refused.verdict), '6: 8 positions open, the most is 8');
+  assert.deepEqual(broker.sent, []);
   const placed = await engine.placeBuy(journal, broker, MSFT_BUY, input);
   assert.equal(placed.verdict.approved, true);
   assert.deepEqual(placed.verdict.clamps, []);
