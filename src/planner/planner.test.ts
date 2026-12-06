@@ -212,9 +212,18 @@ test('Spec Claude API & spend cap: uses 5.5 rates, sends structured output_confi
           request: 'req',
           maxOutputTokens: 1024,
           purpose: 'unpriced',
+          createClient: () => ({
+            messages: {
+              async create() {
+                apiCalls += 1;
+                return { content: [{ type: 'text', text: 'should not run' }] };
+              },
+            },
+          }),
         }),
         ClaudeApiError,
       );
+      assert.equal(apiCalls, 1);
 
       // max_tokens stop_reason is treated as a failed call.
       await assert.rejects(
