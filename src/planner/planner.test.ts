@@ -467,6 +467,29 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
       });
       assert.equal(emptyPlan.stocks['VOD.L'].rating, 'Hold');
       assert.equal(emptyPlan.stocks['VOD.L'].positionSharePct, 0);
+
+      // With jevFallbackCanPermitBuys=false (default) and no Jev signal, even an aligned chart holds.
+      const safeHoldPlan = buildJevFallbackPlan({
+        date: '2026-12-07',
+        market: 'us',
+        generatedAt: '2026-12-07T14:05:00.000Z',
+        trigger: 'manual',
+        snapshots,
+      });
+      assert.equal(safeHoldPlan.stocks.AAPL.rating, 'Hold');
+      assert.equal(safeHoldPlan.stocks.AAPL.positionSharePct, 0);
+
+      // With jevFallbackCanPermitBuys=true, aligned chart buckets rate Overweight without a plan-time Jev signal.
+      const optInBuyPlan = await runSessionPlan({
+        config: { ...cfg, mode: 'jev-only', jevFallbackCanPermitBuys: true },
+        market: 'us',
+        trigger: 'manual',
+        snapshots,
+        now: () => new Date('2026-12-07T14:05:00.000Z'),
+      });
+      assert.equal(optInBuyPlan.stocks.AAPL.rating, 'Overweight');
+      assert.equal(optInBuyPlan.stocks.AAPL.entryCondition, 'breakout_above_prior_high');
+      assert.ok(optInBuyPlan.stocks.AAPL.positionSharePct > 0);
     } finally {
       store.close();
     }

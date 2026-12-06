@@ -29,6 +29,7 @@ export interface ScheduleConfig {
 export interface PlannerConfig {
   mode: PlannerMode;
   fallbackToJev: boolean;
+  jevFallbackCanPermitBuys: boolean;
   cliModels: RoleModels;
   apiModels: RoleModels;
   maxOutputTokens: RoleTokens;
@@ -113,7 +114,7 @@ function parseSchedule(value: unknown): ScheduleConfig {
 
 export function parsePlannerConfig(value: unknown): PlannerConfig {
   const obj = asObject(value, 'Planner config');
-  const known = new Set(['mode', 'fallbackToJev', 'cliModels', 'apiModels', 'maxOutputTokens', 'schedule', 'timeoutMs', 'maxOutputBytes']);
+  const known = new Set(['mode', 'fallbackToJev', 'jevFallbackCanPermitBuys', 'cliModels', 'apiModels', 'maxOutputTokens', 'schedule', 'timeoutMs', 'maxOutputBytes']);
   for (const key of Object.keys(obj)) {
     if (!known.has(key)) throw new TypeError(`Unknown planner setting ${key}`);
   }
@@ -122,6 +123,9 @@ export function parsePlannerConfig(value: unknown): PlannerConfig {
   }
   if (typeof obj.fallbackToJev !== 'boolean') {
     throw new TypeError('Planner setting fallbackToJev must be a boolean');
+  }
+  if (typeof obj.jevFallbackCanPermitBuys !== 'boolean') {
+    throw new TypeError('Planner setting jevFallbackCanPermitBuys must be a boolean');
   }
   if (typeof obj.timeoutMs !== 'number' || !Number.isInteger(obj.timeoutMs) || obj.timeoutMs < 1000 || obj.timeoutMs > 600_000) {
     throw new RangeError('Planner setting timeoutMs must be a whole number from 1000 to 600000');
@@ -132,6 +136,7 @@ export function parsePlannerConfig(value: unknown): PlannerConfig {
   return {
     mode: obj.mode as PlannerMode,
     fallbackToJev: obj.fallbackToJev,
+    jevFallbackCanPermitBuys: obj.jevFallbackCanPermitBuys,
     cliModels: parseModels(obj.cliModels, 'cliModels'),
     apiModels: parseModels(obj.apiModels, 'apiModels'),
     maxOutputTokens: parseTokens(obj.maxOutputTokens),

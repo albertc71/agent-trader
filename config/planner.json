@@ -1,6 +1,7 @@
 {
   "mode": "claude-cli",
   "fallbackToJev": true,
+  "jevFallbackCanPermitBuys": false,
   "cliModels": {
     "analyst": "haiku",
     "researcher": "sonnet",

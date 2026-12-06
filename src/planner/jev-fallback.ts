@@ -35,8 +35,10 @@ export function buildJevFallbackPlan(input: {
   fallbackFrom?: 'claude-cli' | 'claude-api';
   snapshots: Snapshot[];
   jevSignals?: Record<string, JevSignal>;
+  allowBuys?: boolean;
   reason?: string;
 }): SessionPlan {
+  const allowBuys = input.allowBuys ?? false;
   const noTradeReasons: string[] = [];
   if (input.reason) noTradeReasons.push(input.reason);
   const stocks: Record<string, unknown> = {};
@@ -65,12 +67,16 @@ export function buildJevFallbackPlan(input: {
     } else if (
       b.trend === '20-day average above 50-day average' &&
       entryCondition !== 'none' &&
-      (jev?.entryMatch ?? 0) >= 0.8
+      (allowBuys || (jev?.entryMatch ?? 0) >= 0.8)
     ) {
       rating = 'Overweight';
-      conviction = Math.min(0.6, Math.max(0.25, (jev?.entryMatch ?? 0.8) - 0.25));
+      conviction = jev?.entryMatch != null
+        ? Math.min(0.6, Math.max(0.25, jev.entryMatch - 0.25))
+        : 0.4;
       positionSharePct = Math.min(MAX_POSITION_SHARE_PCT, 2.5);
-      thesis = `Jev-only fallback: ${b.trend}, ${b.priorHigh}, entry_match ${jev?.entryMatch?.toFixed(2)}.`;
+      thesis = jev?.entryMatch != null
+        ? `Jev-only fallback: ${b.trend}, ${b.priorHigh}, entry_match ${jev.entryMatch.toFixed(2)}.`
+        : `Jev-only chart setup (${entryCondition}): ${b.trend}; order-time Jev entry_match and risk gates still apply.`;
       invalidation = ind.priorLow !== null
         ? `Break below prior-day low (${ind.priorLow.toFixed(2)}) or 20-day average.`
         : 'Break below 20-day average or entry_match dropping below 0.5.';
@@ -80,7 +86,11 @@ export function buildJevFallbackPlan(input: {
       thesis = `Jev-only fallback: ${b.trend} with ${b.dayMove}.`;
       noTradeReasons.push(`${snap.symbol}: downtrend with sharp daily drop`);
     } else {
-      noTradeReasons.push(`${snap.symbol}: chart buckets and Jev signal do not align for a buy`);
+      noTradeReasons.push(
+        allowBuys
+          ? `${snap.symbol}: chart buckets do not align for a buy`
+          : `${snap.symbol}: jevFallbackCanPermitBuys is off and no qualifying Jev signal was supplied`,
+      );
     }
 
     stocks[snap.symbol] = {

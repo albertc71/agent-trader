@@ -38,6 +38,8 @@ const { values, positionals } = parseArgs({
     reason: { type: 'string', default: 'jev escalation' },
     now: { type: 'string' },
     'no-fallback': { type: 'boolean', default: false },
+    'allow-jev-buys': { type: 'boolean' },
+    'no-allow-jev-buys': { type: 'boolean' },
   },
 });
 
@@ -53,6 +55,8 @@ if (values.mode) {
   config.mode = values.mode as PlannerMode;
 }
 if (values['no-fallback']) config.fallbackToJev = false;
+if (values['allow-jev-buys']) config.jevFallbackCanPermitBuys = true;
+if (values['no-allow-jev-buys']) config.jevFallbackCanPermitBuys = false;
 
 const market = values.market.toLowerCase();
 if (market !== 'uk' && market !== 'us') throw new RangeError('--market must be uk or us');

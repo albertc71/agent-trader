@@ -257,7 +257,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
   };
 
   if (config.mode === 'jev-only') {
-    return saveAndReturn(buildJevFallbackPlan({ date, market, generatedAt, trigger, snapshots, jevSignals }));
+    return saveAndReturn(buildJevFallbackPlan({ date, market, generatedAt, trigger, snapshots, jevSignals, allowBuys: config.jevFallbackCanPermitBuys }));
   }
 
   if (config.mode === 'claude-cli') {
@@ -301,6 +301,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
         fallbackFrom: 'claude-cli',
         snapshots,
         jevSignals,
+        allowBuys: config.jevFallbackCanPermitBuys,
         reason: `claude-cli fallback: ${(error as Error).message}`,
       }));
     }
@@ -352,6 +353,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
       fallbackFrom: 'claude-api',
       snapshots,
       jevSignals,
+      allowBuys: config.jevFallbackCanPermitBuys,
       reason: `claude-api fallback: ${(error as Error).message}`,
     }));
   }
