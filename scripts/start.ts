@@ -45,6 +45,9 @@ if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderC
 }
 
 const dataDir = values.data;
+if (values.fixtures && dataDir === 'data') {
+  throw new Error('--fixtures requires an explicit --data folder other than "data"');
+}
 mkdirSync(dataDir, { recursive: true });
 
 const riskConfig = loadRiskConfig(values['risk-config']);
@@ -166,11 +169,12 @@ const dashboard = createDashboardServer(service);
 const address = await dashboard.listen(port);
 console.log(`agent-trader dashboard listening on ${address.url}`);
 
-await service.start();
-
 let stopping = false;
 async function shutdown(signal: string) {
-  if (stopping) return;
+  if (stopping) {
+    console.log(`Force exiting (${signal})...`);
+    process.exit(1);
+  }
   stopping = true;
   console.log(`Stopping agent-trader (${signal})...`);
   await service.stop();
@@ -185,3 +189,5 @@ async function shutdown(signal: string) {
 
 process.on('SIGINT', () => { shutdown('SIGINT').finally(() => process.exit(0)); });
 process.on('SIGTERM', () => { shutdown('SIGTERM').finally(() => process.exit(0)); });
+
+await service.start();

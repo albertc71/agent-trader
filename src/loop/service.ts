@@ -298,20 +298,20 @@ export function createTradingService(options: TradingServiceOptions) {
     for (const pos of portfolio.positions) {
       const symbol = symbolForInstrumentId(pos.instrumentId);
       const isUnknownSymbol = pos.instrumentId === null || symbol === 'UNKNOWN' || symbol.startsWith('ID:');
+      const stock = stocks.find(s => s.symbol === symbol);
       const isUk = symbol.toUpperCase().endsWith('.L');
-      const unitRate = isUnknownSymbol ? null : isUk ? (gbpUsd && gbpUsd > 0 ? Number((gbpUsd / 100).toFixed(10)) : null) : 1;
+      const isUs = stock?.market === 'US' || (!isUnknownSymbol && !symbol.includes('.'));
+      const unitRate = isUnknownSymbol ? null : isUk ? (gbpUsd && gbpUsd > 0 ? Number((gbpUsd / 100).toFixed(10)) : null) : isUs ? 1 : null;
       const storedRate = pos.instrumentId ? marketStore.latestRate(pos.instrumentId, at) : null;
       const currentPrice = storedRate
         ? observe(storedRate).price
-        : (pos.instrumentId ? fallbackPrices.get(pos.instrumentId) ?? pos.openRate : pos.openRate);
+        : (pos.instrumentId ? fallbackPrices.get(pos.instrumentId) ?? null : null);
 
       let valueCents = 0;
-      if (pos.units !== null && pos.units > 0) {
-        if (currentPrice === null || !(currentPrice > 0) || unitRate === null || !(unitRate > 0)) {
-          valuationComplete = false;
-        } else {
-          valueCents = Math.round(pos.units * currentPrice * unitRate * 100);
-        }
+      if (pos.units === null || !(pos.units > 0) || currentPrice === null || !(currentPrice > 0) || unitRate === null || !(unitRate > 0)) {
+        valuationComplete = false;
+      } else {
+        valueCents = Math.round(pos.units * currentPrice * unitRate * 100);
       }
 
       positionsValueCents += valueCents;
@@ -463,27 +463,30 @@ export function createTradingService(options: TradingServiceOptions) {
         const snap = snapshotsBySymbol.get(recorded.action.symbol);
         const elig = eligibilityBySymbol.get(recorded.action.symbol);
         if (heldPos && instId) {
-          try {
-            const exitResult = await placeEarlyExitThroughRiskEngine({
-              action: recorded.action,
-              riskEngine,
-              journal,
-              broker,
-              position: heldPos,
-              market: {
-                instrumentId: instId,
-                exchangeOpen: snap?.session === 'open',
-                currentlyTradable: elig?.canClose ?? false,
-              },
-            });
-            if (exitResult.placed) {
-              if (exitResult.closeResult.approved) {
-                loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
+          loopStore.addPendingEarlyExit(today, heldPos.symbol, heldPos.positionId, at);
+          if (snap?.session === 'open' && elig?.canClose === true) {
+            try {
+              const exitResult = await placeEarlyExitThroughRiskEngine({
+                action: recorded.action,
+                riskEngine,
+                journal,
+                broker,
+                position: heldPos,
+                market: {
+                  instrumentId: instId,
+                  exchangeOpen: true,
+                  currentlyTradable: true,
+                },
+              });
+              if (exitResult.placed) {
+                if (exitResult.closeResult.approved) {
+                  loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
+                }
+                loopStore.logEvent(at, 'early-exit', heldPos.symbol, 'Placed early exit on contradicting news', JSON.stringify(exitResult.closeResult));
               }
-              loopStore.logEvent(at, 'early-exit', heldPos.symbol, 'Placed early exit on contradicting news', JSON.stringify(exitResult.closeResult));
+            } catch (error) {
+              loopStore.logEvent(at, 'error', heldPos.symbol, 'Early exit failed', error instanceof Error ? error.message : 'unknown');
             }
-          } catch (error) {
-            loopStore.logEvent(at, 'error', heldPos.symbol, 'Early exit failed', error instanceof Error ? error.message : 'unknown');
           }
         }
       }
@@ -525,7 +528,7 @@ export function createTradingService(options: TradingServiceOptions) {
         try {
           await screenOneItem({
             feedStock: stock,
-            headline: `${filing.form}${filing.description ? `: ${filing.description}` : ''}`,
+            headline: `${stock.symbol} SEC ${filing.form}${filing.description ? `: ${filing.description}` : ''}`,
             summary: null,
             publisher: 'SEC EDGAR',
             source: 'sec-edgar',
@@ -649,14 +652,16 @@ export function createTradingService(options: TradingServiceOptions) {
 
         await screenNewsWithJev(account, snapshotsBySymbol);
 
-        // Retry any blocked same-day early exits while the position is still held.
-        for (const sym of jevStore.earlyExitSymbolsOn(today)) {
-          const heldPos = account.positions.find(p => p.symbol === sym);
+        // Retry any blocked same-day early exits only for the specific positionId held when news arrived,
+        // and only when the exchange is open and close-eligible so closed markets do not flood logs.
+        for (const pending of loopStore.pendingEarlyExits(today)) {
+          const heldPos = account.positions.find(p => p.symbol === pending.symbol && p.positionId === pending.positionId);
           if (!heldPos || loopStore.isEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId)) continue;
           const instId = heldPos.instrumentId ?? marketStore.instrumentId(heldPos.symbol);
           if (!instId) continue;
           const snap = snapshotsBySymbol.get(heldPos.symbol);
           const elig = eligibilityBySymbol.get(heldPos.symbol);
+          if (snap?.session !== 'open' || elig?.canClose !== true) continue;
           try {
             const exitResult = await placeEarlyExitThroughRiskEngine({
               action: { symbol: heldPos.symbol, blockBuy: true, proposeEarlyExit: true, requestReplan: false },
@@ -666,8 +671,8 @@ export function createTradingService(options: TradingServiceOptions) {
               position: heldPos,
               market: {
                 instrumentId: instId,
-                exchangeOpen: snap?.session === 'open',
-                currentlyTradable: elig?.canClose ?? false,
+                exchangeOpen: true,
+                currentlyTradable: true,
               },
             });
             if (exitResult.placed) {
@@ -822,7 +827,7 @@ export function createTradingService(options: TradingServiceOptions) {
       reconciler.stop();
       reconciler = null;
     }
-    await flush();
+    await Promise.allSettled([tickPromise, reconcilePromise]);
   }
 
   function setKillSwitch(on: boolean, reason = 'dashboard') {

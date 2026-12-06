@@ -18,6 +18,13 @@ CREATE TABLE IF NOT EXISTS screened_filings (
   screened_at TEXT NOT NULL,
   PRIMARY KEY (accession, symbol)
 );
+CREATE TABLE IF NOT EXISTS pending_early_exits (
+  london_date TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  position_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (london_date, symbol, position_id)
+);
 CREATE TABLE IF NOT EXISTS submitted_early_exits (
   london_date TEXT NOT NULL,
   symbol TEXT NOT NULL,
@@ -56,6 +63,8 @@ export function openLoopStore(dbPath: string) {
   const markFilingStmt = db.prepare('INSERT OR IGNORE INTO screened_filings (accession, symbol, screened_at) VALUES (?, ?, ?)');
   const hasExitStmt = db.prepare('SELECT 1 FROM submitted_early_exits WHERE london_date = ? AND symbol = ? AND position_id = ? LIMIT 1');
   const markExitStmt = db.prepare('INSERT OR IGNORE INTO submitted_early_exits (london_date, symbol, position_id, submitted_at) VALUES (?, ?, ?, ?)');
+  const addPendingExitStmt = db.prepare('INSERT OR IGNORE INTO pending_early_exits (london_date, symbol, position_id, created_at) VALUES (?, ?, ?, ?)');
+  const listPendingExitStmt = db.prepare('SELECT symbol, position_id FROM pending_early_exits WHERE london_date = ?');
   const insertEventStmt = db.prepare('INSERT INTO loop_events (at, kind, symbol, summary, detail) VALUES (?, ?, ?, ?, ?)');
   const listEventsStmt = db.prepare('SELECT seq, at, kind, symbol, summary, detail FROM loop_events ORDER BY seq DESC LIMIT ?');
 
@@ -77,6 +86,15 @@ export function openLoopStore(dbPath: string) {
     },
     markEarlyExitSubmitted(day: string, symbol: string, positionId: number, at: string) {
       markExitStmt.run(day, symbol, positionId, at);
+    },
+    addPendingEarlyExit(day: string, symbol: string, positionId: number, at: string) {
+      addPendingExitStmt.run(day, symbol, positionId, at);
+    },
+    pendingEarlyExits(day: string): { symbol: string; positionId: number }[] {
+      return (listPendingExitStmt.all(day) as { symbol: string; position_id: number }[]).map(r => ({
+        symbol: r.symbol,
+        positionId: r.position_id,
+      }));
     },
     logEvent(at: string, kind: string, symbol: string | null, summary: string, detail: string | null = null) {
       insertEventStmt.run(at, kind, symbol, summary, detail);

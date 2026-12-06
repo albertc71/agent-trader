@@ -244,6 +244,8 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
 
   const dashboard = createDashboardServer(service);
   const addr = await dashboard.listen(0);
+  let journal2: ReturnType<typeof openJournal> | null = null;
+  let journal3: ReturnType<typeof openJournal> | null = null;
 
   try {
     service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
@@ -316,14 +318,15 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     const killState = await killRes.json() as any;
     assert.equal(killState.killSwitch.on, true);
 
+    await service.flush();
     await service.stop();
     await dashboard.close();
     journal.close();
 
-    // Turn kill switch OFF, put AAPL in unknown state (simulating a crash mid-send),
+    // Turn kill switch OFF via riskEngine, put AAPL in unknown state (simulating a crash mid-send),
     // reopen journal & service, and verify AAPL is never resent on restart.
-    riskStore.set('kill_switch', JSON.stringify({ on: false, reasons: [] }));
-    const journal2 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+    service.setKillSwitch(false, 'restart-test');
+    journal2 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
     await journal2.submitOpen(
       { open: async () => { throw new Error('network timeout'); } },
       { symbol: 'AAPL', instrumentId: 1001, units: 1, limitRate: 205, stopLossRate: 200.9, takeProfitRate: 213.2 },
@@ -331,8 +334,9 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     assert.equal(journal2.unresolved().length, 1);
     assert.equal(journal2.unresolved()[0].state, 'unknown');
     journal2.close();
+    journal2 = null;
 
-    const journal3 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+    journal3 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
     const service2 = createTradingService({
       broker: recordedBroker,
       journal: journal3,
@@ -359,18 +363,49 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     assert.equal(journal3.unresolved().length, 1);
     assert.equal(journal3.unresolved()[0].state, 'unknown');
 
+    // Even a direct placeBuy for AAPL is blocked at Gate 6 by the unknown journal intent.
+    const directBlocked = await service2.riskEngine.placeBuy(
+      journal3,
+      recordedBroker,
+      { side: 'buy', symbol: 'AAPL', instrumentId: 1001, notionalCents: 10_000, limitRate: 205 },
+      {
+        account: { at: new Date(nowMs).toISOString(), equityCents: 1_000_000, cashCents: 1_000_000, heldOrders: [], positions: [] },
+        stock: {
+          symbol: 'AAPL',
+          instrumentId: 1001,
+          exchangeOpen: true,
+          currentlyTradable: true,
+          quote: { instrumentId: 1001, ask: 205, bid: 204.9, at: new Date(nowMs - 5_000).toISOString() },
+          usdPerQuoteUnit: 1,
+          eligibility: { instrumentId: 1001, minimumCents: 1000, maxUnits: 1000, fractionalUnits: true },
+          chartCondition: true,
+          entryMatch: 0.9,
+          invalidated: 0.05,
+          news: [],
+        },
+        plan: { date: '2026-12-07', market: 'us', ratings: { AAPL: 'Buy' } },
+      },
+    );
+    assert.equal(directBlocked.verdict.approved, false);
+    if (!directBlocked.verdict.approved) assert.equal(directBlocked.verdict.gate, 6);
+    assert.equal(openCalls, 1);
+
+    await service2.flush();
     await service2.stop();
     journal3.close();
+    journal3 = null;
   } finally {
     await service.stop();
     await dashboard.close().catch(() => {});
     try { journal.close(); } catch {}
+    try { journal2?.close(); } catch {}
+    try { journal3?.close(); } catch {}
     try { loopStore.close(); } catch {}
     try { plannerStore.close(); } catch {}
     try { jevStore.close(); } catch {}
     try { marketStore.close(); } catch {}
     try { riskStore.close(); } catch {}
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -437,7 +472,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
   // Seed an initial valid equity reading via riskEngine.markEquity (after creating service below)
   // so a bogus zero-valued UK position would otherwise trigger a 10% halt.
 
-  // Record a contradicting-news screen for VOD.L today while exchange is closed.
+  // Record a contradicting-news screen and pending early exit for position 9001 today while exchange is closed.
   jevStore.recordNewsScreenAndApplyPolicy({
     result: {
       ticker: 'VOD.L',
@@ -459,6 +494,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
     isHeld: true,
     thresholds: { newsBlockScore: 0.7, escalateScore: 0.7, maxEscalationsPerDay: 4 },
   });
+  loopStore.addPendingEarlyExit('2026-12-07', 'VOD.L', 9001, new Date(nowMs).toISOString());
 
   const service = createTradingService({
     broker,
@@ -505,7 +541,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
     try { jevStore.close(); } catch {}
     try { marketStore.close(); } catch {}
     try { riskStore.close(); } catch {}
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -589,6 +625,6 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
   } finally {
     child.kill('SIGTERM');
     await new Promise<void>(resolve => child.once('exit', () => resolve()));
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
