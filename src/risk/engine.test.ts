@@ -398,6 +398,26 @@ const msftInputs = (snapshot: CheckInputs['account']) => {
   return { account: snapshot, plan: inputs().plan, stock: { ...stock, symbol: 'MSFT', instrumentId: 1004, quote: { ...stock.quote!, instrumentId: 1004 }, eligibility: { ...stock.eligibility!, instrumentId: 1004 } } };
 };
 
+// Two engines on separate connections to one store and one journal place their orders at the same
+// time with one slot left, so exactly one order may reach the broker.
+for (const kind of ['buy', 'close'] as const) {
+  test(`Spec daily count: two engines placing a ${kind} at once for the last slot send one order between them, 20 in all`, async t => {
+    const { store, config, haltFile, dir, keep, clock } = engineFor(t);
+    const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+    const broker = recordingBroker();
+    const first = createRiskEngine({ config, store, haltFile, now: () => clock.now });
+    const second = createRiskEngine({ config, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile, now: () => clock.now });
+    await sendUnfilledBuys(first, journal, broker, 19);
+    const [one, other] = kind === 'buy'
+      ? await Promise.all([first.placeBuy(journal, broker, AAPL_BUY, inputs()), second.placeBuy(journal, broker, MSFT_BUY, msftInputs(account()))])
+      : await Promise.all([first.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001)), second.placeClose(journal, broker, heldPosition(1), OPEN_MARKET(2002))]);
+    const states = [one, other].map(result => result.intent?.state ?? 'blocked');
+    assert.deepEqual(states.slice().sort(), ['accepted', 'blocked']);
+    assert.equal(store.ordersApprovedOn('2026-12-04'), 20);
+    assert.equal(broker.sent.length, 20);
+  });
+}
+
 // Both processes read the same account snapshot. The second sends its MSFT buy after the first's
 // AAPL buy is admitted and before the first's order is saved in the journal, so only the first's
 // reservation in the shared store can show it.
@@ -1354,6 +1374,27 @@ test('Spec unsettled orders: once the portfolio shows a filled buy, its cost is 
   const msftBuy: Proposal = { side: 'buy', symbol: 'MSFT', instrumentId: 1004, notionalCents: 400_000, limitRate: 480 };
   const verdict = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902600 }) }, msftBuy, fresh);
   assert.deepEqual(verdict.verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[6, 400_000, 300_000]]);
+});
+
+test('Spec unsettled orders: a portfolio listing a filled buy by its position ID gives it one slot, so with seven holdings an unrelated buy is sent as the eighth', async t => {
+  const clock = { now: NOW };
+  const { engine, dir, keep } = engineFor(t, clock);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite'), () => clock.now));
+  await engine.placeBuy(journal, { open: async () => ({ orderId: 13902598 }) }, AAPL_BUY, inputs());
+  clock.now = new Date('2026-12-04T15:00:10Z');
+  await journal.reconcile(FILLED_LOOKUPS);
+  clock.now = new Date('2026-12-04T15:00:30Z');
+  // Seven holdings: the AAPL fill by its own position ID and six others.
+  const others = Array.from({ length: 6 }, (_, i) => ({ positionId: 100 + i, instrumentId: 2000 + i, symbol: `S${i}`, valueCents: 10_000 }));
+  const snapshot = { ...account(), at: '2026-12-04T15:00:10Z', cashCents: 500_000,
+    positions: [{ positionId: 3384520392, instrumentId: 1001, symbol: 'AAPL', valueCents: 400_000 }, ...others] };
+  const input = msftInputs(snapshot);
+  input.stock.quote!.at = '2026-12-04T15:00:20Z';
+  const broker = recordingBroker();
+  const placed = await engine.placeBuy(journal, broker, MSFT_BUY, input);
+  assert.equal(placed.verdict.approved, true);
+  assert.deepEqual(placed.verdict.clamps, []);
+  assert.deepEqual(broker.sent, ['open MSFT']);
 });
 
 test('Spec preview: previews of buys and closes change neither the day\'s order count nor the loss state', t => {
