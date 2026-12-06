@@ -905,7 +905,8 @@ test('Spec loss rules: a reading taken before a restart that arrives after it do
   engine.restart(9_000_000);
   clock.now = new Date('2026-12-04T15:03:00Z');
   engine.markEquity(reading('2026-12-04T15:01:00Z', 9_050_000));
-  // US$90,500 is 9.5% under the old US$100,000; read before the restart, it must not halve sizes.
+  // The US$100,000 reading was taken at 13:00, before the restart, so it is no reference for the
+  // US$90,500 read after it: 9.5% under that old peak must not halve sizes.
   assert.equal(engine.markEquity(reading('2026-12-04T13:00:00Z', 10_000_000)).drawdownBps, 0);
   const input = inputs();
   input.account = reading('2026-12-04T15:02:00Z', 9_000_000);
