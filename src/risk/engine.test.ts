@@ -401,26 +401,27 @@ for (const kind of ['buy', 'close'] as const) {
     await sendUnfilledBuys(createRiskEngine({ config, store, haltFile, now: () => clock.now }), journal, broker, 19);
     const shared = new SharedArrayBuffer(8);
     const flags = new Int32Array(shared);
-    const workers = ([0, 1] as const).map(who => new Worker(LAST_SLOT_WORKER, { workerData: { dir, kind, who, shared, meetMs: 300 } }));
-    // A worker that fails or exits early rejects its promises from the start, so the other is
-    // always stopped, and both release the database files, before the scratch folder is removed.
+    // Each worker is registered the moment it is created and a failure or early exit of any one
+    // rejects `failed`, so whatever goes wrong, including the second launch throwing, both workers
+    // are stopped and release the database files before the scratch folder is removed.
+    const workers: Worker[] = [];
+    const messages: Promise<unknown>[][] = [];
     const answered = new Set<Worker>();
-    const failed = new Promise<never>((_, reject) => {
-      for (const worker of workers) {
-        worker.once('error', reject);
-        worker.once('exit', () => { if (!answered.has(worker)) reject(new Error('worker exited before its result')); });
-        worker.on('message', message => { if (message !== 'ready') answered.add(worker); });
-      }
-    });
-    const messages = workers.map(worker => {
-      const seen: Promise<unknown>[] = [];
-      const waiting: ((message: unknown) => void)[] = [];
-      for (let i = 0; i < 2; i++) seen.push(new Promise(resolve => waiting.push(resolve)));
-      worker.on('message', message => waiting.shift()?.(message));
-      return seen;
-    });
+    let fail!: (error: Error) => void;
+    const failed = new Promise<never>((_, reject) => { fail = reject; });
+    // Stopping the workers makes them exit, which rejects `failed` after nothing awaits it any more.
+    failed.catch(() => {});
     let done: { state: string; sent: string[] }[];
     try {
+      for (const who of [0, 1] as const) {
+        const worker = new Worker(LAST_SLOT_WORKER, { workerData: { dir, kind, who, shared, meetMs: 300 } });
+        workers.push(worker);
+        const waiting: ((message: unknown) => void)[] = [];
+        messages.push([0, 1].map(() => new Promise(resolve => waiting.push(resolve))));
+        worker.once('error', fail);
+        worker.once('exit', () => { if (!answered.has(worker)) fail(new Error('worker exited before its result')); });
+        worker.on('message', message => { if (message !== 'ready') answered.add(worker); waiting.shift()?.(message); });
+      }
       await Promise.race([Promise.all(messages.map(seen => seen[0])), failed]);
       Atomics.store(flags, 1, 1); Atomics.notify(flags, 1);
       done = await Promise.race([Promise.all(messages.map(seen => seen[1])), failed]) as { state: string; sent: string[] }[];
