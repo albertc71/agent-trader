@@ -209,23 +209,28 @@ export function openJevStore(dbPath: string) {
 
 export type JevStore = ReturnType<typeof openJevStore>;
 
-export type EarlyExitProposal =
-  | { proposed: false }
-  | { proposed: true; closeResult: Awaited<ReturnType<RiskEngine['placeClose']>> };
+export type EarlyExitResult =
+  | { placed: false }
+  | { placed: true; closeResult: Awaited<ReturnType<RiskEngine['placeClose']>> };
 
 // Routes a contradicting-news early exit through riskEngine.placeClose so the close is actually
-// submitted and counted once against the daily order limit (unlike checkClose, which spends a
-// slot without sending).
-export async function proposeEarlyExitThroughRiskEngine(params: {
+// submitted and counted once against the daily order limit, and refuses to close a position whose
+// symbol differs from the news action's symbol.
+export async function placeEarlyExitThroughRiskEngine(params: {
   action: NewsPolicyAction;
   riskEngine: Pick<RiskEngine, 'placeClose'>;
   journal: Pick<Journal, 'submitClose'>;
   broker: Pick<EtoroBroker, 'close'>;
   position: HeldPosition | null;
   market: CloseMarket | null;
-}): Promise<EarlyExitProposal> {
-  if (!params.action.proposeEarlyExit || !params.position || !params.market) {
-    return { proposed: false };
+}): Promise<EarlyExitResult> {
+  if (
+    !params.action.proposeEarlyExit ||
+    !params.position ||
+    !params.market ||
+    params.position.symbol !== params.action.symbol
+  ) {
+    return { placed: false };
   }
   const closeResult = await params.riskEngine.placeClose(
     params.journal,
@@ -233,5 +238,5 @@ export async function proposeEarlyExitThroughRiskEngine(params: {
     params.position,
     params.market,
   );
-  return { proposed: true, closeResult };
+  return { placed: true, closeResult };
 }

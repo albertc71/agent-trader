@@ -10,7 +10,7 @@ import { openRiskStore } from '../risk/store.ts';
 import { createRiskEngine } from '../risk/engine.ts';
 import { openJournal } from '../orders/journal.ts';
 import { evaluateNewsPolicy } from './policy.ts';
-import { openJevStore, proposeEarlyExitThroughRiskEngine } from './store.ts';
+import { openJevStore, placeEarlyExitThroughRiskEngine } from './store.ts';
 import { computeConfusion, runCalibration } from './calibrate.ts';
 import type { NewsScreenResult } from './client.ts';
 
@@ -152,10 +152,28 @@ test('Spec store & early exit: 4/day cap, 30-min Gate 5 window, chart staleness,
   assert.deepEqual(freshChart, { screenedAt: '2026-12-06T10:15:00.000Z', entryMatch: 0.88, invalidated: 0.12 });
   assert.equal(store2.latestChartScreen('AAPL', new Date('2026-12-06T10:21:00.001Z')), null);
 
-  // Early exit routes through riskEngine.placeClose and spends exactly one daily order slot.
+  // Early exit refuses a position for a different stock, and routes a matching stock through
+  // riskEngine.placeClose, spending one daily order slot.
   const engine = createRiskEngine({ config, store: riskStore, haltFile: join(dir, 'HALT'), now: () => now });
   let brokerCalls = 0;
-  const exitResult = await proposeEarlyExitThroughRiskEngine({
+  const wrongStockResult = await placeEarlyExitThroughRiskEngine({
+    action: { symbol: 'AAPL', blockBuy: true, proposeEarlyExit: true, requestReplan: false },
+    riskEngine: engine,
+    journal,
+    broker: {
+      async close(positionId, instrumentId) {
+        brokerCalls++;
+        return { orderId: 9001, positionId, instrumentId };
+      },
+    },
+    position: { positionId: 11, instrumentId: 1004, symbol: 'MSFT', valueCents: 50_000 },
+    market: { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true },
+  });
+  assert.deepEqual(wrongStockResult, { placed: false });
+  assert.equal(brokerCalls, 0);
+  assert.equal(riskStore.ordersApprovedOn('2026-12-06'), 0);
+
+  const exitResult = await placeEarlyExitThroughRiskEngine({
     action: { symbol: 'AAPL', blockBuy: true, proposeEarlyExit: true, requestReplan: false },
     riskEngine: engine,
     journal,
@@ -168,7 +186,7 @@ test('Spec store & early exit: 4/day cap, 30-min Gate 5 window, chart staleness,
     position: { positionId: 10, instrumentId: 1001, symbol: 'AAPL', valueCents: 50_000 },
     market: { instrumentId: 1001, exchangeOpen: true, currentlyTradable: true },
   });
-  assert.equal(exitResult.proposed, true);
+  assert.equal(exitResult.placed, true);
   assert.equal(brokerCalls, 1);
   assert.equal(riskStore.ordersApprovedOn('2026-12-06'), 1);
 });
