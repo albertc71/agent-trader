@@ -488,7 +488,17 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
       assert.ok(safeHoldPlan.noTradeReasons.some(r => r.includes('AAPL: jevFallbackCanPermitBuys is off')));
       assert.ok(safeHoldPlan.noTradeReasons.some(r => r.includes('MSFT: chart buckets do not align')));
 
-      // With jevFallbackCanPermitBuys=true, both claude-cli and claude-api fallbacks pass allowBuys.
+      // With jevFallbackCanPermitBuys=true, jev-only mode and both Claude fallbacks pass allowBuys.
+      const jevModeOptIn = await runSessionPlan({
+        config: { ...cfg, mode: 'jev-only', jevFallbackCanPermitBuys: true },
+        market: 'us',
+        trigger: 'manual',
+        snapshots,
+        now: () => new Date('2026-12-07T14:05:00.000Z'),
+      });
+      assert.equal(jevModeOptIn.mode, 'jev-only');
+      assert.equal(jevModeOptIn.stocks.AAPL.rating, 'Overweight');
+
       const cliFallbackOptIn = await runSessionPlan({
         config: { ...cfg, mode: 'claude-cli', jevFallbackCanPermitBuys: true },
         market: 'us',
