@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -246,9 +247,16 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
 
   try {
     service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
+    // Engage kill switch before start/first tick and verify Gate 1 blocks the buy.
+    service.setKillSwitch(true, 'pre-buy-test');
     await service.start();
     await service.flush();
-    // Planner ran asynchronously on start; the next tick sees the saved plan and places the buy.
+    await service.tick();
+    assert.equal(openCalls, 0);
+    assert.ok(riskStore.events(10).some(e => e.kind === 'block' && e.gate === 1));
+
+    // Disengage kill switch and verify the next tick places the buy.
+    service.setKillSwitch(false, 'pre-buy-test-clear');
     await service.tick();
     assert.equal(openCalls, 1);
     assert.equal(openRequests.length, 1);
@@ -497,6 +505,90 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
     try { jevStore.close(); } catch {}
     try { marketStore.close(); } catch {}
     try { riskStore.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.0.0.1 dashboard', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-cli-'));
+  const fxPath = join(dir, 'fixtures.json');
+  const dataDir = join(dir, 'data');
+  const nowIso = '2026-12-07T14:15:00.000Z';
+  writeFileSync(fxPath, JSON.stringify({
+    now: nowIso,
+    portfolio: { cashCents: 1_000_000, heldOrders: [], positions: [] },
+    eligibility: {
+      AAPL: {
+        symbol: 'AAPL', instrumentId: 1001, canOpen: true, canClose: true,
+        allowOpenPosition: true, allowEntryOrders: true, fractionalUnits: true,
+        maxUnits: 1000, minimumCents: 1000, allowedOrderQuantityType: 'All', unitsQuantityType: 'Fractional',
+      },
+    },
+    search: {
+      AAPL: [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isOpen: true, isExchangeOpen: true, currentRate: 205 }],
+    },
+    rates: {
+      '1001': { instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: '2026-12-07T14:14:55.000Z' },
+    },
+    candles: {
+      '1001': {
+        OneDay: [
+          { instrumentId: 1001, fromDate: '2026-12-07T00:00:00.000Z', open: 203, high: 206, low: 202, close: 205, volume: 100_000 },
+          { instrumentId: 1001, fromDate: '2026-12-04T00:00:00.000Z', open: 198, high: 202, low: 197, close: 200, volume: 100_000 },
+        ],
+        FiveMinutes: buildRecordedBars(Date.parse(nowIso), 20, 5 * 60_000, 205),
+      },
+    },
+    news: { AAPL: [] },
+    filings: { AAPL: [] },
+    jevNews: { ticker: 'none', tickerForward: 'none', tickerReversed: 'none', tickerAgreed: true, material: 0.1, direction: 'neutral', contradicts: 0, promo: 0, escalate: 0, model: 'jev-latest', inputTokens: 50, outputTokens: 5, costMicros: 2 },
+    jevChart: { entryMatch: 0.9, invalidated: 0.05, model: 'jev-latest', inputTokens: 80, outputTokens: 5, costMicros: 3 },
+    plan: {
+      version: 'tradingagents-v0.7.1',
+      date: '2026-12-07',
+      generatedAt: nowIso,
+      mode: 'jev-only',
+      marketView: 'Recorded CLI test',
+      noTradeReasons: [],
+      stocks: {
+        AAPL: { symbol: 'AAPL', rating: 'Buy', conviction: 0.8, thesis: 'Breakout', entryCondition: 'breakout_above_prior_high', invalidation: 'Below 200', positionSharePct: 4 },
+      },
+      ratings: { AAPL: 'Buy' },
+      usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
+    },
+  }));
+
+  const child = spawn(process.execPath, ['scripts/start.ts', '--port', '0', '--data', dataDir, '--fixtures', fxPath, '--max-order-cents', '1000'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      let out = '';
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for dashboard URL. Output: ${out}`)), 8000);
+      child.stdout.on('data', chunk => {
+        out += chunk.toString();
+        const match = out.match(/http:\/\/127\.0\.0\.1:\d+/);
+        if (match) {
+          clearTimeout(timer);
+          resolve(match[0]);
+        }
+      });
+      child.stderr.on('data', chunk => { out += chunk.toString(); });
+      child.on('exit', code => {
+        clearTimeout(timer);
+        reject(new Error(`Child exited early with ${code}. Output: ${out}`));
+      });
+    });
+
+    const res = await fetch(`${url}/api/state`);
+    assert.equal(res.status, 200);
+    const state = await res.json() as any;
+    assert.equal(state.status.running, true);
+    assert.equal(state.account.equityCents, 1_000_000);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise<void>(resolve => child.once('exit', () => resolve()));
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

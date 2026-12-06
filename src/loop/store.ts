@@ -33,7 +33,6 @@ CREATE TABLE IF NOT EXISTS loop_events (
   summary TEXT NOT NULL,
   detail TEXT
 );
-CREATE INDEX IF NOT EXISTS loop_events_at ON loop_events (seq DESC);
 `;
 
 export interface LoopEvent {

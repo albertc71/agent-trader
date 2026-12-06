@@ -1,7 +1,7 @@
 import type { Eligibility, EtoroBroker, Portfolio } from '../broker/etoro.ts';
 import { systemClock } from '../broker/transport.ts';
 import type { Clock } from '../broker/transport.ts';
-import { createJevScreener } from '../jev/client.ts';
+import type { JevScreener } from '../jev/client.ts';
 import { DEFAULT_CHART_MAX_AGE_MS, placeEarlyExitThroughRiskEngine } from '../jev/store.ts';
 import type { JevStore } from '../jev/store.ts';
 import { createPoller } from '../market/poller.ts';
@@ -30,8 +30,6 @@ import { hasNewsFeed, WATCHLIST } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import type { LoopStore } from './store.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
-
-export type JevScreener = ReturnType<typeof createJevScreener>;
 
 export interface TradingServiceOptions {
   broker: EtoroBroker;
