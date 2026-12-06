@@ -60,8 +60,7 @@ test('Spec Finnhub key: stored in its own agent-trader entry, read back, and an 
   assert.throws(() => storeFinnhubKey(Entry, ' example-finnhub-key'), /surrounding spaces/);
 });
 
-// Intent: a fix - the approved key copy exited 1 with its output kept private, so the cause could not
-// be told. Each failure now has its own exit code, and a kept key's trailing line break is dropped.
+// Intent: a fix to the Finnhub key copy (see copyFinnhubKey).
 test('Fix Finnhub key copy: a trailing line break is dropped, and each failure has its own exit code', () => {
   const { Entry, store } = memoryEntries();
   assert.deepEqual(copyFinnhubKey(Entry, 'example-finnhub-key\r\n'), { code: 0, message: 'Stored Credential Manager entry finnhub-api-key under agent-trader' });
