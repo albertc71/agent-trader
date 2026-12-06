@@ -2,7 +2,7 @@
 // read and write pairs separate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVault, readFinnhubKey, storeFinnhubKey, storeKeys } from './secrets.ts';
+import { copyFinnhubKey, createVault, readFinnhubKey, storeFinnhubKey, storeKeys } from './secrets.ts';
 
 const NAMES = ['etoro-demo-read-api-key', 'etoro-demo-read-user-key', 'etoro-demo-write-api-key', 'etoro-demo-write-user-key'];
 
@@ -58,4 +58,28 @@ test('Spec Finnhub key: stored in its own agent-trader entry, read back, and an 
   assert.equal(readFinnhubKey(Entry, { FINNHUB_API_KEY: 'example-run-key' }), 'example-run-key');
   assert.equal(readFinnhubKey(Entry, { FINNHUB_API_KEY: '' }), 'example-finnhub-key');
   assert.throws(() => storeFinnhubKey(Entry, ' example-finnhub-key'), /surrounding spaces/);
+});
+
+// Intent: a fix - the approved key copy exited 1 with its output kept private, so the cause could not
+// be told. Each failure now has its own exit code, and a kept key's trailing line break is dropped.
+test('Fix Finnhub key copy: a trailing line break is dropped, and each failure has its own exit code', () => {
+  const { Entry, store } = memoryEntries();
+  assert.deepEqual(copyFinnhubKey(Entry, 'example-finnhub-key\r\n'), { code: 0, message: 'Stored Credential Manager entry finnhub-api-key under agent-trader' });
+  assert.equal(store.get('agent-trader/finnhub-api-key'), 'example-finnhub-key');
+  assert.equal(copyFinnhubKey(Entry, undefined).code, 2);
+  assert.equal(copyFinnhubKey(Entry, '\n').code, 2);
+  assert.equal(copyFinnhubKey(Entry, ' example-finnhub-key').code, 3);
+  assert.equal(copyFinnhubKey(Entry, 'example-finnhub-key\t').code, 3);
+  assert.equal(store.get('agent-trader/finnhub-api-key'), 'example-finnhub-key');
+});
+
+test('Fix Finnhub key copy: a refused Credential Manager write exits 4 without the key in its message', () => {
+  class RefusingEntry {
+    constructor(_service: string, _account: string) {}
+    getPassword() { return null; }
+    setPassword(_value: string): void { throw new Error('write refused for example-finnhub-key'); }
+  }
+  const result = copyFinnhubKey(RefusingEntry, 'example-finnhub-key');
+  assert.equal(result.code, 4);
+  assert.doesNotMatch(result.message, /example-finnhub-key/);
 });

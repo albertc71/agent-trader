@@ -77,3 +77,20 @@ export function storeFinnhubKey(Entry: EntryConstructor, key: string): string {
   new Entry(SERVICE, FINNHUB_ENTRY).setPassword(key);
   return FINNHUB_ENTRY;
 }
+
+// A program given a secret may have its output kept private, so the exit code alone must say what
+// went wrong: 2 no value arrived, 3 the value has surrounding spaces, 4 the Credential Manager write
+// failed. A key kept by pasting often ends in a line break, so trailing line breaks are dropped
+// before the value is checked; other surrounding spaces are still refused. No message carries the value.
+export interface CopyResult { code: 0 | 2 | 3 | 4; message: string }
+
+export function copyFinnhubKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
+  const key = (raw ?? '').replace(/[\r\n]+$/, '');
+  if (key === '') return { code: 2, message: 'FINNHUB_API_KEY is empty or not set' };
+  if (key !== key.trim()) return { code: 3, message: 'The Finnhub key has surrounding spaces' };
+  try {
+    return { code: 0, message: `Stored Credential Manager entry ${storeFinnhubKey(Entry, key)} under agent-trader` };
+  } catch {
+    return { code: 4, message: 'The Credential Manager write failed' };
+  }
+}
