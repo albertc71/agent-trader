@@ -119,3 +119,17 @@ export function copyFinnhubKey(Entry: EntryConstructor, raw: string | undefined)
 export function copyTypesafeKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
   return copyKey(Entry, raw, 'TYPESAFE_API_KEY', TYPESAFE_ENTRY, 'TypeSafe');
 }
+
+export const ANTHROPIC_ENTRY = 'anthropic-api-key';
+
+export function readAnthropicKey(Entry: EntryConstructor, env: Record<string, string | undefined>): string | null {
+  return readKey(Entry, env.ANTHROPIC_API_KEY, ANTHROPIC_ENTRY);
+}
+
+export function storeAnthropicKey(Entry: EntryConstructor, key: string): string {
+  return storeKey(Entry, ANTHROPIC_ENTRY, 'Anthropic API', key);
+}
+
+export function copyAnthropicKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
+  return copyKey(Entry, raw, 'ANTHROPIC_API_KEY', ANTHROPIC_ENTRY, 'Anthropic API');
+}

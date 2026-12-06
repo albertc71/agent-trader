@@ -97,3 +97,20 @@ No free licensed feed covers UK company news, so UK stocks trade on chart and pl
 - `src/jev/policy.ts` and `src/jev/store.ts` evaluate news actions against the limits in `config/risk.json` (`newsBlockScore` 0.7, `newsBlockMinutes` 30, `escalateScore` 0.7, `maxEscalationsPerDay` 4), persist news and chart screens in SQLite (returning `null` for chart screens older than one 5-minute cycle plus slack), feed recent news scores to Risk Engine Gate 5 (which enforces `entryMatch >= 0.8`, `invalidated <= 0.3`, and the 30-minute block), and route contradicting-news early exits through `riskEngine.placeClose`.
 - `npm run keys:store-typesafe` copies `TYPESAFE_API_KEY` into Windows Credential Manager under `typesafe-api-key`.
 - `npm run jev:calibrate` runs news-screening calibration on recorded Finnhub and SEC EDGAR items in `src/fixtures/jev-calibration-items.json`, sweeps candidate thresholds, and prints confusion counts and token cost.
+
+## Planner
+
+The slow planning lane (`src/planner/`) runs TradingAgents v0.7.1 roles to produce a structured JSON session plan in `data/planner.sqlite`. The plan only permits orders and never places one.
+
+- **Modes** (`config/planner.json`):
+  - `claude-cli` (default): runs the installed Claude Code CLI (`claude -p` with tools off, `--setting-sources ""`, `--strict-mcp-config`, `--no-session-persistence`, no API-key or cloud-provider env vars) on the `claude.ai` first-party subscription.
+  - `claude-api`: runs via `@anthropic-ai/sdk` using `ANTHROPIC_API_KEY` or Credential Manager entry `anthropic-api-key` (`npm run keys:store-claude`), reserving worst-case micro-dollars and settling actual token usage against `aiDailySpendCapUsd` (US$3/day) in `data/risk.sqlite`.
+  - `jev-only`: deterministic/Jev-only fallback from code-computed indicators, buckets, and Jev screening signals. Also used automatically when `fallbackToJev` is true and the primary mode is unavailable or capped.
+- **Roles & inputs**: 3 analysts (`haiku`: chart, news/filings, regime) -> bull/bear researchers and research manager (`sonnet`) -> portfolio manager (`opus`). Analysts receive only code-computed numbers, buckets, and dated news/filings, never open-web URLs or tools.
+- **Schedule & escalations**: weekday sessions at `07:30` (UK) and `14:00` (US) `Europe/London` time, plus Jev escalations capped atomically at 4 per London day.
+
+```
+npm run plan -- status
+npm run plan -- run --market us --mode claude-cli
+npm run plan -- show --market us
+```

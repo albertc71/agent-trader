@@ -14,12 +14,15 @@
     "probe:demo": "node scripts/demo-probe.ts",
     "risk": "node scripts/risk.ts",
     "keys:store-finnhub": "node scripts/store-finnhub-key.ts",
+    "keys:store-claude": "node scripts/store-claude-key.ts",
+    "keys:store-typesafe": "node scripts/store-typesafe-key.ts",
     "market:poll": "node scripts/market-poll.ts",
     "market:snapshot": "node scripts/market-snapshot.ts",
-    "keys:store-typesafe": "node scripts/store-typesafe-key.ts",
-    "jev:calibrate": "node scripts/jev-calibrate.ts"
+    "jev:calibrate": "node scripts/jev-calibrate.ts",
+    "plan": "node scripts/plan.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
     "@napi-rs/keyring": "2.1.2",
     "@typesafe-ai/sdk": "^0.7.0"
   },

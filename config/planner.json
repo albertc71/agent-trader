@@ -1,0 +1,28 @@
+{
+  "mode": "claude-cli",
+  "fallbackToJev": true,
+  "cliModels": {
+    "analyst": "haiku",
+    "researcher": "sonnet",
+    "manager": "opus"
+  },
+  "apiModels": {
+    "analyst": "claude-haiku-4-5",
+    "researcher": "claude-sonnet-4-5",
+    "manager": "claude-opus-4-5"
+  },
+  "maxOutputTokens": {
+    "analyst": 1024,
+    "researcher": 1536,
+    "manager": 2048
+  },
+  "schedule": {
+    "ukTime": "07:30",
+    "usTime": "14:00",
+    "timeZone": "Europe/London",
+    "windowMinutes": 30,
+    "maxJevEscalationsPerDay": 4
+  },
+  "timeoutMs": 120000,
+  "maxOutputBytes": 262144
+}
