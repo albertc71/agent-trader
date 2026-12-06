@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { DashboardState } from './service.ts';
@@ -278,14 +279,14 @@ document.getElementById('kill-btn').addEventListener('click', async (e) => {
   const on = e.currentTarget.dataset.nextOn === 'true';
   await fetch('/api/kill-switch', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF_TOKEN },
     body: JSON.stringify({ on, reason: 'dashboard' }),
   });
   await refresh();
 });
 
 document.getElementById('tick-btn').addEventListener('click', async () => {
-  await fetch('/api/tick', { method: 'POST' });
+  await fetch('/api/tick', { method: 'POST', headers: { 'x-csrf-token': CSRF_TOKEN } });
   await refresh();
 });
 
@@ -314,17 +315,44 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
 }
 
 export function createDashboardServer(controller: DashboardController) {
+  const csrfToken = randomBytes(24).toString('hex');
+  const htmlWithToken = DASHBOARD_HTML.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
+  let boundPort: number | null = null;
+
+  function isAllowedHost(hostHeader: string | undefined): boolean {
+    if (!hostHeader) return false;
+    if (boundPort !== null && hostHeader === `127.0.0.1:${boundPort}`) return true;
+    return hostHeader === '127.0.0.1';
+  }
+
+  function isAllowedOrigin(originHeader: string | undefined): boolean {
+    if (!originHeader) return true;
+    if (boundPort !== null && originHeader === `http://127.0.0.1:${boundPort}`) return true;
+    return originHeader === 'http://127.0.0.1';
+  }
+
   const server: Server = createServer(async (req, res) => {
+    if (!isAllowedHost(req.headers.host)) {
+      sendJson(res, 403, { error: 'Forbidden host' });
+      return;
+    }
     const url = req.url?.split('?')[0] ?? '/';
     try {
       if (req.method === 'GET' && url === '/') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(DASHBOARD_HTML);
+        res.end(htmlWithToken);
         return;
       }
       if (req.method === 'GET' && url === '/api/state') {
         sendJson(res, 200, controller.getState());
         return;
+      }
+      if (req.method === 'POST') {
+        const token = req.headers['x-csrf-token'];
+        if (token !== csrfToken || !isAllowedOrigin(req.headers.origin)) {
+          sendJson(res, 403, { error: 'Invalid CSRF token or origin' });
+          return;
+        }
       }
       if (req.method === 'POST' && url === '/api/kill-switch') {
         const body = await readJsonBody(req);
@@ -358,6 +386,7 @@ export function createDashboardServer(controller: DashboardController) {
     });
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+    boundPort = actualPort;
     return { host: '127.0.0.1', port: actualPort, url: `http://127.0.0.1:${actualPort}` };
   }
 
@@ -367,5 +396,5 @@ export function createDashboardServer(controller: DashboardController) {
     });
   }
 
-  return { server, listen, close };
+  return { server, csrfToken, listen, close };
 }

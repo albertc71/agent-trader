@@ -12,6 +12,19 @@ CREATE TABLE IF NOT EXISTS screened_news (
   screened_at TEXT NOT NULL,
   PRIMARY KEY (news_id, symbol)
 );
+CREATE TABLE IF NOT EXISTS screened_filings (
+  accession TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  screened_at TEXT NOT NULL,
+  PRIMARY KEY (accession, symbol)
+);
+CREATE TABLE IF NOT EXISTS submitted_early_exits (
+  london_date TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  position_id INTEGER NOT NULL,
+  submitted_at TEXT NOT NULL,
+  PRIMARY KEY (london_date, symbol, position_id)
+);
 CREATE TABLE IF NOT EXISTS loop_events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -40,6 +53,10 @@ export function openLoopStore(dbPath: string) {
 
   const hasNewsStmt = db.prepare('SELECT 1 FROM screened_news WHERE news_id = ? AND symbol = ? LIMIT 1');
   const markNewsStmt = db.prepare('INSERT OR IGNORE INTO screened_news (news_id, symbol, screened_at) VALUES (?, ?, ?)');
+  const hasFilingStmt = db.prepare('SELECT 1 FROM screened_filings WHERE accession = ? AND symbol = ? LIMIT 1');
+  const markFilingStmt = db.prepare('INSERT OR IGNORE INTO screened_filings (accession, symbol, screened_at) VALUES (?, ?, ?)');
+  const hasExitStmt = db.prepare('SELECT 1 FROM submitted_early_exits WHERE london_date = ? AND symbol = ? AND position_id = ? LIMIT 1');
+  const markExitStmt = db.prepare('INSERT OR IGNORE INTO submitted_early_exits (london_date, symbol, position_id, submitted_at) VALUES (?, ?, ?, ?)');
   const insertEventStmt = db.prepare('INSERT INTO loop_events (at, kind, symbol, summary, detail) VALUES (?, ?, ?, ?, ?)');
   const listEventsStmt = db.prepare('SELECT seq, at, kind, symbol, summary, detail FROM loop_events ORDER BY seq DESC LIMIT ?');
 
@@ -49,6 +66,18 @@ export function openLoopStore(dbPath: string) {
     },
     markNewsScreened(newsId: number, symbol: string, at: string) {
       markNewsStmt.run(newsId, symbol, at);
+    },
+    isFilingScreened(accession: string, symbol: string): boolean {
+      return Boolean(hasFilingStmt.get(accession, symbol));
+    },
+    markFilingScreened(accession: string, symbol: string, at: string) {
+      markFilingStmt.run(accession, symbol, at);
+    },
+    isEarlyExitSubmitted(day: string, symbol: string, positionId: number): boolean {
+      return Boolean(hasExitStmt.get(day, symbol, positionId));
+    },
+    markEarlyExitSubmitted(day: string, symbol: string, positionId: number, at: string) {
+      markExitStmt.run(day, symbol, positionId, at);
     },
     logEvent(at: string, kind: string, symbol: string | null, summary: string, detail: string | null = null) {
       insertEventStmt.run(at, kind, symbol, summary, detail);

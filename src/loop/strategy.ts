@@ -29,14 +29,19 @@ export function sizeProposalCents(params: {
   equityCents: number;
   perStockPct: number;
   conviction: number;
+  maxOrderCents?: number | null;
 }): number {
-  const { equityCents, perStockPct, conviction } = params;
+  const { equityCents, perStockPct, conviction, maxOrderCents } = params;
   if (!Number.isSafeInteger(equityCents) || equityCents <= 0) return 0;
   if (typeof perStockPct !== 'number' || !Number.isFinite(perStockPct) || perStockPct <= 0) return 0;
   if (typeof conviction !== 'number' || !Number.isFinite(conviction) || conviction <= 0) return 0;
   const clampedConviction = Math.min(1, conviction);
   const maxStockCents = Math.floor((equityCents * Math.round(perStockPct * 100)) / 10_000);
-  return Math.floor(maxStockCents * clampedConviction);
+  const sized = Math.floor(maxStockCents * clampedConviction);
+  if (typeof maxOrderCents === 'number' && Number.isSafeInteger(maxOrderCents) && maxOrderCents > 0) {
+    return Math.min(sized, maxOrderCents);
+  }
+  return sized;
 }
 
 export interface ChartScreenSummary {
@@ -59,8 +64,9 @@ export function evaluateBuyCandidate(params: {
   stockInputs: StockInputs;
   riskConfig: RiskConfig;
   now: Date;
+  maxOrderCents?: number | null;
 }): BuyCandidateDecision {
-  const { stock, plan, snapshot, chartScreen, news, account, stockInputs, riskConfig, now } = params;
+  const { stock, plan, snapshot, chartScreen, news, account, stockInputs, riskConfig, now, maxOrderCents } = params;
   const today = londonDate(now);
 
   if (!plan || plan.date !== today || plan.market !== (stock.market === 'UK' ? 'uk' : 'us')) {
@@ -113,6 +119,7 @@ export function evaluateBuyCandidate(params: {
     equityCents: account.equityCents,
     perStockPct: riskConfig.perStockPct,
     conviction: planned.conviction,
+    maxOrderCents,
   });
   if (notionalCents <= 0) {
     return { propose: false, reason: 'Sized notional is 0 cents' };

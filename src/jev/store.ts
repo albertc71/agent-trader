@@ -61,6 +61,12 @@ export function openJevStore(dbPath: string) {
   const countEscalationsStmt = db.prepare(
     'SELECT COUNT(*) AS count FROM news_screens WHERE london_date = ? AND requested_replan = 1',
   );
+  const sumNewsCostStmt = db.prepare(
+    'SELECT COALESCE(SUM(cost_micros), 0) AS total FROM news_screens WHERE london_date = ?',
+  );
+  const sumChartCostStmt = db.prepare(
+    'SELECT COALESCE(SUM(cost_micros), 0) AS total FROM chart_screens WHERE london_date = ?',
+  );
   const insertNewsStmt = db.prepare(`
     INSERT INTO news_screens (
       screened_at, london_date, symbol, ticker_forward, ticker_reversed,
@@ -91,6 +97,12 @@ export function openJevStore(dbPath: string) {
   function escalationsOn(day: string): number {
     const row = countEscalationsStmt.get(day) as { count: number };
     return row.count;
+  }
+
+  function costMicrosOn(day: string): number {
+    const news = (sumNewsCostStmt.get(day) as { total: number }).total;
+    const chart = (sumChartCostStmt.get(day) as { total: number }).total;
+    return news + chart;
   }
 
   function recordNewsScreenAndApplyPolicy(params: {
@@ -238,18 +250,26 @@ export function openJevStore(dbPath: string) {
     }));
   }
 
+  function earlyExitSymbolsOn(day: string): string[] {
+    return (db.prepare(
+      "SELECT DISTINCT symbol FROM news_screens WHERE london_date = ? AND proposed_exit = 1 AND symbol != 'none'",
+    ).all(day) as { symbol: string }[]).map(row => row.symbol);
+  }
+
   function close() {
     db.close();
   }
 
   return {
     escalationsOn,
+    costMicrosOn,
     recordNewsScreenAndApplyPolicy,
     recordChartScreen,
     recentNewsForRiskEngine,
     latestChartScreen,
     recentNewsScreens,
     recentChartScreens,
+    earlyExitSymbolsOn,
     close,
   };
 }

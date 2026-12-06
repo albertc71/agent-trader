@@ -1,6 +1,6 @@
 # agent-trader
 
-A multi-agent trader for eToro. So far it has its eToro Demo broker adapter (the routes it may call, the transport, the broker that reads eToro's answers, a SQLite order journal and the key store), its risk engine (the gates every order passes, the kill switch and the AI spend cap), its market data and news feeds, its Jev fast-lane screening module, and its slow planning lane. Later parts add the trading loop with its dashboard.
+A multi-agent trader for eToro. It includes its eToro Demo broker adapter (the routes it may call, the transport, the broker that reads eToro's answers, a SQLite order journal and the key store), its risk engine (the gates every order passes, the kill switch and the AI spend cap), its market data and news feeds, its Jev fast-lane screening module, its slow planning lane, and the trading loop with its `127.0.0.1` dashboard.
 
 Requirements: Windows, Node 22.18 or newer. TypeScript runs through Node's type stripping, so there is no build step.
 
@@ -107,7 +107,7 @@ The slow planning lane (`src/planner/`) runs TradingAgents v0.7.1 roles to produ
   - `claude-api`: runs via `@anthropic-ai/sdk` with structured outputs (`output_config.format` and `output_config.effort`) using `ANTHROPIC_API_KEY` or Credential Manager entry `anthropic-api-key` (`npm run keys:store-claude`), reserving worst-case micro-dollars and settling actual token usage against `aiDailySpendCapUsd` (US$3/day) in `data/risk.sqlite`.
   - `jev-only`: deterministic/Jev-only fallback from code-computed indicators, buckets, and Jev screening signals. Also used automatically when `fallbackToJev` is true and the primary mode is unavailable or capped. No command supplies plan-time Jev signals yet, so with `jevFallbackCanPermitBuys` set to `false` (default) `jev-only` and fallback plans hold every stock; set `"jevFallbackCanPermitBuys": true` in `config/planner.json` or pass `--allow-jev-buys` / `--no-allow-jev-buys` to `npm run plan -- run` to let chart setups rate `Overweight` while order-time Jev `entry_match` and the 8 risk gates still check every buy.
 - **Roles & inputs**: per stock, 3 analysts (`claude-haiku-5-5` / `haiku`: technical, news, fundamentals) -> bull/bear researchers and research manager (`claude-sonnet-5-5` / `sonnet`) -> one portfolio manager per session (`claude-opus-5-5` / `opus`). Analysts receive only code-computed numbers, buckets, and dated news/filings, never open-web URLs or tools.
-- **Schedule & escalations**: `npm run plan -- schedule` reports which weekday sessions (`07:30` UK and `14:00` US `Europe/London` time) are currently due; sessions do not run automatically on a timer until the trading loop is built. Jev escalations are capped atomically at `maxEscalationsPerDay` in `config/risk.json` (default 4 per London day).
+- **Schedule & escalations**: `npm run plan -- schedule` reports which weekday sessions (`07:30` UK and `14:00` US `Europe/London` time) are currently due; `npm start` runs due sessions automatically on that schedule. Jev escalations are capped atomically at `maxEscalationsPerDay` in `config/risk.json` (default 4 per London day).
 
 ```
 npm run plan -- status

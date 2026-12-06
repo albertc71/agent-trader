@@ -55,6 +55,7 @@ export interface TradingServiceOptions {
   refreshMetadataIntervalMs?: number;
   readGbpUsdRate?: () => Promise<number | null>;
   runPlanner?: typeof runSessionPlan;
+  maxOrderCents?: number | null;
 }
 
 export interface DashboardPosition {
@@ -144,6 +145,7 @@ export function createTradingService(options: TradingServiceOptions) {
     reconcileIntervalMs = RECONCILE_INTERVAL_MS,
     refreshMetadataIntervalMs = DEFAULT_META_REFRESH_MS,
     runPlanner = runSessionPlan,
+    maxOrderCents = null,
   } = options;
 
   const nowDate = () => new Date(clock.now());
@@ -187,7 +189,9 @@ export function createTradingService(options: TradingServiceOptions) {
   let lastReconcileAt: string | null = null;
   let lastError: string | null = null;
   let running = false;
-  let tickInFlight = false;
+  let tickPromise: Promise<void> | null = null;
+  let reconcilePromise: Promise<Intent[]> | null = null;
+  const plannerInFlight = new Map<'uk' | 'us', Promise<void>>();
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   let reconciler: ReturnType<typeof startReconciler> | null = null;
 
@@ -256,39 +260,62 @@ export function createTradingService(options: TradingServiceOptions) {
     } catch (error) {
       loopStore.logEvent(nowIso(), 'error', null, 'Eligibility refresh failed', error instanceof Error ? error.message : 'unknown');
     }
+  }
 
-    const ids = stocks
-      .map(s => marketStore.instrumentId(s.symbol))
-      .filter((id): id is number => id !== null);
-    if (ids.length > 0) {
+  async function buildAccountInputs(portfolio: Portfolio, gbpUsd: number | null): Promise<{ account: AccountInputs; valuationComplete: boolean }> {
+    const at = nowIso();
+    const heldPositions: HeldPosition[] = [];
+    const dashPositions: DashboardPosition[] = [];
+    let positionsValueCents = 0;
+    let valuationComplete = true;
+
+    const unknownIds = portfolio.positions
+      .map(p => p.instrumentId)
+      .filter((id): id is number => id !== null && symbolForInstrumentId(id).startsWith('ID:'));
+    if (unknownIds.length > 0) {
       try {
-        const instruments = await broker.instruments(ids);
+        const instruments = await broker.instruments(unknownIds);
         for (const inst of instruments) {
           if (typeof inst.instrumentId === 'number' && typeof inst.symbol === 'string') {
             symbolByInstrumentId.set(inst.instrumentId, inst.symbol);
           }
         }
-      } catch (error) {
-        loopStore.logEvent(nowIso(), 'error', null, 'Instruments refresh failed', error instanceof Error ? error.message : 'unknown');
-      }
+      } catch { /* handled below via valuationComplete */ }
     }
-  }
 
-  async function buildAccountInputs(portfolio: Portfolio, gbpUsd: number | null): Promise<AccountInputs> {
-    const at = nowIso();
-    const heldPositions: HeldPosition[] = [];
-    const dashPositions: DashboardPosition[] = [];
-    let positionsValueCents = 0;
+    const unpricedIds = portfolio.positions
+      .map(p => p.instrumentId)
+      .filter((id): id is number => id !== null && marketStore.latestRate(id, at) === null);
+    const fallbackPrices = new Map<number, number>();
+    if (unpricedIds.length > 0) {
+      try {
+        const rates = await broker.rates(unpricedIds);
+        for (const r of rates) {
+          const p = r.lastExecution ?? (r.ask > 0 && r.bid > 0 ? (r.ask + r.bid) / 2 : null);
+          if (typeof p === 'number' && Number.isFinite(p) && p > 0) fallbackPrices.set(r.instrumentId, p);
+        }
+      } catch { /* handled below via valuationComplete */ }
+    }
 
     for (const pos of portfolio.positions) {
       const symbol = symbolForInstrumentId(pos.instrumentId);
-      const stock = stocks.find(s => s.symbol === symbol);
-      const unitRate = stock ? usdPerQuoteUnitFor(stock, gbpUsd) : 1;
+      const isUnknownSymbol = pos.instrumentId === null || symbol === 'UNKNOWN' || symbol.startsWith('ID:');
+      const isUk = symbol.toUpperCase().endsWith('.L');
+      const unitRate = isUnknownSymbol ? null : isUk ? (gbpUsd && gbpUsd > 0 ? Number((gbpUsd / 100).toFixed(10)) : null) : 1;
       const storedRate = pos.instrumentId ? marketStore.latestRate(pos.instrumentId, at) : null;
-      const currentPrice = storedRate ? observe(storedRate).price : pos.openRate;
-      const valueCents = pos.units && currentPrice && unitRate
-        ? Math.round(pos.units * currentPrice * unitRate * 100)
-        : 0;
+      const currentPrice = storedRate
+        ? observe(storedRate).price
+        : (pos.instrumentId ? fallbackPrices.get(pos.instrumentId) ?? pos.openRate : pos.openRate);
+
+      let valueCents = 0;
+      if (pos.units !== null && pos.units > 0) {
+        if (currentPrice === null || !(currentPrice > 0) || unitRate === null || !(unitRate > 0)) {
+          valuationComplete = false;
+        } else {
+          valueCents = Math.round(pos.units * currentPrice * unitRate * 100);
+        }
+      }
+
       positionsValueCents += valueCents;
       heldPositions.push({
         positionId: pos.positionId,
@@ -311,20 +338,33 @@ export function createTradingService(options: TradingServiceOptions) {
 
     const heldOrdersCents = portfolio.heldOrders.reduce((sum, h) => sum + h.cents, 0);
     const equityCents = portfolio.cashCents + heldOrdersCents + positionsValueCents;
-    lastAccount = {
-      at,
-      equityCents,
-      cashCents: portfolio.cashCents,
-      positions: dashPositions,
-    };
+    if (valuationComplete) {
+      lastAccount = {
+        at,
+        equityCents,
+        cashCents: portfolio.cashCents,
+        positions: dashPositions,
+      };
+    }
 
     return {
-      at,
-      equityCents,
-      cashCents: portfolio.cashCents,
-      heldOrders: portfolio.heldOrders,
-      positions: heldPositions,
+      valuationComplete,
+      account: {
+        at,
+        equityCents,
+        cashCents: portfolio.cashCents,
+        heldOrders: portfolio.heldOrders,
+        positions: heldPositions,
+      },
     };
+  }
+
+  function schedulePlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger) {
+    if (plannerInFlight.has(market)) return;
+    const p = runPlanForMarket(market, trigger)
+      .then(() => undefined)
+      .finally(() => { plannerInFlight.delete(market); });
+    plannerInFlight.set(market, p);
   }
 
   async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger) {
@@ -376,81 +416,126 @@ export function createTradingService(options: TradingServiceOptions) {
       }
     }
 
+    async function screenOneItem(params: {
+      feedStock: WatchedStock;
+      headline: string;
+      summary: string | null;
+      publisher: string | null;
+      source: string | null;
+      publishedAt: string;
+      markScreened: () => void;
+    }) {
+      const minutes = ageMinutes(params.publishedAt, now);
+      const result = await jevScreener!.screenNewsItem({
+        item: {
+          headline: params.headline,
+          summary: params.summary,
+          publisher: params.publisher,
+          source: params.source,
+          ageMinutes: minutes,
+          ageBucket: ageBucket(minutes),
+        },
+        watchlist: stocks.map(s => s.symbol),
+        theses,
+      });
+      const isHeld = account.positions.some(p => p.symbol === result.ticker);
+      const recorded = jevStore.recordNewsScreenAndApplyPolicy({
+        result,
+        headline: params.headline,
+        at: now,
+        isHeld,
+        thresholds: {
+          newsBlockScore: riskConfig.newsBlockScore,
+          escalateScore: riskConfig.escalateScore,
+          maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
+        },
+      });
+      params.markScreened();
+      loopStore.logEvent(
+        at,
+        'jev-news',
+        result.ticker,
+        `Screened ${params.source ?? 'news'} (${result.direction}, mat=${result.material.toFixed(2)}, esc=${result.escalate.toFixed(2)})`,
+        params.headline,
+      );
+
+      if (recorded.action.proposeEarlyExit) {
+        const heldPos = account.positions.find(p => p.symbol === recorded.action.symbol) ?? null;
+        const instId = heldPos?.instrumentId ?? marketStore.instrumentId(recorded.action.symbol);
+        const snap = snapshotsBySymbol.get(recorded.action.symbol);
+        const elig = eligibilityBySymbol.get(recorded.action.symbol);
+        if (heldPos && instId) {
+          try {
+            const exitResult = await placeEarlyExitThroughRiskEngine({
+              action: recorded.action,
+              riskEngine,
+              journal,
+              broker,
+              position: heldPos,
+              market: {
+                instrumentId: instId,
+                exchangeOpen: snap?.session === 'open',
+                currentlyTradable: elig?.canClose ?? false,
+              },
+            });
+            if (exitResult.placed) {
+              if (exitResult.closeResult.approved) {
+                loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
+              }
+              loopStore.logEvent(at, 'early-exit', heldPos.symbol, 'Placed early exit on contradicting news', JSON.stringify(exitResult.closeResult));
+            }
+          } catch (error) {
+            loopStore.logEvent(at, 'error', heldPos.symbol, 'Early exit failed', error instanceof Error ? error.message : 'unknown');
+          }
+        }
+      }
+
+      if (recorded.action.requestReplan) {
+        const targetStock = result.ticker !== 'none'
+          ? stocks.find(s => s.symbol === result.ticker) ?? params.feedStock
+          : params.feedStock;
+        const admission = admitEscalation(plannerStore, riskConfig.maxEscalationsPerDay, now, params.headline);
+        if (admission.admitted) {
+          schedulePlanForMarket(targetStock.market === 'UK' ? 'uk' : 'us', 'jev-escalation');
+        }
+      }
+    }
+
     for (const stock of stocks) {
       if (!hasNewsFeed(stock)) continue;
       const items = marketStore.news(stock.symbol, at, 24 * 60 * 60_000);
       for (const item of items) {
         if (loopStore.isNewsScreened(item.id, stock.symbol)) continue;
         try {
-          const minutes = ageMinutes(item.publishedAt, now);
-          const result = await jevScreener.screenNewsItem({
-            item: {
-              headline: item.headline,
-              summary: item.summary,
-              publisher: item.publisher,
-              source: item.source,
-              ageMinutes: minutes,
-              ageBucket: ageBucket(minutes),
-            },
-            watchlist: stocks.map(s => s.symbol),
-            theses,
-          });
-          const isHeld = account.positions.some(p => p.symbol === result.ticker);
-          const recorded = jevStore.recordNewsScreenAndApplyPolicy({
-            result,
+          await screenOneItem({
+            feedStock: stock,
             headline: item.headline,
-            at: now,
-            isHeld,
-            thresholds: {
-              newsBlockScore: riskConfig.newsBlockScore,
-              escalateScore: riskConfig.escalateScore,
-              maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
-            },
+            summary: item.summary,
+            publisher: item.publisher,
+            source: item.source,
+            publishedAt: item.publishedAt,
+            markScreened: () => loopStore.markNewsScreened(item.id, stock.symbol, at),
           });
-          loopStore.markNewsScreened(item.id, stock.symbol, at);
-          loopStore.logEvent(
-            at,
-            'jev-news',
-            result.ticker,
-            `Screened news (${result.direction}, mat=${result.material.toFixed(2)}, esc=${result.escalate.toFixed(2)})`,
-            item.headline,
-          );
-
-          if (recorded.action.proposeEarlyExit) {
-            const heldPos = account.positions.find(p => p.symbol === recorded.action.symbol) ?? null;
-            const instId = heldPos?.instrumentId ?? marketStore.instrumentId(recorded.action.symbol);
-            const snap = snapshotsBySymbol.get(recorded.action.symbol);
-            const elig = eligibilityBySymbol.get(recorded.action.symbol);
-            if (heldPos && instId) {
-              const exitResult = await placeEarlyExitThroughRiskEngine({
-                action: recorded.action,
-                riskEngine,
-                journal,
-                broker,
-                position: heldPos,
-                market: {
-                  instrumentId: instId,
-                  exchangeOpen: snap?.session === 'open',
-                  currentlyTradable: elig?.canClose ?? false,
-                },
-              });
-              if (exitResult.placed) {
-                loopStore.logEvent(at, 'early-exit', heldPos.symbol, 'Placed early exit on contradicting news', JSON.stringify(exitResult.closeResult));
-              }
-            }
-          }
-
-          if (recorded.action.requestReplan && result.ticker !== 'none') {
-            const targetStock = stocks.find(s => s.symbol === result.ticker);
-            if (targetStock) {
-              const admission = admitEscalation(plannerStore, riskConfig.maxEscalationsPerDay, now, item.headline);
-              if (admission.admitted) {
-                await runPlanForMarket(targetStock.market === 'UK' ? 'uk' : 'us', 'jev-escalation');
-              }
-            }
-          }
         } catch (error) {
           loopStore.logEvent(at, 'error', stock.symbol, 'Jev news screen failed', error instanceof Error ? error.message : 'unknown');
+        }
+      }
+
+      const filings = marketStore.filings(stock.symbol, at, 7 * 24 * 60 * 60_000);
+      for (const filing of filings) {
+        if (loopStore.isFilingScreened(filing.accession, stock.symbol)) continue;
+        try {
+          await screenOneItem({
+            feedStock: stock,
+            headline: `${filing.form}${filing.description ? `: ${filing.description}` : ''}`,
+            summary: null,
+            publisher: 'SEC EDGAR',
+            source: 'sec-edgar',
+            publishedAt: filing.acceptedAt ?? `${filing.filedOn}T00:00:00.000Z`,
+            markScreened: () => loopStore.markFilingScreened(filing.accession, stock.symbol, at),
+          });
+        } catch (error) {
+          loopStore.logEvent(at, 'error', stock.symbol, 'Jev filing screen failed', error instanceof Error ? error.message : 'unknown');
         }
       }
     }
@@ -495,144 +580,210 @@ export function createTradingService(options: TradingServiceOptions) {
   }
 
   async function runReconcile() {
-    try {
-      const open = await journal.reconcile(reconcilingBroker);
-      lastReconcileAt = nowIso();
-      return open;
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : 'reconcile failed';
-      loopStore.logEvent(nowIso(), 'error', null, 'Reconciliation failed', lastError);
-      return journal.unresolved();
-    }
+    if (reconcilePromise) return reconcilePromise;
+    reconcilePromise = (async () => {
+      try {
+        const open = await journal.reconcile(reconcilingBroker);
+        lastReconcileAt = nowIso();
+        return open;
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : 'reconcile failed';
+        loopStore.logEvent(nowIso(), 'error', null, 'Reconciliation failed', lastError);
+        return journal.unresolved();
+      } finally {
+        reconcilePromise = null;
+      }
+    })();
+    return reconcilePromise;
   }
 
   async function tick() {
-    if (tickInFlight) return;
-    tickInFlight = true;
-    try {
-      const now = nowDate();
-      const at = now.toISOString();
-      const today = londonDate(now);
+    if (tickPromise) return tickPromise;
+    tickPromise = (async () => {
+      try {
+        const now = nowDate();
+        const at = now.toISOString();
+        const today = londonDate(now);
 
-      // 1. Poll eToro market data, Finnhub news, and SEC filings.
-      await poller.runDue();
-      await refreshMetadataIfNeeded();
+        // 1. Poll eToro market data, Finnhub news, and SEC filings.
+        await poller.runDue();
+        await refreshMetadataIfNeeded();
 
-      // 2. Refresh portfolio and mark equity for loss rules (and forced close on 10% halt).
-      const portfolio = await broker.portfolio();
-      const hasUk = stocks.some(s => s.market === 'UK');
-      const gbpUsd = hasUk ? await getGbpUsdRate() : null;
-      const account = await buildAccountInputs(portfolio, gbpUsd);
-      const equityResult = riskEngine.markEquity(account);
+        // 2. Refresh portfolio and mark equity only when every open position is valued in USD.
+        const portfolio = await broker.portfolio();
+        const needsGbpUsd = stocks.some(s => s.market === 'UK') || portfolio.positions.length > 0;
+        const gbpUsd = needsGbpUsd ? await getGbpUsdRate() : null;
+        const { account, valuationComplete } = await buildAccountInputs(portfolio, gbpUsd);
 
-      if (equityResult.closeAll.length > 0) {
-        for (const pos of equityResult.closeAll) {
-          if (!pos.instrumentId) continue;
-          const open = sessionState(marketStore, pos.instrumentId, at) === 'open';
-          const elig = eligibilityBySymbol.get(pos.symbol);
-          await riskEngine.placeClose(journal, broker, pos, {
-            instrumentId: pos.instrumentId,
-            exchangeOpen: open,
-            currentlyTradable: elig?.canClose ?? true,
-          });
+        if (!valuationComplete) {
+          lastError = 'Incomplete position valuation in USD; skipping equity mark and new buys';
+          loopStore.logEvent(at, 'error', null, lastError);
+        } else {
+          const equityResult = riskEngine.markEquity(account);
+          if (equityResult.closeAll.length > 0) {
+            for (const pos of equityResult.closeAll) {
+              if (!pos.instrumentId) continue;
+              const open = sessionState(marketStore, pos.instrumentId, at) === 'open';
+              const elig = eligibilityBySymbol.get(pos.symbol);
+              try {
+                await riskEngine.placeClose(journal, broker, pos, {
+                  instrumentId: pos.instrumentId,
+                  exchangeOpen: open,
+                  currentlyTradable: elig?.canClose ?? true,
+                });
+              } catch (error) {
+                loopStore.logEvent(at, 'error', pos.symbol, 'Forced close skipped', error instanceof Error ? error.message : 'unknown');
+              }
+            }
+          }
         }
-      }
 
-      // 3. Run scheduled planner if due.
-      for (const market of dueScheduledMarkets(plannerStore, plannerConfig, now)) {
-        await runPlanForMarket(market, 'scheduled');
-      }
+        // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
+        for (const market of dueScheduledMarkets(plannerStore, plannerConfig, now)) {
+          schedulePlanForMarket(market, 'scheduled');
+        }
 
-      // 4. Build current snapshots & run Jev screening.
-      const snapshotsBySymbol = new Map<string, Snapshot>();
-      for (const stock of stocks) {
-        snapshotsBySymbol.set(stock.symbol, buildSnapshot(marketStore, stock, now));
-      }
+        // 4. Build current snapshots & run Jev screening.
+        const snapshotsBySymbol = new Map<string, Snapshot>();
+        for (const stock of stocks) {
+          snapshotsBySymbol.set(stock.symbol, buildSnapshot(marketStore, stock, now));
+        }
 
-      await screenNewsWithJev(account, snapshotsBySymbol);
+        await screenNewsWithJev(account, snapshotsBySymbol);
 
-      const plans = {
-        uk: plannerStore.latestPlan(today, 'uk'),
-        us: plannerStore.latestPlan(today, 'us'),
-      };
+        // Retry any blocked same-day early exits while the position is still held.
+        for (const sym of jevStore.earlyExitSymbolsOn(today)) {
+          const heldPos = account.positions.find(p => p.symbol === sym);
+          if (!heldPos || loopStore.isEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId)) continue;
+          const instId = heldPos.instrumentId ?? marketStore.instrumentId(heldPos.symbol);
+          if (!instId) continue;
+          const snap = snapshotsBySymbol.get(heldPos.symbol);
+          const elig = eligibilityBySymbol.get(heldPos.symbol);
+          try {
+            const exitResult = await placeEarlyExitThroughRiskEngine({
+              action: { symbol: heldPos.symbol, blockBuy: true, proposeEarlyExit: true, requestReplan: false },
+              riskEngine,
+              journal,
+              broker,
+              position: heldPos,
+              market: {
+                instrumentId: instId,
+                exchangeOpen: snap?.session === 'open',
+                currentlyTradable: elig?.canClose ?? false,
+              },
+            });
+            if (exitResult.placed) {
+              if (exitResult.closeResult.approved) {
+                loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
+              }
+              loopStore.logEvent(at, 'early-exit', heldPos.symbol, 'Retried early exit on contradicting news', JSON.stringify(exitResult.closeResult));
+            }
+          } catch (error) {
+            loopStore.logEvent(at, 'error', heldPos.symbol, 'Early exit retry failed', error instanceof Error ? error.message : 'unknown');
+          }
+        }
 
-      await screenChartsWithJev(plans, snapshotsBySymbol);
-
-      // 5. Evaluate strategy rules -> sizer -> 8 risk gates -> journal/broker.
-      for (const stock of stocks) {
-        const plan = stock.market === 'UK' ? plans.uk : plans.us;
-        const snapshot = snapshotsBySymbol.get(stock.symbol) ?? null;
-        const instrumentId = snapshot?.instrumentId ?? marketStore.instrumentId(stock.symbol);
-        if (instrumentId === null) continue;
-
-        const storedRate = marketStore.latestRate(instrumentId, at);
-        const elig = eligibilityBySymbol.get(stock.symbol);
-        const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
-        const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
-
-        const stockInputs: StockInputs = {
-          symbol: stock.symbol,
-          instrumentId,
-          exchangeOpen: sessionState(marketStore, instrumentId, at) === 'open',
-          currentlyTradable: elig?.canOpen ?? false,
-          quote: storedRate ? { instrumentId: storedRate.instrumentId, ask: storedRate.ask, bid: storedRate.bid, at: storedRate.quotedAt } : null,
-          usdPerQuoteUnit: usdPerQuoteUnitFor(stock, gbpUsd),
-          eligibility: elig && elig.instrumentId !== null
-            ? { instrumentId: elig.instrumentId, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
-            : null,
-          chartCondition: plan?.stocks[stock.symbol]
-            ? evaluateChartCondition(plan.stocks[stock.symbol].entryCondition, snapshot)
-            : false,
-          entryMatch: chartScreen?.entryMatch ?? null,
-          invalidated: chartScreen?.invalidated ?? null,
-          news,
+        const plans = {
+          uk: plannerStore.latestPlan(today, 'uk'),
+          us: plannerStore.latestPlan(today, 'us'),
         };
 
-        const decision = evaluateBuyCandidate({
-          stock,
-          plan,
-          snapshot,
-          chartScreen,
-          news,
-          account,
-          stockInputs,
-          riskConfig,
-          now,
-        });
+        await screenChartsWithJev(plans, snapshotsBySymbol);
 
-        if (!decision.propose) continue;
+        // 5. Evaluate strategy rules -> sizer -> 8 risk gates -> journal/broker.
+        if (valuationComplete) {
+          const openExposureIds = new Set(
+            journal.openExposure()
+              .map(i => (i.payload as { instrumentId?: number } | null)?.instrumentId)
+              .filter((id): id is number => typeof id === 'number'),
+          );
 
-        loopStore.logEvent(
-          at,
-          'proposal',
-          stock.symbol,
-          `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${decision.entryCondition}, conv=${decision.conviction.toFixed(2)})`,
-        );
+          for (const stock of stocks) {
+            const plan = stock.market === 'UK' ? plans.uk : plans.us;
+            const snapshot = snapshotsBySymbol.get(stock.symbol) ?? null;
+            const instrumentId = snapshot?.instrumentId ?? marketStore.instrumentId(stock.symbol);
+            if (instrumentId === null) continue;
 
-        const placed = await riskEngine.placeBuy(journal, broker, decision.proposal, {
-          account,
-          stock: stockInputs,
-          plan: plan ? { date: plan.date, market: plan.market, ratings: plan.ratings } : null,
-        });
+            // Skip stocks already held or carrying open journal exposure so the dashboard isn't flooded.
+            if (account.positions.some(p => p.symbol === stock.symbol || p.instrumentId === instrumentId)) continue;
+            if (openExposureIds.has(instrumentId)) continue;
 
-        loopStore.logEvent(
-          at,
-          placed.verdict.approved ? 'order' : 'blocked',
-          stock.symbol,
-          placed.verdict.approved
-            ? `Order ${placed.intent?.state ?? 'submitted'} (${placed.intent?.id ?? 'none'})`
-            : `Blocked at gate ${placed.verdict.gate}: ${placed.verdict.reason}`,
-        );
+            const storedRate = marketStore.latestRate(instrumentId, at);
+            const elig = eligibilityBySymbol.get(stock.symbol);
+            const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
+            const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
+
+            const stockInputs: StockInputs = {
+              symbol: stock.symbol,
+              instrumentId,
+              exchangeOpen: sessionState(marketStore, instrumentId, at) === 'open',
+              currentlyTradable: elig?.canOpen ?? false,
+              quote: storedRate ? { instrumentId: storedRate.instrumentId, ask: storedRate.ask, bid: storedRate.bid, at: storedRate.quotedAt } : null,
+              usdPerQuoteUnit: usdPerQuoteUnitFor(stock, gbpUsd),
+              eligibility: elig && elig.instrumentId !== null
+                ? { instrumentId: elig.instrumentId, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
+                : null,
+              chartCondition: plan?.stocks[stock.symbol]
+                ? evaluateChartCondition(plan.stocks[stock.symbol].entryCondition, snapshot)
+                : false,
+              entryMatch: chartScreen?.entryMatch ?? null,
+              invalidated: chartScreen?.invalidated ?? null,
+              news,
+            };
+
+            const decision = evaluateBuyCandidate({
+              stock,
+              plan,
+              snapshot,
+              chartScreen,
+              news,
+              account,
+              stockInputs,
+              riskConfig,
+              now,
+              maxOrderCents,
+            });
+
+            if (!decision.propose) continue;
+
+            loopStore.logEvent(
+              at,
+              'proposal',
+              stock.symbol,
+              `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${decision.entryCondition}, conv=${decision.conviction.toFixed(2)})`,
+            );
+
+            try {
+              const placed = await riskEngine.placeBuy(journal, broker, decision.proposal, {
+                account,
+                stock: stockInputs,
+                plan: plan ? { date: plan.date, market: plan.market, ratings: plan.ratings } : null,
+              });
+
+              loopStore.logEvent(
+                at,
+                placed.verdict.approved ? 'order' : 'blocked',
+                stock.symbol,
+                placed.verdict.approved
+                  ? `Order ${placed.intent?.state ?? 'submitted'} (${placed.intent?.id ?? 'none'})`
+                  : `Blocked at gate ${placed.verdict.gate}: ${placed.verdict.reason}`,
+              );
+            } catch (error) {
+              loopStore.logEvent(at, 'error', stock.symbol, 'Buy submission failed', error instanceof Error ? error.message : 'unknown');
+            }
+          }
+        }
+
+        lastTickAt = at;
+        if (valuationComplete) lastError = null;
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : 'tick failed';
+        loopStore.logEvent(nowIso(), 'error', null, 'Loop tick failed', lastError);
+      } finally {
+        tickPromise = null;
       }
-
-      lastTickAt = at;
-      lastError = null;
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : 'tick failed';
-      loopStore.logEvent(nowIso(), 'error', null, 'Loop tick failed', lastError);
-    } finally {
-      tickInFlight = false;
-    }
+    })();
+    return tickPromise;
   }
 
   async function start() {
@@ -655,7 +806,15 @@ export function createTradingService(options: TradingServiceOptions) {
     tickTimer.unref();
   }
 
-  function stop() {
+  async function flush() {
+    await Promise.allSettled([
+      tickPromise,
+      reconcilePromise,
+      ...plannerInFlight.values(),
+    ]);
+  }
+
+  async function stop() {
     running = false;
     if (tickTimer) {
       clearInterval(tickTimer);
@@ -665,6 +824,7 @@ export function createTradingService(options: TradingServiceOptions) {
       reconciler.stop();
       reconciler = null;
     }
+    await flush();
   }
 
   function setKillSwitch(on: boolean, reason = 'dashboard') {
@@ -721,7 +881,7 @@ export function createTradingService(options: TradingServiceOptions) {
         riskEvents: riskStore.events(50),
       },
       spend: {
-        dayMicros: riskStore.spentOn(today),
+        dayMicros: riskStore.spentOn(today) + jevStore.costMicrosOn(today),
         capUsd: riskConfig.aiDailySpendCapUsd,
       },
       limits: riskConfig,
@@ -732,6 +892,7 @@ export function createTradingService(options: TradingServiceOptions) {
   return {
     start,
     stop,
+    flush,
     tick,
     reconcile: runReconcile,
     setKillSwitch,

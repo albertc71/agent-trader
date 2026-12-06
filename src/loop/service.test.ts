@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -244,7 +245,11 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
   const addr = await dashboard.listen(0);
 
   try {
+    service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
     await service.start();
+    await service.flush();
+    // Planner ran asynchronously on start; the next tick sees the saved plan and places the buy.
+    await service.tick();
     assert.equal(openCalls, 1);
     assert.equal(openRequests.length, 1);
 
@@ -252,7 +257,30 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     await service.reconcile();
     assert.ok(lookupCalls >= 1);
 
-    // Verify dashboard HTML and JSON API.
+    // Verify dashboard HTML, CSRF/Host protection, and JSON API.
+    const badHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port: addr.port,
+        path: '/api/state',
+        method: 'GET',
+        headers: { Host: 'evil.example' },
+      }, res => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(badHostStatus, 403);
+
+    const noCsrfRes = await fetch(`${addr.url}/api/kill-switch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ on: true }),
+    });
+    assert.equal(noCsrfRes.status, 403);
+
     const htmlRes = await fetch(addr.url);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
@@ -267,28 +295,30 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     assert.equal(state.plans.us.stocks.AAPL.rating, 'Buy');
     assert.equal(state.jev.newsScreens.length, 1);
     assert.equal(state.jev.chartScreens.length, 1);
+    assert.equal(state.spend.dayMicros, 7);
     assert.equal(state.orders.recentIntents[0].state, 'filled');
 
-    // Toggle kill switch via dashboard API.
+    // Toggle kill switch ON via dashboard API and verify it blocks a new eligible buy.
     const killRes = await fetch(`${addr.url}/api/kill-switch`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-csrf-token': dashboard.csrfToken },
       body: JSON.stringify({ on: true, reason: 'e2e-test' }),
     });
     assert.equal(killRes.status, 200);
     const killState = await killRes.json() as any;
     assert.equal(killState.killSwitch.on, true);
 
-    service.stop();
+    await service.stop();
     await dashboard.close();
     journal.close();
 
-    // Simulate crash/restart with an unknown order in the journal: reopen journal & service,
-    // verify it reconciles without ever resending the unknown order.
+    // Turn kill switch OFF, put AAPL in unknown state (simulating a crash mid-send),
+    // reopen journal & service, and verify AAPL is never resent on restart.
+    riskStore.set('kill_switch', JSON.stringify({ on: false, reasons: [] }));
     const journal2 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
     await journal2.submitOpen(
       { open: async () => { throw new Error('network timeout'); } },
-      { symbol: 'MSFT', instrumentId: 1002, units: 1, limitRate: 400, stopLossRate: 392, takeProfitRate: 416 },
+      { symbol: 'AAPL', instrumentId: 1001, units: 1, limitRate: 205, stopLossRate: 200.9, takeProfitRate: 213.2 },
     );
     assert.equal(journal2.unresolved().length, 1);
     assert.equal(journal2.unresolved()[0].state, 'unknown');
@@ -316,16 +346,151 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
       runPlanner: runPlanner as any,
     });
     await service2.start();
-    // openCalls must still be 1: unknown order was never resent and kill switch is still ON.
+    // openCalls must still be 1: unknown AAPL order was never resent even with kill switch OFF.
     assert.equal(openCalls, 1);
     assert.equal(journal3.unresolved().length, 1);
     assert.equal(journal3.unresolved()[0].state, 'unknown');
 
-    service2.stop();
+    await service2.stop();
     journal3.close();
   } finally {
-    service.stop();
+    await service.stop();
     await dashboard.close().catch(() => {});
+    try { journal.close(); } catch {}
+    try { loopStore.close(); } catch {}
+    try { plannerStore.close(); } catch {}
+    try { jevStore.close(); } catch {}
+    try { marketStore.close(); } catch {}
+    try { riskStore.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Spec safety: incomplete UK valuation never marks bogus zero equity, and blocked early exit retries same London day', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-safety-'));
+  let nowMs = Date.parse('2026-12-07T15:00:00.000Z');
+  const clock = { now: () => nowMs, sleep: async () => {} };
+
+  let exchangeOpen = false;
+  let gbpUsdRate: number | null = null;
+  let closeCalls = 0;
+
+  const broker: EtoroBroker = {
+    async portfolio() {
+      return {
+        cashCents: 500_000,
+        heldOrders: [],
+        positions: [{ positionId: 9001, instrumentId: 7078, units: 100, openRate: 106, stopLossRate: 100, takeProfitRate: 115 }],
+      };
+    },
+    async eligibility(symbols) {
+      return symbols.map(symbol => ({
+        symbol,
+        instrumentId: 7078,
+        canOpen: true,
+        canClose: true,
+        allowOpenPosition: true,
+        allowEntryOrders: true,
+        fractionalUnits: true,
+        maxUnits: 11300,
+        minimumCents: 1000,
+        allowedOrderQuantityType: 'All',
+        unitsQuantityType: 'Fractional',
+      }));
+    },
+    async open() { return { orderId: 1 }; },
+    async lookupOpen() { return { state: 'unknown' }; },
+    async close(_posId, _instId, _reqId, guard) {
+      guard?.();
+      closeCalls++;
+      return { orderId: 9901 };
+    },
+    async lookupClose() { return { state: 'filled', positionId: 9001, remainingUnits: 0 }; },
+    async cancel() { return { accepted: true }; },
+    async editStops() { return { accepted: true }; },
+    async search() {
+      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isOpen: exchangeOpen, isExchangeOpen: exchangeOpen, currentRate: 106 }];
+    },
+    async instruments() { return [{ instrumentId: 7078, symbol: 'VOD.L' }]; },
+    async rates() { return [{ instrumentId: 7078, ask: 68.2, bid: 68.0, lastExecution: 68.1, date: new Date(nowMs - 5_000).toISOString() }]; },
+    async candles() { return { bars: [], rejected: 0 }; },
+  };
+
+  const stocks: WatchedStock[] = [{ symbol: 'VOD.L', market: 'UK' }];
+  const riskConfig = loadRiskConfig(DEFAULT_CONFIG_PATH);
+  const plannerConfig = { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const };
+  const riskStore = openRiskStore(join(dir, 'risk.sqlite'));
+  const marketStore = openMarketStore(join(dir, 'market.sqlite'));
+  const journal = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+  const jevStore = openJevStore(join(dir, 'jev.sqlite'));
+  const plannerStore = openPlannerStore(join(dir, 'planner.sqlite'));
+  const loopStore = openLoopStore(join(dir, 'loop.sqlite'));
+
+  // Seed an initial valid equity reading via riskEngine.markEquity (after creating service below)
+  // so a bogus zero-valued UK position would otherwise trigger a 10% halt.
+
+  // Record a contradicting-news screen for VOD.L today while exchange is closed.
+  jevStore.recordNewsScreenAndApplyPolicy({
+    result: {
+      ticker: 'VOD.L',
+      tickerForward: 'VOD.L',
+      tickerReversed: 'VOD.L',
+      tickerAgreed: true,
+      material: 0.9,
+      direction: 'negative',
+      contradicts: 0.9,
+      promo: 0.0,
+      escalate: 0.2,
+      model: 'jev-latest',
+      inputTokens: 100,
+      outputTokens: 10,
+      costMicros: 4,
+    },
+    headline: 'VOD.L profit warning',
+    at: new Date(nowMs),
+    isHeld: true,
+    thresholds: { newsBlockScore: 0.7, escalateScore: 0.7, maxEscalationsPerDay: 4 },
+  });
+
+  const service = createTradingService({
+    broker,
+    journal,
+    riskStore,
+    riskConfig,
+    marketStore,
+    jevStore,
+    plannerStore,
+    plannerConfig,
+    loopStore,
+    finnhub: null,
+    edgar: null,
+    jevScreener: null,
+    stocks,
+    haltFile: join(dir, 'HALT'),
+    clock,
+    tickIntervalMs: 60_000,
+    reconcileIntervalMs: 60_000,
+    readGbpUsdRate: async () => gbpUsdRate,
+  });
+
+  try {
+    service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
+    await service.start();
+    // 1. GBP/USD was null, so valuationComplete is false: must NOT mark bogus 500,000 equity or trigger halt!
+    assert.equal(riskStore.lossState().halted, false);
+    assert.equal(riskStore.lossState().lastCents, 513_000);
+    // 2. Exchange was closed, so early exit was blocked (closeCalls === 0).
+    assert.equal(closeCalls, 0);
+
+    // Now GBP/USD is readable and exchange opens on the same London day: early exit must retry and succeed!
+    gbpUsdRate = 1.25;
+    exchangeOpen = true;
+    nowMs += 6 * 60_000;
+    await service.tick();
+    assert.equal(closeCalls, 1);
+    assert.equal(riskStore.lossState().halted, false);
+  } finally {
+    await service.stop();
     try { journal.close(); } catch {}
     try { loopStore.close(); } catch {}
     try { plannerStore.close(); } catch {}

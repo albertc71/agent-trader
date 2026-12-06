@@ -1,7 +1,7 @@
 // Starts agent-trader as one foreground service on 127.0.0.1: scheduler, eToro and news pollers,
 // Jev lane, planner, strategy rules, sizer, risk engine, broker adapter, SQLite journal, minute
 // reconciliation, and the local dashboard. Nothing starts at sign-in or runs in the background.
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Entry } from '@napi-rs/keyring';
@@ -29,6 +29,8 @@ const { values } = parseArgs({
     port: { type: 'string', default: process.env.PORT ?? '3000' },
     'risk-config': { type: 'string', default: DEFAULT_CONFIG_PATH },
     'planner-config': { type: 'string', default: DEFAULT_PLANNER_CONFIG_PATH },
+    'max-order-cents': { type: 'string' },
+    fixtures: { type: 'string' },
   },
 });
 
@@ -37,46 +39,100 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error('--port must be an integer from 0 to 65535');
 }
 
+const maxOrderCents = values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null;
+if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
+  throw new Error('--max-order-cents must be a positive integer');
+}
+
 const dataDir = values.data;
 mkdirSync(dataDir, { recursive: true });
 
 const riskConfig = loadRiskConfig(values['risk-config']);
 const plannerConfig = loadPlannerConfig(values['planner-config']);
 
-const vault = createVault(Entry);
-const broker = createEtoroBroker({ send: createTransport(), vault });
-
-let finnhub = null;
-try {
-  const finnhubKey = readFinnhubKey(Entry, process.env);
-  if (finnhubKey) {
-    finnhub = createFinnhub({ getJson: createJsonGetter({ hosts: [FINNHUB_HOST] }), key: finnhubKey });
-  } else {
-    console.log('Finnhub key not configured; US news polling is skipped.');
-  }
-} catch {
-  console.log('Finnhub key could not be read; US news polling is skipped.');
-}
-
-const edgar = createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST] }) });
-
-let jevScreener = null;
-try {
-  const typesafeKey = readTypesafeKey(Entry, process.env);
-  if (typesafeKey) {
-    jevScreener = createJevScreener({ client: createJevClient({ apiKey: typesafeKey }) });
-  } else {
-    console.log('TypeSafe key not configured; Jev fast-lane screening is skipped.');
-  }
-} catch {
-  console.log('TypeSafe key could not be read; Jev fast-lane screening is skipped.');
-}
-
+let broker: ReturnType<typeof createEtoroBroker>;
+let finnhub: ReturnType<typeof createFinnhub> | null = null;
+let edgar: ReturnType<typeof createEdgar> | null = null;
+let jevScreener: ReturnType<typeof createJevScreener> | null = null;
 let anthropicApiKey: string | null = null;
-try {
-  anthropicApiKey = readAnthropicKey(Entry, process.env);
-} catch {
-  anthropicApiKey = null;
+let customClock: { now: () => number; sleep: (ms: number) => Promise<void> } | undefined;
+let customRunPlanner: any;
+
+if (values.fixtures) {
+  const fx = JSON.parse(readFileSync(values.fixtures, 'utf8')) as Record<string, any>;
+  const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
+  customClock = { now: () => fixedNowMs, sleep: async () => {} };
+  let nextOrderId = 90001;
+  broker = {
+    async portfolio() { return fx.portfolio; },
+    async eligibility(symbols: readonly string[]) {
+      return symbols.map(symbol => fx.eligibility?.[symbol] ?? {
+        symbol, instrumentId: null, canOpen: false, canClose: false, allowOpenPosition: false,
+        allowEntryOrders: false, fractionalUnits: false, maxUnits: null, minimumCents: null,
+        allowedOrderQuantityType: null, unitsQuantityType: null,
+      });
+    },
+    async open(_order, _reqId, guard) { guard?.(); return { orderId: nextOrderId++ }; },
+    async lookupOpen(expected) { return { state: 'filled' as const, orderId: expected.orderId, positionId: nextOrderId + 1000 }; },
+    async close() { return { orderId: nextOrderId++ }; },
+    async lookupClose(orderId) { return { state: 'filled' as const, positionId: orderId, remainingUnits: 0 }; },
+    async cancel() { return { accepted: true as const }; },
+    async editStops() { return { accepted: true as const }; },
+    async search(symbol: string) { return fx.search?.[symbol] ?? []; },
+    async instruments(ids: readonly number[]) { return ids.map(id => fx.instruments?.[String(id)] ?? { instrumentId: id, symbol: null }); },
+    async rates(ids: readonly number[]) { return ids.map(id => fx.rates?.[String(id)]).filter(Boolean); },
+    async candles(id: number, interval: string) { return { bars: fx.candles?.[String(id)]?.[interval] ?? [], rejected: 0 }; },
+  };
+  finnhub = {
+    async companyNews(symbol: string) { return fx.news?.[symbol] ?? []; },
+  };
+  edgar = {
+    async recentFilings(stock: { symbol: string }) { return fx.filings?.[stock.symbol] ?? []; },
+  };
+  jevScreener = {
+    async screenNewsItem() { return fx.jevNews; },
+    async screenChart() { return fx.jevChart; },
+  };
+  if (fx.plan) {
+    customRunPlanner = async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }) => {
+      const p = { ...fx.plan, market: opts.market, trigger: opts.trigger };
+      plannerStore.savePlan(p);
+      return p;
+    };
+  }
+} else {
+  const vault = createVault(Entry);
+  broker = createEtoroBroker({ send: createTransport(), vault });
+
+  try {
+    const finnhubKey = readFinnhubKey(Entry, process.env);
+    if (finnhubKey) {
+      finnhub = createFinnhub({ getJson: createJsonGetter({ hosts: [FINNHUB_HOST] }), key: finnhubKey });
+    } else {
+      console.log('Finnhub key not configured; US news polling is skipped.');
+    }
+  } catch {
+    console.log('Finnhub key could not be read; US news polling is skipped.');
+  }
+
+  edgar = createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST] }) });
+
+  try {
+    const typesafeKey = readTypesafeKey(Entry, process.env);
+    if (typesafeKey) {
+      jevScreener = createJevScreener({ client: createJevClient({ apiKey: typesafeKey }) });
+    } else {
+      console.log('TypeSafe key not configured; Jev fast-lane screening is skipped.');
+    }
+  } catch {
+    console.log('TypeSafe key could not be read; Jev fast-lane screening is skipped.');
+  }
+
+  try {
+    anthropicApiKey = readAnthropicKey(Entry, process.env);
+  } catch {
+    anthropicApiKey = null;
+  }
 }
 
 const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'));
@@ -101,6 +157,9 @@ const service = createTradingService({
   jevScreener,
   anthropicApiKey,
   haltFile: join(dataDir, 'HALT'),
+  maxOrderCents,
+  clock: customClock,
+  runPlanner: customRunPlanner,
 });
 
 const dashboard = createDashboardServer(service);
@@ -114,7 +173,7 @@ async function shutdown(signal: string) {
   if (stopping) return;
   stopping = true;
   console.log(`Stopping agent-trader (${signal})...`);
-  service.stop();
+  await service.stop();
   await dashboard.close();
   loopStore.close();
   plannerStore.close();
