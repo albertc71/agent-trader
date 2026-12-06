@@ -66,3 +66,12 @@ export function random(seed: number) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+
+export const OPEN_MARKET = (instrumentId: number) => ({ instrumentId, exchangeOpen: true, currentlyTradable: true });
+export const heldPosition = (i: number) => ({ positionId: 3384520391 + i, instrumentId: 2001 + i, symbol: `S${i}`, valueCents: 70_000 });
+
+export const MSFT_BUY: Proposal = { ...AAPL_BUY, symbol: 'MSFT', instrumentId: 1004 };
+export const msftInputs = (snapshot: CheckInputs['account']) => {
+  const { stock: aapl } = inputs();
+  return { account: snapshot, plan: inputs().plan, stock: { ...aapl, symbol: 'MSFT', instrumentId: 1004, quote: { ...aapl.quote!, instrumentId: 1004 }, eligibility: { ...aapl.eligibility!, instrumentId: 1004 } } };
+};

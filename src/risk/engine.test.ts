@@ -20,7 +20,7 @@ import { openRiskStore } from './store.ts';
 import type { RiskStore } from './store.ts';
 import { createRiskEngine } from './engine.ts';
 import { loadRiskConfig } from './config.ts';
-import { AAPL_BUY, NOW, VOD_BUY, VOD_NOW, account, engineFor, inputs, ukPlan, vodAccount, vodStock } from './test-inputs.ts';
+import { AAPL_BUY, MSFT_BUY, NOW, OPEN_MARKET, VOD_BUY, VOD_NOW, account, engineFor, heldPosition, inputs, msftInputs, ukPlan, vodAccount, vodStock } from './test-inputs.ts';
 import type { CheckInputs, Proposal, RiskEngine } from './engine.ts';
 
 const blockedAt = (verdict: { approved: boolean; gate?: number; reason?: string }) => verdict.approved ? 'approved' : `${verdict.gate}: ${verdict.reason}`;
@@ -279,9 +279,6 @@ test('Spec daily count: the 21st order in a day is blocked, and the next day ord
   assert.equal(engine.check({ ...AAPL_BUY, notionalCents: 10_000 }, monday).approved, true);
 });
 
-const OPEN_MARKET = (instrumentId: number) => ({ instrumentId, exchangeOpen: true, currentlyTradable: true });
-const heldPosition = (i: number) => ({ positionId: 3384520391 + i, instrumentId: 2001 + i, symbol: `S${i}`, valueCents: 70_000 });
-
 // A stand-in eToro that records each order written.
 function recordingBroker() {
   const sent: string[] = [];
@@ -392,29 +389,33 @@ for (const kind of ['buy', 'close'] as const) {
   });
 }
 
-const MSFT_BUY: Proposal = { ...AAPL_BUY, symbol: 'MSFT', instrumentId: 1004 };
-const msftInputs = (snapshot: CheckInputs['account']) => {
-  const { stock } = inputs();
-  return { account: snapshot, plan: inputs().plan, stock: { ...stock, symbol: 'MSFT', instrumentId: 1004, quote: { ...stock.quote!, instrumentId: 1004 }, eligibility: { ...stock.eligibility!, instrumentId: 1004 } } };
-};
-
-// Two engines on separate connections to one store and one journal place their orders at the same
-// time with one slot left, so exactly one order may reach the broker.
+// Two writers on their own threads share one store and journal with one slot left. Each waits after
+// reading the day's count for the other to have read it, so only admission that holds the store from
+// count to approval lets exactly one order reach the broker.
+const LAST_SLOT_WORKER = new URL('./last-slot-worker.ts', import.meta.url);
 for (const kind of ['buy', 'close'] as const) {
-  test(`Spec daily count: two engines placing a ${kind} at once for the last slot send one order between them, 20 in all`, async t => {
+  test(`Spec daily count: two writers placing a ${kind} at the same moment for the last slot send one order between them, 20 in all`, async t => {
     const { store, config, haltFile, dir, keep, clock } = engineFor(t);
     const journal = keep(openJournal(join(dir, 'journal.sqlite')));
     const broker = recordingBroker();
-    const first = createRiskEngine({ config, store, haltFile, now: () => clock.now });
-    const second = createRiskEngine({ config, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile, now: () => clock.now });
-    await sendUnfilledBuys(first, journal, broker, 19);
-    const [one, other] = kind === 'buy'
-      ? await Promise.all([first.placeBuy(journal, broker, AAPL_BUY, inputs()), second.placeBuy(journal, broker, MSFT_BUY, msftInputs(account()))])
-      : await Promise.all([first.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001)), second.placeClose(journal, broker, heldPosition(1), OPEN_MARKET(2002))]);
-    const states = [one, other].map(result => result.intent?.state ?? 'blocked');
-    assert.deepEqual(states.slice().sort(), ['accepted', 'blocked']);
+    await sendUnfilledBuys(createRiskEngine({ config, store, haltFile, now: () => clock.now }), journal, broker, 19);
+    const shared = new SharedArrayBuffer(8);
+    const flags = new Int32Array(shared);
+    const workers = ([0, 1] as const).map(who => new Worker(LAST_SLOT_WORKER, { workerData: { dir, kind, who, shared, meetMs: 300 } }));
+    const ready = workers.map(worker => once(worker, 'message'));
+    const results = workers.map(worker => new Promise<{ state: string; sent: string[] }>((resolve, reject) => {
+      worker.once('error', reject);
+      worker.on('message', message => { if (message !== 'ready') resolve(message); });
+    }));
+    await Promise.all(ready);
+    Atomics.store(flags, 1, 1); Atomics.notify(flags, 1);
+    const done = await Promise.all(results);
+    await Promise.all(workers.map(worker => worker.terminate()));
+    const states = done.map(result => result.state).sort();
+    assert.equal(states[0], 'accepted');
+    assert.equal(states[1], 'blocked 8: 20 orders approved today, the most is 20');
     assert.equal(store.ordersApprovedOn('2026-12-04'), 20);
-    assert.equal(broker.sent.length, 20);
+    assert.equal(broker.sent.length + done.flatMap(result => result.sent).length, 20);
   });
 }
 
@@ -1380,9 +1381,13 @@ test('Spec unsettled orders: a portfolio listing a filled buy by its position ID
   const clock = { now: NOW };
   const { engine, dir, keep } = engineFor(t, clock);
   const journal = keep(openJournal(join(dir, 'journal.sqlite'), () => clock.now));
-  await engine.placeBuy(journal, { open: async () => ({ orderId: 13902598 }) }, AAPL_BUY, inputs());
+  const setup = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902598 }) }, AAPL_BUY, inputs());
+  assert.equal(setup.intent?.state, 'accepted');
   clock.now = new Date('2026-12-04T15:00:10Z');
   await journal.reconcile(FILLED_LOOKUPS);
+  // The setup buy is the fill eToro attributes to the position the snapshot below lists.
+  assert.equal(journal.get(setup.intent!.id)?.state, 'filled');
+  assert.equal(journal.get(setup.intent!.id)?.positionId, 3384520392);
   clock.now = new Date('2026-12-04T15:00:30Z');
   // Seven holdings: the AAPL fill by its own position ID and six others.
   const others = Array.from({ length: 6 }, (_, i) => ({ positionId: 100 + i, instrumentId: 2000 + i, symbol: `S${i}`, valueCents: 10_000 }));
