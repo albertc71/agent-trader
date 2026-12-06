@@ -522,6 +522,48 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
       assert.equal(apiFallbackOptIn.stocks.AAPL.rating, 'Overweight');
       assert.equal(apiFallbackOptIn.stocks.AAPL.entryCondition, 'breakout_above_prior_high');
       assert.ok(apiFallbackOptIn.stocks.AAPL.positionSharePct > 0);
+
+      // claude-cli runSessionPlan forwards outputSchema (including sessionPlanJsonSchema for portfolio-manager).
+      const forwardedSchemas: { model: string; outputSchema?: Record<string, unknown> }[] = [];
+      const cliOk = await runSessionPlan({
+        config: { ...cfg, mode: 'claude-cli', fallbackToJev: false },
+        market: 'us',
+        trigger: 'manual',
+        snapshots,
+        now: () => new Date('2026-12-07T14:05:00.000Z'),
+        checkCliState: async () => ({ state: 'ready', account: 'trader@example.com', note: 'ready' }),
+        sendCli: async (_prog, spec) => {
+          forwardedSchemas.push({ model: spec.model, outputSchema: spec.outputSchema });
+          if (spec.model === 'opus') {
+            return {
+              model: 'opus',
+              text: JSON.stringify({
+                marketView: 'Constructive.',
+                noTradeReasons: [],
+                stocks: {
+                  AAPL: {
+                    rating: 'Buy',
+                    conviction: 0.7,
+                    thesis: 'Breakout.',
+                    entryCondition: 'breakout_above_prior_high',
+                    invalidation: 'Below 197.',
+                    positionSharePct: 3,
+                  },
+                },
+              }),
+              usage: { inputTokens: 10, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            };
+          }
+          return {
+            model: spec.model,
+            text: JSON.stringify({ summary: 'ok', keyPoints: ['p'] }),
+            usage: { inputTokens: 10, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          };
+        },
+      });
+      assert.equal(cliOk.mode, 'claude-cli');
+      assert.equal(forwardedSchemas.length, 7);
+      assert.deepEqual(forwardedSchemas[6].outputSchema, sessionPlanJsonSchema(['AAPL']));
     } finally {
       store.close();
     }

@@ -101,6 +101,14 @@ test('Spec Claude CLI state & send: verifies claude.ai firstParty sign-in and pa
       fs.writeFileSync(${JSON.stringify(seenEnvFile)}, JSON.stringify({ args, leaked, autoMem: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY }));
       let stdin = '';
       for await (const chunk of process.stdin) stdin += chunk;
+      if (args.includes('--json-schema')) {
+        if (stdin === 'empty') {
+          process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', result: '' }));
+        } else {
+          process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', result: '', structured_output: { ok: true } }));
+        }
+        process.exit(0);
+      }
       process.stdout.write(JSON.stringify({
         type: 'result',
         subtype: 'success',
@@ -135,6 +143,26 @@ test('Spec Claude CLI state & send: verifies claude.ai firstParty sign-in and pa
     assert.equal(seen.autoMem, '1');
     assert.ok(seen.args.includes('--tools'));
     assert.equal(seen.args[seen.args.indexOf('--tools') + 1], '');
+
+    const structuredRes = await sendWithClaudeCli(program, {
+      system: 'test system',
+      request: 'hello',
+      model: 'opus',
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+      maxOutputBytes: 4096,
+    });
+    assert.equal(structuredRes.text, '{"ok":true}');
+
+    await assert.rejects(
+      () => sendWithClaudeCli(program, {
+        system: 'test system',
+        request: 'empty',
+        model: 'opus',
+        outputSchema: { type: 'object' },
+        maxOutputBytes: 4096,
+      }),
+      /without an answer/,
+    );
   });
 });
 
