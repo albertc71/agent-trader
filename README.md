@@ -115,3 +115,11 @@ npm run plan -- schedule
 npm run plan -- run --market us --mode claude-cli
 npm run plan -- show --market us
 ```
+
+## Trading loop and dashboard
+
+`npm start` starts the foreground trading loop and local dashboard on `127.0.0.1:3000` (`--port` and `--data` override the port and SQLite folder):
+
+- Runs the market/news poller (`createPoller`), scheduled planner (`07:30` UK / `14:00` US London time), Jev fast-lane news and chart screening (when `typesafe-api-key` is configured), three-way buy evaluation (plan permits, code chart condition, Jev `entry_match`), sizer (`conviction * perStockPct`), 8-gate risk engine, SQLite order journal, and 1-minute reconciliation (`startReconciler`).
+- Reconciles unresolved intents on startup and never resends an order whose outcome is unknown.
+- Serves the dashboard on `127.0.0.1` showing today's plan, Jev screening events, proposed and clamped orders, open positions, Demo P&L, AI spend, and the kill switch. Nothing starts at sign-in or runs in the background.

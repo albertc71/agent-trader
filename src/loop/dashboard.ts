@@ -1,0 +1,371 @@
+import { createServer } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { DashboardState } from './service.ts';
+
+export interface DashboardController {
+  getState(): DashboardState;
+  setKillSwitch(on: boolean, reason?: string): void;
+  tick(): Promise<void>;
+}
+
+const DASHBOARD_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-trader · Demo Dashboard</title>
+<style>
+  :root {
+    color-scheme: dark light;
+    --bg: #0f1419;
+    --panel: #18202a;
+    --line: #2a3544;
+    --fg: #e7edf4;
+    --muted: #93a4b8;
+    --accent: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f4f6f9;
+      --panel: #ffffff;
+      --line: #dbe2ea;
+      --fg: #111827;
+      --muted: #526071;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    background: var(--bg);
+    color: var(--fg);
+    padding: 20px;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; display: grid; gap: 16px; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px;
+  }
+  h1 { margin: 0; font-size: 18px; font-weight: 650; }
+  h2 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  button {
+    border: 1px solid var(--line); border-radius: 7px; padding: 7px 13px;
+    font-size: 13px; font-weight: 600; cursor: pointer; background: var(--panel); color: var(--fg);
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+  button.ok { background: var(--ok); border-color: var(--ok); color: #0b1410; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
+  }
+  .metric-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .metric-value { font-size: 22px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .metric-sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .pill {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--line);
+  }
+  .pill.ok { color: var(--ok); border-color: var(--ok); }
+  .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.danger { color: var(--danger); border-color: var(--danger); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .empty { color: var(--muted); font-style: italic; padding: 6px 0; }
+  .two-col { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); }
+  .pos { color: var(--ok); }
+  .neg { color: var(--danger); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>agent-trader <span class="pill" id="service-pill">starting</span></h1>
+      <div class="sub" id="status-line">Waiting for first tick...</div>
+    </div>
+    <div class="controls">
+      <span class="pill" id="kill-pill">Kill switch: --</span>
+      <button id="kill-btn" type="button">Toggle Kill Switch</button>
+      <button id="tick-btn" class="primary" type="button">Run Tick</button>
+    </div>
+  </header>
+
+  <section class="grid">
+    <div class="card">
+      <div class="metric-label">Demo Equity</div>
+      <div class="metric-value" id="equity-val">--</div>
+      <div class="metric-sub" id="cash-val">Cash: --</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Day P&amp;L vs Demo Balance</div>
+      <div class="metric-value" id="pnl-val">--</div>
+      <div class="metric-sub" id="peak-val">Peak: --</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">AI Spend Today</div>
+      <div class="metric-value" id="spend-val">--</div>
+      <div class="metric-sub" id="esc-val">Jev escalations: --</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Open Positions</div>
+      <div class="metric-value" id="pos-count">--</div>
+      <div class="metric-sub" id="unresolved-count">Unresolved orders: --</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Today's Plan (<span id="plan-day">--</span>)</h2>
+    <div class="two-col" id="plans-container"></div>
+  </section>
+
+  <section class="two-col">
+    <div class="card">
+      <h2>Open Positions</h2>
+      <div id="positions-container"></div>
+    </div>
+    <div class="card">
+      <h2>Order Journal (Unresolved &amp; Recent)</h2>
+      <div id="intents-container"></div>
+    </div>
+  </section>
+
+  <section class="two-col">
+    <div class="card">
+      <h2>Proposed &amp; Clamped Orders (Risk Gates)</h2>
+      <div id="risk-events-container"></div>
+    </div>
+    <div class="card">
+      <h2>Events with Jev Answers</h2>
+      <div id="jev-container"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Loop Activity &amp; Risk Limits</h2>
+    <div class="two-col">
+      <div id="loop-events-container"></div>
+      <div id="limits-container"></div>
+    </div>
+  </section>
+</div>
+<script>
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const usd = (cents) => cents == null ? '--' : 'US$' + (cents / 100).toFixed(2);
+const microsUsd = (m) => 'US$' + ((m || 0) / 1e6).toFixed(4);
+const shortTime = (iso) => iso ? iso.replace('T', ' ').slice(0, 19) + 'Z' : '--';
+
+function renderPlan(label, plan) {
+  if (!plan) return '<div><h3>' + esc(label) + '</h3><p class="empty">No plan generated for today yet.</p></div>';
+  const rows = Object.values(plan.stocks || {}).map(s =>
+    '<tr><td class="mono">' + esc(s.symbol) + '</td><td>' + esc(s.rating) + '</td><td>' +
+    s.conviction.toFixed(2) + '</td><td class="mono">' + esc(s.entryCondition) + '</td><td>' +
+    esc(s.thesis) + '</td></tr>'
+  ).join('');
+  return '<div><h3>' + esc(label) + ' <span class="pill">' + esc(plan.mode) + ' / ' + esc(plan.trigger) + '</span></h3>' +
+    '<p class="sub">' + esc(plan.marketView) + '</p>' +
+    '<table><thead><tr><th>Symbol</th><th>Rating</th><th>Conv</th><th>Condition</th><th>Thesis</th></tr></thead><tbody>' +
+    rows + '</tbody></table></div>';
+}
+
+function render(state) {
+  const s = state.status;
+  const pill = document.getElementById('service-pill');
+  pill.textContent = s.running ? 'running' : 'stopped';
+  pill.className = 'pill ' + (s.running ? 'ok' : 'warn');
+  document.getElementById('status-line').textContent =
+    'Planner: ' + s.plannerMode + ' | Jev: ' + (s.jevConfigured ? 'configured' : 'unconfigured') +
+    ' | Last tick: ' + shortTime(s.lastTickAt) + ' | Last reconcile: ' + shortTime(s.lastReconcileAt) +
+    (s.lastError ? ' | Error: ' + s.lastError : '');
+
+  const ks = state.killSwitch;
+  const kp = document.getElementById('kill-pill');
+  kp.textContent = 'Kill switch: ' + (ks.on ? 'ON' : 'OFF');
+  kp.className = 'pill ' + (ks.on ? 'danger' : 'ok');
+  const kb = document.getElementById('kill-btn');
+  kb.textContent = ks.on ? 'Turn Kill Switch OFF' : 'Engage Kill Switch';
+  kb.className = ks.on ? 'ok' : 'danger';
+  kb.dataset.nextOn = ks.on ? 'false' : 'true';
+
+  const a = state.account;
+  document.getElementById('equity-val').textContent = usd(a.equityCents);
+  document.getElementById('cash-val').textContent = 'Cash: ' + usd(a.cashCents) + ' | Start: ' + usd(a.dayStartCents);
+  const pnlEl = document.getElementById('pnl-val');
+  pnlEl.textContent = a.pnlCents == null ? '--' : (a.pnlCents >= 0 ? '+' : '') + usd(a.pnlCents);
+  pnlEl.className = 'metric-value ' + (a.pnlCents == null ? '' : a.pnlCents >= 0 ? 'pos' : 'neg');
+  document.getElementById('peak-val').textContent = 'Peak: ' + usd(a.peakCents) + (a.drawdownHalted ? ' (HALTED)' : a.dayPaused ? ' (PAUSED)' : '');
+
+  document.getElementById('spend-val').textContent = microsUsd(state.spend.dayMicros) + ' / US$' + state.spend.capUsd.toFixed(2);
+  document.getElementById('esc-val').textContent = 'Jev escalations: ' + state.jev.escalationsToday + ' / ' + state.jev.maxEscalationsPerDay;
+
+  document.getElementById('pos-count').textContent = String(a.positions.length) + ' / ' + state.limits.maxPositions;
+  document.getElementById('unresolved-count').textContent = 'Unresolved orders: ' + state.orders.unresolved.length;
+
+  document.getElementById('plan-day').textContent = state.plans.today;
+  document.getElementById('plans-container').innerHTML =
+    renderPlan('UK Session (07:30 London)', state.plans.uk) +
+    renderPlan('US Session (14:00 London)', state.plans.us);
+
+  document.getElementById('positions-container').innerHTML = a.positions.length === 0
+    ? '<p class="empty">No open positions on Demo.</p>'
+    : '<table><thead><tr><th>ID</th><th>Symbol</th><th>Units</th><th>Open</th><th>Price</th><th>Value</th></tr></thead><tbody>' +
+      a.positions.map(p => '<tr><td class="mono">' + p.positionId + '</td><td class="mono">' + esc(p.symbol) + '</td><td>' +
+        (p.units ?? '--') + '</td><td>' + (p.openRate ?? '--') + '</td><td>' + (p.currentPrice ?? '--') + '</td><td>' + usd(p.valueCents) + '</td></tr>').join('') +
+      '</tbody></table>';
+
+  const intents = state.orders.recentIntents;
+  document.getElementById('intents-container').innerHTML = intents.length === 0
+    ? '<p class="empty">No order intents recorded yet.</p>'
+    : '<table><thead><tr><th>Kind</th><th>Subject</th><th>State</th><th>Order ID</th><th>Detail</th></tr></thead><tbody>' +
+      intents.slice(0, 15).map(i => '<tr><td>' + esc(i.kind) + '</td><td class="mono">' + esc(i.subject) + '</td><td><span class="pill">' +
+        esc(i.state) + '</span></td><td class="mono">' + (i.orderId ?? '--') + '</td><td>' + esc(i.detail ?? '') + '</td></tr>').join('') +
+      '</tbody></table>';
+
+  const revents = state.orders.riskEvents;
+  document.getElementById('risk-events-container').innerHTML = revents.length === 0
+    ? '<p class="empty">No proposed, clamped, or blocked orders yet.</p>'
+    : '<table><thead><tr><th>Time</th><th>Kind</th><th>Symbol</th><th>Gate</th><th>Before</th><th>After</th><th>Limit</th></tr></thead><tbody>' +
+      revents.slice(0, 20).map(e => '<tr><td class="mono">' + shortTime(e.at) + '</td><td>' + esc(e.kind) + '</td><td class="mono">' +
+        esc(e.symbol) + '</td><td>' + esc(e.gateName) + '</td><td>' + usd(e.beforeCents) + '</td><td>' + usd(e.afterCents) + '</td><td>' + esc(e.limit) + '</td></tr>').join('') +
+      '</tbody></table>';
+
+  const jevNews = state.jev.newsScreens;
+  const jevCharts = state.jev.chartScreens;
+  document.getElementById('jev-container').innerHTML = (jevNews.length === 0 && jevCharts.length === 0)
+    ? '<p class="empty">No Jev news or chart screens recorded yet.</p>'
+    : (jevNews.length > 0 ? '<h3>News Screens</h3><table><thead><tr><th>Symbol</th><th>Dir</th><th>Mat</th><th>Contra</th><th>Esc</th><th>Headline</th></tr></thead><tbody>' +
+      jevNews.slice(0, 10).map(n => '<tr><td class="mono">' + esc(n.symbol) + '</td><td>' + esc(n.direction) + '</td><td>' +
+        n.material.toFixed(2) + '</td><td>' + n.contradicts.toFixed(2) + '</td><td>' + n.escalate.toFixed(2) + '</td><td>' + esc(n.headline) + '</td></tr>').join('') +
+      '</tbody></table>' : '') +
+      (jevCharts.length > 0 ? '<h3>Chart Screens</h3><table><thead><tr><th>Time</th><th>Symbol</th><th>Entry Match</th><th>Invalidated</th></tr></thead><tbody>' +
+      jevCharts.slice(0, 10).map(c => '<tr><td class="mono">' + shortTime(c.screenedAt) + '</td><td class="mono">' + esc(c.symbol) + '</td><td>' +
+        c.entryMatch.toFixed(2) + '</td><td>' + c.invalidated.toFixed(2) + '</td></tr>').join('') +
+      '</tbody></table>' : '');
+
+  document.getElementById('loop-events-container').innerHTML = state.loopEvents.length === 0
+    ? '<p class="empty">No loop activity yet.</p>'
+    : '<h3>Loop Events</h3><table><thead><tr><th>Time</th><th>Kind</th><th>Symbol</th><th>Summary</th></tr></thead><tbody>' +
+      state.loopEvents.slice(0, 15).map(ev => '<tr><td class="mono">' + shortTime(ev.at) + '</td><td>' + esc(ev.kind) + '</td><td class="mono">' +
+        esc(ev.symbol ?? '--') + '</td><td>' + esc(ev.summary) + '</td></tr>').join('') +
+      '</tbody></table>';
+
+  const lim = state.limits;
+  document.getElementById('limits-container').innerHTML =
+    '<h3>Risk Config</h3><table><tbody>' +
+    '<tr><td>Per-stock / Gross / Max positions</td><td class="mono">' + lim.perStockPct + '% / ' + lim.grossPct + '% / ' + lim.maxPositions + '</td></tr>' +
+    '<tr><td>Day pause / Halve / Halt</td><td class="mono">' + lim.dayLossPausePct + '% / ' + lim.drawdownHalvePct + '% / ' + lim.drawdownHaltPct + '%</td></tr>' +
+    '<tr><td>Stop / Target / Leverage</td><td class="mono">' + lim.stopLossPct + '% / ' + lim.takeProfitPct + '% / ' + lim.leverage + 'x</td></tr>' +
+    '<tr><td>Max orders / day &amp; AI cap</td><td class="mono">' + lim.maxOrdersPerDay + ' / US$' + lim.aiDailySpendCapUsd + '</td></tr>' +
+    '</tbody></table>';
+}
+
+async function refresh() {
+  const res = await fetch('/api/state');
+  if (res.ok) render(await res.json());
+}
+
+document.getElementById('kill-btn').addEventListener('click', async (e) => {
+  const on = e.currentTarget.dataset.nextOn === 'true';
+  await fetch('/api/kill-switch', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ on, reason: 'dashboard' }),
+  });
+  await refresh();
+});
+
+document.getElementById('tick-btn').addEventListener('click', async () => {
+  await fetch('/api/tick', { method: 'POST' });
+  await refresh();
+});
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>`;
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > 64 * 1024) throw new Error('Request body too large');
+    chunks.push(Buffer.from(chunk));
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {};
+  return JSON.parse(text) as Record<string, unknown>;
+}
+
+function sendJson(res: ServerResponse, status: number, data: unknown) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(data));
+}
+
+export function createDashboardServer(controller: DashboardController) {
+  const server: Server = createServer(async (req, res) => {
+    const url = req.url?.split('?')[0] ?? '/';
+    try {
+      if (req.method === 'GET' && url === '/') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(DASHBOARD_HTML);
+        return;
+      }
+      if (req.method === 'GET' && url === '/api/state') {
+        sendJson(res, 200, controller.getState());
+        return;
+      }
+      if (req.method === 'POST' && url === '/api/kill-switch') {
+        const body = await readJsonBody(req);
+        if (typeof body.on !== 'boolean') {
+          sendJson(res, 400, { error: 'Expected boolean "on"' });
+          return;
+        }
+        const reason = typeof body.reason === 'string' ? body.reason : 'dashboard';
+        controller.setKillSwitch(body.on, reason);
+        sendJson(res, 200, controller.getState());
+        return;
+      }
+      if (req.method === 'POST' && url === '/api/tick') {
+        await controller.tick();
+        sendJson(res, 200, controller.getState());
+        return;
+      }
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (error) {
+      sendJson(res, 500, { error: error instanceof Error ? error.message : 'Internal error' });
+    }
+  });
+
+  async function listen(port = 3000): Promise<{ host: '127.0.0.1'; port: number; url: string }> {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+    return { host: '127.0.0.1', port: actualPort, url: `http://127.0.0.1:${actualPort}` };
+  }
+
+  async function close(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      server.close(err => (err ? reject(err) : resolve()));
+    });
+  }
+
+  return { server, listen, close };
+}

@@ -193,6 +193,51 @@ export function openJevStore(dbPath: string) {
     };
   }
 
+  function recentNewsScreens(limit = 50) {
+    return (db.prepare(`
+      SELECT id, screened_at, london_date, symbol, ticker_forward, ticker_reversed,
+             material, direction, contradicts, promo, escalate,
+             blocked_buy, proposed_exit, requested_replan, cost_micros, headline
+      FROM news_screens
+      ORDER BY id DESC
+      LIMIT ?
+    `).all(limit) as Record<string, any>[]).map(row => ({
+      id: row.id as number,
+      screenedAt: row.screened_at as string,
+      londonDate: row.london_date as string,
+      symbol: row.symbol as string,
+      tickerForward: row.ticker_forward as string,
+      tickerReversed: row.ticker_reversed as string,
+      material: row.material as number,
+      direction: row.direction as string,
+      contradicts: row.contradicts as number,
+      promo: row.promo as number,
+      escalate: row.escalate as number,
+      blockedBuy: row.blocked_buy === 1,
+      proposedExit: row.proposed_exit === 1,
+      requestedReplan: row.requested_replan === 1,
+      costMicros: row.cost_micros as number,
+      headline: row.headline as string,
+    }));
+  }
+
+  function recentChartScreens(limit = 50) {
+    return (db.prepare(`
+      SELECT id, screened_at, london_date, symbol, entry_match, invalidated, cost_micros
+      FROM chart_screens
+      ORDER BY id DESC
+      LIMIT ?
+    `).all(limit) as Record<string, any>[]).map(row => ({
+      id: row.id as number,
+      screenedAt: row.screened_at as string,
+      londonDate: row.london_date as string,
+      symbol: row.symbol as string,
+      entryMatch: row.entry_match as number,
+      invalidated: row.invalidated as number,
+      costMicros: row.cost_micros as number,
+    }));
+  }
+
   function close() {
     db.close();
   }
@@ -203,6 +248,8 @@ export function openJevStore(dbPath: string) {
     recordChartScreen,
     recentNewsForRiskEngine,
     latestChartScreen,
+    recentNewsScreens,
+    recentChartScreens,
     close,
   };
 }

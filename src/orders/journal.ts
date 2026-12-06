@@ -224,7 +224,11 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return unresolved();
   }
 
-  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, get, close: () => db.close() };
+  function recent(limit = 50): Intent[] {
+    return (db.prepare('SELECT * FROM intents ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?').all(limit) as Record<string, any>[]).map(toIntent);
+  }
+
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

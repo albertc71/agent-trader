@@ -1,0 +1,337 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { EtoroBroker } from '../broker/etoro.ts';
+import { openJevStore } from '../jev/store.ts';
+import { openMarketStore } from '../market/store.ts';
+import type { Edgar } from '../news/edgar.ts';
+import type { Finnhub } from '../news/finnhub.ts';
+import { openJournal } from '../orders/journal.ts';
+import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../planner/config.ts';
+import type { SessionPlan } from '../planner/schema.ts';
+import { openPlannerStore } from '../planner/store.ts';
+import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
+import { openRiskStore } from '../risk/store.ts';
+import type { WatchedStock } from '../watchlist.ts';
+import { createDashboardServer } from './dashboard.ts';
+import { createTradingService } from './service.ts';
+import { openLoopStore } from './store.ts';
+
+function buildRecordedBars(nowMs: number, count: number, intervalMs: number, closePrice: number) {
+  const bars = [];
+  for (let i = 0; i < count; i++) {
+    const fromMs = nowMs - (i + 1) * intervalMs;
+    bars.push({
+      instrumentId: 1001,
+      fromDate: new Date(fromMs).toISOString(),
+      open: closePrice - 1,
+      high: closePrice + 1,
+      low: closePrice - 2,
+      close: closePrice,
+      volume: 10_000,
+    });
+  }
+  return bars;
+}
+
+test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, reconciliation, dashboard, and safe restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-loop-'));
+  const nowMs = Date.parse('2026-12-07T14:15:00.000Z');
+  const clock = { now: () => nowMs, sleep: async () => {} };
+
+  let openCalls = 0;
+  let lookupCalls = 0;
+  const openRequests: unknown[] = [];
+
+  const recordedBroker: EtoroBroker = {
+    async portfolio() {
+      return { cashCents: 1_000_000, heldOrders: [], positions: [] };
+    },
+    async eligibility(symbols) {
+      return symbols.map(symbol => ({
+        symbol,
+        instrumentId: symbol === 'AAPL' ? 1001 : null,
+        canOpen: symbol === 'AAPL',
+        canClose: symbol === 'AAPL',
+        allowOpenPosition: symbol === 'AAPL',
+        allowEntryOrders: symbol === 'AAPL',
+        fractionalUnits: true,
+        maxUnits: 1000,
+        minimumCents: 1000,
+        allowedOrderQuantityType: 'All',
+        unitsQuantityType: 'Fractional',
+      }));
+    },
+    async open(order, requestId, guard) {
+      guard?.();
+      openCalls++;
+      openRequests.push({ order, requestId });
+      return { orderId: 77001 };
+    },
+    async lookupOpen(expected) {
+      lookupCalls++;
+      return { state: 'filled', orderId: expected.orderId, positionId: 88001 };
+    },
+    async close() {
+      return { orderId: 77002 };
+    },
+    async lookupClose() {
+      return { state: 'filled', positionId: 88001, remainingUnits: 0 };
+    },
+    async cancel() {
+      return { accepted: true };
+    },
+    async editStops() {
+      return { accepted: true };
+    },
+    async search(symbol) {
+      if (symbol === 'AAPL') {
+        return [{
+          instrumentId: 1001,
+          symbol: 'AAPL',
+          displayName: 'Apple Inc',
+          exchangeId: 4,
+          isOpen: true,
+          isExchangeOpen: true,
+          currentRate: 205,
+        }];
+      }
+      return [];
+    },
+    async instruments(ids) {
+      return ids.map(id => ({ instrumentId: id, symbol: id === 1001 ? 'AAPL' : null, displayName: 'Apple Inc' }));
+    },
+    async rates(ids) {
+      return ids.map(id => ({
+        instrumentId: id,
+        ask: 205,
+        bid: 204.9,
+        lastExecution: 205,
+        date: new Date(nowMs - 5_000).toISOString(),
+      }));
+    },
+    async candles(id, interval) {
+      if (interval === 'OneDay') {
+        // Prior-day high is 202, current price is 205 -> above prior-day high.
+        return {
+          bars: [
+            { instrumentId: id, fromDate: '2026-12-07T00:00:00.000Z', open: 203, high: 206, low: 202, close: 205, volume: 100_000 },
+            { instrumentId: id, fromDate: '2026-12-04T00:00:00.000Z', open: 198, high: 202, low: 197, close: 200, volume: 100_000 },
+          ],
+          rejected: 0,
+        };
+      }
+      return {
+        bars: buildRecordedBars(nowMs, 20, 5 * 60_000, 205),
+        rejected: 0,
+      };
+    },
+  };
+
+  const recordedFinnhub: Finnhub = {
+    async companyNews() {
+      return [{
+        externalId: 'fh-101',
+        headline: 'AAPL expands AI hardware lineup',
+        summary: 'Product announcement',
+        publisher: 'Reuters',
+        source: 'finnhub',
+        url: 'https://example.com/aapl-news',
+        publishedAt: '2026-12-07T14:05:00.000Z',
+      }];
+    },
+  };
+
+  const recordedEdgar: Edgar = {
+    async recentFilings() {
+      return [];
+    },
+  };
+
+  const recordedJev = {
+    async screenNewsItem() {
+      return {
+        ticker: 'AAPL',
+        tickerForward: 'AAPL',
+        tickerReversed: 'AAPL',
+        tickerAgreed: true,
+        material: 0.7,
+        direction: 'positive' as const,
+        contradicts: 0.05,
+        promo: 0.1,
+        escalate: 0.2,
+        model: 'jev-latest',
+        inputTokens: 100,
+        outputTokens: 10,
+        costMicros: 4,
+      };
+    },
+    async screenChart() {
+      return {
+        entryMatch: 0.9,
+        invalidated: 0.05,
+        model: 'jev-latest',
+        inputTokens: 80,
+        outputTokens: 5,
+        costMicros: 3,
+      };
+    },
+  };
+
+  const stocks: WatchedStock[] = [{ symbol: 'AAPL', market: 'US', cik: 320193 }];
+  const riskConfig = loadRiskConfig(DEFAULT_CONFIG_PATH);
+  const plannerConfig = { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const };
+
+  const riskStore = openRiskStore(join(dir, 'risk.sqlite'));
+  const marketStore = openMarketStore(join(dir, 'market.sqlite'));
+  const journal = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+  const jevStore = openJevStore(join(dir, 'jev.sqlite'));
+  const plannerStore = openPlannerStore(join(dir, 'planner.sqlite'));
+  const loopStore = openLoopStore(join(dir, 'loop.sqlite'));
+
+  const runPlanner = async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }): Promise<SessionPlan> => {
+    const plan: SessionPlan = {
+      version: 'tradingagents-v0.7.1',
+      date: '2026-12-07',
+      market: opts.market,
+      generatedAt: new Date(nowMs).toISOString(),
+      trigger: opts.trigger,
+      mode: 'jev-only',
+      marketView: 'US tech leadership',
+      noTradeReasons: [],
+      stocks: {
+        AAPL: {
+          symbol: 'AAPL',
+          rating: 'Buy',
+          conviction: 0.8,
+          thesis: 'Breakout above prior-day high',
+          entryCondition: 'breakout_above_prior_high',
+          invalidation: 'Break below prior-day low',
+          positionSharePct: 4,
+        },
+      },
+      ratings: { AAPL: 'Buy' },
+      usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
+    };
+    plannerStore.savePlan(plan);
+    return plan;
+  };
+
+  const service = createTradingService({
+    broker: recordedBroker,
+    journal,
+    riskStore,
+    riskConfig,
+    marketStore,
+    jevStore,
+    plannerStore,
+    plannerConfig,
+    loopStore,
+    finnhub: recordedFinnhub,
+    edgar: recordedEdgar,
+    jevScreener: recordedJev,
+    stocks,
+    haltFile: join(dir, 'HALT'),
+    clock,
+    tickIntervalMs: 60_000,
+    reconcileIntervalMs: 60_000,
+    runPlanner: runPlanner as any,
+  });
+
+  const dashboard = createDashboardServer(service);
+  const addr = await dashboard.listen(0);
+
+  try {
+    await service.start();
+    assert.equal(openCalls, 1);
+    assert.equal(openRequests.length, 1);
+
+    // Reconcile settles the accepted order to filled.
+    await service.reconcile();
+    assert.ok(lookupCalls >= 1);
+
+    // Verify dashboard HTML and JSON API.
+    const htmlRes = await fetch(addr.url);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.match(html, /agent-trader/);
+    assert.match(html, /Today's Plan/);
+    assert.match(html, /Events with Jev Answers/);
+
+    const stateRes = await fetch(`${addr.url}/api/state`);
+    assert.equal(stateRes.status, 200);
+    const state = await stateRes.json() as any;
+    assert.equal(state.account.equityCents, 1_000_000);
+    assert.equal(state.plans.us.stocks.AAPL.rating, 'Buy');
+    assert.equal(state.jev.newsScreens.length, 1);
+    assert.equal(state.jev.chartScreens.length, 1);
+    assert.equal(state.orders.recentIntents[0].state, 'filled');
+
+    // Toggle kill switch via dashboard API.
+    const killRes = await fetch(`${addr.url}/api/kill-switch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ on: true, reason: 'e2e-test' }),
+    });
+    assert.equal(killRes.status, 200);
+    const killState = await killRes.json() as any;
+    assert.equal(killState.killSwitch.on, true);
+
+    service.stop();
+    await dashboard.close();
+    journal.close();
+
+    // Simulate crash/restart with an unknown order in the journal: reopen journal & service,
+    // verify it reconciles without ever resending the unknown order.
+    const journal2 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+    await journal2.submitOpen(
+      { open: async () => { throw new Error('network timeout'); } },
+      { symbol: 'MSFT', instrumentId: 1002, units: 1, limitRate: 400, stopLossRate: 392, takeProfitRate: 416 },
+    );
+    assert.equal(journal2.unresolved().length, 1);
+    assert.equal(journal2.unresolved()[0].state, 'unknown');
+    journal2.close();
+
+    const journal3 = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+    const service2 = createTradingService({
+      broker: recordedBroker,
+      journal: journal3,
+      riskStore,
+      riskConfig,
+      marketStore,
+      jevStore,
+      plannerStore,
+      plannerConfig,
+      loopStore,
+      finnhub: recordedFinnhub,
+      edgar: recordedEdgar,
+      jevScreener: recordedJev,
+      stocks,
+      haltFile: join(dir, 'HALT'),
+      clock,
+      tickIntervalMs: 60_000,
+      reconcileIntervalMs: 60_000,
+      runPlanner: runPlanner as any,
+    });
+    await service2.start();
+    // openCalls must still be 1: unknown order was never resent and kill switch is still ON.
+    assert.equal(openCalls, 1);
+    assert.equal(journal3.unresolved().length, 1);
+    assert.equal(journal3.unresolved()[0].state, 'unknown');
+
+    service2.stop();
+    journal3.close();
+  } finally {
+    service.stop();
+    await dashboard.close().catch(() => {});
+    try { journal.close(); } catch {}
+    try { loopStore.close(); } catch {}
+    try { plannerStore.close(); } catch {}
+    try { jevStore.close(); } catch {}
+    try { marketStore.close(); } catch {}
+    try { riskStore.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

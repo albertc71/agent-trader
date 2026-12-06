@@ -1,0 +1,743 @@
+import type { Eligibility, EtoroBroker, Portfolio } from '../broker/etoro.ts';
+import { systemClock } from '../broker/transport.ts';
+import type { Clock } from '../broker/transport.ts';
+import { createJevScreener } from '../jev/client.ts';
+import { DEFAULT_CHART_MAX_AGE_MS, placeEarlyExitThroughRiskEngine } from '../jev/store.ts';
+import type { JevStore } from '../jev/store.ts';
+import { createPoller } from '../market/poller.ts';
+import { ageBucket, ageMinutes } from '../market/buckets.ts';
+import { noteOrderState, sessionState } from '../market/sessions.ts';
+import { buildSnapshot } from '../market/snapshot.ts';
+import type { Snapshot } from '../market/snapshot.ts';
+import { observe } from '../market/store.ts';
+import type { MarketStore } from '../market/store.ts';
+import type { Edgar } from '../news/edgar.ts';
+import type { Finnhub } from '../news/finnhub.ts';
+import { RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
+import type { Intent, Journal, Lookups } from '../orders/journal.ts';
+import { runSessionPlan } from '../planner/agents.ts';
+import type { PlannerConfig } from '../planner/config.ts';
+import type { PlanTrigger, SessionPlan } from '../planner/schema.ts';
+import { admitEscalation, dueScheduledMarkets } from '../planner/scheduler.ts';
+import type { PlannerStore } from '../planner/store.ts';
+import type { RiskConfig } from '../risk/config.ts';
+import { createRiskEngine } from '../risk/engine.ts';
+import type { AccountInputs, HeldPosition, StockInputs } from '../risk/engine.ts';
+import { createSpendCap } from '../risk/spend.ts';
+import { londonDate } from '../risk/store.ts';
+import type { RiskStore } from '../risk/store.ts';
+import { hasNewsFeed, WATCHLIST } from '../watchlist.ts';
+import type { WatchedStock } from '../watchlist.ts';
+import type { LoopStore } from './store.ts';
+import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
+
+export type JevScreener = ReturnType<typeof createJevScreener>;
+
+export interface TradingServiceOptions {
+  broker: EtoroBroker;
+  journal: Journal;
+  riskStore: RiskStore;
+  riskConfig: RiskConfig;
+  marketStore: MarketStore;
+  jevStore: JevStore;
+  plannerStore: PlannerStore;
+  plannerConfig: PlannerConfig;
+  loopStore: LoopStore;
+  finnhub: Finnhub | null;
+  edgar: Edgar | null;
+  jevScreener: JevScreener | null;
+  anthropicApiKey?: string | null;
+  stocks?: readonly WatchedStock[];
+  haltFile: string;
+  clock?: Clock;
+  tickIntervalMs?: number;
+  reconcileIntervalMs?: number;
+  refreshMetadataIntervalMs?: number;
+  readGbpUsdRate?: () => Promise<number | null>;
+  runPlanner?: typeof runSessionPlan;
+}
+
+export interface DashboardPosition {
+  positionId: number;
+  instrumentId: number | null;
+  symbol: string;
+  units: number | null;
+  openRate: number | null;
+  currentPrice: number | null;
+  stopLossRate: number | null;
+  takeProfitRate: number | null;
+  valueCents: number;
+}
+
+export interface DashboardState {
+  status: {
+    startedAt: string | null;
+    lastTickAt: string | null;
+    lastReconcileAt: string | null;
+    running: boolean;
+    jevConfigured: boolean;
+    plannerMode: PlannerConfig['mode'];
+    plannerFallbackToJev: boolean;
+    lastError: string | null;
+  };
+  account: {
+    at: string | null;
+    equityCents: number | null;
+    cashCents: number | null;
+    dayStartCents: number | null;
+    peakCents: number | null;
+    pnlCents: number | null;
+    drawdownHalted: boolean;
+    dayPaused: boolean;
+    positions: DashboardPosition[];
+  };
+  killSwitch: {
+    on: boolean;
+    reasons: string[];
+  };
+  plans: {
+    today: string;
+    uk: SessionPlan | null;
+    us: SessionPlan | null;
+  };
+  jev: {
+    newsScreens: ReturnType<JevStore['recentNewsScreens']>;
+    chartScreens: ReturnType<JevStore['recentChartScreens']>;
+    escalationsToday: number;
+    maxEscalationsPerDay: number;
+  };
+  orders: {
+    unresolved: Intent[];
+    recentIntents: Intent[];
+    riskEvents: ReturnType<RiskStore['events']>;
+  };
+  spend: {
+    dayMicros: number;
+    capUsd: number;
+  };
+  limits: RiskConfig;
+  loopEvents: ReturnType<LoopStore['events']>;
+}
+
+const DEFAULT_TICK_MS = 30_000;
+const DEFAULT_META_REFRESH_MS = 5 * 60_000;
+
+export function createTradingService(options: TradingServiceOptions) {
+  const {
+    broker,
+    journal,
+    riskStore,
+    riskConfig,
+    marketStore,
+    jevStore,
+    plannerStore,
+    plannerConfig,
+    loopStore,
+    finnhub,
+    edgar,
+    jevScreener,
+    anthropicApiKey = null,
+    stocks = WATCHLIST,
+    haltFile,
+    clock = systemClock,
+    tickIntervalMs = DEFAULT_TICK_MS,
+    reconcileIntervalMs = RECONCILE_INTERVAL_MS,
+    refreshMetadataIntervalMs = DEFAULT_META_REFRESH_MS,
+    runPlanner = runSessionPlan,
+  } = options;
+
+  const nowDate = () => new Date(clock.now());
+  const nowIso = () => nowDate().toISOString();
+
+  const riskEngine = createRiskEngine({
+    store: riskStore,
+    config: riskConfig,
+    haltFile,
+    now: nowDate,
+  });
+
+  const spendCap = createSpendCap({
+    store: riskStore,
+    config: riskConfig,
+    now: nowDate,
+  });
+
+  const poller = createPoller({
+    broker,
+    store: marketStore,
+    stocks,
+    finnhub,
+    edgar,
+    clock,
+  });
+
+  // Wrap lookupOpen so any status 11 (WaitingForMarket) response feeds into market sessions.
+  const reconcilingBroker: Lookups = {
+    portfolio: () => broker.portfolio(),
+    lookupClose: orderId => broker.lookupClose(orderId),
+    lookupOpen: async expected => {
+      const state = await broker.lookupOpen(expected);
+      noteOrderState(marketStore, expected.instrumentId, state, nowIso());
+      return state;
+    },
+  };
+
+  let startedAt: string | null = null;
+  let lastTickAt: string | null = null;
+  let lastReconcileAt: string | null = null;
+  let lastError: string | null = null;
+  let running = false;
+  let tickInFlight = false;
+  let tickTimer: ReturnType<typeof setInterval> | null = null;
+  let reconciler: ReturnType<typeof startReconciler> | null = null;
+
+  let lastMetaRefreshMs = -Infinity;
+  const eligibilityBySymbol = new Map<string, Eligibility>();
+  const symbolByInstrumentId = new Map<number, string>();
+  let cachedGbpUsd: { rate: number | null; atMs: number } = { rate: null, atMs: -Infinity };
+  let lastAccount: {
+    at: string;
+    equityCents: number;
+    cashCents: number;
+    positions: DashboardPosition[];
+  } | null = null;
+
+  const symbolForInstrumentId = (instrumentId: number | null): string => {
+    if (instrumentId === null) return 'UNKNOWN';
+    for (const stock of stocks) {
+      if (marketStore.instrumentId(stock.symbol) === instrumentId) return stock.symbol;
+    }
+    return symbolByInstrumentId.get(instrumentId) ?? `ID:${instrumentId}`;
+  };
+
+  async function getGbpUsdRate(): Promise<number | null> {
+    const nowMs = clock.now();
+    if (nowMs - cachedGbpUsd.atMs < refreshMetadataIntervalMs && cachedGbpUsd.rate !== null) {
+      return cachedGbpUsd.rate;
+    }
+    try {
+      let rate: number | null = null;
+      if (options.readGbpUsdRate) {
+        rate = await options.readGbpUsdRate();
+      } else {
+        const found = await broker.search('GBPUSD');
+        const id = found[0]?.instrumentId;
+        if (id) {
+          const rates = await broker.rates([id]);
+          const first = rates[0];
+          if (first) {
+            rate = first.lastExecution ?? (first.ask > 0 && first.bid > 0 ? (first.ask + first.bid) / 2 : null);
+          }
+        }
+      }
+      const numericRate = typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : null;
+      cachedGbpUsd = { rate: numericRate, atMs: nowMs };
+    } catch {
+      cachedGbpUsd = { rate: null, atMs: nowMs };
+    }
+    return cachedGbpUsd.rate;
+  }
+
+  function usdPerQuoteUnitFor(stock: WatchedStock, gbpUsd: number | null): number | null {
+    if (stock.market === 'US') return 1;
+    if (gbpUsd === null || gbpUsd <= 0) return null;
+    // London (.L) stocks are quoted in pence, so 1 pence = (GBP/USD) / 100 dollars.
+    return Number((gbpUsd / 100).toFixed(10));
+  }
+
+  async function refreshMetadataIfNeeded(force = false) {
+    const nowMs = clock.now();
+    if (!force && nowMs - lastMetaRefreshMs < refreshMetadataIntervalMs) return;
+    lastMetaRefreshMs = nowMs;
+
+    try {
+      const eligList = await broker.eligibility(stocks.map(s => s.symbol));
+      for (const item of eligList) eligibilityBySymbol.set(item.symbol, item);
+    } catch (error) {
+      loopStore.logEvent(nowIso(), 'error', null, 'Eligibility refresh failed', error instanceof Error ? error.message : 'unknown');
+    }
+
+    const ids = stocks
+      .map(s => marketStore.instrumentId(s.symbol))
+      .filter((id): id is number => id !== null);
+    if (ids.length > 0) {
+      try {
+        const instruments = await broker.instruments(ids);
+        for (const inst of instruments) {
+          if (typeof inst.instrumentId === 'number' && typeof inst.symbol === 'string') {
+            symbolByInstrumentId.set(inst.instrumentId, inst.symbol);
+          }
+        }
+      } catch (error) {
+        loopStore.logEvent(nowIso(), 'error', null, 'Instruments refresh failed', error instanceof Error ? error.message : 'unknown');
+      }
+    }
+  }
+
+  async function buildAccountInputs(portfolio: Portfolio, gbpUsd: number | null): Promise<AccountInputs> {
+    const at = nowIso();
+    const heldPositions: HeldPosition[] = [];
+    const dashPositions: DashboardPosition[] = [];
+    let positionsValueCents = 0;
+
+    for (const pos of portfolio.positions) {
+      const symbol = symbolForInstrumentId(pos.instrumentId);
+      const stock = stocks.find(s => s.symbol === symbol);
+      const unitRate = stock ? usdPerQuoteUnitFor(stock, gbpUsd) : 1;
+      const storedRate = pos.instrumentId ? marketStore.latestRate(pos.instrumentId, at) : null;
+      const currentPrice = storedRate ? observe(storedRate).price : pos.openRate;
+      const valueCents = pos.units && currentPrice && unitRate
+        ? Math.round(pos.units * currentPrice * unitRate * 100)
+        : 0;
+      positionsValueCents += valueCents;
+      heldPositions.push({
+        positionId: pos.positionId,
+        instrumentId: pos.instrumentId,
+        symbol,
+        valueCents,
+      });
+      dashPositions.push({
+        positionId: pos.positionId,
+        instrumentId: pos.instrumentId,
+        symbol,
+        units: pos.units,
+        openRate: pos.openRate,
+        currentPrice,
+        stopLossRate: pos.stopLossRate,
+        takeProfitRate: pos.takeProfitRate,
+        valueCents,
+      });
+    }
+
+    const heldOrdersCents = portfolio.heldOrders.reduce((sum, h) => sum + h.cents, 0);
+    const equityCents = portfolio.cashCents + heldOrdersCents + positionsValueCents;
+    lastAccount = {
+      at,
+      equityCents,
+      cashCents: portfolio.cashCents,
+      positions: dashPositions,
+    };
+
+    return {
+      at,
+      equityCents,
+      cashCents: portfolio.cashCents,
+      heldOrders: portfolio.heldOrders,
+      positions: heldPositions,
+    };
+  }
+
+  async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger) {
+    const now = nowDate();
+    const marketStocks = stocks.filter(s => (market === 'uk' ? s.market === 'UK' : s.market === 'US'));
+    const snapshots = marketStocks.map(s => buildSnapshot(marketStore, s, now));
+    try {
+      const plan = await runPlanner({
+        config: plannerConfig,
+        market,
+        trigger,
+        snapshots,
+        store: plannerStore,
+        apiKey: anthropicApiKey,
+        spendCap,
+        now: nowDate,
+      });
+      loopStore.logEvent(
+        now.toISOString(),
+        'planner',
+        null,
+        `Planned ${market.toUpperCase()} (${trigger}, ${plan.mode}${plan.fallbackFrom ? ` fallback from ${plan.fallbackFrom}` : ''})`,
+        plan.marketView,
+      );
+      return plan;
+    } catch (error) {
+      loopStore.logEvent(
+        now.toISOString(),
+        'error',
+        null,
+        `Planner failed for ${market.toUpperCase()} (${trigger})`,
+        error instanceof Error ? error.message : 'unknown',
+      );
+      return null;
+    }
+  }
+
+  async function screenNewsWithJev(account: AccountInputs, snapshotsBySymbol: Map<string, Snapshot>) {
+    if (!jevScreener) return;
+    const now = nowDate();
+    const at = now.toISOString();
+    const today = londonDate(now);
+    const theses: Record<string, string> = {};
+    for (const market of ['uk', 'us'] as const) {
+      const plan = plannerStore.latestPlan(today, market);
+      if (!plan) continue;
+      for (const [sym, entry] of Object.entries(plan.stocks)) {
+        theses[sym] = entry.thesis;
+      }
+    }
+
+    for (const stock of stocks) {
+      if (!hasNewsFeed(stock)) continue;
+      const items = marketStore.news(stock.symbol, at, 24 * 60 * 60_000);
+      for (const item of items) {
+        if (loopStore.isNewsScreened(item.id, stock.symbol)) continue;
+        try {
+          const minutes = ageMinutes(item.publishedAt, now);
+          const result = await jevScreener.screenNewsItem({
+            item: {
+              headline: item.headline,
+              summary: item.summary,
+              publisher: item.publisher,
+              source: item.source,
+              ageMinutes: minutes,
+              ageBucket: ageBucket(minutes),
+            },
+            watchlist: stocks.map(s => s.symbol),
+            theses,
+          });
+          const isHeld = account.positions.some(p => p.symbol === result.ticker);
+          const recorded = jevStore.recordNewsScreenAndApplyPolicy({
+            result,
+            headline: item.headline,
+            at: now,
+            isHeld,
+            thresholds: {
+              newsBlockScore: riskConfig.newsBlockScore,
+              escalateScore: riskConfig.escalateScore,
+              maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
+            },
+          });
+          loopStore.markNewsScreened(item.id, stock.symbol, at);
+          loopStore.logEvent(
+            at,
+            'jev-news',
+            result.ticker,
+            `Screened news (${result.direction}, mat=${result.material.toFixed(2)}, esc=${result.escalate.toFixed(2)})`,
+            item.headline,
+          );
+
+          if (recorded.action.proposeEarlyExit) {
+            const heldPos = account.positions.find(p => p.symbol === recorded.action.symbol) ?? null;
+            const instId = heldPos?.instrumentId ?? marketStore.instrumentId(recorded.action.symbol);
+            const snap = snapshotsBySymbol.get(recorded.action.symbol);
+            const elig = eligibilityBySymbol.get(recorded.action.symbol);
+            if (heldPos && instId) {
+              const exitResult = await placeEarlyExitThroughRiskEngine({
+                action: recorded.action,
+                riskEngine,
+                journal,
+                broker,
+                position: heldPos,
+                market: {
+                  instrumentId: instId,
+                  exchangeOpen: snap?.session === 'open',
+                  currentlyTradable: elig?.canClose ?? false,
+                },
+              });
+              if (exitResult.placed) {
+                loopStore.logEvent(at, 'early-exit', heldPos.symbol, 'Placed early exit on contradicting news', JSON.stringify(exitResult.closeResult));
+              }
+            }
+          }
+
+          if (recorded.action.requestReplan && result.ticker !== 'none') {
+            const targetStock = stocks.find(s => s.symbol === result.ticker);
+            if (targetStock) {
+              const admission = admitEscalation(plannerStore, riskConfig.maxEscalationsPerDay, now, item.headline);
+              if (admission.admitted) {
+                await runPlanForMarket(targetStock.market === 'UK' ? 'uk' : 'us', 'jev-escalation');
+              }
+            }
+          }
+        } catch (error) {
+          loopStore.logEvent(at, 'error', stock.symbol, 'Jev news screen failed', error instanceof Error ? error.message : 'unknown');
+        }
+      }
+    }
+  }
+
+  async function screenChartsWithJev(
+    plans: { uk: SessionPlan | null; us: SessionPlan | null },
+    snapshotsBySymbol: Map<string, Snapshot>,
+  ) {
+    if (!jevScreener) return;
+    const now = nowDate();
+    const at = now.toISOString();
+    for (const stock of stocks) {
+      const plan = stock.market === 'UK' ? plans.uk : plans.us;
+      const planned = plan?.stocks[stock.symbol];
+      if (!planned || !riskConfig.buyRatings.includes(planned.rating) || planned.entryCondition === 'none') continue;
+      const snapshot = snapshotsBySymbol.get(stock.symbol);
+      if (!snapshot?.buckets || snapshot.session !== 'open') continue;
+      if (!evaluateChartCondition(planned.entryCondition, snapshot)) continue;
+
+      const existing = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
+      if (existing) continue;
+
+      try {
+        const result = await jevScreener.screenChart({
+          symbol: stock.symbol,
+          buckets: snapshot.buckets,
+          entry: planned.entryCondition,
+          invalidation: planned.invalidation,
+        });
+        jevStore.recordChartScreen({ symbol: stock.symbol, result, at: now });
+        loopStore.logEvent(
+          at,
+          'jev-chart',
+          stock.symbol,
+          `Chart screen entry_match=${result.entryMatch.toFixed(2)}, invalidated=${result.invalidated.toFixed(2)}`,
+        );
+      } catch (error) {
+        loopStore.logEvent(at, 'error', stock.symbol, 'Jev chart screen failed', error instanceof Error ? error.message : 'unknown');
+      }
+    }
+  }
+
+  async function runReconcile() {
+    try {
+      const open = await journal.reconcile(reconcilingBroker);
+      lastReconcileAt = nowIso();
+      return open;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : 'reconcile failed';
+      loopStore.logEvent(nowIso(), 'error', null, 'Reconciliation failed', lastError);
+      return journal.unresolved();
+    }
+  }
+
+  async function tick() {
+    if (tickInFlight) return;
+    tickInFlight = true;
+    try {
+      const now = nowDate();
+      const at = now.toISOString();
+      const today = londonDate(now);
+
+      // 1. Poll eToro market data, Finnhub news, and SEC filings.
+      await poller.runDue();
+      await refreshMetadataIfNeeded();
+
+      // 2. Refresh portfolio and mark equity for loss rules (and forced close on 10% halt).
+      const portfolio = await broker.portfolio();
+      const hasUk = stocks.some(s => s.market === 'UK');
+      const gbpUsd = hasUk ? await getGbpUsdRate() : null;
+      const account = await buildAccountInputs(portfolio, gbpUsd);
+      const equityResult = riskEngine.markEquity(account);
+
+      if (equityResult.closeAll.length > 0) {
+        for (const pos of equityResult.closeAll) {
+          if (!pos.instrumentId) continue;
+          const open = sessionState(marketStore, pos.instrumentId, at) === 'open';
+          const elig = eligibilityBySymbol.get(pos.symbol);
+          await riskEngine.placeClose(journal, broker, pos, {
+            instrumentId: pos.instrumentId,
+            exchangeOpen: open,
+            currentlyTradable: elig?.canClose ?? true,
+          });
+        }
+      }
+
+      // 3. Run scheduled planner if due.
+      for (const market of dueScheduledMarkets(plannerStore, plannerConfig, now)) {
+        await runPlanForMarket(market, 'scheduled');
+      }
+
+      // 4. Build current snapshots & run Jev screening.
+      const snapshotsBySymbol = new Map<string, Snapshot>();
+      for (const stock of stocks) {
+        snapshotsBySymbol.set(stock.symbol, buildSnapshot(marketStore, stock, now));
+      }
+
+      await screenNewsWithJev(account, snapshotsBySymbol);
+
+      const plans = {
+        uk: plannerStore.latestPlan(today, 'uk'),
+        us: plannerStore.latestPlan(today, 'us'),
+      };
+
+      await screenChartsWithJev(plans, snapshotsBySymbol);
+
+      // 5. Evaluate strategy rules -> sizer -> 8 risk gates -> journal/broker.
+      for (const stock of stocks) {
+        const plan = stock.market === 'UK' ? plans.uk : plans.us;
+        const snapshot = snapshotsBySymbol.get(stock.symbol) ?? null;
+        const instrumentId = snapshot?.instrumentId ?? marketStore.instrumentId(stock.symbol);
+        if (instrumentId === null) continue;
+
+        const storedRate = marketStore.latestRate(instrumentId, at);
+        const elig = eligibilityBySymbol.get(stock.symbol);
+        const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
+        const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
+
+        const stockInputs: StockInputs = {
+          symbol: stock.symbol,
+          instrumentId,
+          exchangeOpen: sessionState(marketStore, instrumentId, at) === 'open',
+          currentlyTradable: elig?.canOpen ?? false,
+          quote: storedRate ? { instrumentId: storedRate.instrumentId, ask: storedRate.ask, bid: storedRate.bid, at: storedRate.quotedAt } : null,
+          usdPerQuoteUnit: usdPerQuoteUnitFor(stock, gbpUsd),
+          eligibility: elig && elig.instrumentId !== null
+            ? { instrumentId: elig.instrumentId, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
+            : null,
+          chartCondition: plan?.stocks[stock.symbol]
+            ? evaluateChartCondition(plan.stocks[stock.symbol].entryCondition, snapshot)
+            : false,
+          entryMatch: chartScreen?.entryMatch ?? null,
+          invalidated: chartScreen?.invalidated ?? null,
+          news,
+        };
+
+        const decision = evaluateBuyCandidate({
+          stock,
+          plan,
+          snapshot,
+          chartScreen,
+          news,
+          account,
+          stockInputs,
+          riskConfig,
+          now,
+        });
+
+        if (!decision.propose) continue;
+
+        loopStore.logEvent(
+          at,
+          'proposal',
+          stock.symbol,
+          `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${decision.entryCondition}, conv=${decision.conviction.toFixed(2)})`,
+        );
+
+        const placed = await riskEngine.placeBuy(journal, broker, decision.proposal, {
+          account,
+          stock: stockInputs,
+          plan: plan ? { date: plan.date, market: plan.market, ratings: plan.ratings } : null,
+        });
+
+        loopStore.logEvent(
+          at,
+          placed.verdict.approved ? 'order' : 'blocked',
+          stock.symbol,
+          placed.verdict.approved
+            ? `Order ${placed.intent?.state ?? 'submitted'} (${placed.intent?.id ?? 'none'})`
+            : `Blocked at gate ${placed.verdict.gate}: ${placed.verdict.reason}`,
+        );
+      }
+
+      lastTickAt = at;
+      lastError = null;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : 'tick failed';
+      loopStore.logEvent(nowIso(), 'error', null, 'Loop tick failed', lastError);
+    } finally {
+      tickInFlight = false;
+    }
+  }
+
+  async function start() {
+    if (running) return;
+    running = true;
+    startedAt = nowIso();
+
+    // Crash/restart recovery: reconcile any unresolved intents from the SQLite journal before new ticks.
+    await runReconcile();
+    await refreshMetadataIfNeeded(true);
+
+    reconciler = startReconciler(journal, reconcilingBroker, reconcileIntervalMs, () => {
+      lastReconcileAt = nowIso();
+    });
+
+    await tick();
+    tickTimer = setInterval(() => {
+      tick().catch(() => undefined);
+    }, tickIntervalMs);
+    tickTimer.unref();
+  }
+
+  function stop() {
+    running = false;
+    if (tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    if (reconciler) {
+      reconciler.stop();
+      reconciler = null;
+    }
+  }
+
+  function setKillSwitch(on: boolean, reason = 'dashboard') {
+    riskEngine.setKillSwitch(on, reason);
+    loopStore.logEvent(nowIso(), 'kill-switch', null, `Kill switch turned ${on ? 'ON' : 'OFF'}`, reason);
+  }
+
+  function getState(): DashboardState {
+    const now = nowDate();
+    const today = londonDate(now);
+    const loss = riskStore.lossState();
+    const killSwitch = riskEngine.killSwitch();
+    const dayStartCents = loss.day === today ? loss.dayStartCents : null;
+    const equityCents = lastAccount?.equityCents ?? loss.lastCents;
+    const pnlCents = equityCents !== null && dayStartCents !== null ? equityCents - dayStartCents : null;
+
+    return {
+      status: {
+        startedAt,
+        lastTickAt,
+        lastReconcileAt,
+        running,
+        jevConfigured: jevScreener !== null,
+        plannerMode: plannerConfig.mode,
+        plannerFallbackToJev: plannerConfig.fallbackToJev,
+        lastError,
+      },
+      account: {
+        at: lastAccount?.at ?? loss.lastAt,
+        equityCents,
+        cashCents: lastAccount?.cashCents ?? null,
+        dayStartCents,
+        peakCents: loss.peakCents,
+        pnlCents,
+        drawdownHalted: loss.halted,
+        dayPaused: loss.pausedDay === today,
+        positions: lastAccount?.positions ?? [],
+      },
+      killSwitch,
+      plans: {
+        today,
+        uk: plannerStore.latestPlan(today, 'uk'),
+        us: plannerStore.latestPlan(today, 'us'),
+      },
+      jev: {
+        newsScreens: jevStore.recentNewsScreens(40),
+        chartScreens: jevStore.recentChartScreens(40),
+        escalationsToday: jevStore.escalationsOn(today),
+        maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
+      },
+      orders: {
+        unresolved: journal.unresolved(),
+        recentIntents: journal.recent(40),
+        riskEvents: riskStore.events(50),
+      },
+      spend: {
+        dayMicros: riskStore.spentOn(today),
+        capUsd: riskConfig.aiDailySpendCapUsd,
+      },
+      limits: riskConfig,
+      loopEvents: loopStore.events(40),
+    };
+  }
+
+  return {
+    start,
+    stop,
+    tick,
+    reconcile: runReconcile,
+    setKillSwitch,
+    getState,
+    riskEngine,
+  };
+}
+
+export type TradingService = ReturnType<typeof createTradingService>;
