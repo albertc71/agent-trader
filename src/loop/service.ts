@@ -262,12 +262,12 @@ export function createTradingService(options: TradingServiceOptions) {
     }
   }
 
-  async function buildAccountInputs(portfolio: Portfolio, gbpUsd: number | null): Promise<{ account: AccountInputs; valuationComplete: boolean }> {
+  async function buildAccountInputs(portfolio: Portfolio, gbpUsd: number | null): Promise<{ account: AccountInputs; valuationComplete: boolean; valuationGaps: string[] }> {
     const at = nowIso();
     const heldPositions: HeldPosition[] = [];
     const dashPositions: DashboardPosition[] = [];
     let positionsValueCents = 0;
-    let valuationComplete = true;
+    const valuationGaps: string[] = [];
 
     const unknownIds = portfolio.positions
       .map(p => p.instrumentId)
@@ -310,10 +310,14 @@ export function createTradingService(options: TradingServiceOptions) {
         : (pos.instrumentId ? fallbackPrices.get(pos.instrumentId) ?? null : null);
 
       let valueCents = 0;
-      if (pos.units === null || !(pos.units > 0) || currentPrice === null || !(currentPrice > 0) || unitRate === null || !(unitRate > 0)) {
-        valuationComplete = false;
+      const missing: string[] = [];
+      if (pos.units === null || !(pos.units > 0)) missing.push('missing units');
+      if (currentPrice === null || !(currentPrice > 0)) missing.push('missing price');
+      if (unitRate === null || !(unitRate > 0)) missing.push(isUk ? 'missing GBP/USD rate' : 'unknown currency');
+      if (missing.length > 0) {
+        valuationGaps.push(`${symbol} (${missing.join(', ')})`);
       } else {
-        valueCents = Math.round(pos.units * currentPrice * unitRate * 100);
+        valueCents = Math.round(pos.units! * currentPrice! * unitRate! * 100);
       }
 
       positionsValueCents += valueCents;
@@ -336,6 +340,7 @@ export function createTradingService(options: TradingServiceOptions) {
       });
     }
 
+    const valuationComplete = valuationGaps.length === 0;
     const heldOrdersCents = portfolio.heldOrders.reduce((sum, h) => sum + h.cents, 0);
     const equityCents = portfolio.cashCents + heldOrdersCents + positionsValueCents;
     if (valuationComplete) {
@@ -349,6 +354,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
     return {
       valuationComplete,
+      valuationGaps,
       account: {
         at,
         equityCents,
@@ -635,10 +641,10 @@ export function createTradingService(options: TradingServiceOptions) {
         const portfolio = await broker.portfolio();
         const needsGbpUsd = stocks.some(s => s.market === 'UK') || portfolio.positions.length > 0;
         const gbpUsd = needsGbpUsd ? await getGbpUsdRate() : null;
-        const { account, valuationComplete } = await buildAccountInputs(portfolio, gbpUsd);
+        const { account, valuationComplete, valuationGaps } = await buildAccountInputs(portfolio, gbpUsd);
 
         if (!valuationComplete) {
-          lastError = 'Incomplete position valuation in USD; skipping equity mark and new buys';
+          lastError = `Incomplete position valuation in USD (${valuationGaps.join('; ')}); skipping equity mark and new buys`;
           if (!valuationErrorLogged) {
             loopStore.logEvent(at, 'error', null, lastError);
             valuationErrorLogged = true;

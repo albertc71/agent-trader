@@ -391,7 +391,7 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     assert.equal(directBlocked.verdict.approved, false);
     if (!directBlocked.verdict.approved) {
       assert.equal(directBlocked.verdict.gate, 6);
-      assert.doesNotMatch(directBlocked.verdict.reason, /could not be read/i);
+      assert.match(directBlocked.verdict.reason, /already has a position or an unsettled order/);
     }
     assert.equal(openCalls, 1);
 
