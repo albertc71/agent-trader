@@ -15,10 +15,13 @@
     "risk": "node scripts/risk.ts",
     "keys:store-finnhub": "node scripts/store-finnhub-key.ts",
     "market:poll": "node scripts/market-poll.ts",
-    "market:snapshot": "node scripts/market-snapshot.ts"
+    "market:snapshot": "node scripts/market-snapshot.ts",
+    "keys:store-typesafe": "node scripts/store-typesafe-key.ts",
+    "jev:calibrate": "node scripts/jev-calibrate.ts"
   },
   "dependencies": {
-    "@napi-rs/keyring": "2.1.2"
+    "@napi-rs/keyring": "2.1.2",
+    "@typesafe-ai/sdk": "^0.7.0"
   },
   "devDependencies": {
     "@types/node": "22.20.7",

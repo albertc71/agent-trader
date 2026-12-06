@@ -65,17 +65,34 @@ export function storeKeys(Entry: EntryConstructor, keys: KeySet): EntryName[] {
 // The Finnhub key is read from FINNHUB_API_KEY when set, so a one-off run can be given it, and
 // otherwise from its own Credential Manager entry. Without either, US news is not polled.
 export const FINNHUB_ENTRY = 'finnhub-api-key';
+export const TYPESAFE_ENTRY = 'typesafe-api-key';
 
-export function readFinnhubKey(Entry: EntryConstructor, env: Record<string, string | undefined>): string | null {
-  if (usable(env.FINNHUB_API_KEY)) return env.FINNHUB_API_KEY;
-  const stored = new Entry(SERVICE, FINNHUB_ENTRY).getPassword();
+function readKey(Entry: EntryConstructor, envValue: string | undefined, entryName: string): string | null {
+  if (usable(envValue)) return envValue;
+  const stored = new Entry(SERVICE, entryName).getPassword();
   return usable(stored) ? stored : null;
 }
 
+function storeKey(Entry: EntryConstructor, entryName: string, label: string, key: string): string {
+  if (!usable(key)) throw new Error(`The ${label} key is missing or has surrounding spaces`);
+  new Entry(SERVICE, entryName).setPassword(key);
+  return entryName;
+}
+
+export function readFinnhubKey(Entry: EntryConstructor, env: Record<string, string | undefined>): string | null {
+  return readKey(Entry, env.FINNHUB_API_KEY, FINNHUB_ENTRY);
+}
+
 export function storeFinnhubKey(Entry: EntryConstructor, key: string): string {
-  if (!usable(key)) throw new Error('The Finnhub key is missing or has surrounding spaces');
-  new Entry(SERVICE, FINNHUB_ENTRY).setPassword(key);
-  return FINNHUB_ENTRY;
+  return storeKey(Entry, FINNHUB_ENTRY, 'Finnhub', key);
+}
+
+export function readTypesafeKey(Entry: EntryConstructor, env: Record<string, string | undefined>): string | null {
+  return readKey(Entry, env.TYPESAFE_API_KEY, TYPESAFE_ENTRY);
+}
+
+export function storeTypesafeKey(Entry: EntryConstructor, key: string): string {
+  return storeKey(Entry, TYPESAFE_ENTRY, 'TypeSafe', key);
 }
 
 // A program given a secret may have its output kept private, so the exit code alone must say what
@@ -84,13 +101,21 @@ export function storeFinnhubKey(Entry: EntryConstructor, key: string): string {
 // before the value is checked; other surrounding spaces are still refused. No message carries the value.
 export interface CopyResult { code: 0 | 2 | 3 | 4; message: string }
 
-export function copyFinnhubKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
+function copyKey(Entry: EntryConstructor, raw: string | undefined, envName: string, entryName: string, label: string): CopyResult {
   const key = (raw ?? '').replace(/[\r\n]+$/, '');
-  if (key === '') return { code: 2, message: 'FINNHUB_API_KEY is empty or not set' };
-  if (key !== key.trim()) return { code: 3, message: 'The Finnhub key has surrounding spaces' };
+  if (key === '') return { code: 2, message: `${envName} is empty or not set` };
+  if (key !== key.trim()) return { code: 3, message: `The ${label} key has surrounding spaces` };
   try {
-    return { code: 0, message: `Stored Credential Manager entry ${storeFinnhubKey(Entry, key)} under agent-trader` };
+    return { code: 0, message: `Stored Credential Manager entry ${storeKey(Entry, entryName, label, key)} under agent-trader` };
   } catch {
     return { code: 4, message: 'The Credential Manager write failed' };
   }
+}
+
+export function copyFinnhubKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
+  return copyKey(Entry, raw, 'FINNHUB_API_KEY', FINNHUB_ENTRY, 'Finnhub');
+}
+
+export function copyTypesafeKey(Entry: EntryConstructor, raw: string | undefined): CopyResult {
+  return copyKey(Entry, raw, 'TYPESAFE_API_KEY', TYPESAFE_ENTRY, 'TypeSafe');
 }

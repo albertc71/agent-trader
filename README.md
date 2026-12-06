@@ -90,3 +90,10 @@ No free licensed feed covers UK company news, so UK stocks trade on chart and pl
 | [Marketaux](https://www.marketaux.com/pricing) | US$29, US$49 or US$99 a month | Says it covers 80 markets; LSE is not confirmed |
 | [Massive news](https://massive.com/pricing) | Included in Stocks plans, US$199 a month for Advanced | US stocks only; no LSE |
 | LSEG RNS direct | Licence from LSEG | Full, but needs a commercial licence |
+
+## Jev fast lane
+
+- `src/jev/client.ts` screens news items and 5-minute chart buckets on `jev-latest` through `@typesafe-ai/sdk` (US$0.042 per million input tokens, output free). Each news item sends one request with untrusted-item framing, watchlist names, plan theses, code-tagged age, and seven questions (`ticker_forward`, `ticker_reversed` in reversed order where disagreement resolves to `none`, `material`, `direction`, `contradicts`, `promo`, `escalate`). Each 5-minute chart check sends one request with code buckets and the plan's entry and invalidation text (`entry_match`, `invalidated`).
+- `src/jev/policy.ts` and `src/jev/store.ts` enforce the code policy in SQLite: buys require `chartCondition`, `entry_match >= 0.8`, `invalidated <= 0.3`, and no `contradicts` or `promo` at 0.7 or more in the last 30 minutes; `contradicts >= 0.7` on a held stock proposes an early exit through `riskEngine.checkClose`; `escalate >= 0.7` asks for a re-plan at most 4 times per London day.
+- `npm run keys:store-typesafe` copies `TYPESAFE_API_KEY` into Windows Credential Manager under `typesafe-api-key`.
+- `npm run jev:calibrate` runs news-screening calibration on `src/fixtures/jev-calibration-items.json` and prints confusion counts and token cost.

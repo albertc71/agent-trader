@@ -2,7 +2,7 @@
 // read and write pairs separate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFinnhubKey, createVault, readFinnhubKey, storeFinnhubKey, storeKeys } from './secrets.ts';
+import { copyFinnhubKey, copyTypesafeKey, createVault, readFinnhubKey, readTypesafeKey, storeFinnhubKey, storeKeys, storeTypesafeKey } from './secrets.ts';
 
 const NAMES = ['etoro-demo-read-api-key', 'etoro-demo-read-user-key', 'etoro-demo-write-api-key', 'etoro-demo-write-user-key'];
 
@@ -81,4 +81,21 @@ test('Fix Finnhub key copy: a refused Credential Manager write exits 4 without t
   const result = copyFinnhubKey(RefusingEntry, 'example-finnhub-key');
   assert.equal(result.code, 4);
   assert.doesNotMatch(result.message, /example-finnhub-key/);
+});
+
+// Intent: p4-jev fast lane - TypeSafe API key stored in Credential Manager with TYPESAFE_API_KEY override.
+test('Spec TypeSafe key: stored in its own agent-trader entry, read back, and an environment value wins for one run', () => {
+  const { Entry, store } = memoryEntries();
+  assert.equal(readTypesafeKey(Entry, {}), null);
+  assert.equal(storeTypesafeKey(Entry, 'example-typesafe-key'), 'typesafe-api-key');
+  assert.deepEqual([...store.keys()], ['agent-trader/typesafe-api-key']);
+  assert.equal(readTypesafeKey(Entry, {}), 'example-typesafe-key');
+  assert.equal(readTypesafeKey(Entry, { TYPESAFE_API_KEY: 'example-run-key' }), 'example-run-key');
+  assert.deepEqual(copyTypesafeKey(Entry, 'example-copied-key\r\n'), {
+    code: 0,
+    message: 'Stored Credential Manager entry typesafe-api-key under agent-trader',
+  });
+  assert.equal(store.get('agent-trader/typesafe-api-key'), 'example-copied-key');
+  assert.equal(copyTypesafeKey(Entry, undefined).code, 2);
+  assert.equal(copyTypesafeKey(Entry, ' bad').code, 3);
 });
