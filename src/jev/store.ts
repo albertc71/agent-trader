@@ -2,13 +2,19 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { londonDate } from '../risk/store.ts';
-import type { HeldPosition, CloseMarket, NewsItem, RiskEngine } from '../risk/engine.ts';
+import type { CloseMarket, HeldPosition, NewsItem, RiskEngine } from '../risk/engine.ts';
+import type { EtoroBroker } from '../broker/etoro.ts';
+import type { Journal } from '../orders/journal.ts';
 import type { ChartScreenResult, NewsScreenResult } from './client.ts';
-import { evaluateNewsPolicy, JEV_POLICY_DEFAULTS } from './policy.ts';
-import type { JevPolicyThresholds, NewsPolicyAction } from './policy.ts';
+import { evaluateNewsPolicy } from './policy.ts';
+import type { NewsPolicyAction, NewsPolicyThresholds } from './policy.ts';
 
 // Persists Jev fast-lane screening results, enforces the daily re-plan cap atomically across
-// concurrent runs or restarts, and feeds recent news scores to the risk engine's Gate 5.
+// concurrent runs or restarts, and feeds recent news/chart scores to the risk engine's Gate 5.
+
+// One 5-minute screening cycle plus 1 minute of polling slack; older chart screens are stale.
+export const DEFAULT_CHART_MAX_AGE_MS = 6 * 60_000;
+const FUTURE_SLACK_MS = 60_000;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS news_screens (
@@ -81,11 +87,6 @@ export function openJevStore(dbPath: string) {
     ORDER BY id DESC
     LIMIT 1
   `);
-  const dailyCostStmt = db.prepare(`
-    SELECT
-      COALESCE((SELECT SUM(cost_micros) FROM news_screens WHERE london_date = ?), 0) +
-      COALESCE((SELECT SUM(cost_micros) FROM chart_screens WHERE london_date = ?), 0) AS total
-  `);
 
   function escalationsOn(day: string): number {
     const row = countEscalationsStmt.get(day) as { count: number };
@@ -97,7 +98,7 @@ export function openJevStore(dbPath: string) {
     headline: string;
     at: Date;
     isHeld: boolean;
-    thresholds?: JevPolicyThresholds;
+    thresholds: NewsPolicyThresholds;
   }): { id: number; action: NewsPolicyAction; escalationsToday: number } {
     const atIso = params.at.toISOString();
     const day = londonDate(params.at);
@@ -154,11 +155,7 @@ export function openJevStore(dbPath: string) {
     return Number(info.lastInsertRowid);
   }
 
-  function recentNewsForRiskEngine(
-    symbol: string,
-    now: Date,
-    windowMinutes = JEV_POLICY_DEFAULTS.newsBlockMinutes,
-  ): NewsItem[] {
+  function recentNewsForRiskEngine(symbol: string, now: Date, windowMinutes: number): NewsItem[] {
     const cutoff = new Date(now.getTime() - windowMinutes * 60_000).toISOString();
     const rows = recentNewsStmt.all(symbol, cutoff) as {
       screened_at: string;
@@ -172,23 +169,28 @@ export function openJevStore(dbPath: string) {
     }));
   }
 
-  function latestChartScreen(symbol: string): { screenedAt: string; entryMatch: number; invalidated: number } | null {
+  // Returns null if no chart screen exists or the latest one is older than maxAgeMs, so a
+  // trading loop cannot buy on a stale entry_match after Jev calls fail.
+  function latestChartScreen(
+    symbol: string,
+    now: Date,
+    maxAgeMs = DEFAULT_CHART_MAX_AGE_MS,
+  ): { screenedAt: string; entryMatch: number; invalidated: number } | null {
     const row = latestChartStmt.get(symbol) as {
       screened_at: string;
       entry_match: number;
       invalidated: number;
     } | undefined;
     if (!row) return null;
+    const screenedMs = Date.parse(row.screened_at);
+    if (!Number.isFinite(screenedMs)) return null;
+    const ageMs = now.getTime() - screenedMs;
+    if (ageMs > maxAgeMs || ageMs < -FUTURE_SLACK_MS) return null;
     return {
       screenedAt: row.screened_at,
       entryMatch: row.entry_match,
       invalidated: row.invalidated,
     };
-  }
-
-  function dailyCostMicros(day: string): number {
-    const row = dailyCostStmt.get(day, day) as { total: number };
-    return row.total;
   }
 
   function close() {
@@ -201,30 +203,35 @@ export function openJevStore(dbPath: string) {
     recordChartScreen,
     recentNewsForRiskEngine,
     latestChartScreen,
-    dailyCostMicros,
     close,
   };
 }
 
 export type JevStore = ReturnType<typeof openJevStore>;
 
-export type EarlyExitCheck =
+export type EarlyExitProposal =
   | { proposed: false }
-  | { proposed: true; riskCheck: ReturnType<RiskEngine['checkClose']> };
+  | { proposed: true; closeResult: Awaited<ReturnType<RiskEngine['placeClose']>> };
 
-// Routes a contradicting-news early exit through the risk engine's close check instead of
-// bypassing its kill switch, market gate, or daily order count.
-export function proposeEarlyExitThroughRiskEngine(params: {
+// Routes a contradicting-news early exit through riskEngine.placeClose so the close is actually
+// submitted and counted once against the daily order limit (unlike checkClose, which spends a
+// slot without sending).
+export async function proposeEarlyExitThroughRiskEngine(params: {
   action: NewsPolicyAction;
-  riskEngine: Pick<RiskEngine, 'checkClose'>;
+  riskEngine: Pick<RiskEngine, 'placeClose'>;
+  journal: Pick<Journal, 'submitClose'>;
+  broker: Pick<EtoroBroker, 'close'>;
   position: HeldPosition | null;
   market: CloseMarket | null;
-}): EarlyExitCheck {
+}): Promise<EarlyExitProposal> {
   if (!params.action.proposeEarlyExit || !params.position || !params.market) {
     return { proposed: false };
   }
-  return {
-    proposed: true,
-    riskCheck: params.riskEngine.checkClose(params.position, params.market),
-  };
+  const closeResult = await params.riskEngine.placeClose(
+    params.journal,
+    params.broker,
+    params.position,
+    params.market,
+  );
+  return { proposed: true, closeResult };
 }

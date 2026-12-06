@@ -1,10 +1,13 @@
 // Intent: formal verification of p4-jev invariants — ticker disagreement resolves to none,
-// daily re-plan escalations never exceed 4, and buy policy blocks whenever any condition fails.
+// daily re-plan escalations never exceed 4, and Risk Engine Gate 5 blocks unless chartCondition,
+// entry_match >= 0.8, invalidated <= 0.3, and no 30-min contradicts/promo >= 0.7 hold.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createJevScreener } from './client.ts';
-import { evaluateBuyPolicy, evaluateNewsPolicy, JEV_POLICY_DEFAULTS } from './policy.ts';
 import { openJevStore } from './store.ts';
+import { createRiskEngine } from '../risk/engine.ts';
+import { openRiskStore } from '../risk/store.ts';
+import { engineFor, inputs, AAPL_BUY, NOW } from '../risk/test-inputs.ts';
 import { WATCHLIST } from '../watchlist.ts';
 
 function prng(seed: number) {
@@ -54,6 +57,7 @@ test('Formal verification (bounded, all 121 forward x reversed pairs of watchlis
 test('Formal verification (property, seed 20261206, 500 sequences of up to 12 items across London days): escalations per day never exceed 4', () => {
   const rand = prng(20261206);
   const days = ['2026-12-06', '2026-12-07'];
+  const thresholds = { newsBlockScore: 0.7, escalateScore: 0.7, maxEscalationsPerDay: 4 };
 
   for (let c = 0; c < 500; c++) {
     const store = openJevStore(':memory:');
@@ -62,8 +66,7 @@ test('Formal verification (property, seed 20261206, 500 sequences of up to 12 it
       const day = days[Math.floor(rand() * days.length)];
       const hour = String(Math.floor(rand() * 24)).padStart(2, '0');
       const minute = String(Math.floor(rand() * 60)).padStart(2, '0');
-      const escalate = rand();
-      const { action } = store.recordNewsScreenAndApplyPolicy({
+      store.recordNewsScreenAndApplyPolicy({
         result: {
           ticker: 'AAPL',
           tickerForward: 'AAPL',
@@ -73,7 +76,7 @@ test('Formal verification (property, seed 20261206, 500 sequences of up to 12 it
           direction: 'neutral',
           contradicts: rand(),
           promo: rand(),
-          escalate,
+          escalate: rand(),
           model: 'jev-latest',
           inputTokens: 100,
           outputTokens: 0,
@@ -82,52 +85,61 @@ test('Formal verification (property, seed 20261206, 500 sequences of up to 12 it
         headline: `Case ${c}-${i}`,
         at: new Date(`${day}T${hour}:${minute}:00.000Z`),
         isHeld: rand() > 0.5,
+        thresholds,
       });
-      assert.equal(action.allowBuy, false);
-      assert.ok(store.escalationsOn(day) <= JEV_POLICY_DEFAULTS.maxEscalationsPerDay);
+      assert.ok(store.escalationsOn(day) <= 4);
     }
     store.close();
   }
 });
 
-test('Formal verification (property, seed 20261206, 5000 cases): buy policy blocks unless all conditions and 30-minute news check pass', () => {
+test('Formal verification (property, seed 20261206, 1000 cases): Risk Engine Gate 5 blocks buys unless chartCondition, entry_match >= 0.8, invalidated <= 0.3, and no 30-min block >= 0.7', t => {
   const rand = prng(20261206);
-  const now = new Date('2026-12-06T15:00:00.000Z');
+  const { config, haltFile } = engineFor(t);
+  let riskStore = openRiskStore(':memory:');
+  let engine = createRiskEngine({ config, store: riskStore, haltFile, now: () => NOW });
+  let approvalsInStore = 0;
+  t.after(() => riskStore.close());
 
-  for (let c = 0; c < 5000; c++) {
+  for (let c = 0; c < 1000; c++) {
+    // Keep Gate 8's 20/day order cap from masking Gate 5 across 1000 checks.
+    if (approvalsInStore >= 15) {
+      riskStore.close();
+      riskStore = openRiskStore(':memory:');
+      engine = createRiskEngine({ config, store: riskStore, haltFile, now: () => NOW });
+      approvalsInStore = 0;
+    }
+    const checkInputs = inputs();
     const chartCondition = rand() > 0.25;
     const entryMatch = rand() < 0.05 ? NaN : rand();
-    const invalidated = rand() < 0.05 ? -0.1 : rand();
-    const newsCount = Math.floor(rand() * 5);
-    const newsItems = Array.from({ length: newsCount }, () => {
+    const invalidated = rand() < 0.05 ? 1.2 : rand();
+    const newsCount = Math.floor(rand() * 4);
+    const news = Array.from({ length: newsCount }, () => {
       const ageMinutes = Math.floor(rand() * 45);
       return {
-        at: new Date(now.getTime() - ageMinutes * 60_000).toISOString(),
+        at: new Date(NOW.getTime() - ageMinutes * 60_000).toISOString(),
         contradicts: rand(),
         promotional: rand(),
       };
     });
 
-    const decision = evaluateBuyPolicy({ chartCondition, entryMatch, invalidated, newsItems, now });
-    const hasRecentBlock = newsItems.some(item => {
-      const ageMs = now.getTime() - Date.parse(item.at);
-      return ageMs <= JEV_POLICY_DEFAULTS.newsBlockMinutes * 60_000 &&
-        (item.contradicts >= JEV_POLICY_DEFAULTS.newsBlockScore || item.promotional >= JEV_POLICY_DEFAULTS.newsBlockScore);
+    checkInputs.stock.chartCondition = chartCondition;
+    checkInputs.stock.entryMatch = entryMatch;
+    checkInputs.stock.invalidated = invalidated;
+    checkInputs.stock.news = news;
+
+    const verdict = engine.check(AAPL_BUY, checkInputs);
+    if (verdict.approved) approvalsInStore++;
+    const hasRecentBlock = news.some(item => {
+      const ageMs = NOW.getTime() - Date.parse(item.at);
+      return ageMs <= 30 * 60_000 && (item.contradicts >= 0.7 || item.promotional >= 0.7);
     });
     const expectedAllow =
       chartCondition === true &&
-      Number.isFinite(entryMatch) && entryMatch >= JEV_POLICY_DEFAULTS.entryMatchMin &&
-      Number.isFinite(invalidated) && invalidated >= 0 && invalidated <= JEV_POLICY_DEFAULTS.invalidatedMax &&
+      Number.isFinite(entryMatch) && entryMatch >= 0.8 &&
+      Number.isFinite(invalidated) && invalidated >= 0 && invalidated <= 0.3 &&
       !hasRecentBlock;
 
-    assert.equal(decision.allowed, expectedAllow);
-
-    // No single news item ever allows a buy via news policy.
-    const newsAction = evaluateNewsPolicy({
-      result: { ticker: 'AAPL', contradicts: rand(), promo: rand(), escalate: rand() },
-      isHeld: rand() > 0.5,
-      escalationsToday: Math.floor(rand() * 6),
-    });
-    assert.equal(newsAction.allowBuy, false);
+    assert.equal(verdict.approved, expectedAllow);
   }
 });

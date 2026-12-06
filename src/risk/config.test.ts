@@ -6,7 +6,8 @@ import { describeRiskConfig, loadRiskConfig, parseRiskConfig } from './config.ts
 
 test('Spec defaults: config/risk.json holds the approved limits', () => {
   assert.deepEqual(loadRiskConfig(), {
-    quoteMaxAgeSeconds: 60, buyRatings: ['Buy', 'Overweight'], entryMatchMin: 0.8, newsBlockScore: 0.7, newsBlockMinutes: 30,
+    quoteMaxAgeSeconds: 60, buyRatings: ['Buy', 'Overweight'], entryMatchMin: 0.8, invalidatedMax: 0.3,
+    newsBlockScore: 0.7, newsBlockMinutes: 30, escalateScore: 0.7, maxEscalationsPerDay: 4,
     perStockPct: 5, grossPct: 50, maxPositions: 8, dayLossPausePct: 2, drawdownHalvePct: 5, drawdownHaltPct: 10,
     leverage: 1, limitBandPct: 10, stopLossPct: 2, takeProfitPct: 4, maxOrdersPerDay: 20, aiDailySpendCapUsd: 3,
   });

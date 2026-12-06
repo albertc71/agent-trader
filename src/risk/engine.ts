@@ -49,8 +49,9 @@ export interface StockInputs {
   eligibility: { instrumentId: number; minimumCents: number | null; maxUnits: number | null; fractionalUnits: boolean } | null;
   // The code's own chart condition, computed from candles.
   chartCondition: boolean;
-  // Jev's entry_match for the stock's latest chart check.
+  // Jev's entry_match and invalidated for the stock's latest chart check.
   entryMatch: number | null;
+  invalidated: number | null;
   // Screened news items about this stock.
   news: NewsItem[];
 }
@@ -186,6 +187,9 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     const match = inputs.stock.entryMatch;
     if (match !== null && match !== undefined && !score(match)) return { block: `Jev entry_match ${match} is not a score from 0 to 1` };
     if (typeof match !== 'number' || !(match >= config.entryMatchMin)) return { block: `Jev entry_match ${match ?? 'missing'} is under ${config.entryMatchMin}` };
+    const invalidated = inputs.stock.invalidated;
+    if (invalidated !== null && invalidated !== undefined && !score(invalidated)) return { block: `Jev invalidated ${invalidated} is not a score from 0 to 1` };
+    if (typeof invalidated !== 'number' || !(invalidated <= config.invalidatedMax)) return { block: `Jev invalidated ${invalidated ?? 'missing'} is over ${config.invalidatedMax}` };
     if (!Array.isArray(inputs.stock.news)) return { block: 'News for the stock cannot be read' };
     const since = now.getTime() - config.newsBlockMinutes * 60_000;
     for (const item of inputs.stock.news) {

@@ -1,7 +1,8 @@
 import type { JevScreener, NewsScreenInput, NewsScreenResult } from './client.ts';
-import { JEV_POLICY_DEFAULTS } from './policy.ts';
 
-// Confusion counts and threshold calibration over recorded real watchlist items.
+// Confusion counts and threshold-sweep calibration over recorded real watchlist items.
+
+export const DEFAULT_SWEEP_THRESHOLDS = [0.5, 0.6, 0.7, 0.8, 0.9] as const;
 
 export interface ConfusionCounts {
   tp: number;
@@ -33,6 +34,11 @@ export interface CalibrationThresholds {
   escalate: number;
 }
 
+export interface ThresholdSweepEntry {
+  threshold: number;
+  confusion: ConfusionCounts;
+}
+
 export interface CalibrationItemResult {
   id: string;
   expected: CalibrationItem['expected'];
@@ -56,6 +62,12 @@ export interface CalibrationReport {
     contradicts: ConfusionCounts;
     promo: ConfusionCounts;
     escalate: ConfusionCounts;
+  };
+  sweep: {
+    material: ThresholdSweepEntry[];
+    contradicts: ThresholdSweepEntry[];
+    promo: ThresholdSweepEntry[];
+    escalate: ThresholdSweepEntry[];
   };
   results: CalibrationItemResult[];
 }
@@ -89,14 +101,26 @@ export function computeConfusion(predicted: readonly boolean[], expected: readon
   };
 }
 
+function sweepQuestion(
+  items: readonly CalibrationItemResult[],
+  scoreOf: (screen: NewsScreenResult) => number,
+  expectedOf: (expected: CalibrationItem['expected']) => boolean,
+  candidates: readonly number[],
+): ThresholdSweepEntry[] {
+  const expected = items.map(entry => expectedOf(entry.expected));
+  return candidates.map(threshold => ({
+    threshold,
+    confusion: computeConfusion(
+      items.map(entry => scoreOf(entry.screen) >= threshold),
+      expected,
+    ),
+  }));
+}
+
 export function summarizeCalibration(
   items: readonly CalibrationItemResult[],
-  thresholds: CalibrationThresholds = {
-    material: 0.5,
-    contradicts: JEV_POLICY_DEFAULTS.newsBlockScore,
-    promo: JEV_POLICY_DEFAULTS.newsBlockScore,
-    escalate: JEV_POLICY_DEFAULTS.escalateScore,
-  },
+  thresholds: CalibrationThresholds,
+  candidates: readonly number[] = DEFAULT_SWEEP_THRESHOLDS,
 ): CalibrationReport {
   let totalInputTokens = 0;
   let totalCostMicros = 0;
@@ -142,6 +166,12 @@ export function summarizeCalibration(
         items.map(i => i.expected.escalate),
       ),
     },
+    sweep: {
+      material: sweepQuestion(items, s => s.material, e => e.material, candidates),
+      contradicts: sweepQuestion(items, s => s.contradicts, e => e.contradicts, candidates),
+      promo: sweepQuestion(items, s => s.promo, e => e.promo, candidates),
+      escalate: sweepQuestion(items, s => s.escalate, e => e.escalate, candidates),
+    },
     results: [...items],
   };
 }
@@ -151,7 +181,8 @@ export async function runCalibration(params: {
   items: readonly CalibrationItem[];
   watchlist: readonly string[];
   theses: Record<string, string>;
-  thresholds?: CalibrationThresholds;
+  thresholds: CalibrationThresholds;
+  candidates?: readonly number[];
 }): Promise<CalibrationReport> {
   const results: CalibrationItemResult[] = [];
   for (const entry of params.items) {
@@ -162,5 +193,5 @@ export async function runCalibration(params: {
     });
     results.push({ id: entry.id, expected: entry.expected, screen });
   }
-  return summarizeCalibration(results, params.thresholds);
+  return summarizeCalibration(results, params.thresholds, params.candidates);
 }

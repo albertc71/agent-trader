@@ -2,12 +2,13 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Entry } from '@napi-rs/keyring';
 import { readTypesafeKey } from '../src/secrets.ts';
+import { loadRiskConfig } from '../src/risk/config.ts';
 import { createJevClient, createJevScreener } from '../src/jev/client.ts';
 import { runCalibration } from '../src/jev/calibrate.ts';
 import type { CalibrationItem } from '../src/jev/calibrate.ts';
 
-// Runs Jev news-screening calibration against recorded real watchlist items and prints
-// confusion counts, ticker agreement, and input token cost.
+// Runs Jev news-screening calibration on real Finnhub and SEC EDGAR items recorded for the
+// watchlist, sweeping candidate thresholds and printing confusion counts and token cost.
 
 interface Fixture {
   watchlist: string[];
@@ -26,6 +27,7 @@ if (!key) {
   process.exit(2);
 }
 
+const riskConfig = loadRiskConfig();
 const fixturePath = argValue('--fixture') ?? fileURLToPath(new URL('../src/fixtures/jev-calibration-items.json', import.meta.url));
 const outPath = argValue('--out');
 const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as Fixture;
@@ -37,6 +39,12 @@ const report = await runCalibration({
   items: fixture.items,
   watchlist: fixture.watchlist,
   theses: fixture.theses,
+  thresholds: {
+    material: 0.5,
+    contradicts: riskConfig.newsBlockScore,
+    promo: riskConfig.newsBlockScore,
+    escalate: riskConfig.escalateScore,
+  },
 });
 
 if (outPath) {
@@ -49,4 +57,8 @@ console.log(`Input tokens: ${report.totalInputTokens} (US$${(report.totalCostMic
 console.log(`Ticker: agreed ${report.ticker.agreedCount}/${report.ticker.total}, exact ${report.ticker.exactMatchCount}/${report.ticker.total} (${(report.ticker.accuracy * 100).toFixed(1)}%)`);
 for (const [name, c] of Object.entries(report.confusion)) {
   console.log(`${name}: tp=${c.tp} fp=${c.fp} tn=${c.tn} fn=${c.fn} acc=${(c.accuracy * 100).toFixed(1)}%`);
+}
+for (const [name, entries] of Object.entries(report.sweep)) {
+  const line = entries.map(e => `${e.threshold}:${e.confusion.tp}/${e.confusion.fp}/${e.confusion.tn}/${e.confusion.fn}`).join(' ');
+  console.log(`sweep ${name} (tp/fp/tn/fn): ${line}`);
 }

@@ -40,7 +40,7 @@ function stubClient(handler: (request: SystemOneRequest) => Record<string, unkno
   return { client, calls };
 }
 
-test('Spec news screen: sends one request on jev-latest with reversed ticker choices and resolves agreement', async () => {
+test('Spec news screen: sends one request on jev-latest with untrusted state, reversed ticker choices, and 7 questions', async () => {
   const { client, calls } = stubClient(() => ({
     ticker_forward: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
     ticker_reversed: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
@@ -67,10 +67,33 @@ test('Spec news screen: sends one request on jev-latest with reversed ticker cho
 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].model, 'jev-latest');
+
+  const state = calls[0].state as Record<string, unknown>;
+  assert.equal(typeof state.untrusted_notice, 'string');
+  assert.match(String(state.untrusted_notice), /untrusted/i);
+  assert.deepEqual(state.item, {
+    headline: 'Apple expands Services bundle in Europe',
+    summary: 'New subscription tier launches next month.',
+    publisher: 'Reuters',
+    source: 'finnhub',
+    age_minutes: 14,
+    age: 'breaking, under 15 minutes old',
+  });
+  assert.deepEqual(state.watchlist, ['AAPL', 'MSFT', 'NVDA']);
+  assert.deepEqual(state.plan_theses, { AAPL: 'Services growth drives margins.' });
+
+  assert.deepEqual(
+    Object.keys(calls[0].questions).sort(),
+    ['contradicts', 'direction', 'escalate', 'material', 'promo', 'ticker_forward', 'ticker_reversed'],
+  );
   const forwardKeys = Object.keys((calls[0].questions.ticker_forward as { criteria: Record<string, unknown> }).criteria);
   const reversedKeys = Object.keys((calls[0].questions.ticker_reversed as { criteria: Record<string, unknown> }).criteria);
   assert.deepEqual(forwardKeys, ['AAPL', 'MSFT', 'NVDA', 'none']);
   assert.deepEqual(reversedKeys, ['none', 'NVDA', 'MSFT', 'AAPL']);
+  assert.deepEqual(
+    Object.keys((calls[0].questions.direction as { criteria: Record<string, unknown> }).criteria),
+    ['positive', 'negative', 'mixed', 'neutral'],
+  );
 
   assert.equal(res.ticker, 'AAPL');
   assert.equal(res.tickerAgreed, true);
@@ -120,6 +143,17 @@ test('Spec chart screen: sends one request on jev-latest with code buckets and p
 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].model, 'jev-latest');
+  assert.deepEqual(calls[0].state, {
+    symbol: 'AAPL',
+    buckets: SAMPLE_BUCKETS,
+    plan: {
+      entry: 'Breakout above prior-day high with volume above usual.',
+      invalidation: 'Close below 50-day average on heavy volume.',
+    },
+  });
+  assert.deepEqual(Object.keys(calls[0].questions).sort(), ['entry_match', 'invalidated']);
+  assert.equal(calls[0].questions.entry_match.type, 'noul');
+  assert.equal(calls[0].questions.invalidated.type, 'noul');
   assert.equal(res.entryMatch, 0.85);
   assert.equal(res.invalidated, 0.15);
   assert.equal(res.costMicros, 21);

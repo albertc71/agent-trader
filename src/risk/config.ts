@@ -12,8 +12,11 @@ export interface RiskConfig {
   quoteMaxAgeSeconds: number;
   buyRatings: Rating[];
   entryMatchMin: number;
+  invalidatedMax: number;
   newsBlockScore: number;
   newsBlockMinutes: number;
+  escalateScore: number;
+  maxEscalationsPerDay: number;
   perStockPct: number;
   grossPct: number;
   maxPositions: number;
@@ -34,8 +37,11 @@ interface Field { name: keyof RiskConfig; label: string; unit: string; gate: str
 const FIELDS: Field[] = [
   { name: 'quoteMaxAgeSeconds', label: 'Oldest quote a buy may use', unit: 's', gate: '3 fresh inputs', min: 1, max: 600, integer: true },
   { name: 'entryMatchMin', label: 'Lowest Jev entry_match for a buy', unit: '', gate: '5 two signals', min: 0, max: 1 },
+  { name: 'invalidatedMax', label: 'Highest Jev invalidated for a buy', unit: '', gate: '5 two signals', min: 0, max: 1 },
   { name: 'newsBlockScore', label: 'Contradicts or promotional score that blocks a buy', unit: '', gate: '5 two signals', min: 0, max: 1 },
   { name: 'newsBlockMinutes', label: 'How long such a news item blocks buys on its stock', unit: 'min', gate: '5 two signals', min: 0, max: 1440, integer: true },
+  { name: 'escalateScore', label: 'Jev escalate score that asks for a re-plan', unit: '', gate: 'Jev fast lane', min: 0, max: 1 },
+  { name: 'maxEscalationsPerDay', label: 'Most Jev re-plan escalations in a London day', unit: 'escalations', gate: 'Jev fast lane', min: 0, max: 100, integer: true },
   { name: 'perStockPct', label: 'Largest buy per stock', unit: '% of equity', gate: '6 size caps', min: 0.01, max: 100, hundredths: true },
   { name: 'grossPct', label: 'Largest total invested', unit: '% of equity', gate: '6 size caps', min: 0.01, max: 100, hundredths: true },
   { name: 'maxPositions', label: 'Most open positions', unit: 'positions', gate: '6 size caps', min: 1, max: 100, integer: true },

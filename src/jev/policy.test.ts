@@ -1,15 +1,18 @@
-// Intent: p4-jev goal — deterministic code policy, 30-minute buy blocks, early exit proposals
-// through the risk engine, 4/day re-plan cap, and calibration confusion counts.
+// Intent: p4-jev goal — news policy from config/risk.json, 30-minute buy blocks, bounded chart
+// screen freshness, early exit via riskEngine.placeClose, 4/day re-plan cap, and calibration sweep.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { evaluateBuyPolicy, evaluateNewsPolicy } from './policy.ts';
+import { loadRiskConfig } from '../risk/config.ts';
+import { openRiskStore } from '../risk/store.ts';
+import { createRiskEngine } from '../risk/engine.ts';
+import { openJournal } from '../orders/journal.ts';
+import { evaluateNewsPolicy } from './policy.ts';
 import { openJevStore, proposeEarlyExitThroughRiskEngine } from './store.ts';
 import { computeConfusion, runCalibration } from './calibrate.ts';
 import type { NewsScreenResult } from './client.ts';
-import type { CloseMarket, HeldPosition } from '../risk/engine.ts';
 
 function makeScreen(overrides: Partial<NewsScreenResult> = {}): NewsScreenResult {
   return {
@@ -30,67 +33,16 @@ function makeScreen(overrides: Partial<NewsScreenResult> = {}): NewsScreenResult
   };
 }
 
-test('Spec buy policy: allows only when chartCondition true, entry_match >= 0.8, invalidated <= 0.3, and no 30-min block', () => {
-  const now = new Date('2026-12-06T15:00:00.000Z');
-  assert.equal(evaluateBuyPolicy({
-    chartCondition: true,
-    entryMatch: 0.8,
-    invalidated: 0.3,
-    newsItems: [],
-    now,
-  }).allowed, true);
-
-  assert.equal(evaluateBuyPolicy({
-    chartCondition: false,
-    entryMatch: 0.95,
-    invalidated: 0.05,
-    newsItems: [],
-    now,
-  }).allowed, false);
-
-  assert.equal(evaluateBuyPolicy({
-    chartCondition: true,
-    entryMatch: 0.7999,
-    invalidated: 0.1,
-    newsItems: [],
-    now,
-  }).allowed, false);
-
-  assert.equal(evaluateBuyPolicy({
-    chartCondition: true,
-    entryMatch: 0.9,
-    invalidated: 0.3001,
-    newsItems: [],
-    now,
-  }).allowed, false);
-
-  // News at exactly 30 minutes ago (0.7) blocks; 30 minutes + 1 ms ago does not.
-  assert.equal(evaluateBuyPolicy({
-    chartCondition: true,
-    entryMatch: 0.9,
-    invalidated: 0.1,
-    newsItems: [{ at: '2026-12-06T14:30:00.000Z', contradicts: 0.7, promotional: 0.1 }],
-    now,
-  }).allowed, false);
-
-  assert.equal(evaluateBuyPolicy({
-    chartCondition: true,
-    entryMatch: 0.9,
-    invalidated: 0.1,
-    newsItems: [{ at: '2026-12-06T14:29:59.999Z', contradicts: 0.9, promotional: 0.9 }],
-    now,
-  }).allowed, true);
-});
-
-test('Spec news policy: never allows buy, blocks on contradicts/promo >= 0.7, proposes exit on held stock, caps escalate at 4/day', () => {
+test('Spec news policy: blocks on contradicts/promo >= 0.7, proposes exit on held stock, caps escalate at 4/day', () => {
+  const thresholds = loadRiskConfig();
   const action = evaluateNewsPolicy({
     result: makeScreen({ ticker: 'AAPL', contradicts: 0.7, promo: 0.2, escalate: 0.7 }),
     isHeld: true,
     escalationsToday: 3,
+    thresholds,
   });
   assert.deepEqual(action, {
     symbol: 'AAPL',
-    allowBuy: false,
     blockBuy: true,
     proposeEarlyExit: true,
     requestReplan: true,
@@ -101,6 +53,7 @@ test('Spec news policy: never allows buy, blocks on contradicts/promo >= 0.7, pr
     result: makeScreen({ ticker: 'AAPL', contradicts: 0.1, promo: 0.1, escalate: 0.95 }),
     isHeld: false,
     escalationsToday: 4,
+    thresholds,
   });
   assert.equal(capped.requestReplan, false);
   assert.equal(capped.proposeEarlyExit, false);
@@ -110,78 +63,117 @@ test('Spec news policy: never allows buy, blocks on contradicts/promo >= 0.7, pr
     result: makeScreen({ ticker: 'none', tickerForward: 'AAPL', tickerReversed: 'MSFT', tickerAgreed: false, contradicts: 0.9, promo: 0.9 }),
     isHeld: true,
     escalationsToday: 0,
+    thresholds,
   });
   assert.equal(none.blockBuy, false);
   assert.equal(none.proposeEarlyExit, false);
 });
 
-test('Spec store & early exit: persists 4/day cap across reopen, feeds Gate 5 news, and routes exit through risk engine', () => {
+test('Spec store & early exit: 4/day cap, 30-min Gate 5 window, chart staleness, and placeClose order count', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jev-store-'));
   const dbPath = join(dir, 'jev.sqlite');
-  let store1: ReturnType<typeof openJevStore> | null = null;
+  const riskDbPath = join(dir, 'risk.sqlite');
+  const journalPath = join(dir, 'journal.sqlite');
+  const config = loadRiskConfig();
+  const baseTime = new Date('2026-12-06T10:00:00.000Z');
+  const now = new Date('2026-12-06T10:20:00.000Z');
+
+  let store1: ReturnType<typeof openJevStore> | null = openJevStore(dbPath);
+  const riskStore = openRiskStore(riskDbPath);
+  const journal = openJournal(journalPath);
   let store2: ReturnType<typeof openJevStore> | null = null;
-  try {
-    store1 = openJevStore(dbPath);
-    const baseTime = new Date('2026-12-06T10:00:00.000Z');
 
-    for (let i = 0; i < 5; i++) {
-      const { action } = store1.recordNewsScreenAndApplyPolicy({
-        result: makeScreen({ escalate: 0.8, contradicts: i === 0 ? 0.75 : 0.1 }),
-        headline: `Item ${i}`,
-        at: new Date(baseTime.getTime() + i * 60_000),
-        isHeld: true,
-      });
-      assert.equal(action.requestReplan, i < 4);
-    }
-    assert.equal(store1.escalationsOn('2026-12-06'), 4);
-    store1.close();
-    store1 = null;
-
-    // Reopen and verify the 4/day cap still holds on the same London day.
-    store2 = openJevStore(dbPath);
-    assert.equal(store2.escalationsOn('2026-12-06'), 4);
-    const afterReopen = store2.recordNewsScreenAndApplyPolicy({
-      result: makeScreen({ escalate: 0.99 }),
-      headline: 'Item 5',
-      at: new Date('2026-12-06T10:10:00.000Z'),
-      isHeld: false,
-    });
-    assert.equal(afterReopen.action.requestReplan, false);
-
-    // Recent news for Risk Engine Gate 5 includes the 0.75 contradicts item within 30 minutes.
-    const recent = store2.recentNewsForRiskEngine('AAPL', new Date('2026-12-06T10:20:00.000Z'));
-    assert.equal(recent.length, 6);
-    assert.equal(recent.some(item => item.contradicts === 0.75), true);
-
-    // Early exit routes through riskEngine.checkClose.
-    const closeCalls: Array<{ position: HeldPosition; market: CloseMarket }> = [];
-    const exitResult = proposeEarlyExitThroughRiskEngine({
-      action: { symbol: 'AAPL', allowBuy: false, blockBuy: true, proposeEarlyExit: true, requestReplan: false },
-      riskEngine: {
-        checkClose(position, market) {
-          closeCalls.push({ position, market });
-          return { approved: true };
-        },
-      },
-      position: { positionId: 10, instrumentId: 1001, symbol: 'AAPL', valueCents: 50_000 },
-      market: { instrumentId: 1001, exchangeOpen: true, currentlyTradable: true },
-    });
-    assert.deepEqual(exitResult, { proposed: true, riskCheck: { approved: true } });
-    assert.equal(closeCalls.length, 1);
-    store2.close();
-    store2 = null;
-  } finally {
+  t.after(() => {
     store1?.close();
     store2?.close();
+    riskStore.close();
+    journal.close();
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     } catch {
       // Windows file handle release on private-temp can lag briefly after SQLite close.
     }
+  });
+
+  // 5 contradicting/escalating AAPL items within 30 minutes: first 4 escalate, 5th is capped.
+  for (let i = 0; i < 5; i++) {
+    const { action } = store1.recordNewsScreenAndApplyPolicy({
+      result: makeScreen({ escalate: 0.8, contradicts: i === 0 ? 0.75 : 0.1 }),
+      headline: `Item ${i}`,
+      at: new Date(baseTime.getTime() + i * 60_000),
+      isHeld: true,
+      thresholds: config,
+    });
+    assert.equal(action.requestReplan, i < 4);
   }
+  // An AAPL item older than 30 minutes and an item resolved to 'none' must be excluded from AAPL Gate 5 news.
+  store1.recordNewsScreenAndApplyPolicy({
+    result: makeScreen({ contradicts: 0.95 }),
+    headline: 'Stale AAPL item',
+    at: new Date(now.getTime() - (config.newsBlockMinutes + 1) * 60_000),
+    isHeld: false,
+    thresholds: config,
+  });
+  store1.recordNewsScreenAndApplyPolicy({
+    result: makeScreen({ ticker: 'none', tickerForward: 'AAPL', tickerReversed: 'MSFT', tickerAgreed: false, contradicts: 0.95 }),
+    headline: 'Disagreed ticker item',
+    at: now,
+    isHeld: false,
+    thresholds: config,
+  });
+  assert.equal(store1.escalationsOn('2026-12-06'), 4);
+  store1.close();
+  store1 = null;
+
+  // Reopen and verify the 4/day cap still holds on the same London day.
+  store2 = openJevStore(dbPath);
+  assert.equal(store2.escalationsOn('2026-12-06'), 4);
+  const afterReopen = store2.recordNewsScreenAndApplyPolicy({
+    result: makeScreen({ escalate: 0.99 }),
+    headline: 'Item 5',
+    at: new Date('2026-12-06T10:10:00.000Z'),
+    isHeld: false,
+    thresholds: config,
+  });
+  assert.equal(afterReopen.action.requestReplan, false);
+
+  const recent = store2.recentNewsForRiskEngine('AAPL', now, config.newsBlockMinutes);
+  assert.equal(recent.length, 6);
+  assert.equal(recent.some(item => item.contradicts === 0.75), true);
+  assert.equal(recent.some(item => item.contradicts === 0.95), false);
+
+  // Chart screen recording and staleness bound (6 minutes default).
+  store2.recordChartScreen({
+    symbol: 'AAPL',
+    result: { entryMatch: 0.88, invalidated: 0.12, model: 'jev-latest', inputTokens: 400, outputTokens: 0, costMicros: 17 },
+    at: new Date('2026-12-06T10:15:00.000Z'),
+  });
+  const freshChart = store2.latestChartScreen('AAPL', now);
+  assert.deepEqual(freshChart, { screenedAt: '2026-12-06T10:15:00.000Z', entryMatch: 0.88, invalidated: 0.12 });
+  assert.equal(store2.latestChartScreen('AAPL', new Date('2026-12-06T10:21:00.001Z')), null);
+
+  // Early exit routes through riskEngine.placeClose and spends exactly one daily order slot.
+  const engine = createRiskEngine({ config, store: riskStore, haltFile: join(dir, 'HALT'), now: () => now });
+  let brokerCalls = 0;
+  const exitResult = await proposeEarlyExitThroughRiskEngine({
+    action: { symbol: 'AAPL', blockBuy: true, proposeEarlyExit: true, requestReplan: false },
+    riskEngine: engine,
+    journal,
+    broker: {
+      async close(positionId, instrumentId) {
+        brokerCalls++;
+        return { orderId: 9001, positionId, instrumentId };
+      },
+    },
+    position: { positionId: 10, instrumentId: 1001, symbol: 'AAPL', valueCents: 50_000 },
+    market: { instrumentId: 1001, exchangeOpen: true, currentlyTradable: true },
+  });
+  assert.equal(exitResult.proposed, true);
+  assert.equal(brokerCalls, 1);
+  assert.equal(riskStore.ordersApprovedOn('2026-12-06'), 1);
 });
 
-test('Spec calibration: computes confusion counts and ticker accuracy over items', async () => {
+test('Spec calibration: computes confusion counts and threshold sweep over items', async () => {
   const confusion = computeConfusion([true, true, false, false], [true, false, false, true]);
   assert.deepEqual(confusion, {
     tp: 1,
@@ -194,6 +186,7 @@ test('Spec calibration: computes confusion counts and ticker accuracy over items
     accuracy: 0.5,
   });
 
+  const config = loadRiskConfig();
   const report = await runCalibration({
     screener: {
       async screenNewsItem(input) {
@@ -217,12 +210,18 @@ test('Spec calibration: computes confusion counts and ticker accuracy over items
     ],
     watchlist: ['AAPL', 'MSFT'],
     theses: { AAPL: 'Thesis' },
+    thresholds: {
+      material: 0.5,
+      contradicts: config.newsBlockScore,
+      promo: config.newsBlockScore,
+      escalate: config.escalateScore,
+    },
   });
 
   assert.equal(report.ticker.exactMatchCount, 2);
   assert.equal(report.ticker.accuracy, 1);
   assert.equal(report.confusion.contradicts.tp, 1);
   assert.equal(report.confusion.contradicts.tn, 1);
-  assert.equal(report.confusion.contradicts.fp, 0);
-  assert.equal(report.confusion.contradicts.fn, 0);
+  assert.equal(report.sweep.contradicts.length, 5);
+  assert.equal(report.sweep.contradicts.find(e => e.threshold === 0.9)?.confusion.fn, 1);
 });

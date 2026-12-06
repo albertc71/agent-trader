@@ -48,6 +48,7 @@ const BLOCKS: [string, (input: CheckInputs, proposal: Proposal) => void, string]
   ['a sell, which would open a short', (_input, proposal) => { proposal.side = 'sell'; }, '4: Only buys are allowed; a sell would open a short'],
   ['chart condition false: news alone never buys', input => { input.stock.chartCondition = false; input.stock.entryMatch = 0.99; }, '5: Chart condition is false'],
   ['entry_match 0.79', input => { input.stock.entryMatch = 0.79; }, '5: Jev entry_match 0.79 is under 0.8'],
+  ['invalidated 0.31', input => { input.stock.invalidated = 0.31; }, '5: Jev invalidated 0.31 is over 0.3'],
   ['a promotional item 10 minutes old', input => { input.stock.news = [{ at: '2026-12-04T14:50:00Z', contradicts: 0.1, promotional: 0.92 }]; }, '5: A news item from 2026-12-04T14:50:00Z is promotional (0.92)'],
   ['a contradicting item 30 minutes old', input => { input.stock.news = [{ at: '2026-12-04T14:30:00Z', contradicts: 0.7, promotional: 0 }]; }, '5: A news item from 2026-12-04T14:30:00Z contradicts the stock (0.7)'],
   ['an open position in the stock', input => { input.account.positions = [{ positionId: 3384520391, instrumentId: 1001, symbol: 'AAPL', valueCents: 70_000 }]; }, '6: AAPL already has a position or an unsettled order'],
@@ -159,6 +160,7 @@ const UNREADABLE: [string, (input: CheckInputs) => void, string][] = [
   // Jev's scores are probabilities; one outside 0 to 1 is unreadable in either direction.
   ['an entry_match over 1', input => { input.stock.entryMatch = 1.2; }, '5: Jev entry_match 1.2 is not a score from 0 to 1'],
   ['an entry_match that is not finite', input => { input.stock.entryMatch = Number.POSITIVE_INFINITY; }, '5: Jev entry_match Infinity is not a score from 0 to 1'],
+  ['an invalidated over 1', input => { input.stock.invalidated = 1.2; }, '5: Jev invalidated 1.2 is not a score from 0 to 1'],
   ['a news item contradicting below 0', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: -0.5, promotional: 0 }]; }, '5: A news item on the stock has no readable scores'],
   ['a news item promotional below 0', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: 0, promotional: -0.1 }]; }, '5: A news item on the stock has no readable scores'],
   ['a news item contradicting over 1', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: 1.5, promotional: 0 }]; }, '5: A news item on the stock has no readable scores'],

@@ -25,6 +25,7 @@ export const stock = (): StockInputs => ({
   eligibility: { instrumentId: 1001, minimumCents: 1000, maxUnits: 10_000, fractionalUnits: true },
   chartCondition: true,
   entryMatch: 0.86,
+  invalidated: 0.1,
   news: [],
 });
 
