@@ -1,0 +1,32 @@
+// Writes the finished daily bars the market store holds into the lab's dataset layout, so the lab can
+// replay the bars the trading loop saw. The watchlist holds today's stocks only and the venue's
+// history is short (eToro returns 1,000 bars), so such a dataset is never survivorship-free: its
+// universe marks no stock delisted, and its manifest says so.
+
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { MarketStore } from '../market/store.ts';
+import type { WatchedStock } from '../watchlist.ts';
+
+export function exportMarket(store: MarketStore, stocks: readonly WatchedStock[], at: Date, folder: string): { symbol: string; bars: number }[] {
+  const today = at.toISOString().slice(0, 10);
+  mkdirSync(join(folder, 'bars'), { recursive: true });
+  const universe = ['symbol,market,first_date,last_date,delisted'];
+  const written: { symbol: string; bars: number }[] = [];
+  for (const stock of stocks) {
+    const id = store.instrumentId(stock.symbol, at.toISOString());
+    if (id === null) continue;
+    // A bar dated today is the session in progress; only finished sessions are exported.
+    const bars = store.candles(id, 'OneDay', at.toISOString(), 100_000)
+      .map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }))
+      .filter(bar => bar.date < today)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    if (bars.length === 0) continue;
+    const lines = ['date,open,high,low,close,volume', ...bars.map(bar => `${bar.date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume ?? 0}`)];
+    writeFileSync(join(folder, 'bars', `${stock.symbol}.csv`), `${lines.join('\n')}\n`);
+    universe.push(`${stock.symbol},${stock.market.toLowerCase()},${bars[0].date},${bars[bars.length - 1].date},false`);
+    written.push({ symbol: stock.symbol, bars: bars.length });
+  }
+  writeFileSync(join(folder, 'universe.csv'), `${universe.join('\n')}\n`);
+  return written;
+}

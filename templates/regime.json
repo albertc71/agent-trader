@@ -1,0 +1,7 @@
+{
+  "id": "adx-regime",
+  "kind": "regime",
+  "description": "Buy breakouts while ADX says the stock trends and RSI dips while it does not",
+  "params": { "atrPeriod": 14, "stopAtr": 2, "targetAtr": 3, "maxHoldBars": 10, "cooldownLosses": 3, "cooldownBars": 10, "trendPeriod": 200, "adxPeriod": 14, "adxEnter": 25, "adxExit": 20, "lookback": 20, "rsiPeriod": 3, "rsiBelow": 15 },
+  "grid": { "adxEnter": [25, 30], "lookback": [10, 20, 40] }
+}

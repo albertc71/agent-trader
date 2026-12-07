@@ -1,0 +1,7 @@
+{
+  "id": "gap-hold",
+  "kind": "gap-hold",
+  "description": "A gap up that holds above the prior close all session carries on the next days",
+  "params": { "atrPeriod": 14, "stopAtr": 1.5, "targetAtr": 3, "maxHoldBars": 5, "cooldownLosses": 3, "cooldownBars": 10, "gapAtr": 0.75 },
+  "grid": { "gapAtr": [0.5, 0.75, 1], "targetAtr": [2, 3, 4] }
+}

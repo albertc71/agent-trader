@@ -23,7 +23,8 @@
     "market:poll": "node scripts/market-poll.ts",
     "market:snapshot": "node scripts/market-snapshot.ts",
     "jev:calibrate": "node scripts/jev-calibrate.ts",
-    "plan": "node scripts/plan.ts"
+    "plan": "node scripts/plan.ts",
+    "lab": "node scripts/lab.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
