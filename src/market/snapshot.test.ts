@@ -114,7 +114,7 @@ test('Spec snapshot: the price is the last trade, else the bid-ask midpoint, and
     assert.equal(noon.indicators!.price, 239.2);
     assert.equal(noon.session, 'open');
     assert.equal(noon.buckets!.quote, 'quote fresh');
-    // 239.20 sits 3.25 under Thursday's 239.86 high, more than a quarter of the 7.47 ATR.
+    // 239.20 sits 3.25 under Thursday's 239.86 high, more than a quarter of the 7.95 ATR.
     assert.equal(noon.buckets!.priorHigh, 'below prior-day high');
     assert.deepEqual(noon.news, [{ headline: 'Apple supplier raises forecast', publisher: 'Reuters', url: 'https://www.reuters.com/technology/apple-supplier/', ageMinutes: 12, age: 'breaking, under 15 minutes old' }]);
     assert.deepEqual(noon.filings, [{ headline: '8-K: Current report', publisher: 'SEC EDGAR', url: 'https://www.sec.gov/Archives/edgar/data/320193/000032019326000101/aapl-8k.htm', ageMinutes: 1170, age: 'earlier today or overnight' }]);

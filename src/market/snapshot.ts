@@ -27,7 +27,9 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // earlier rules apart from one that no longer rebuilds the same.
 // 2: a bar's finished version is preferred over a forming one saved after it.
 // 3: a daily history whose newest finished bar is more than 6 days old gives no prior-day values.
-export const SNAPSHOT_RULES = 3;
+// 4: the ATR is Wilder's (TA-Lib's), smoothed over the whole daily history, not the mean of the last
+//    14 true ranges; every bucket measured in ATRs moves with it.
+export const SNAPSHOT_RULES = 4;
 
 export interface TaggedItem {
   headline: string;

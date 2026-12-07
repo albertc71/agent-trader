@@ -2,7 +2,8 @@
 // averages, day move, volume against its 20-day average and ATR from eToro candles. The fixture is
 // eToro Demo's daily and 5-minute bars for AAPL and VOD.L read on 5 Dec 2026, cut to the bars that
 // had started by each case's moment. Expected figures were worked out from those bars with fixed
-// December session windows in UTC (New York 14:30-21:00, London 08:00-16:30), not by this code.
+// December session windows in UTC (New York 14:30-21:00, London 08:00-16:30), not by this code; the
+// ATR is Wilder's over every finished bar, as TA-Lib's ATR, which pins the lab's formula on the live path.
 // Each 5-minute bar is taken as asked for and read the moment it ended, or at the case's moment while it was still
 // forming, as the poller reads them every 5 minutes.
 import test from 'node:test';
@@ -29,15 +30,15 @@ test('Spec indicators: AAPL at noon New York on Friday - prior day, averages, AT
   assert.deepEqual([aapl.priorHigh, aapl.priorLow, aapl.priorClose], [237.80, 231.93, 236.40]);
   close(aapl.average20, 241.0285);
   close(aapl.average50, 239.0948);
-  close(aapl.atr14, 7.473571);
+  close(aapl.atr14, 5.910106);
   assert.equal(aapl.completedDays, 60);
   // The price falls back to the newest regular-session bar's close, 239.40.
   assert.equal(aapl.price, 239.40);
   close(aapl.dayMovePct, 0.464566);
-  close(aapl.dayMoveAtr, 0.215428);
-  // The regular session opened at 237.13, 0.41 ATR above Thursday's close.
+  close(aapl.dayMoveAtr, 0.202582);
+  // The regular session opened at 237.13, 0.39 ATR above Thursday's close.
   assert.equal(aapl.sessionOpen, 237.13);
-  close(aapl.gapAtr, 0.412120);
+  close(aapl.gapAtr, 0.387549);
   assert.deepEqual([aapl.sessionLow, aapl.sessionHigh, aapl.minutesSinceOpen], [236.62, 239.66, 150]);
 });
 
@@ -58,9 +59,9 @@ test('Spec indicators: VOD.L at noon London - figures in London hours, volume fr
   assert.deepEqual([vod.priorHigh, vod.priorLow, vod.priorClose, vod.price], [70.1, 68.65, 68.95, 67.75]);
   close(vod.average20, 70.6325);
   close(vod.average50, 71.139);
-  close(vod.atr14, 2.760714);
+  close(vod.atr14, 1.489632);
   close(vod.dayMovePct, 0.427757);
-  close(vod.gapAtr, 0.452781);
+  close(vod.gapAtr, 0.457335);
   assert.deepEqual([vod.sessionOpen, vod.sessionLow, vod.sessionHigh, vod.minutesSinceOpen, vod.volumeToday, vod.volumeDays], [68.80, 67.55, 68.85, 240, 10652773, 8]);
   // The oldest read session, 23 Nov, starts at 09:40, so it is left out of the usual volume.
   close(vod.volumeRatio, 0.668441);

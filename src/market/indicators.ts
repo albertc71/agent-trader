@@ -1,4 +1,5 @@
 import type { Candle } from '../broker/adapter.ts';
+import { latestAtr } from '../lab/indicators.ts';
 import type { Market } from '../watchlist.ts';
 import type { Observation, StoredCandle } from './store.ts';
 
@@ -90,17 +91,6 @@ function lastMean(values: readonly (number | null)[], count: number): number | n
   return window.every(value => typeof value === 'number' && Number.isFinite(value)) ? mean(window as number[]) : null;
 }
 
-// The true range of each complete bar after the first; the average of the last 14 is the ATR.
-function trueRanges(daily: readonly Candle[]): number[] {
-  const ranges: number[] = [];
-  for (let i = 1; i < daily.length; i++) {
-    const { high, low } = daily[i];
-    const previous = daily[i - 1].close;
-    ranges.push(Math.max(high - low, Math.abs(high - previous), Math.abs(low - previous)));
-  }
-  return ranges;
-}
-
 export function computeIndicators({ market, daily, fiveMinute, quote, observations = [], now }: IndicatorInput): Indicators {
   const hours = REGULAR_SESSION[market];
   const local = localTime(now, hours.zone);
@@ -144,7 +134,8 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const sessionTrades = [...observations, ...(quote ? [quote] : [])].filter(seen => seen.traded && seen.price > 0 && inSession(seen.at)).map(seen => seen.price);
   const average20 = lastMean(complete.map(candle => candle.close), 20);
   const average50 = lastMean(complete.map(candle => candle.close), 50);
-  const atr14 = lastMean(trueRanges(complete), 14);
+  // Wilder's ATR, the lab's own formula, so a strategy trades on the ATR it was tested on.
+  const atr14 = latestAtr(complete, 14);
   const priorClose = prior ? prior.close : null;
   const dayMove = price !== null && priorClose !== null ? price - priorClose : null;
 
