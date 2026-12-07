@@ -98,9 +98,14 @@ export async function sendResponses(vendor: 'OpenAI' | 'xAI', req: WireRequest):
     max_output_tokens: req.maxOutputTokens,
     store: false,
     text: { format: { type: 'json_schema', name: 'agent_reply', schema: req.outputSchema, strict: true } },
-    ...(req.effort === 'none' ? {} : { reasoning: { effort: req.effort } }),
+    // Every registered OpenAI and xAI model takes a reasoning effort, 'none' included where the
+    // config loader allowed it, and leaving it out would run the vendor's default instead.
+    reasoning: { effort: req.effort },
   }, req);
   const usage = obj(answer.usage);
+  // xAI reports reasoning tokens beside output_tokens; OpenAI counts them inside it.
+  const reasoning = vendor === 'xAI' ? count(obj(usage?.output_tokens_details)?.reasoning_tokens) ?? 0 : 0;
+  const output = count(usage?.output_tokens);
   const texts: string[] = [];
   let refused = false;
   for (const item of arr(answer.output)) {
@@ -119,7 +124,7 @@ export async function sendResponses(vendor: 'OpenAI' | 'xAI', req: WireRequest):
   return {
     model: typeof answer.model === 'string' ? answer.model : req.model,
     text: texts.join('\n').trim(),
-    usage: splitUsage(count(usage?.input_tokens), count(obj(usage?.input_tokens_details)?.cached_tokens), count(usage?.output_tokens)),
+    usage: splitUsage(count(usage?.input_tokens), count(obj(usage?.input_tokens_details)?.cached_tokens), output === null ? null : output + reasoning),
     stop,
   };
 }
@@ -154,7 +159,9 @@ export async function sendChatCompletions(req: WireRequest): Promise<WireResult>
 
 const GEMINI_BLOCKED = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
 
-// Google Gemini API generateContent. maxOutputTokens counts thinking tokens too.
+// Google Gemini API generateContent. Thinking tokens are billed as output. Google documents that
+// the output limit covers thinking for its Interactions API; the generateContent reference does
+// not say, so a reply that bills past the reservation is charged in full and the ledger records it.
 export async function sendGemini(req: WireRequest): Promise<WireResult> {
   if (!req.apiKey) throw new WireError('Gemini API key is missing');
   const answer = await postJson('Gemini API', `${req.baseUrl}/models/${encodeURIComponent(req.model)}:generateContent`, { 'x-goog-api-key': req.apiKey }, {
@@ -164,7 +171,8 @@ export async function sendGemini(req: WireRequest): Promise<WireResult> {
       responseMimeType: 'application/json',
       responseJsonSchema: req.outputSchema,
       maxOutputTokens: req.maxOutputTokens,
-      ...(req.effort === 'none' ? {} : { thinkingConfig: { thinkingLevel: req.effort } }),
+      // The generateContent reference lists thinkingLevel values in upper case.
+      ...(req.effort === 'none' ? {} : { thinkingConfig: { thinkingLevel: req.effort.toUpperCase() } }),
     },
   }, req);
   const candidate = obj(arr(answer.candidates)[0]);

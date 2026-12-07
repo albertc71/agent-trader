@@ -622,7 +622,7 @@ test('Spec providers mode: the planner runs analysts on OpenAI, researchers on x
     baseUrls: { openai: 'http://127.0.0.1:7101/v1', xai: 'http://127.0.0.1:7102/v1', google: 'http://127.0.0.1:7103/v1beta' },
     roles: {
       analyst: { provider: 'openai', model: 'gpt-6-luna', effort: 'none', maxOutputTokens: 4096 },
-      researcher: { provider: 'xai', model: 'grok-4.3', effort: 'low', maxOutputTokens: 4096 },
+      researcher: { provider: 'xai', model: 'grok-4.3', effort: 'none', maxOutputTokens: 4096 },
       manager: { provider: 'google', model: 'gemini-4-neon', effort: 'medium', maxOutputTokens: 8192 },
     },
   });
@@ -655,7 +655,11 @@ test('Spec providers mode: the planner runs analysts on OpenAI, researchers on x
       assert.equal(ok.usage.calls, 7);
       assert.equal(ok.usage.costMicros, spendCap.spentToday());
 
+      // A missing key for the last role stops the session before any call is paid for.
+      const spentBefore = spendCap.spentToday();
       const missing = await runSessionPlan({ ...base, readLlmKey: route => (route.provider === 'google' ? null : keys[route.provider]) });
+      assert.equal(hosts.length, 7);
+      assert.equal(spendCap.spentToday(), spentBefore);
       assert.equal(missing.mode, 'jev-only');
       assert.equal(missing.fallbackFrom, 'providers');
       assert.match(missing.marketView, /providers unavailable/);

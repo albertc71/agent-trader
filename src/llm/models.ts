@@ -15,7 +15,7 @@ export const BUILT_IN_FAMILY: Record<Exclude<Provider, 'openai-compatible'>, str
   google: 'google',
 };
 
-// 'none' sends no effort setting, for models that take none. 'max' is refused everywhere: its cost
+// 'none' turns reasoning off where the model allows it, and otherwise sends no effort setting. 'max' is refused everywhere: its cost
 // curve is the steepest and it is never needed for planning.
 export const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
 export type Effort = typeof EFFORTS[number];
@@ -86,8 +86,8 @@ const withLong = (base: ModelRates, from: number, input: number, output: number,
 const REGISTRY: Record<Exclude<Provider, 'openai-compatible' | 'claude-cli'>, Record<string, ModelRates>> = {
   'anthropic-api': {
     'claude-haiku-5-5': withLong(rates(0.10, 0.50, 0.01, 0.125), 100_001, 0.50, 2.50, 0.05, 0.625),
-    'claude-sonnet-5-5': rates(2.00, 10.00, 0.20, 2.50),
-    'claude-opus-5-5': rates(4.00, 20.00, 0.40, 5.00),
+    'claude-sonnet-5-5': rates(2.00, 10.00, 0.10, 2.50),
+    'claude-opus-5-5': rates(4.00, 20.00, 0.20, 5.00),
   },
   openai: {
     'gpt-6-luna': withLong(rates(0.10, 0.50, 0.01), 272_001, 0.20, 0.75, 0.02),
@@ -106,6 +106,38 @@ const REGISTRY: Record<Exclude<Provider, 'openai-compatible' | 'claude-cli'>, Re
     'gemini-3.8-flash': rates(1.50, 7.50, 0.15),
   },
 };
+
+// The efforts each vendor documents for each model, read 7 Dec 2026, less 'max', which no route
+// may use. A route asking for any other effort is refused at load, since the vendor would answer
+// 400 and the session would fall back. 'none' turns reasoning off and is sent as such.
+// xAI's max_output_tokens does not cap reasoning tokens, so an xAI call with reasoning on has no
+// worst-case cost to reserve: only grok-4.3, the one model that can turn reasoning off, is taken,
+// and only with 'none'. Gemini 4 models cannot turn thinking off.
+const ACCEPTED_EFFORTS: Record<'openai' | 'xai' | 'google', Record<string, readonly Effort[]>> = {
+  openai: {
+    'gpt-6-luna': ['none', 'low', 'medium', 'high', 'xhigh'],
+    'gpt-6.1-terra': ['none', 'low', 'medium', 'high', 'xhigh'],
+    'gpt-6.2-sol': ['low', 'medium', 'high', 'xhigh'],
+    'gpt-6.2-astra': ['low', 'medium', 'high', 'xhigh'],
+  },
+  xai: {
+    'grok-4.7': [],
+    'grok-4.3': ['none'],
+  },
+  google: {
+    'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+    'gemini-4-carbon': ['low', 'medium', 'high'],
+    'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+    'gemini-3.8-flash': ['low', 'medium', 'high'],
+  },
+};
+
+// Null when any effort may be sent: Claude models and OpenAI-compatible endpoints.
+export function acceptedEfforts(provider: Provider, model: string): readonly Effort[] | null {
+  if (provider !== 'openai' && provider !== 'xai' && provider !== 'google') return null;
+  const table = ACCEPTED_EFFORTS[provider];
+  return Object.hasOwn(table, model) ? table[model] : [];
+}
 
 export function registeredRates(provider: Provider, model: string): ModelRates | null {
   if (provider === 'openai-compatible' || provider === 'claude-cli') return null;

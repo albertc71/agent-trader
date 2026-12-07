@@ -1,7 +1,7 @@
-// Intent (AGT-27, captain's ask for models beyond Claude): every paid provider shares the one
+// Intent: models beyond Claude can serve agent roles, while every paid provider shares the one
 // US$3/day spend cap, and no accepted configuration routes a role to Fable (unless opted in),
-// to Max effort, to an unpriced paid model, or pairs a Strategy Author and Adversarial Validator
-// from one provider family.
+// to Max effort, to an effort its model does not take, to an unpriced paid model, or pairs a
+// Strategy Author and Adversarial Validator from one provider family.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -30,10 +30,10 @@ function mulberry32(seed: number) {
 const PUBLISHED = {
   'openai:gpt-6-luna': { provider: 'openai', model: 'gpt-6-luna', in: 0.10, out: 0.50 },
   'openai:gpt-6.2-astra': { provider: 'openai', model: 'gpt-6.2-astra', in: 8.00, out: 40.00 },
-  'xai:grok-4.7': { provider: 'xai', model: 'grok-4.7', in: 2.00, out: 6.00 },
-  'xai:grok-4.3': { provider: 'xai', model: 'grok-4.3', in: 1.25, out: 2.50 },
+  'xai:grok-4.3': { provider: 'xai', model: 'grok-4.3', in: 1.25, out: 2.50, effort: 'none' },
   'google:gemini-4-neon': { provider: 'google', model: 'gemini-4-neon', in: 3.00, out: 15.00 },
   'google:gemini-4-carbon': { provider: 'google', model: 'gemini-4-carbon', in: 4.00, out: 20.00 },
+  'google:gemini-4-hydrogen': { provider: 'google', model: 'gemini-4-hydrogen', in: 1.50, out: 7.50 },
   'anthropic-api:claude-haiku-5-5': { provider: 'anthropic-api', model: 'claude-haiku-5-5', in: 0.10, out: 0.50 },
   'anthropic-api:claude-opus-5-5': { provider: 'anthropic-api', model: 'claude-opus-5-5', in: 4.00, out: 20.00 },
 } as const;
@@ -45,7 +45,10 @@ test('Formal verification (property, seed 20261207, 100 call sequences of 20 to 
   const rng = mulberry32(20261207);
   const keys = Object.keys(PUBLISHED) as (keyof typeof PUBLISHED)[];
   const roles: Record<string, unknown> = {};
-  for (const key of keys) roles[key.replace(/[:.]/g, '-')] = { provider: PUBLISHED[key].provider, model: PUBLISHED[key].model, effort: 'low', maxOutputTokens: 16384 };
+  for (const key of keys) {
+    const price: { provider: string; model: string; effort?: string } = PUBLISHED[key];
+    roles[key.replace(/[:.]/g, '-')] = { provider: price.provider, model: price.model, effort: price.effort ?? 'low', maxOutputTokens: 16384 };
+  }
   const llm = parseLlmConfig({
     allowFableModels: false,
     baseUrls: { openai: 'http://127.0.0.1:7101/v1', xai: 'http://127.0.0.1:7102/v1', google: 'http://127.0.0.1:7103/v1beta' },
@@ -122,7 +125,7 @@ test('Formal verification (property, seed 20261207, 100 call sequences of 20 to 
 
 // Bounded: every provider, every kind of model name, every effort and both Fable settings for one
 // role, then every pairing of route families for the Strategy Author and Adversarial Validator.
-test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 Fable settings, then all 7 x 7 Author/Validator pairings): a config loads only when no role is on Fable without opt-in, on Max effort or on an unpriced paid model, and only when Author and Validator families differ', () => {
+test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 Fable settings, then all 7 x 7 Author/Validator pairings): a config loads only when no role is on Fable without opt-in, on Max effort, on an effort its model does not take or on an unpriced paid model, and only when Author and Validator families differ', () => {
   const endpoints = {
     'local-llama': { baseUrl: 'http://127.0.0.1:11434/v1', family: 'meta', needsKey: false, prices: { 'llama-4-scout': { inputPerMillionUsd: 0, outputPerMillionUsd: 0 }, 'fable-distill': { inputPerMillionUsd: 0, outputPerMillionUsd: 0 } } },
     'azure-gpt': { baseUrl: 'https://example.openai.azure.com/openai/v1', family: 'openai', needsKey: true, prices: { 'gpt-6-luna': { inputPerMillionUsd: 0.10, outputPerMillionUsd: 0.50 } } },
@@ -137,6 +140,12 @@ test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 
     'openai-compatible': { priced: 'llama-4-scout', fable: 'fable-distill', unpriced: 'qwen-3', alias: 'best', endpoint: 'local-llama' },
   };
   const efforts = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+  // Efforts the vendor documents for each priced model (Claude and compatible endpoints take any).
+  const takes: Record<string, string[]> = {
+    openai: ['none', 'low', 'medium', 'high', 'xhigh'],
+    xai: ['none'],
+    google: ['low', 'medium', 'high', 'xhigh'],
+  };
   let cases = 0;
   for (const [provider, names] of Object.entries(models)) {
     for (const kind of ['priced', 'fable', 'unpriced', 'alias'] as const) {
@@ -148,7 +157,8 @@ test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 
           const priced = provider === 'claude-cli' || kind === 'priced' || (provider === 'openai-compatible' && kind === 'fable');
           const expected = effort !== 'max'
             && (allowFableModels || (kind !== 'fable' && !(provider === 'claude-cli' && kind === 'alias')))
-            && priced;
+            && priced
+            && (kind !== 'priced' || !takes[provider] || takes[provider].includes(effort));
           let loaded = false;
           try {
             parseLlmConfig({ allowFableModels, endpoints, roles: { analyst: route } });
@@ -168,7 +178,7 @@ test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 
     'anthropic-api': { family: 'anthropic', route: { provider: 'anthropic-api', model: 'claude-opus-5-5' } },
     'claude-cli': { family: 'anthropic', route: { provider: 'claude-cli', model: 'opus' } },
     openai: { family: 'openai', route: { provider: 'openai', model: 'gpt-6-luna' } },
-    xai: { family: 'xai', route: { provider: 'xai', model: 'grok-4.3' } },
+    xai: { family: 'xai', route: { provider: 'xai', model: 'grok-4.3', effort: 'none' } },
     google: { family: 'google', route: { provider: 'google', model: 'gemini-4-neon' } },
     'local-llama': { family: 'meta', route: { provider: 'openai-compatible', endpoint: 'local-llama', model: 'llama-4-scout' } },
     'azure-gpt': { family: 'openai', route: { provider: 'openai-compatible', endpoint: 'azure-gpt', model: 'gpt-6-luna' } },
@@ -180,8 +190,8 @@ test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 
         allowFableModels: false,
         endpoints,
         roles: {
-          strategyAuthor: { ...author.route, effort: 'high', maxOutputTokens: 4096 },
-          adversarialValidator: { ...validator.route, effort: 'high', maxOutputTokens: 4096 },
+          strategyAuthor: { effort: 'high', ...author.route, maxOutputTokens: 4096 },
+          adversarialValidator: { effort: 'high', ...validator.route, maxOutputTokens: 4096 },
         },
       };
       const loads = (() => { try { parseLlmConfig(config); return true; } catch { return false; } })();

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+  acceptedEfforts,
   assertModelAllowed,
   BUILT_IN_FAMILY,
   ModelPolicyError,
@@ -146,6 +147,12 @@ function parseRoute(role: string, value: unknown, config: Omit<LlmConfig, 'roles
   if (provider === 'claude-cli') return { role, provider, model, effort, maxOutputTokens: max, family, needsKey: false, rates: null };
   const rates = registeredRates(provider, model);
   if (!rates) throw new ModelPolicyError(`${label}: ${provider} model ${model} is not in the price registry, so its spend cannot be capped`);
+  const efforts = acceptedEfforts(provider, model);
+  if (efforts && !efforts.includes(effort)) {
+    throw new ModelPolicyError(efforts.length
+      ? `${label}: ${provider} ${model} takes effort ${efforts.join(', ')}, not ${effort}`
+      : `${label}: ${provider} ${model} cannot turn reasoning off, and its output limit does not cap reasoning tokens, so its spend cannot be capped`);
+  }
   const baseUrl = provider === 'anthropic-api' ? undefined : config.baseUrls[provider];
   return { role, provider, model, effort, maxOutputTokens: max, family, needsKey: true, rates, ...(baseUrl ? { baseUrl } : {}) };
 }

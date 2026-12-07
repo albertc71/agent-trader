@@ -48,8 +48,10 @@ export interface LlmCallerOptions {
   fetch?: FetchLike;
 }
 
+// A redirect would carry the key header, and the body on a 307 or 308, to an address the config
+// loader never checked, so none is followed.
 const defaultFetch: FetchLike = async (url, init) => {
-  const res = await fetch(url, init);
+  const res = await fetch(url, { ...init, redirect: 'error' });
   return { status: res.status, body: res.body };
 };
 
@@ -68,16 +70,23 @@ function refusedBeforeBilling(error: unknown): boolean {
   return error instanceof HttpStatusError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
 }
 
+// Throws when any route's key is missing. Keys are read when the caller is made, so a session
+// with a missing later key stops before its first paid call instead of after paying for some.
 export function createLlmCaller(options: LlmCallerOptions) {
-  const keyFor = (route: Route): string | null => {
-    if (!route.needsKey) return null;
+  const keys = new Map<string, string | null>();
+  for (const route of Object.values(options.routes)) {
+    if (!route.needsKey) {
+      keys.set(route.role, null);
+      continue;
+    }
     const key = options.readKey(route);
     if (!key) {
       const store = route.endpoint ? `openai-compatible ${route.endpoint}` : route.provider;
       throw new LlmError(`No ${store} API key is stored in Credential Manager; run npm run keys:store-llm -- ${store}`);
     }
-    return key;
-  };
+    keys.set(route.role, key);
+  }
+  const keyFor = (route: Route): string | null => keys.get(route.role) ?? null;
 
   const checkAnswerer = (route: Route, model: string) => {
     if (!options.allowFableModels && isFableModel(model)) {
