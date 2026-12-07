@@ -39,9 +39,14 @@ async function buildUi(entry, outdir) {
 }
 
 fs.rmSync(dist, { recursive: true, force: true });
+let builtFrom = null;
+try {
+  builtFrom = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+} catch { /* a copy outside git stamps nothing, as provenance records none there */ }
 await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/main.ts")], outfile: path.join(dist, "main.mjs") });
 // The engine bundles the repository's own TypeScript. The Credential Manager binding is a native module,
-// so it stays external and loads from the repository's node_modules, as npm start loads it.
+// so it stays external: run from the repository it loads from desktop/node_modules, installed from the app
+// archive, where electron-builder packs it as this folder's one runtime dependency.
 // Bundled CommonJS packages call require for Node's built-in modules, which an ES module bundle has no
 // way to answer on its own; the banner gives them one.
 await build({
@@ -49,6 +54,8 @@ await build({
   format: "esm",
   external: ["electron", "@napi-rs/keyring"],
   banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
+  // The installed engine runs outside any checkout, so the commit its orders record is stamped in here.
+  define: builtFrom ? { AGENT_TRADER_BUILT_FROM: JSON.stringify(builtFrom) } : {},
   entryPoints: [path.join(root, "src/engine-worker.ts")],
   outfile: path.join(dist, "engine-worker.mjs"),
 });

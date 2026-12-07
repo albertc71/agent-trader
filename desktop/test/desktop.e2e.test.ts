@@ -4,7 +4,7 @@
 // Set AGENT_TRADER_DESKTOP_SHOTS to a folder to keep a picture of each screen, and AGENT_TRADER_DESKTOP_EXE
 // to an installed or unpacked agent-trader.exe to run every journey against it instead of the built dist folder.
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -378,6 +378,10 @@ test("desktop window drives every screen and control through its own engine", { 
   await page.waitForFunction(() => /^20 five-minute bars · 1 fill · /.test(document.querySelector("#chart-counts")?.textContent ?? ""), undefined, { timeout: 15_000 });
   const msft = await page.evaluate(() => (window as any).traderRequest("trader.chart", { symbol: "MSFT" }));
   assert.deepEqual(msft.fills.map((fill: any) => [fill.kind, fill.price]), [["close", 414.8]]);
+  // Both orders record the commit they were built from: the repository's checkout, or for an installed app,
+  // which runs outside any checkout, the commit its build stamped in. A packaged app is built from this head.
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  assert.deepEqual((await state(page)).orders.fills.map((fill: any) => [fill.kind, fill.gitHead]).sort(), [["close", head], ["open", head]]);
   if (shots) await page.locator("[data-testid=chart-section]").screenshot({ path: path.join(shots, "chart-msft.png") });
   await screen(page, "Models");
 
@@ -518,16 +522,27 @@ test("closing the window during a restart stops the restarted engine before the 
   lock.release();
 });
 
-// Intent: the approved plan's installer packs the app with Packdeck's fuses; the packaged app must carry
-// each one as package.json configures it.
-test("the packaged app carries every configured fuse", { skip: !packaged && "needs AGENT_TRADER_DESKTOP_EXE" }, async () => {
-  const config: Record<string, boolean> = JSON.parse(fs.readFileSync(path.join(desktop, "package.json"), "utf8")).build.electronFuses;
+// Intent: the approved plan's installer packs the app with Packdeck's fuses, which the README describes:
+// no running as plain Node, no NODE_OPTIONS or inspect switches, and only its own checked app archive.
+test("the packaged app carries Packdeck's fuses", { skip: !packaged && "needs AGENT_TRADER_DESKTOP_EXE" }, async () => {
   const wire = await fuses.getCurrentFuseWire(packaged!);
-  assert.equal(Object.keys(config).length, 6);
-  for (const [name, wanted] of Object.entries(config)) {
-    const fuse = fuses.FuseV1Options[(name[0].toUpperCase() + name.slice(1)) as keyof typeof fuses.FuseV1Options];
-    assert.equal(wire[fuse as keyof typeof wire], wanted ? fuseConstants.FuseState.ENABLE : fuseConstants.FuseState.DISABLE, name);
-  }
+  const { ENABLE, DISABLE } = fuseConstants.FuseState;
+  const { FuseV1Options: fuse } = fuses;
+  assert.deepEqual({
+    runAsNode: wire[fuse.RunAsNode],
+    enableNodeOptionsEnvironmentVariable: wire[fuse.EnableNodeOptionsEnvironmentVariable],
+    enableNodeCliInspectArguments: wire[fuse.EnableNodeCliInspectArguments],
+    enableEmbeddedAsarIntegrityValidation: wire[fuse.EnableEmbeddedAsarIntegrityValidation],
+    onlyLoadAppFromAsar: wire[fuse.OnlyLoadAppFromAsar],
+    enableCookieEncryption: wire[fuse.EnableCookieEncryption],
+  }, {
+    runAsNode: DISABLE,
+    enableNodeOptionsEnvironmentVariable: DISABLE,
+    enableNodeCliInspectArguments: DISABLE,
+    enableEmbeddedAsarIntegrityValidation: ENABLE,
+    onlyLoadAppFromAsar: ENABLE,
+    enableCookieEncryption: ENABLE,
+  });
 });
 
 // Intent: the approved plan's installed app keeps a data folder of its own, since it has no repository.

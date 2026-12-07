@@ -16,6 +16,11 @@ export const NO_PROVENANCE: Provenance = Object.freeze({ gitHead: null, riskConf
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
+// A bundle run outside any checkout, such as the installed desktop app, has the commit it was built from
+// put here by its bundler (esbuild's define in desktop/build.mjs). Unbundled, the name is never declared.
+declare const AGENT_TRADER_BUILT_FROM: string | undefined;
+const BUILT_FROM = typeof AGENT_TRADER_BUILT_FROM === 'string' ? AGENT_TRADER_BUILT_FROM : null;
+
 export function sha256OfFile(path: string): string | null {
   try { return createHash('sha256').update(readFileSync(path)).digest('hex'); } catch { return null; }
 }
@@ -31,5 +36,5 @@ export function gitHead(cwd = REPO_ROOT): string | null {
 
 // Hashes the exact bytes of the config files the run loaded.
 export function readProvenance(riskConfigPath: string, plannerConfigPath: string): Provenance {
-  return { gitHead: gitHead(), riskConfigSha256: sha256OfFile(riskConfigPath), plannerConfigSha256: sha256OfFile(plannerConfigPath) };
+  return { gitHead: gitHead() ?? BUILT_FROM, riskConfigSha256: sha256OfFile(riskConfigPath), plannerConfigSha256: sha256OfFile(plannerConfigPath) };
 }
