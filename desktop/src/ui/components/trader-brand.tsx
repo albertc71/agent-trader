@@ -25,9 +25,9 @@ function TraderBrand({ stopped, className, ...props }: React.ComponentProps<"div
       {...props}
     >
       <TraderLogo />
-      <b className="truncate text-sm font-semibold tracking-tight group-data-[collapsible=icon]:hidden">agent-trader</b>
+      <b className="shrink-0 whitespace-nowrap text-sm font-semibold tracking-tight group-data-[collapsible=icon]:hidden">agent-trader</b>
       {stopped === null ? null : (
-        <Badge variant={stopped ? "warning" : "success"} className="ml-auto group-data-[collapsible=icon]:hidden">
+        <Badge variant={stopped ? "warning" : "success"} className="ml-auto shrink-0 group-data-[collapsible=icon]:hidden">
           {stopped ? "Stopped" : "Trading"}
         </Badge>
       )}

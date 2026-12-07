@@ -19,6 +19,7 @@ import { TraderBrand } from "@/components/trader-brand"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Kbd } from "@/components/ui/kbd"
 import {
   Sidebar,
   SidebarContent,
@@ -119,7 +120,7 @@ export function TopBar() {
         <Button variant="outline" size="sm" aria-label="Open command palette" onClick={() => set({ paletteOpen: true })} className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground">
           <CommandIcon className="size-3.5" />
           <span className="max-[900px]:hidden">Command</span>
-          <kbd className="rounded border bg-muted px-1 font-mono text-[10px] max-[900px]:hidden">Ctrl+K</kbd>
+          <Kbd className="max-[900px]:hidden">Ctrl+K</Kbd>
         </Button>
         <Button id="tick" variant="outline" disabled={!trader || busy} onClick={actions.tick}>
           <PlayIcon data-icon="inline-start" />Run tick
@@ -132,7 +133,7 @@ export function TopBar() {
         <Button id="flatten" variant="outline" disabled={!trader || busy || halted || trader.flatten.on} title={halted ? "Off while HALT is on" : undefined} onClick={() => set({ flattenOpen: true, error: null })}>
           <TrendingDownIcon data-icon="inline-start" />Flatten
         </Button>
-        <Button id="halt" variant="destructive" disabled={!trader || busy || halted} onClick={actions.halt}>
+        <Button id="halt" variant="destructive" disabled={!trader || halted} onClick={actions.halt}>
           <OctagonXIcon data-icon="inline-start" />{halted ? "HALT is on" : "HALT"}
         </Button>
       </div>

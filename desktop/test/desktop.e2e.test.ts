@@ -62,6 +62,21 @@ function recordedRun(root: string) {
       "1001": { OneDay: daily(1001, 205), FiveMinutes: bars(1001, nowMs, 20, 205) },
       "1002": { OneDay: daily(1002, 415), FiveMinutes: bars(1002, nowMs, 20, 415) },
     },
+    // The AAPL buy the plan permits is numbered as eToro's Demo numbered a filled AAPL buy, and its lookup
+    // answers as that buy's did, priced, so reconciling it records a fill.
+    firstOrderId: 13902598,
+    openLookups: {
+      "13902598": {
+        orderId: 13902598, status: { id: 3, name: "Filled", errorCode: 0 }, action: "open", transaction: "buy", type: "limitIOC",
+        asset: { symbol: "AAPL", instrumentId: 1001, currency: "usd", side: "long", settlementType: "REAL", leverage: 1 },
+        positionExecutions: [{ positionId: 3384520391, state: "open", remainingUnits: 0.0487, openingData: { orderId: 13902598, units: 0.0487, avgPrice: 205.02, executionTime: now, avgConversionRate: 1, fees: 0, taxes: 0 } }],
+      },
+    },
+    // Flatten's close of the MSFT position is numbered and answered as eToro's Demo answered a filled close.
+    closeOrderIds: [13904638],
+    closeLookups: {
+      "13904638": { orderID: 13904638, statusID: 3, positions: [{ positionID: 3384520392, units: 2, rate: 414.8, occurred: now, conversionRate: 1 }] },
+    },
     news: { AAPL: [], MSFT: [] },
     filings: { AAPL: [], MSFT: [] },
     jevNews: { ticker: "none", tickerAgreed: true, material: 0.1, direction: "neutral", contradicts: 0, promo: 0, escalate: 0, model: "jev-latest", inputTokens: 50, outputTokens: 5, costMicros: 2 },
@@ -300,11 +315,6 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(flattened.flatten.by, "desktop");
   assert.ok(flattened.orders.recentIntents.some((intent: any) => intent.kind === "close" && intent.subject.includes("3384520392")), "Flatten sent a close for the MSFT position");
   await shot(page, "flatten");
-  // The close's fill sits on MSFT's chart as a sell marker.
-  await screen(page, "Signals");
-  await page.selectOption("#chart-symbol", "MSFT");
-  await page.waitForFunction(() => /^20 five-minute bars · [1-9]\d* fills?/.test(document.querySelector("#chart-counts")?.textContent ?? ""));
-  if (shots) await page.locator("[data-testid=chart-section]").screenshot({ path: path.join(shots, "chart-msft.png") });
   await page.click("#resume");
   await page.fill("#resume-word", "RESUME");
   await page.click("#resume-confirm");
@@ -320,17 +330,36 @@ test("desktop window drives every screen and control through its own engine", { 
   await page.selectOption("[aria-label='manager effort']", "high");
   await page.click("#routes-save");
   await idle(page);
-  assert.equal(await page.locator("#notice").innerText(), "Saved planner.json and llm.json. Restart the engine to use them.");
+  assert.equal(await page.locator("#notice").innerText(), "Saved llm.json and planner.json. Restart the engine to use them.");
   assert.equal(JSON.parse(fs.readFileSync(path.join(run.config, "planner.json"), "utf8")).mode, "jev-only");
   assert.equal(JSON.parse(fs.readFileSync(path.join(run.config, "llm.json"), "utf8")).roles.manager.effort, "high");
   await shot(page, "models");
   const enginePid = (await state(page)).engine.pid;
-  await page.click("#engine-restart");
+  // While the restart runs, every other control waits, but HALT stays one click away.
+  const during = await page.evaluate(async () => {
+    (document.querySelector("#engine-restart") as HTMLButtonElement).click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const disabled = (selector: string) => (document.querySelector(selector) as HTMLButtonElement).disabled;
+    return { tick: disabled("#tick"), halt: disabled("#halt") };
+  });
+  assert.deepEqual(during, { tick: true, halt: false });
   await idle(page);
   assert.equal(await page.locator("#notice").innerText(), "Engine restarted with the saved settings.");
   const restarted = await state(page);
   assert.equal(restarted.status.plannerMode, "jev-only");
   assert.equal(restarted.engine.pid, enginePid, "the engine restarts inside its own process");
+
+  // The restarted engine's first reconcile records the AAPL buy's fill, which sits on AAPL's chart as a buy marker.
+  await screen(page, "Signals");
+  await page.waitForFunction(() => /^20 five-minute bars · 1 fill · [1-9]\d* Jev screens?$/.test(document.querySelector("#chart-counts")?.textContent ?? ""), undefined, { timeout: 15_000 });
+  if (shots) await page.locator("[data-testid=chart-section]").screenshot({ path: path.join(shots, "chart-aapl.png") });
+  // Flatten's close of the MSFT position the app did not open is a sell fill on MSFT's chart.
+  await page.selectOption("#chart-symbol", "MSFT");
+  await page.waitForFunction(() => /^20 five-minute bars · 1 fill · /.test(document.querySelector("#chart-counts")?.textContent ?? ""), undefined, { timeout: 15_000 });
+  const msft = await page.evaluate(() => (window as any).traderRequest("trader.chart", { symbol: "MSFT" }));
+  assert.deepEqual(msft.fills.map((fill: any) => [fill.kind, fill.price]), [["close", 414.8]]);
+  if (shots) await page.locator("[data-testid=chart-section]").screenshot({ path: path.join(shots, "chart-msft.png") });
+  await screen(page, "Models");
 
   // A route npm start would refuse is refused here too, and nothing is written.
   const llmBefore = fs.readFileSync(path.join(run.config, "llm.json"), "utf8");

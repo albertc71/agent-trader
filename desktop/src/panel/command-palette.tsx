@@ -5,6 +5,7 @@ import { CommandIcon, OctagonXIcon, PlayIcon, RotateCcwIcon, SearchIcon, Trendin
 import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Kbd } from "@/components/ui/kbd"
 
 import { stopped } from "./model"
 import { usePanel } from "./panel-state"
@@ -46,8 +47,8 @@ function CommandPaletteDialog() {
 
   // The palette offers what the top bar offers at this moment, so it never sends a request the bar would refuse.
   const items: PaletteItem[] = []
+  if (trader && !trader.killSwitch.on) items.push({ id: "halt", title: "HALT", subtitle: "Stop every new order, closes included", badge: "Control", icon: icon(OctagonXIcon), run: () => { close(); actions.halt() } })
   if (trader && ui.busy === null) {
-    if (!trader.killSwitch.on) items.push({ id: "halt", title: "HALT", subtitle: "Stop every new order, closes included", badge: "Control", icon: icon(OctagonXIcon), run: () => { close(); actions.halt() } })
     if (!trader.killSwitch.on && !trader.flatten.on) items.push({ id: "flatten", title: "Flatten", subtitle: "Cancel resting orders and close every position", badge: "Control", icon: icon(TrendingDownIcon), run: () => set({ paletteOpen: false, flattenOpen: true, error: null }) })
     if (stopped(trader)) items.push({ id: "resume", title: "Resume", subtitle: "Turn HALT and Flatten off after typing RESUME", badge: "Control", icon: icon(PlayIcon), run: () => set({ paletteOpen: false, resumeOpen: true, error: null }) })
     items.push({ id: "tick", title: "Run tick", subtitle: "Run one loop tick now", badge: "Control", icon: icon(PlayIcon), run: () => { close(); actions.tick() } })
@@ -94,7 +95,7 @@ function CommandPaletteDialog() {
             onChange={(e) => { setQuery(e.target.value); setActiveIndex(0) }}
             onKeyDown={onInputKeyDown}
           />
-          <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">Esc</kbd>
+          <Kbd>Esc</Kbd>
         </div>
         <ul role="listbox" aria-label="Command palette results" className="m-0 max-h-[360px] list-none overflow-auto p-1.5">
           {results.length ? results.map((item, idx) => (

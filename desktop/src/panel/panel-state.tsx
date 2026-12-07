@@ -95,8 +95,12 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
 
   const actions: Panel["actions"] = {
     go: (view) => set({ view, paletteOpen: false }),
-    // HALT is one click with no dialog: stopping is never harder than resuming.
-    halt: () => void run("HALT", () => request("trader.halt"), "HALT is on: every new order is stopped, closes included."),
+    // HALT is one click with no dialog, and it goes out even while another request runs (the engine answers
+    // requests side by side), so it leaves the busy mark of that request alone: stopping is never harder than resuming.
+    halt: () => void request("trader.halt").then(
+      (next) => { apply(next); set({ error: null, notice: "HALT is on: every new order is stopped, closes included." }) },
+      (error: unknown) => set({ error: error instanceof Error ? error.message : String(error) }),
+    ),
     resume: (confirm) => run("Resume", () => request("trader.resume", { confirm }), "Trading resumed."),
     flatten: () => run("Flatten", () => request("trader.flatten"), "Flatten is on: resting orders are cancelled and positions are closing."),
     tick: () => void run("Run tick", () => request("trader.tick"), "Tick finished."),

@@ -13,6 +13,8 @@ const BAR_SECONDS = 5 * 60
 // A marker sits on the bar its moment falls in, since the chart places markers only on bar times.
 const barTime = (iso: string) => (Math.floor(Date.parse(iso) / 1000 / BAR_SECONDS) * BAR_SECONDS) as UTCTimestamp
 
+const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
+
 function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
 }
@@ -66,7 +68,9 @@ export function PriceChart() {
     })
     series.setData(data.bars.map((bar) => ({ time: (Date.parse(bar.time) / 1000) as UTCTimestamp, open: bar.open, high: bar.high, low: bar.low, close: bar.close })))
     createSeriesMarkers(series, markersFor(data))
-    chart.timeScale().fitContent()
+    // Two empty bars after the last one leave room for a marker's label on the newest bar, which the
+    // price scale would otherwise cut off.
+    chart.timeScale().setVisibleLogicalRange({ from: -0.5, to: data.bars.length + 1.5 })
     return () => chart.remove()
   }, [data])
 
@@ -79,7 +83,7 @@ export function PriceChart() {
         </NativeSelect>
         {data ? (
           <span id="chart-counts" className="text-xs text-muted-foreground">
-            {data.bars.length} five-minute bars · {data.fills.length} fills · {data.jev.length} Jev screens
+            {count(data.bars.length, "five-minute bar")} · {count(data.fills.length, "fill")} · {count(data.jev.length, "Jev screen")}
           </span>
         ) : null}
       </div>
