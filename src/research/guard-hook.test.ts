@@ -1,16 +1,24 @@
 // Intent: the approved Phase 3 scope - PreToolUse hooks as offline defence in depth in the research
-// worktree, refusing agent edits of the signed registry, the journal, the risk limits and dotenv files.
-// Each call is the JSON a coding agent's PreToolUse hook receives on stdin.
+// worktree only, refusing agent edits of the signed registry, the journal, the risk limits and dotenv
+// files there. Each call is the JSON a coding agent's PreToolUse hook receives on stdin.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HOOK = fileURLToPath(new URL('../../.claude/hooks/guard.mjs', import.meta.url));
-const run = (tool_name: string, tool_input: Record<string, unknown>) =>
-  spawnSync(process.execPath, [HOOK], { input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name, tool_input }), encoding: 'utf8' });
+const research = mkdtempSync(join(tmpdir(), 'research-worktree-'));
+writeFileSync(join(research, '.research-worktree'), '');
+const development = mkdtempSync(join(tmpdir(), 'development-checkout-'));
+process.on('exit', () => { for (const dir of [research, development]) rmSync(dir, { recursive: true, force: true }); });
+const hook = (input: string, projectDir: string) => spawnSync(process.execPath, [HOOK], { input, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: projectDir } });
+const run = (tool_name: string, tool_input: Record<string, unknown>, projectDir = research) =>
+  hook(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name, tool_input }), projectDir);
 
-test('Spec guard hook: edits of protected files are refused however the path is spelled, others pass', () => {
+test('Spec guard hook: in a research worktree, edits of protected files are refused however the path is spelled, others pass', () => {
   const refused = [
     ['Write', { file_path: 'C:\\Users\\example\\agent-trader\\registry\\approved.json', content: '{}' }],
     ['Edit', { file_path: 'C:/Users/example/agent-trader/Registry/Ladder.JSON', old_string: 'a', new_string: 'b' }],
@@ -29,5 +37,12 @@ test('Spec guard hook: edits of protected files are refused however the path is 
     ['Edit', { file_path: 'src/lab/registry.ts', old_string: 'a', new_string: 'b' }],
     ['Write', { file_path: 'templates/journal-notes.json', content: '{}' }],
   ] as const) assert.equal(run(tool, input).status, 0, input.file_path);
-  assert.equal(spawnSync(process.execPath, [HOOK], { input: 'not json', encoding: 'utf8' }).status, 2);
+  assert.equal(hook('not json', research).status, 2);
+});
+
+test('Spec guard hook: outside a research worktree every edit passes, protected files included', () => {
+  for (const [tool, input] of [
+    ['Edit', { file_path: 'config\\risk.json', old_string: 'a', new_string: 'b' }],
+    ['Write', { file_path: 'config/ops.json', content: '{}' }],
+  ] as const) assert.equal(run(tool, input, development).status, 0, input.file_path);
 });

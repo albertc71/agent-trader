@@ -52,6 +52,9 @@ const git = (...args: string[]) => { try { return execFileSync('git', args, { en
 const gitDir = git('rev-parse', '--absolute-git-dir');
 const commonDir = (() => { const dir = git('rev-parse', '--git-common-dir'); return dir ? resolve(dir) : null; })();
 assertIsolated({ gitDir, gitCommonDir: commonDir, env: process.env, dataDir: values.data as string });
+// Marks this worktree for .claude/hooks/guard.mjs, which guards agent edits only where research runs.
+const top = git('rev-parse', '--show-toplevel');
+if (top && !existsSync(join(top, '.research-worktree'))) writeFileSync(join(top, '.research-worktree'), 'Research worktree: coding-agent edits of protected files are refused here.\n');
 
 function secContact(): string {
   const contact = readSecContact(Entry);
