@@ -1,7 +1,8 @@
 // End-to-end journey for the desktop app the approved plan asks for: every screen and control, driven
 // through the desktop window, its request bridge and its engine process, on recorded eToro answers in a
 // scratch data folder. Nothing here reads a key or sends an order anywhere.
-// Set AGENT_TRADER_DESKTOP_SHOTS to a folder to keep a picture of each screen.
+// Set AGENT_TRADER_DESKTOP_SHOTS to a folder to keep a picture of each screen, and AGENT_TRADER_DESKTOP_EXE
+// to an installed or unpacked agent-trader.exe to run every journey against it instead of the built dist folder.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -13,12 +14,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import fuses from "@electron/fuses";
+import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repo = path.resolve(desktop, "..");
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
+const packaged = process.env.AGENT_TRADER_DESKTOP_EXE;
 const NOTICE = "TradingView Lightweight Charts™ Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/";
 
 // Five-minute bars ending at the recorded moment, as eToro's candles answer them, newest first.
@@ -126,10 +130,11 @@ async function freePort(): Promise<number> {
 type App = { page: Page; process: ChildProcess; exited: Promise<unknown> };
 
 async function launch(t: import("node:test").TestContext, root: string, args: string[]): Promise<App> {
-  const exe = createRequire(import.meta.url)("electron") as string;
+  const [exe, app] = packaged ? [packaged, []] : [createRequire(import.meta.url)("electron") as string, [desktop]];
   const port = await freePort();
-  // Its own Electron profile keeps the app's single-instance lock away from an agent-trader already open.
-  const child = spawn(exe, [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: "ignore" });
+  // Its own Electron profile keeps the app's single-instance lock away from an agent-trader already open,
+  // and keeps an installed app's own config and data folder in the scratch folder.
+  const child = spawn(exe, [...app, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: "ignore" });
   const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
   let page: Page | undefined;
@@ -511,4 +516,46 @@ test("closing the window during a restart stops the restarted engine before the 
   assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false, "the restarted engine let engine.lock go");
   const lock = acquireEngineLock(run.data);
   lock.release();
+});
+
+// Intent: the approved plan's installer packs the app with Packdeck's fuses; the packaged app must carry
+// each one as package.json configures it.
+test("the packaged app carries every configured fuse", { skip: !packaged && "needs AGENT_TRADER_DESKTOP_EXE" }, async () => {
+  const config: Record<string, boolean> = JSON.parse(fs.readFileSync(path.join(desktop, "package.json"), "utf8")).build.electronFuses;
+  const wire = await fuses.getCurrentFuseWire(packaged!);
+  assert.equal(Object.keys(config).length, 6);
+  for (const [name, wanted] of Object.entries(config)) {
+    const fuse = fuses.FuseV1Options[(name[0].toUpperCase() + name.slice(1)) as keyof typeof fuses.FuseV1Options];
+    assert.equal(wire[fuse as keyof typeof wire], wanted ? fuseConstants.FuseState.ENABLE : fuseConstants.FuseState.DISABLE, name);
+  }
+});
+
+// Intent: the approved plan's installed app keeps a data folder of its own, since it has no repository.
+// It starts from the config files it was built with and keeps a file the person already has. The engine
+// is held at its data folder's lock, so it stops there and never reads a key or reaches eToro.
+test("the installed app keeps its own config and data folder in its user data folder", { skip: !packaged && "needs AGENT_TRADER_DESKTOP_EXE", timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const userData = path.join(root, "user-data");
+  const config = path.join(userData, "config");
+  fs.mkdirSync(config, { recursive: true });
+  const edited = JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8")), mode: "jev-only" }, null, 2);
+  fs.writeFileSync(path.join(config, "planner.json"), edited);
+  const data = path.join(userData, "data");
+  fs.mkdirSync(data);
+  const held = acquireEngineLock(data);
+  t.after(() => held.release());
+
+  // Recorded answers need a data folder other than the app's own, so the live store is never written.
+  const recorded = spawn(packaged!, [`--user-data-dir=${userData}`, "--fixtures", path.join(root, "fixtures.json")], { stdio: ["ignore", "ignore", "pipe"] });
+  let refusal = "";
+  recorded.stderr.on("data", (chunk) => { refusal += chunk; });
+  assert.equal((await once(recorded, "exit"))[0], 1);
+  assert.ok(refusal.includes(`--fixtures requires an explicit --data folder other than ${data}`), refusal);
+
+  const { page } = await launch(t, root, []);
+  await page.locator("#engine-error").waitFor();
+  const error = await page.locator("#engine-error").innerText();
+  assert.ok(error.includes(`${path.join(data, "engine.lock")} is held by process ${process.pid}`), error);
+  for (const file of ["risk.json", "llm.json"]) assert.equal(fs.readFileSync(path.join(config, file), "utf8"), fs.readFileSync(path.join(repo, "config", file), "utf8"), file);
+  assert.equal(fs.readFileSync(path.join(config, "planner.json"), "utf8"), edited);
 });

@@ -1,5 +1,6 @@
 // The desktop app's main process, built as Packdeck's: one sandboxed window that loads only its own
 // panel files, one request channel answered only for that panel, and the engine in a utility process.
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -8,9 +9,22 @@ import { createRequests, type EngineProcess } from "./requests.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
-// dist sits in desktop, which sits in the repository: the app reads the repository's config and data,
-// as npm start does when run from the repository.
-const repo = path.resolve(import.meta.dirname, "..", "..");
+// Run from the repository, dist sits in desktop inside it, and the app reads the repository's config and
+// data as npm start does. Installed, it has no repository: it keeps its own in its user data folder
+// (%APPDATA%\agent-trader), starting from the config files it was built with.
+const home = app.isPackaged ? app.getPath("userData") : path.resolve(import.meta.dirname, "..", "..");
+const CONFIG_FILES = ["risk.json", "planner.json", "llm.json"];
+if (app.isPackaged) {
+  fs.mkdirSync(path.join(home, "config"), { recursive: true });
+  // A file already there is the person's own, edited by hand or by the Models screen, and is kept.
+  for (const file of CONFIG_FILES) {
+    try {
+      fs.copyFileSync(path.join(import.meta.dirname, "config", file), path.join(home, "config", file), fs.constants.COPYFILE_EXCL);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+}
 
 // npm run desktop -- --data <folder> points the engine elsewhere, as npm start's own options do.
 // Relative paths are read from the folder npm was run in. Electron and Chromium switches are left alone.
@@ -30,24 +44,24 @@ const { values } = parseArgs({
 const from = process.env.INIT_CWD ?? process.cwd();
 const given = (name: keyof typeof values, fallback: string) => path.resolve(from, typeof values[name] === "string" ? values[name] : fallback);
 const engineArgs = [
-  "--data", given("data", path.join(repo, "data")),
-  "--risk-config", given("risk-config", path.join(repo, "config", "risk.json")),
-  "--planner-config", given("planner-config", path.join(repo, "config", "planner.json")),
-  "--llm-config", given("llm-config", path.join(repo, "config", "llm.json")),
+  "--data", given("data", path.join(home, "data")),
+  "--risk-config", given("risk-config", path.join(home, "config", "risk.json")),
+  "--planner-config", given("planner-config", path.join(home, "config", "planner.json")),
+  "--llm-config", given("llm-config", path.join(home, "config", "llm.json")),
   // A bare --max-order-cents parses as true here; it goes through too, so the engine refuses it as npm start does.
   ...(values["max-order-cents"] !== undefined ? ["--max-order-cents", String(values["max-order-cents"])] : []),
   ...(typeof values.fixtures === "string" ? ["--fixtures", given("fixtures", "")] : []),
 ];
 // Recorded runs write their stores into the folder they are given, so they never use the live one.
-if (typeof values.fixtures === "string" && engineArgs[1] === path.join(repo, "data")) {
-  console.error('--fixtures requires an explicit --data folder other than "data"');
+if (typeof values.fixtures === "string" && engineArgs[1] === path.join(home, "data")) {
+  console.error(`--fixtures requires an explicit --data folder other than ${path.join(home, "data")}`);
   process.exit(1);
 }
 
 let window: BrowserWindow | null = null;
 
 const requests = createRequests({
-  fork: () => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), engineArgs, { serviceName: "agent-trader engine", cwd: repo, stdio: "inherit" }) as EngineProcess,
+  fork: () => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), engineArgs, { serviceName: "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
   quit: () => app.quit(),
 });
 

@@ -54,5 +54,9 @@ await build({
 });
 // Electron loads a sandboxed preload only as CommonJS.
 await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/preload.ts")], outfile: path.join(dist, "preload.cjs") });
+// The installed app has no repository to read config from; main.ts copies these into its own folder on
+// first start.
+fs.mkdirSync(path.join(dist, "config"), { recursive: true });
+for (const file of ["risk.json", "planner.json", "llm.json"]) fs.copyFileSync(path.join(root, "..", "config", file), path.join(dist, "config", file));
 await buildUi(path.join(root, "src/panel/panel.tsx"), path.join(dist, "panel"));
 fs.copyFileSync(path.join(root, "src/panel/panel.html"), path.join(dist, "panel", "panel.html"));

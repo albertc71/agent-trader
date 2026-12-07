@@ -174,4 +174,15 @@ npm run plan -- show --market us
 - **Controls**: HALT, Flatten, Resume and Run tick sit on every screen and in the `Ctrl+K` palette. HALT is one click and turns the kill switch on with the reason `desktop`. Flatten asks once, turns flatten on and runs a tick so the closes go out; it is off while HALT is on. Resume needs `RESUME` typed, turns the kill switch and flatten off, and is refused while a `HALT` file exists in the data folder.
 - **Models**: edits the planner mode in `config/planner.json` and each role's provider, model and effort in `config/llm.json`. A save is checked by the same loaders `npm start` uses and written only when both files pass; it applies after **Restart engine**. Risk limits and the AI spend cap are not editable in the app.
 - **Isolation**: the window loads only its own files, opens no links and sends nothing outside, and only its own page reaches the engine. Closing the window stops the loop, lets every order, reconcile and planner call already running finish, and releases `engine.lock`; nothing keeps trading in the background.
-- **Tests**: `npm --prefix desktop run check` type-checks the app; `npm --prefix desktop run test:e2e` drives the built window on recorded answers in a scratch data folder.
+- **Tests**: `npm --prefix desktop run check` type-checks the app; `npm --prefix desktop run test:e2e` drives the built window on recorded answers in a scratch data folder. With `AGENT_TRADER_DESKTOP_EXE` set to an installed or unpacked `agent-trader.exe`, the same journeys run against that app, and two more check its fuses and its own config and data folder.
+
+### Windows installer
+
+`npm --prefix desktop run dist` builds `desktop/release/agent-trader Setup 0.1.0.exe`, a one-click installer for the current Windows user that needs no administrator. It puts agent-trader in the Start menu and on the desktop, and adds an uninstaller under Settings > Apps. The installer and app are not code signed, so Windows SmartScreen warns of an unknown publisher (More info > Run anyway). Nothing is published and the app does not update itself. The installer packs the same build `npm run desktop` runs, with the Credential Manager module, and sets Electron's fuses: the app cannot run as plain Node, ignores `NODE_OPTIONS` and inspect switches, and loads only its own checked app archive.
+
+The installed app has no repository, so it keeps its own files in `%APPDATA%\agent-trader`:
+
+- `config\risk.json`, `config\planner.json` and `config\llm.json` are copied on first start from the repository's `config` files the installer was built with. A file already there is kept, so edits by hand or on the Models screen survive reinstalls.
+- `data` holds its stores and its `engine.lock`.
+
+It reads the same keys from Windows Credential Manager that `npm run keys:store` and the other key scripts save. Its data folder is not the repository's, so the installed app and `npm start` in the repository can both run at once, each with its own engine and stores trading the same eToro account; run one at a time. Uninstalling removes the program and its shortcuts and leaves `%APPDATA%\agent-trader` in place.
