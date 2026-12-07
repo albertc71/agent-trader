@@ -44,7 +44,8 @@ export interface ParityReport {
 }
 
 // The strategy's live round trips: each buy attributed to it, with the close fill of its position
-// when the journal has one. A position the venue closed by its own stop or target has no close fill.
+// when the journal has one. A position the venue closed by its own stop or target gets its close row
+// once the venue's history lists it, and has none until then.
 export function liveTrades(fills: readonly FillRow[], strategyId: string): LiveTrade[] {
   const closes = new Map(fills.filter(fill => fill.kind === 'close').map(fill => [fill.positionId, fill]));
   return fills.filter(fill => fill.kind === 'open' && fill.strategyId === strategyId && fill.symbol !== null)
