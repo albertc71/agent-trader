@@ -34,7 +34,8 @@ const engineArgs = [
   "--risk-config", given("risk-config", path.join(repo, "config", "risk.json")),
   "--planner-config", given("planner-config", path.join(repo, "config", "planner.json")),
   "--llm-config", given("llm-config", path.join(repo, "config", "llm.json")),
-  ...(typeof values["max-order-cents"] === "string" ? ["--max-order-cents", values["max-order-cents"]] : []),
+  // A bare --max-order-cents parses as true here; it goes through too, so the engine refuses it as npm start does.
+  ...(values["max-order-cents"] !== undefined ? ["--max-order-cents", String(values["max-order-cents"])] : []),
   ...(typeof values.fixtures === "string" ? ["--fixtures", given("fixtures", "")] : []),
 ];
 // Recorded runs write their stores into the folder they are given, so they never use the live one.

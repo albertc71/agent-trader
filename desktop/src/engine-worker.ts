@@ -27,7 +27,8 @@ const options = {
   dataDir,
   riskConfigPath: values["risk-config"]!,
   ...paths,
-  maxOrderCents: values["max-order-cents"] ? Number(values["max-order-cents"]) : null,
+  // Any given value goes through, an empty one included, so createRuntime refuses what npm start refuses.
+  maxOrderCents: values["max-order-cents"] !== undefined ? Number(values["max-order-cents"]) : null,
   fixturesPath: values.fixtures,
   log: (line: string) => console.log(line),
 };
@@ -37,6 +38,12 @@ let runtime: Runtime | null = null;
 let refused: string | null = null;
 let starting: Promise<void> | null = null;
 let startedAt: string | null = null;
+// A restart in progress: the old engine closing, then the new one starting.
+let restarting: Promise<void> | null = null;
+// The engine being closed; its stores stay open until the work it has in flight finishes.
+let closingRuntime: Runtime | null = null;
+// HALT pressed while no engine was up; the next engine turns its switch on before its loop starts.
+let haltOnStart = false;
 
 function boot(): Promise<void> {
   starting ??= (async () => {
@@ -44,6 +51,10 @@ function boot(): Promise<void> {
       runtime = await createRuntime(options);
       refused = null;
       startedAt = new Date().toISOString();
+      if (haltOnStart) {
+        runtime.service.setKillSwitch(true, "desktop");
+        haltOnStart = false;
+      }
       // The loop runs on its own timers once its first reconcile and tick finish; requests answer meanwhile.
       runtime.service.start().catch((error: unknown) => { refused = error instanceof Error ? error.message : String(error) });
     } catch (error) {
@@ -58,12 +69,17 @@ function boot(): Promise<void> {
 
 async function shutdown(): Promise<void> {
   await starting;
-  const closing = runtime;
+  closingRuntime = runtime;
   runtime = null;
-  await closing?.close();
+  try {
+    await closingRuntime?.close();
+  } finally {
+    closingRuntime = null;
+  }
 }
 
 async function engine(): Promise<Runtime> {
+  await restarting;
   await starting;
   if (!runtime) throw new Error(refused ?? "The engine is stopped.");
   return runtime;
@@ -89,8 +105,16 @@ const ASOF_ALL = "9999-12-31T23:59:59.999Z";
 
 const handlers: Record<string, (input: unknown) => unknown> = {
   "trader.state": state,
+  // HALT never waits for a restart. On the closing engine it also stops the orders its last tick
+  // would still send, and its risk store keeps the switch for the next engine; the next engine sets
+  // it again before its loop starts, in case the old stores had already closed.
   async "trader.halt"() {
-    (await engine()).service.setKillSwitch(true, "desktop");
+    if (!runtime) {
+      haltOnStart = true;
+      try { closingRuntime?.service.setKillSwitch(true, "desktop"); } catch { /* stores closed: haltOnStart carries it */ }
+    } else {
+      runtime.service.setKillSwitch(true, "desktop");
+    }
     return state();
   },
   // Stopping stays one click; resuming needs the word typed, and the HALT file always wins.
@@ -126,8 +150,15 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   // A saved route applies when the engine starts again: the loop stops, its work in flight finishes,
   // the stores close and the lock is let go before the new engine takes it.
   async "trader.restart"() {
-    await shutdown();
-    await boot();
+    restarting ??= (async () => {
+      try {
+        await shutdown();
+        await boot();
+      } finally {
+        restarting = null;
+      }
+    })();
+    await restarting;
     return state();
   },
   // Five-minute bars of one watched stock as stored, with its fills and Jev chart screens.

@@ -132,7 +132,16 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   const child = spawn(exe, [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: "ignore" });
   const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
+  let page: Page | undefined;
   t.after(async () => {
+    // The window is closed as a person closes it, so the app's quit stops the engine and closes its
+    // stores before the folder is removed; killing the app outright can leave the engine holding them.
+    if (child.exitCode === null && child.signalCode === null && page) {
+      page.evaluate(() => window.close()).catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([exited, new Promise((resolve) => { timer = setTimeout(resolve, 30_000) })]);
+      clearTimeout(timer);
+    }
     await browser?.close().catch(() => undefined);
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await exited;
@@ -148,7 +157,7 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   browser = await chromium.connectOverCDP(endpoint);
   const context = browser.contexts()[0];
   // The debugger can answer before the window has created or loaded its page.
-  const page = context.pages()[0] ?? (await context.waitForEvent("page"));
+  page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
   return { page, process: child, exited };
 }
@@ -335,17 +344,23 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(JSON.parse(fs.readFileSync(path.join(run.config, "llm.json"), "utf8")).roles.manager.effort, "high");
   await shot(page, "models");
   const enginePid = (await state(page)).engine.pid;
-  // While the restart runs, every other control waits, but HALT stays one click away.
+  // While the restart runs, every other control waits, but HALT stays one click away, and pressing it
+  // then leaves the restarted engine halted (the approved plan's one-click HALT).
   const during = await page.evaluate(async () => {
     (document.querySelector("#engine-restart") as HTMLButtonElement).click();
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const disabled = (selector: string) => (document.querySelector(selector) as HTMLButtonElement).disabled;
-    return { tick: disabled("#tick"), halt: disabled("#halt") };
+    const seen = { tick: disabled("#tick"), halt: disabled("#halt") };
+    (document.querySelector("#halt") as HTMLButtonElement).click();
+    return seen;
   });
   assert.deepEqual(during, { tick: true, halt: false });
   await idle(page);
-  assert.equal(await page.locator("#notice").innerText(), "Engine restarted with the saved settings.");
+  await page.locator("#halt-banner").waitFor();
+  assert.equal(await page.locator("#error").count(), 0);
   const restarted = await state(page);
+  assert.equal(restarted.killSwitch.on, true);
+  assert.ok(restarted.killSwitch.reasons.some((reason: string) => reason.includes("desktop")), `HALT names the desktop: ${restarted.killSwitch.reasons}`);
   assert.equal(restarted.status.plannerMode, "jev-only");
   assert.equal(restarted.engine.pid, enginePid, "the engine restarts inside its own process");
 
@@ -426,4 +441,40 @@ test("the window loads only its own panel and only the panel reaches the engine"
   assert.ok(inner, "the inner frame loaded");
   assert.equal(await inner.evaluate(() => typeof (window as any).traderRequest), "undefined");
   assert.equal(await page.evaluate(() => typeof (window as any).traderRequest), "function");
+});
+
+// An empty or bare --max-order-cents is refused, as npm start refuses it, rather than lifting the order cap.
+test("an empty or bare order cap stops the engine from starting", { timeout: 120_000 }, async (t) => {
+  for (const cap of [["--max-order-cents="], ["--max-order-cents"]]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+    const run = recordedRun(root);
+    const args = run.args.filter((arg, i, all) => arg !== "--max-order-cents" && all[i - 1] !== "--max-order-cents");
+    const { page } = await launch(t, root, [...args, ...cap]);
+    await page.locator("#engine-error").waitFor();
+    assert.match(await page.locator("#engine-error").innerText(), /--max-order-cents must be a positive integer/, cap[0]);
+  }
+});
+
+// A restart waits for the tick in flight before the old engine closes; HALT pressed in that wait is not
+// lost, and the restarted engine starts halted (the approved plan's one-click HALT).
+test("HALT pressed while a restart waits for a tick leaves the restarted engine halted", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fs.writeFileSync(run.fixturesPath, JSON.stringify({ ...fixtures, portfolioDelayMs: 1500 }));
+  const { page } = await launch(t, root, run.args);
+  assert.equal((await state(page)).killSwitch.on, false);
+
+  // The three requests reach the engine in this order: the tick is running when the restart begins
+  // closing the old engine, and HALT arrives while that close waits for the tick.
+  const answers = await page.evaluate(async () => {
+    const request = (window as any).traderRequest;
+    const sent = [request("trader.tick"), request("trader.restart"), request("trader.halt")];
+    const settled = await Promise.allSettled(sent);
+    return settled.map((answer) => answer.status === "fulfilled" ? { on: answer.value.killSwitch.on } : { error: String(answer.reason) });
+  });
+  assert.deepEqual(answers[2], { on: true }, `HALT's answer: ${JSON.stringify(answers)}`);
+  const after = await state(page);
+  assert.equal(after.killSwitch.on, true);
+  assert.ok(after.killSwitch.reasons.some((reason: string) => reason.includes("desktop")), `${after.killSwitch.reasons}`);
 });

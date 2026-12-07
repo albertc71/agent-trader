@@ -256,6 +256,9 @@ function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore
   const broker: BrokerAdapter = {
     ...ETORO_VENUE,
     async portfolio() {
+      // portfolioDelayMs answers as slowly as a real eToro call can, so a tick can still be running
+      // when something else happens, such as a restart.
+      if (Number.isInteger(fx.portfolioDelayMs)) await new Promise(resolve => setTimeout(resolve, fx.portfolioDelayMs));
       return { ...fx.portfolio, positions: (fx.portfolio?.positions ?? []).map((p: Record<string, any>) => ({ ...p, instrument: keyOf(p) })) };
     },
     async eligibility(symbols: readonly string[]) {
