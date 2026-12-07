@@ -149,6 +149,7 @@ test('Spec codex-cli route: a ChatGPT sign-in reads ready, and a call runs codex
     for (const setting of ['model_reasoning_effort="low"', 'web_search="disabled"', 'approval_policy="never"']) assert.ok(args.includes(setting), setting);
     const disabled = args.flatMap((arg, i) => (arg === '--disable' ? [args[i + 1]] : []));
     assert.deepEqual(disabled.sort(), [...CODEX_DISABLED_FEATURES].sort());
+    for (const feature of ['shell_tool', 'unified_exec', 'apps', 'plugins', 'multi_agent', 'browser_use', 'computer_use', 'code_mode']) assert.ok(disabled.includes(feature), feature);
     // The catalog entry would switch on code mode, web search, apply_patch, sub-agents and two tools.
     const entry = seen.catalog.models[0];
     assert.equal(entry.slug, 'gpt-6-luna');
