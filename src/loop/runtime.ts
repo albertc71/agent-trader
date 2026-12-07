@@ -1,0 +1,317 @@
+// Builds the trading service the way npm start and the desktop app both run it: one engine lock per
+// data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Entry } from '@napi-rs/keyring';
+import { createEtoroBroker, parseCloseLookup, parseOpenLookup } from '../broker/adapters/etoro/broker.ts';
+import { ETORO_VENUE, etoroInstrumentId, etoroKey } from '../broker/adapters/etoro/venue.ts';
+import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import type { BrokerAdapter } from '../broker/adapter.ts';
+import type { Clock } from '../broker/budget.ts';
+import { readProvenance } from '../provenance.ts';
+import { createJevClient, createJevScreener } from '../jev/client.ts';
+import type { JevScreener } from '../jev/client.ts';
+import { openJevStore } from '../jev/store.ts';
+import { createTradingService } from './service.ts';
+import { openLoopStore } from './store.ts';
+import { openMarketStore } from '../market/store.ts';
+import { createEdgar, SEC_HOST } from '../news/edgar.ts';
+import type { Edgar } from '../news/edgar.ts';
+import { createFinnhub, FINNHUB_HOST } from '../news/finnhub.ts';
+import type { Finnhub } from '../news/finnhub.ts';
+import { createJsonGetter } from '../news/http.ts';
+import { openJournal } from '../orders/journal.ts';
+import { loadPlannerConfig } from '../planner/config.ts';
+import { openPlannerStore } from '../planner/store.ts';
+import type { PlannerStore } from '../planner/store.ts';
+import { loadRiskConfig } from '../risk/config.ts';
+import { openRiskStore } from '../risk/store.ts';
+import { createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../secrets.ts';
+import { loadLlmConfig } from '../llm/config.ts';
+import { credentialKeyReader } from '../llm/keys.ts';
+
+export class EngineLockedError extends Error {
+  readonly holderPid: number | null;
+  constructor(lockPath: string, holderPid: number | null) {
+    super(`Another trading engine already runs on this data folder: ${lockPath} is held by ${holderPid === null ? 'a process whose number could not be read' : `process ${holderPid}`}. Stop it before starting another.`);
+    this.holderPid = holderPid;
+  }
+}
+
+export interface EngineLock {
+  path: string;
+  release(): void;
+}
+
+// The lock is an exclusive SQLite transaction kept open on data/engine.lock. The operating system
+// drops the file lock when its holder exits, crashes included, so no lock outlives its engine and no
+// stale lock needs judging. A second taker fails at once (busy timeout 0) rather than waiting.
+// The holder's process number sits beside it in engine.lock.pid, written only while the lock is held
+// and removed before it is let go, so a refusal can name the holder.
+export function acquireEngineLock(dataDir: string, pid = process.pid): EngineLock {
+  const path = join(dataDir, 'engine.lock');
+  const pidPath = `${path}.pid`;
+  const db = new DatabaseSync(path, { timeout: 0 });
+  try {
+    db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;');
+  } catch (error) {
+    db.close();
+    if (!/locked|busy/i.test(error instanceof Error ? error.message : '')) throw error;
+    let holder: number | null = null;
+    try {
+      const text = readFileSync(pidPath, 'utf8').trim();
+      holder = /^\d+$/.test(text) ? Number(text) : null;
+    } catch {
+      holder = null;
+    }
+    throw new EngineLockedError(path, holder);
+  }
+  writeFileSync(pidPath, `${pid}\n`);
+  let held = true;
+  return {
+    path,
+    release() {
+      if (!held) return;
+      held = false;
+      rmSync(pidPath, { force: true });
+      try { db.exec('ROLLBACK'); } finally { db.close(); }
+    },
+  };
+}
+
+export interface RuntimeOptions {
+  dataDir: string;
+  riskConfigPath: string;
+  plannerConfigPath: string;
+  llmConfigPath: string;
+  maxOrderCents?: number | null;
+  // A recorded-answers file (as scripts/start.ts --fixtures takes): no keys are read and nothing is sent.
+  fixturesPath?: string;
+  log?: (line: string) => void;
+}
+
+// Recorded runs write their stores into the folder they are given, so they must never be pointed at
+// the folder a live run trades from.
+export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixturesPath: string | undefined): void {
+  if (fixturesPath && resolve(dataDir) === resolve(liveDataDir)) {
+    throw new Error('--fixtures requires an explicit --data folder other than "data"');
+  }
+}
+
+export async function createRuntime(options: RuntimeOptions) {
+  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, maxOrderCents = null, fixturesPath, log = console.log } = options;
+  mkdirSync(dataDir, { recursive: true });
+  const lock = acquireEngineLock(dataDir);
+  try {
+    return await build();
+  } catch (error) {
+    lock.release();
+    throw error;
+  }
+
+  async function build() {
+    const riskConfig = loadRiskConfig(riskConfigPath);
+    const plannerConfig = loadPlannerConfig(plannerConfigPath);
+    // A refused config/llm.json stops the start rather than planning on routes nobody checked.
+    const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig(llmConfigPath) : undefined;
+
+    let broker: BrokerAdapter;
+    let finnhub: Finnhub | null = null;
+    let edgar: Edgar | null = null;
+    let jevScreener: JevScreener | null = null;
+    let anthropicApiKey: string | null = null;
+    let customClock: Clock | undefined;
+    let customRunPlanner: any;
+    // The recorded planner saves its plan in the store opened below.
+    let plannerStoreRef: PlannerStore | null = null;
+
+    if (fixturesPath) {
+      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!);
+      ({ broker, finnhub, edgar, jevScreener } = recorded);
+      customClock = recorded.clock;
+      customRunPlanner = recorded.runPlanner;
+    } else {
+      const vault = createVault(Entry);
+      broker = createEtoroBroker({ send: createTransport(), vault });
+
+      try {
+        const finnhubKey = readFinnhubKey(Entry, process.env);
+        if (finnhubKey) {
+          finnhub = createFinnhub({ getJson: createJsonGetter({ hosts: [FINNHUB_HOST] }), key: finnhubKey });
+        } else {
+          log('Finnhub key not configured; US news polling is skipped.');
+        }
+      } catch {
+        log('Finnhub key could not be read; US news polling is skipped.');
+      }
+
+      edgar = createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST] }) });
+
+      try {
+        const typesafeKey = readTypesafeKey(Entry, process.env);
+        if (typesafeKey) {
+          jevScreener = createJevScreener({ client: createJevClient({ apiKey: typesafeKey }) });
+        } else {
+          log('TypeSafe key not configured; Jev fast-lane screening is skipped.');
+        }
+      } catch {
+        log('TypeSafe key could not be read; Jev fast-lane screening is skipped.');
+      }
+
+      try {
+        anthropicApiKey = readAnthropicKey(Entry, process.env);
+      } catch {
+        anthropicApiKey = null;
+      }
+    }
+
+    const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'));
+    const marketStore = openMarketStore(join(dataDir, 'market.sqlite'));
+    const journal = openJournal(join(dataDir, 'orders.sqlite'));
+    const jevStore = openJevStore(join(dataDir, 'jev.sqlite'));
+    const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'));
+    const loopStore = openLoopStore(join(dataDir, 'loop.sqlite'));
+    plannerStoreRef = plannerStore;
+    const closeStores = () => {
+      loopStore.close();
+      plannerStore.close();
+      jevStore.close();
+      journal.close();
+      marketStore.close();
+      riskStore.close();
+    };
+
+    let service: ReturnType<typeof createTradingService>;
+    try {
+      service = createTradingService({
+        broker,
+        journal,
+        riskStore,
+        riskConfig,
+        marketStore,
+        jevStore,
+        plannerStore,
+        plannerConfig,
+        loopStore,
+        finnhub,
+        edgar,
+        jevScreener,
+        anthropicApiKey,
+        llmConfig,
+        readLlmKey: fixturesPath ? undefined : credentialKeyReader(Entry),
+        haltFile: join(dataDir, 'HALT'),
+        maxOrderCents,
+        provenance: readProvenance(riskConfigPath, plannerConfigPath),
+        clock: customClock,
+        runPlanner: customRunPlanner,
+      });
+    } catch (error) {
+      closeStores();
+      throw error;
+    }
+
+    let closing: Promise<void> | null = null;
+    return {
+      service,
+      broker,
+      marketStore,
+      lock,
+      haltFile: join(dataDir, 'HALT'),
+      // Stops the loop, waits for every tick, reconcile and planner call already running, then closes
+      // the stores and lets the lock go, in that order, so no write lands after its store closed.
+      close(): Promise<void> {
+        closing ??= (async () => {
+          try {
+            await service.stop();
+            await service.flush();
+            closeStores();
+          } finally {
+            lock.release();
+          }
+        })();
+        return closing;
+      },
+    };
+  }
+}
+
+export type Runtime = Awaited<ReturnType<typeof createRuntime>>;
+
+// Recorded eToro, news and Jev answers for a run that sends nothing, read from a --fixtures file.
+function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore) {
+  const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
+  const clock: Clock = { now: () => fixedNowMs, sleep: async () => {} };
+  // Recorded eToro lookup answers, keyed by order number, go through the same parsers as live ones.
+  // firstOrderId lets the order a fixture opens carry the number its recorded lookup answers for.
+  let nextOrderId = Number.isInteger(fx.firstOrderId) ? fx.firstOrderId : 90001;
+  const closeOrderIds: number[] = Array.isArray(fx.closeOrderIds) ? [...fx.closeOrderIds] : [];
+  // Fixture files hold eToro's numeric instrument ids, as eToro answers them; the stand-in names
+  // each instrument by its etoro: key, as the eToro adapter does.
+  const keyOf = (item: Record<string, any>) => item.instrument ?? (typeof item.instrumentId === 'number' ? etoroKey(item.instrumentId) : null);
+  const broker: BrokerAdapter = {
+    ...ETORO_VENUE,
+    async portfolio() {
+      return { ...fx.portfolio, positions: (fx.portfolio?.positions ?? []).map((p: Record<string, any>) => ({ ...p, instrument: keyOf(p) })) };
+    },
+    async eligibility(symbols: readonly string[]) {
+      return symbols.map(symbol => fx.eligibility?.[symbol] ? { ...fx.eligibility[symbol], instrument: keyOf(fx.eligibility[symbol]) } : {
+        symbol, instrument: null, canOpen: false, canClose: false, allowOpenPosition: false,
+        allowEntryOrders: false, fractionalUnits: false, maxUnits: null, minimumCents: null,
+        allowedOrderQuantityType: null, unitsQuantityType: null,
+      });
+    },
+    async open(_order, _reqId, guard) { guard?.(); return { orderId: nextOrderId++ }; },
+    async lookupOpen(expected) {
+      const recorded = fx.openLookups?.[String(expected.orderId)];
+      const instrumentId = etoroInstrumentId(expected.instrument);
+      if (recorded && instrumentId !== null) return parseOpenLookup(recorded, { ...expected, instrumentId });
+      return { state: 'filled' as const, orderId: expected.orderId, positionId: nextOrderId + 1000 };
+    },
+    async close(_positionId, _instrument, _reqId, guard) { guard?.(); return { orderId: closeOrderIds.shift() ?? nextOrderId++ }; },
+    async lookupClose(orderId) {
+      const recorded = fx.closeLookups?.[String(orderId)];
+      if (recorded) {
+        const parsed = parseCloseLookup(recorded, orderId);
+        if (parsed.state !== 'filled') return parsed;
+        const remains = (fx.portfolio.positions as { positionId: number }[]).some(position => position.positionId === parsed.positionId);
+        return { ...parsed, remainingUnits: remains ? 1 as const : 0 as const };
+      }
+      return { state: 'filled' as const, positionId: orderId, remainingUnits: 0 as const };
+    },
+    async cancel(_orderId, _reqId, guard) { guard?.(); return { accepted: true as const }; },
+    async editStops() { return { accepted: true as const }; },
+    async search(symbol: string) { return fx.search?.[symbol] ?? []; },
+    async instruments(ids: readonly number[]) { return ids.map(id => fx.instruments?.[String(id)] ?? { instrumentId: id, symbol: null }); },
+    async rates(ids: readonly number[]) { return ids.map(id => fx.rates?.[String(id)]).filter(Boolean); },
+    async candles(id: number, interval: string) { return { bars: fx.candles?.[String(id)]?.[interval] ?? [], rejected: 0 }; },
+  } as BrokerAdapter;
+  const finnhub = {
+    async companyNews(symbol: string) { return fx.news?.[symbol] ?? []; },
+  } as Finnhub;
+  const edgar = {
+    async recentFilings(stock: { symbol: string }) { return fx.filings?.[stock.symbol] ?? []; },
+  } as Edgar;
+  // The real screener runs over a caller that answers with the fixture's screening results, so each
+  // call is reserved and settled on the AI spend ledger as a live Jev call is.
+  const jevScreener = createJevScreener({ client: {
+    async systemOne(request: { questions: Record<string, unknown> }) {
+      const chart = 'entry_match' in request.questions;
+      const result = chart ? fx.jevChart : fx.jevNews;
+      const answers = chart
+        ? { entry_match: { noul: result.entryMatch }, invalidated: { noul: result.invalidated } }
+        : { ticker_forward: { choice: result.tickerForward ?? result.ticker }, ticker_reversed: { choice: result.tickerReversed ?? result.ticker },
+          material: { noul: result.material }, direction: { choice: result.direction }, contradicts: { noul: result.contradicts },
+          promo: { noul: result.promo }, escalate: { noul: result.escalate } };
+      return { model: result.model ?? 'jev-fixture', answers, usage: { input_tokens: result.inputTokens ?? null, output_tokens: result.outputTokens ?? null } };
+    },
+  } as any });
+  const runPlanner = fx.plan
+    ? async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }) => {
+      const p = { ...fx.plan, market: opts.market, trigger: opts.trigger };
+      plannerStore().savePlan(p);
+      return p;
+    }
+    : undefined;
+  return { broker, finnhub, edgar, jevScreener, clock, runPlanner };
+}
