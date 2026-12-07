@@ -1,10 +1,14 @@
 // One caller for every provider: it routes each agent call by role to the configured provider,
 // model and effort, reserves the call's worst-case cost on the shared daily spend cap before any
-// paid request leaves this computer, and settles the real charge afterwards.
+// paid request leaves this computer, and settles the real charge afterwards. Subscription CLI
+// routes cost nothing on the cap; they spend the person's plan allowance instead.
 import { sendWithClaudeApi, SpendCapError } from '../planner/claude-api.ts';
 import type { SpendCap } from '../planner/claude-api.ts';
 import { sendWithClaudeCli } from '../planner/claude-cli.ts';
 import type { ClaudeCliResult, ClaudeCliSendSpec, ClaudeProgram } from '../planner/claude-cli.ts';
+import type { CliProgram } from '../planner/cli-process.ts';
+import { isPlanCli, oneAtATime, PLAN_CLIS, sendPlanCli } from '../planner/subscription-clis.ts';
+import type { PlanCli, SendPlanCli } from '../planner/subscription-clis.ts';
 import type { Route } from './config.ts';
 import { costMicros, isFableModel, ModelPolicyError, worstCaseCallMicros } from './models.ts';
 import { HttpStatusError, sendChatCompletions, sendGemini, sendResponses, WireError } from './http.ts';
@@ -44,6 +48,9 @@ export interface LlmCallerOptions {
   signal?: AbortSignal;
   claudeProgram?: ClaudeProgram | null;
   sendCli?: (program: ClaudeProgram, spec: ClaudeCliSendSpec) => Promise<ClaudeCliResult>;
+  // The installed Codex, Grok and Antigravity CLIs, checked ready by the caller's maker.
+  cliPrograms?: Partial<Record<PlanCli, CliProgram | null>>;
+  sendPlanCli?: SendPlanCli;
   sendApi?: typeof sendWithClaudeApi;
   fetch?: FetchLike;
 }
@@ -164,6 +171,27 @@ export function createLlmCaller(options: LlmCallerOptions) {
         signal: options.signal,
         effort: route.effort,
       });
+      checkAnswerer(route, res.model);
+      return { model: res.model, text: res.text, usage: { ...res.usage, costMicros: 0 } };
+    }
+
+    if (isPlanCli(route.provider)) {
+      const provider = route.provider;
+      const program = options.cliPrograms?.[provider];
+      if (!program) throw new LlmError(`${PLAN_CLIS[provider].name} is not available for ${provider} routes`);
+      const effort = route.effort;
+      if (effort === 'none') throw new LlmError(`${provider} routes need an effort of low or more`);
+      // The CLI's own timeout starts when its turn comes, not while it waits for an earlier call.
+      const res = await oneAtATime(provider, options.signal, () => (options.sendPlanCli ?? sendPlanCli)(provider, program, {
+        system: spec.system,
+        request: spec.request,
+        model: route.model,
+        effort,
+        outputSchema: spec.outputSchema,
+        maxOutputBytes: options.maxOutputBytes,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
+      }));
       checkAnswerer(route, res.model);
       return { model: res.model, text: res.text, usage: { ...res.usage, costMicros: 0 } };
     }

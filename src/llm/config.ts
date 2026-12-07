@@ -4,6 +4,8 @@ import {
   acceptedEfforts,
   assertModelAllowed,
   BUILT_IN_FAMILY,
+  cliModels,
+  isSubscriptionCli,
   ModelPolicyError,
   parseEffort,
   PROVIDERS,
@@ -39,7 +41,7 @@ export interface Route {
   endpoint?: string;
   family: string;
   needsKey: boolean;
-  // Null only for claude-cli, which runs on the person's own Claude plan and costs nothing per call.
+  // Null only for the subscription CLI routes, which run on the person's own plan and cost nothing per call.
   rates: ModelRates | null;
   baseUrl?: string;
 }
@@ -145,6 +147,12 @@ function parseRoute(role: string, value: unknown, config: Omit<LlmConfig, 'roles
 
   const family = BUILT_IN_FAMILY[provider];
   if (provider === 'claude-cli') return { role, provider, model, effort, maxOutputTokens: max, family, needsKey: false, rates: null };
+  if (isSubscriptionCli(provider)) {
+    const efforts = acceptedEfforts(provider, model) ?? [];
+    if (efforts.length === 0) throw new ModelPolicyError(`${label}: ${provider} offers ${cliModels(provider).join(', ')}, not ${model}`);
+    if (!efforts.includes(effort)) throw new ModelPolicyError(`${label}: ${provider} ${model} takes effort ${efforts.join(', ')}, not ${effort}`);
+    return { role, provider, model, effort, maxOutputTokens: max, family, needsKey: false, rates: null };
+  }
   const rates = registeredRates(provider, model);
   if (!rates) throw new ModelPolicyError(`${label}: ${provider} model ${model} is not in the price registry, so its spend cannot be capped`);
   const efforts = acceptedEfforts(provider, model);

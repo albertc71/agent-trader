@@ -11,6 +11,9 @@ import { claudeState, installedClaude, sendWithClaudeCli } from './claude-cli.ts
 import type { ClaudeCliSendSpec, ClaudeProgram } from './claude-cli.ts';
 import { sendWithClaudeApi } from './claude-api.ts';
 import type { ClaudeApiSendSpec, SpendCap } from './claude-api.ts';
+import type { CliProgram, CliState } from './cli-process.ts';
+import { isPlanCli, PLAN_CLIS } from './subscription-clis.ts';
+import type { PlanCli, SendPlanCli } from './subscription-clis.ts';
 import { buildJevFallbackPlan } from './jev-fallback.ts';
 import type { JevSignal } from './jev-fallback.ts';
 import {
@@ -256,6 +259,10 @@ export interface RunSessionPlanOptions {
   // providers mode: the routes of config/llm.json (read from disk when omitted), the Credential
   // Manager reader for their keys, and the HTTP transport.
   llmConfig?: LlmConfig;
+  // providers mode: the Codex, Grok and Antigravity CLIs (found on this computer when omitted).
+  cliPrograms?: Partial<Record<PlanCli, CliProgram | null>>;
+  checkPlanCli?: (provider: PlanCli, program: CliProgram | null, signal?: AbortSignal) => Promise<CliState>;
+  sendPlanCli?: SendPlanCli;
   readLlmKey?: (route: Route) => string | null;
   fetch?: FetchLike;
 }
@@ -269,6 +276,23 @@ async function readyClaude(options: RunSessionPlanOptions): Promise<ClaudeProgra
   return program!;
 }
 
+// Each CLI a route names is checked once, before the first call, so a signed-out CLI stops the
+// session up front instead of after other agents have run.
+async function readyPlanClis(options: RunSessionPlanOptions, providers: PlanCli[]): Promise<Partial<Record<PlanCli, CliProgram>>> {
+  const ready: Partial<Record<PlanCli, CliProgram>> = {};
+  for (const provider of new Set(providers)) {
+    const cli = PLAN_CLIS[provider];
+    const given = options.cliPrograms?.[provider];
+    const program = given === undefined ? cli.installed() : given;
+    const state = options.checkPlanCli
+      ? await options.checkPlanCli(provider, program, options.signal)
+      : await cli.state(program, options.signal);
+    if (state.state !== 'ready' || !program) throw new Error(state.note);
+    ready[provider] = program;
+  }
+  return ready;
+}
+
 async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'us'): Promise<AgentCaller> {
   const llm = options.llmConfig ?? loadLlmConfig();
   const routes = requireRoutes(llm, PLANNER_ROLES);
@@ -277,6 +301,7 @@ async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'u
   }
   const usesCli = Object.values(routes).some(route => route.provider === 'claude-cli');
   const claudeProgram = usesCli ? await readyClaude(options) : null;
+  const cliPrograms = await readyPlanClis(options, Object.values(routes).map(route => route.provider).filter(isPlanCli));
   return createLlmCaller({
     routes,
     allowFableModels: llm.allowFableModels,
@@ -288,6 +313,8 @@ async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'u
     signal: options.signal,
     claudeProgram,
     sendCli: options.sendCli,
+    cliPrograms,
+    sendPlanCli: options.sendPlanCli,
     sendApi: options.sendApi,
     fetch: options.fetch,
   });

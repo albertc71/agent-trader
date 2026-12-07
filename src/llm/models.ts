@@ -2,14 +2,26 @@
 // LLM caller. A paid model with no price here (or, for an OpenAI-compatible endpoint, in its own
 // config entry) is refused before any call, so the daily spend cap never meets an unpriced charge.
 
-export const PROVIDERS = ['anthropic-api', 'claude-cli', 'openai', 'xai', 'google', 'openai-compatible'] as const;
+export const PROVIDERS = ['anthropic-api', 'claude-cli', 'codex-cli', 'grok-cli', 'antigravity-cli', 'openai', 'xai', 'google', 'openai-compatible'] as const;
 export type Provider = typeof PROVIDERS[number];
+
+// Routes that run a vendor's own CLI on the person's subscription sign-in: no key, no price and no
+// charge per call, so they sit outside the price registry and the daily spend cap.
+export const SUBSCRIPTION_CLIS = ['claude-cli', 'codex-cli', 'grok-cli', 'antigravity-cli'] as const;
+export type SubscriptionCli = typeof SUBSCRIPTION_CLIS[number];
+
+export function isSubscriptionCli(provider: Provider): provider is SubscriptionCli {
+  return (SUBSCRIPTION_CLIS as readonly string[]).includes(provider);
+}
 
 // Two routes in the same family share a vendor's training and blind spots, so a Strategy Author
 // and its Adversarial Validator must come from different families.
 export const BUILT_IN_FAMILY: Record<Exclude<Provider, 'openai-compatible'>, string> = {
   'anthropic-api': 'anthropic',
   'claude-cli': 'anthropic',
+  'codex-cli': 'openai',
+  'grok-cli': 'xai',
+  'antigravity-cli': 'google',
   openai: 'openai',
   xai: 'xai',
   google: 'google',
@@ -86,7 +98,7 @@ const withLong = (base: ModelRates, from: number, input: number, output: number,
 // tokens) and the Gemini API paid tier. Gemini 3.8 Flash is priced at its 1 Jan 2027 rate, the
 // higher of its two published rates. Vendors bill reasoning and thinking tokens as output.
 // Fable models carry no price, so even with allowFableModels a paid Fable call is refused.
-const REGISTRY: Record<Exclude<Provider, 'openai-compatible' | 'claude-cli'>, Record<string, ModelRates>> = {
+const REGISTRY: Record<Exclude<Provider, 'openai-compatible' | SubscriptionCli>, Record<string, ModelRates>> = {
   'anthropic-api': {
     'claude-haiku-5-5': withLong(rates(0.10, 0.50, 0.01, 0.125), 100_001, 0.50, 2.50, 0.05, 0.625),
     'claude-sonnet-5-5': rates(2.00, 10.00, 0.10, 2.50),
@@ -116,7 +128,8 @@ const REGISTRY: Record<Exclude<Provider, 'openai-compatible' | 'claude-cli'>, Re
 // xAI's max_output_tokens does not cap reasoning tokens, so an xAI call with reasoning on has no
 // worst-case cost to reserve: only grok-4.3, the one model that can turn reasoning off, is taken,
 // and only with 'none'. Gemini 4 models cannot turn thinking off.
-const ACCEPTED_EFFORTS: Record<'openai' | 'xai' | 'google', Record<string, readonly Effort[]>> = {
+const REASONING: readonly Effort[] = ['low', 'medium', 'high', 'xhigh'];
+const ACCEPTED_EFFORTS: Record<'openai' | 'xai' | 'google' | Exclude<SubscriptionCli, 'claude-cli'>, Record<string, readonly Effort[]>> = {
   openai: {
     'gpt-6-luna': ['none', 'low', 'medium', 'high', 'xhigh'],
     'gpt-6.1-terra': ['none', 'low', 'medium', 'high', 'xhigh'],
@@ -133,17 +146,45 @@ const ACCEPTED_EFFORTS: Record<'openai' | 'xai' | 'google', Record<string, reado
     'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
     'gemini-3.8-flash': ['low', 'medium', 'high'],
   },
+  // The models each CLI offers on its subscription, read 7 Dec 2026 from the CLI's own model list
+  // (codex debug models, Grok's model cache, agy models), with the efforts it lists for each.
+  // 'none' is refused: none of these CLIs can turn reasoning off.
+  'codex-cli': {
+    'gpt-6-luna': REASONING,
+    'gpt-6-sol': REASONING,
+    'gpt-6-astra': REASONING,
+    'gpt-6.1-terra': REASONING,
+    'gpt-6.1-sol': REASONING,
+    'gpt-6.2-sol': REASONING,
+    'gpt-6.2-astra': REASONING,
+  },
+  'grok-cli': {
+    'grok-4.7': REASONING,
+    'grok-4.7-build-fast': REASONING,
+    'grok-4.6': REASONING,
+    'grok-4.5': ['low', 'medium', 'high'],
+  },
+  // Antigravity also offers Claude models; this route takes Gemini models only.
+  'antigravity-cli': {
+    'gemini-4-neon': REASONING,
+    'gemini-4-carbon': ['low', 'medium', 'high'],
+    'gemini-4-hydrogen': REASONING,
+  },
 };
 
 // Null when any effort may be sent: Claude models and OpenAI-compatible endpoints.
 export function acceptedEfforts(provider: Provider, model: string): readonly Effort[] | null {
-  if (provider !== 'openai' && provider !== 'xai' && provider !== 'google') return null;
+  if (provider === 'anthropic-api' || provider === 'claude-cli' || provider === 'openai-compatible') return null;
   const table = ACCEPTED_EFFORTS[provider];
   return Object.hasOwn(table, model) ? table[model] : [];
 }
 
+export function cliModels(provider: Exclude<SubscriptionCli, 'claude-cli'>): string[] {
+  return Object.keys(ACCEPTED_EFFORTS[provider]);
+}
+
 export function registeredRates(provider: Provider, model: string): ModelRates | null {
-  if (provider === 'openai-compatible' || provider === 'claude-cli') return null;
+  if (provider === 'openai-compatible' || isSubscriptionCli(provider)) return null;
   const table = REGISTRY[provider];
   return Object.hasOwn(table, model) ? table[model] : null;
 }

@@ -1,4 +1,4 @@
-// The slow planning lane from the command line: check Claude CLI readiness, run a session plan
+// The slow planning lane from the command line: check the subscription CLIs' readiness, run a session plan
 // (default claude-cli, or --mode claude-api / --mode providers / --mode jev-only), inspect today's plans, or check
 // scheduled markets. Never places any order.
 //   npm run plan -- status
@@ -19,6 +19,7 @@ import { readAnthropicKey } from '../src/secrets.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig, PLANNER_MODES } from '../src/planner/config.ts';
 import type { PlannerMode } from '../src/planner/config.ts';
 import { claudeState, installedClaude } from '../src/planner/claude-cli.ts';
+import { PLAN_CLIS } from '../src/planner/subscription-clis.ts';
 import { openPlannerStore } from '../src/planner/store.ts';
 import { runSessionPlan } from '../src/planner/agents.ts';
 import { DEFAULT_LLM_CONFIG_PATH, loadLlmConfig } from '../src/llm/config.ts';
@@ -79,6 +80,10 @@ try {
     const today = londonDate(now());
     console.log(`Planner mode: ${config.mode} (fallbackToJev: ${config.fallbackToJev})`);
     console.log(`Claude CLI: ${cli.state} (${cli.account ?? 'none'}) - ${cli.note}`);
+    for (const route of Object.values(PLAN_CLIS)) {
+      const state = await route.state(route.installed());
+      console.log(`${route.name}: ${state.state} - ${state.note}`);
+    }
     console.log(`Jev escalations today (${today}): ${plannerStore.escalationsOn(today)} of ${riskConfig.maxEscalationsPerDay}`);
     console.log(`Due scheduled markets now: ${dueScheduledMarkets(plannerStore, config, now()).join(', ') || 'none'}`);
     try {
