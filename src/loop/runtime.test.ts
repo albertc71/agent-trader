@@ -3,11 +3,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { acquireEngineLock, EngineLockedError } from './runtime.ts';
+import { acquireEngineLock, createRuntime, EngineLockedError } from './runtime.ts';
 import type { EngineLock } from './runtime.ts';
 
 function scratch(t: import('node:test').TestContext): string {
@@ -101,4 +101,24 @@ test('an engine that is killed leaves the data folder free for the next one', as
     await exited;
   }
   acquireEngineLock(dir).release();
+});
+
+// A cap the loop cannot apply (not a positive whole number of cents) would lift the order cap without a
+// word, so it is refused before the data folder is touched, whichever entry point passes it.
+test('an order cap that is not a positive whole number of cents is refused before anything starts', async t => {
+  const dir = scratch(t);
+  // A recorded run, so even a runtime that wrongly starts reads no key and sends nothing.
+  const fixturesPath = join(dir, 'fixtures.json');
+  writeFileSync(fixturesPath, '{}');
+  for (const maxOrderCents of [Number('abc'), 0, -500, 2.5]) {
+    let started: Awaited<ReturnType<typeof createRuntime>> | null = null;
+    await assert.rejects(
+      createRuntime({ dataDir: join(dir, 'data'), riskConfigPath: 'config/risk.json', plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json', maxOrderCents, fixturesPath, log: () => {} })
+        .then(async runtime => { started = runtime; await runtime.close(); }),
+      /--max-order-cents must be a positive integer/,
+      String(maxOrderCents),
+    );
+    assert.equal(started, null);
+    assert.equal(existsSync(join(dir, 'data')), false, `no data folder for ${maxOrderCents}`);
+  }
 });

@@ -24,11 +24,6 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error('--port must be an integer from 0 to 65535');
 }
 
-const maxOrderCents = values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null;
-if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
-  throw new Error('--max-order-cents must be a positive integer');
-}
-
 const dataDir = values.data;
 assertFixturesDataDir(dataDir, 'data', values.fixtures);
 
@@ -39,7 +34,7 @@ const runtime = await createRuntime({
   riskConfigPath: values['risk-config'],
   plannerConfigPath: values['planner-config'],
   llmConfigPath: DEFAULT_LLM_CONFIG_PATH,
-  maxOrderCents,
+  maxOrderCents: values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null,
   fixturesPath: values.fixtures,
 }).catch((error: unknown) => {
   if (!(error instanceof EngineLockedError)) throw error;
