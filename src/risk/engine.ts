@@ -578,7 +578,11 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     if (units <= 0n) return { block: 'Size buys no units' };
     const cost = quoteCostCents(units, limitTicks, rate);
     if (cost.ceil > BigInt(Number.MAX_SAFE_INTEGER)) return { block: 'Size is too large to compute' };
-    if (cost.floor < BigInt(eligibility.minimumCents)) return { block: `Size US$${(Number(cost.floor) / 100).toFixed(2)} is under the venue's minimum US$${(eligibility.minimumCents / 100).toFixed(2)}` };
+    // The venue states its minimum to the cent, and rounding units down to 6 places can leave a buy
+    // sized at exactly the minimum a fraction of a cent under it (US$10.00 at US$3.00 buys 3.333333
+    // units, US$9.999999), so the cost is compared at the nearest cent; the units, and so the cost,
+    // stay within the approved size.
+    if (cost.nearest < BigInt(eligibility.minimumCents)) return { block: `Size US$${(Number(cost.nearest) / 100).toFixed(2)} is under the venue's minimum US$${(eligibility.minimumCents / 100).toFixed(2)}` };
     const stop = limitTicks * BigInt(10_000 - bps(config.stopLossPct)) / 10_000n;
     const target = (limitTicks * BigInt(10_000 + bps(config.takeProfitPct)) + 9_999n) / 10_000n;
     if (stop <= 0n || stop >= limitTicks || target <= limitTicks) return { block: 'Stop or target cannot be set' };

@@ -40,10 +40,11 @@ const CENTS_SCALE = 10n ** BigInt(UNIT_PLACES + PRICE_PLACES + RATE_PLACES - 2);
 const ONE_RATE = 10n ** BigInt(RATE_PLACES);
 
 // What a quantity of units at a price costs in US cents, the price in the quote's own unit and
-// rate the dollars one quote unit is worth, all scaled; rounded down and up.
-export function quoteCostCents(units: bigint, priceTicks: bigint, rate: bigint = ONE_RATE): { floor: bigint; ceil: bigint } {
+// rate the dollars one quote unit is worth, all scaled; rounded down, up and to the nearest cent
+// (halves up).
+export function quoteCostCents(units: bigint, priceTicks: bigint, rate: bigint = ONE_RATE): { floor: bigint; ceil: bigint; nearest: bigint } {
   const product = units * priceTicks * rate;
-  return { floor: product / CENTS_SCALE, ceil: (product + CENTS_SCALE - 1n) / CENTS_SCALE };
+  return { floor: product / CENTS_SCALE, ceil: (product + CENTS_SCALE - 1n) / CENTS_SCALE, nearest: (product + CENTS_SCALE / 2n) / CENTS_SCALE };
 }
 
 // The most units, scaled, that cost no more than sizeCents at the price and rate.

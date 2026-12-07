@@ -63,8 +63,8 @@ const BLOCKS: [string, (input: CheckInputs, proposal: Proposal) => void, string]
   ['gross at 50%', input => { input.account.positions = [{ positionId: 1, instrument: etoro(1004), symbol: 'MSFT', valueCents: 5_000_000 }]; }, '6: Gross exposure is at 50% of equity'],
   ['limit 10.01% over the ask', (_input, proposal) => { proposal.limitRate = 262.4069; }, '8: Limit 262.4069 is outside 10% of the ask 238.53'],
   ['limit 10.01% under the ask', (_input, proposal) => { proposal.limitRate = 214.6531; }, '8: Limit 214.6531 is outside 10% of the ask 238.53'],
-  // US$10.00 at 238.5 buys 0.03565 units (rounded down), which cost US$9.999828: under the minimum.
-  ['units that cost just under eToro\'s minimum', (_input, proposal) => { proposal.notionalCents = 1000; }, '8: Size US$9.99 is under the venue\'s minimum US$10.00'],
+  // US$9.99 at 238.5 buys 0.035614 units (rounded down), which cost US$9.989811, US$9.99 to the cent.
+  ['units that cost a cent under eToro\'s minimum', (_input, proposal) => { proposal.notionalCents = 999; }, '8: Size US$9.99 is under the venue\'s minimum US$10.00'],
   ['whole units only and the size buys less than one', (input, proposal) => { input.stock.eligibility!.fractionalUnits = false; proposal.notionalCents = 28_000; }, '8: Size buys no units'],
 ];
 
@@ -81,6 +81,23 @@ for (const [name, change, expected] of BLOCKS) {
     assert.equal(event.afterCents, 0);
   });
 }
+
+// Intent: the approved Phase 0 plan - an exact US$10.00 buy no longer floors to 999 cents and fails
+// the US$10.00 minimum; the units still cost no more than the approved size.
+test('Spec gate 8: a buy sized at exactly the US$10.00 minimum is approved, its units rounded down', t => {
+  const { engine } = engineFor(t);
+  // US$10.00 at 238.5: 0.03565 units, which cost US$9.999828.
+  const atAsk = engine.check({ ...AAPL_BUY, notionalCents: 1000 }, inputs());
+  assert.equal(atAsk.approved, true);
+  assert.equal(atAsk.order!.units, 0.03565);
+  // US$10.00 at US$3.00: 3.333333 units, which cost US$9.999999.
+  const input = inputs();
+  input.stock.quote!.ask = 3;
+  input.stock.quote!.bid = 2.99;
+  const cheap = engine.check({ ...AAPL_BUY, notionalCents: 1000, limitRate: 3 }, input);
+  assert.equal(cheap.approved, true);
+  assert.equal(cheap.order!.units, 3.333333);
+});
 
 test('Spec news: a promotional item 31 minutes old no longer blocks', t => {
   const { engine } = engineFor(t);
