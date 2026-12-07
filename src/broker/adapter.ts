@@ -96,8 +96,10 @@ export type CloseState =
   | { state: 'rejected' | 'cancelled'; executed: false }
   | { state: 'filled'; positionId: number; remainingUnits: 0 | 1 };
 
-// Market data stays in the venue's own instrument ids (Native), since the market store keeps one
-// venue's history per file; the loop turns them into instrument keys with the adapter's key().
+// Market data stays in the venue's own instrument ids (Native); the loop turns them into instrument
+// keys with the adapter's key(). The market store keeps ids as whole numbers in one file for every
+// venue and the loop takes BrokerAdapter<number>, so a venue whose ids are not numbers cannot run
+// under the loop yet.
 export interface Rate<Native = number> {
   instrumentId: Native;
   ask: number;
