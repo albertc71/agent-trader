@@ -116,6 +116,29 @@ test('Spec fills: a buy and its close looked up from the recorded Demo answers k
   journal.close();
 });
 
+// Intent: the Phase 0 telemetry goal - the dashboard lists each fill by its stock. A buy whose lookup
+// carried no openingData keeps no fill, so its close's row names the stock from the buy itself and
+// has no realized P&L.
+test('Spec fills: a close of a buy that kept no fill still names its stock and has no realized P&L', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const openNoFill = structuredClone(recordedOpenLookup);
+  (openNoFill.positionExecutions[0] as Record<string, unknown>).openingData = { orderId: RECORDED_OPEN_ORDER.orderId };
+  const lookups: Lookups = {
+    lookupOpen: async expected => parseOpenLookup(openNoFill, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }),
+    lookupClose: async orderId => parseCloseLookup(recordedCloseLookup, orderId),
+    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: [] }),
+  };
+  await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
+    { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
+  await journal.reconcile(lookups);
+  await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
+  await journal.reconcile(lookups);
+
+  const rows = journal.fills();
+  assert.deepEqual(rows.map(row => [row.kind, row.symbol, row.price, row.realizedPnlCents]), [['close', 'AAPL', 235.69, null]]);
+  journal.close();
+});
+
 test('Spec journal: an intent saved by a run that stopped before the answer is unknown after restart', { timeout: 5_000 }, async t => {
   const path = join(tempDir(t), 'journal.sqlite');
   const first = openJournal(path);
@@ -259,7 +282,7 @@ test('Spec operator resolve: a stuck unknown open and a part-filled close are re
   assert.equal(journal.events(stuckOpen.id).at(-1)!.state, 'operator-resolved');
   assert.equal(journal.events(close.id).at(-1)!.state, 'operator-resolved');
   assert.deepEqual(journal.unresolved().map(i => i.id), [lookable.id]);
-  assert.throws(() => journal.operatorResolve(stuckOpen.id, 'ops', 'again'), /a lookup can still settle it/);
+  assert.throws(() => journal.operatorResolve(stuckOpen.id, 'ops', 'again'), /is operator-resolved; it is already settled, so it is not resolved by hand/);
 
   let sends = 0;
   const again = await journal.submitOpen({ open: async () => { sends++; return { orderId: 13902599 }; } }, AAPL);

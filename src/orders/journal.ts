@@ -232,7 +232,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       const row = getRow.get(intentId) as Record<string, any> | undefined;
       if (!row) throw new Error(`No intent ${intentId}`);
       const intent = toIntent(row);
-      if (!stuckReason(intent)) throw new Error(`Intent ${intentId} is ${intent.state}${intent.orderId ? ` with order ${intent.orderId}` : ''}; a lookup can still settle it, so it is not resolved by hand`);
+      if (!stuckReason(intent)) {
+        const why = UNRESOLVED.includes(intent.state) ? 'a lookup can still settle it' : 'it is already settled';
+        throw new Error(`Intent ${intentId} is ${intent.state}${intent.orderId ? ` with order ${intent.orderId}` : ''}; ${why}, so it is not resolved by hand`);
+      }
       const detail = `Resolved by ${operator.trim()}: ${reason.trim()}`.slice(0, 500);
       db.prepare('UPDATE intents SET state = ?, detail = ?, updated_at = ? WHERE id = ?').run('operator-resolved', detail, at, intentId);
       insertEvent.run(intentId, at, 'operator-resolved', detail);
@@ -325,8 +328,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   function fills(limit = 50): FillRow[] {
     const rows = db.prepare(`SELECT f.*, a.strategy_id, a.plan_seq, a.entry_condition, a.conviction, a.exit_reason, a.git_head,
         a.risk_config_sha256, a.planner_config_sha256,
-        COALESCE(json_extract(i.payload, '$.symbol'), (SELECT json_extract(oi.payload, '$.symbol') FROM fills o JOIN intents oi ON oi.id = o.intent_id
-          WHERE o.kind = 'open' AND o.position_id = f.position_id LIMIT 1)) AS symbol
+        COALESCE(json_extract(i.payload, '$.symbol'), (SELECT json_extract(oi.payload, '$.symbol') FROM intents oi
+          WHERE oi.kind = 'open' AND oi.position_id = f.position_id LIMIT 1)) AS symbol
       FROM fills f JOIN intents i ON i.id = f.intent_id LEFT JOIN attributions a ON a.intent_id = f.intent_id
       ORDER BY f.executed_at DESC, f.intent_id DESC LIMIT ?`).all(limit) as Record<string, any>[];
     return rows.map(row => ({ intentId: row.intent_id, kind: row.kind, symbol: row.symbol ?? null, orderId: row.order_id, positionId: row.position_id,
