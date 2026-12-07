@@ -1,7 +1,8 @@
 // Intent: models beyond Claude can serve agent roles, while every paid provider shares the one
 // US$3/day spend cap, and no accepted configuration routes a role to Fable (unless opted in),
-// to Max effort, to an effort its model does not take, to an unpriced paid model, or pairs a
-// Strategy Author and Adversarial Validator from one provider family.
+// to Max effort, to an effort its model does not take, to an unpriced paid model, to a model a
+// subscription CLI does not offer, or pairs a Strategy Author and Adversarial Validator from one
+// provider family.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -125,7 +126,9 @@ test('Formal verification (property, seed 20261207, 100 call sequences of 20 to 
 
 // Bounded: every provider, every kind of model name, every effort and both Fable settings for one
 // role, then every pairing of route families for the Strategy Author and Adversarial Validator.
-test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 Fable settings, then all 7 x 7 Author/Validator pairings): a config loads only when no role is on Fable without opt-in, on Max effort, on an effort its model does not take or on an unpriced paid model, and only when Author and Validator families differ', () => {
+// The Codex, Grok and Antigravity CLIs run on the person's plans, so their "priced" model is one
+// the plan offers and their "unpriced" model one it does not.
+test('Formal verification (bounded, 9 providers x 4 model kinds x 6 efforts x 2 Fable settings, then all 10 x 10 Author/Validator pairings): a config loads only when no role is on Fable without opt-in, on Max effort, on an effort its model does not take, on an unpriced paid model or on a model its subscription CLI does not offer, and only when Author and Validator families differ', () => {
   const endpoints = {
     'local-llama': { baseUrl: 'http://127.0.0.1:11434/v1', family: 'meta', needsKey: false, prices: { 'llama-4-scout': { inputPerMillionUsd: 0, outputPerMillionUsd: 0 }, 'fable-distill': { inputPerMillionUsd: 0, outputPerMillionUsd: 0 } } },
     'azure-gpt': { baseUrl: 'https://example.openai.azure.com/openai/v1', family: 'openai', needsKey: true, prices: { 'gpt-6-luna': { inputPerMillionUsd: 0.10, outputPerMillionUsd: 0.50 } } },
@@ -138,13 +141,21 @@ test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 
     xai: { priced: 'grok-4.3', fable: 'grok-fable', unpriced: 'grok-2', alias: 'best' },
     google: { priced: 'gemini-4-neon', fable: 'gemini-fable', unpriced: 'gemini-1.5-pro', alias: 'best' },
     'openai-compatible': { priced: 'llama-4-scout', fable: 'fable-distill', unpriced: 'qwen-3', alias: 'best', endpoint: 'local-llama' },
+    // grok-4.3 is on xAI's API but not on the grok.com plan.
+    'codex-cli': { priced: 'gpt-6-luna', fable: 'gpt-fable', unpriced: 'gpt-4o', alias: 'best' },
+    'grok-cli': { priced: 'grok-4.7', fable: 'grok-fable', unpriced: 'grok-4.3', alias: 'best' },
+    'antigravity-cli': { priced: 'gemini-4-neon', fable: 'gemini-fable', unpriced: 'gemini-1.5-pro', alias: 'best' },
   };
   const efforts = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-  // Efforts the vendor documents for each priced model (Claude and compatible endpoints take any).
+  // Efforts the vendor documents for each priced model (Claude and compatible endpoints take any);
+  // the CLIs' efforts are those each CLI's model list showed on 7 Dec 2026.
   const takes: Record<string, string[]> = {
     openai: ['none', 'low', 'medium', 'high', 'xhigh'],
     xai: ['none'],
     google: ['low', 'medium', 'high', 'xhigh'],
+    'codex-cli': ['low', 'medium', 'high', 'xhigh'],
+    'grok-cli': ['low', 'medium', 'high', 'xhigh'],
+    'antigravity-cli': ['low', 'medium', 'high', 'xhigh'],
   };
   let cases = 0;
   for (const [provider, names] of Object.entries(models)) {
@@ -172,7 +183,7 @@ test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 
       }
     }
   }
-  assert.equal(cases, 6 * 4 * 6 * 2);
+  assert.equal(cases, 9 * 4 * 6 * 2);
 
   const routes: Record<string, { family: string; route: Record<string, unknown> }> = {
     'anthropic-api': { family: 'anthropic', route: { provider: 'anthropic-api', model: 'claude-opus-5-5' } },
@@ -182,6 +193,9 @@ test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 
     google: { family: 'google', route: { provider: 'google', model: 'gemini-4-neon' } },
     'local-llama': { family: 'meta', route: { provider: 'openai-compatible', endpoint: 'local-llama', model: 'llama-4-scout' } },
     'azure-gpt': { family: 'openai', route: { provider: 'openai-compatible', endpoint: 'azure-gpt', model: 'gpt-6-luna' } },
+    'codex-cli': { family: 'openai', route: { provider: 'codex-cli', model: 'gpt-6-luna' } },
+    'grok-cli': { family: 'xai', route: { provider: 'grok-cli', model: 'grok-4.7' } },
+    'antigravity-cli': { family: 'google', route: { provider: 'antigravity-cli', model: 'gemini-4-neon' } },
   };
   let pairs = 0;
   for (const author of Object.values(routes)) {
@@ -199,5 +213,5 @@ test('Formal verification (bounded, 6 providers x 4 model kinds x 6 efforts x 2 
       pairs += 1;
     }
   }
-  assert.equal(pairs, 49);
+  assert.equal(pairs, 100);
 });

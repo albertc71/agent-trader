@@ -713,3 +713,64 @@ test('Spec providers mode: the planner runs analysts on OpenAI, researchers on x
     }
   });
 });
+
+test('Spec providers mode on subscriptions: analysts on Codex, researchers on Grok and the manager on Antigravity run one call at a time per CLI at no cost, and a signed-out CLI falls back to Jev before any call', async () => {
+  const llmConfig = parseLlmConfig({
+    allowFableModels: false,
+    roles: {
+      analyst: { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'low', maxOutputTokens: 4096 },
+      researcher: { provider: 'grok-cli', model: 'grok-4.7', effort: 'low', maxOutputTokens: 4096 },
+      manager: { provider: 'antigravity-cli', model: 'gemini-4-neon', effort: 'medium', maxOutputTokens: 8192 },
+    },
+  });
+  const report = JSON.stringify({ summary: 'ok', keyPoints: ['p'] });
+  const plan = JSON.stringify({
+    marketView: 'Constructive.',
+    noTradeReasons: [],
+    stocks: { AAPL: { rating: 'Buy', conviction: 0.6, thesis: 'Breakout.', entryCondition: 'breakout_above_prior_high', invalidation: 'Below 197.', positionSharePct: 3 } },
+  });
+  const sent: string[] = [];
+  const running: Record<string, number> = {};
+  let most = 0;
+  const sendPlanCli = async (provider: string, _program: unknown, spec: { model: string; effort: string }) => {
+    sent.push(`${provider} ${spec.model} ${spec.effort}`);
+    running[provider] = (running[provider] ?? 0) + 1;
+    most = Math.max(most, running[provider]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    running[provider] -= 1;
+    const text = provider === 'antigravity-cli' ? plan : report;
+    return { model: spec.model, text, usage: { inputTokens: 100, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 } };
+  };
+  const cliPrograms = { 'codex-cli': { command: ['codex'], env: {} }, 'grok-cli': { command: ['grok'], env: {} }, 'antigravity-cli': { command: ['agy'], env: {} } };
+  await withTempDir(async (dir) => {
+    const riskStore = openRiskStore(path.join(dir, 'risk.sqlite'));
+    try {
+      const spendCap = createSpendCap({ config: loadRiskConfig(), store: riskStore, now: () => new Date('2026-12-07T14:05:00.000Z') });
+      const cfg = { ...loadPlannerConfig(), mode: 'providers' as const, fallbackToJev: true };
+      const base = { config: cfg, market: 'us' as const, trigger: 'manual' as const, snapshots: [makeSnapshot('AAPL', 'US')], now: () => new Date('2026-12-07T14:05:00.000Z'), spendCap, llmConfig, cliPrograms, sendPlanCli };
+
+      const checked: string[] = [];
+      const ok = await runSessionPlan({ ...base, checkPlanCli: async (provider) => { checked.push(provider); return { state: 'ready', note: 'ready' }; } });
+      assert.equal(ok.mode, 'providers');
+      assert.equal(ok.stocks.AAPL.rating, 'Buy');
+      assert.deepEqual(checked.sort(), ['antigravity-cli', 'codex-cli', 'grok-cli']);
+      // 3 analysts (Codex), bull, bear and research manager (Grok), then the portfolio manager (Antigravity).
+      assert.deepEqual(sent, [
+        'codex-cli gpt-6-luna low', 'codex-cli gpt-6-luna low', 'codex-cli gpt-6-luna low',
+        'grok-cli grok-4.7 low', 'grok-cli grok-4.7 low', 'grok-cli grok-4.7 low',
+        'antigravity-cli gemini-4-neon medium',
+      ]);
+      // The pipeline asks for the three analysts at once; each CLI still takes one call at a time.
+      assert.equal(most, 1);
+      assert.equal(ok.usage.costMicros, 0);
+      assert.equal(spendCap.spentToday(), 0);
+
+      const signedOut = await runSessionPlan({ ...base, checkPlanCli: async provider => (provider === 'grok-cli' ? { state: 'off', note: 'Grok is not signed in; run grok login' } : { state: 'ready', note: 'ready' }) });
+      assert.equal(sent.length, 7);
+      assert.equal(signedOut.mode, 'jev-only');
+      assert.equal(signedOut.fallbackFrom, 'providers');
+    } finally {
+      riskStore.close();
+    }
+  });
+});
