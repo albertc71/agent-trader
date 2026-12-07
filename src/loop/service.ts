@@ -103,6 +103,8 @@ export interface DashboardState {
     on: boolean;
     reasons: string[];
   };
+  flatten: { on: boolean; readable: boolean; by: string | null; at: string | null };
+  aiPausedFor: string | null;
   plans: {
     today: string;
     uk: SessionPlan | null;
@@ -207,6 +209,7 @@ export function createTradingService(options: TradingServiceOptions) {
   let lastError: string | null = null;
   let running = false;
   let valuationErrorLogged = false;
+  let aiPausedFor: string | null = null;
   let startPromise: Promise<void> | null = null;
   let tickPromise: Promise<void> | null = null;
   let reconcilePromise: Promise<Intent[]> | null = null;
@@ -695,6 +698,44 @@ export function createTradingService(options: TradingServiceOptions) {
           }
         };
 
+        // Cancels the app's own resting buys and closes every position this portfolio read lists,
+        // each through the engine, which blocks it while the kill switch or a halt file is on. An
+        // order or position that already has an unresolved intent is left to that intent.
+        const flattenAll = async (positions: HeldPosition[]) => {
+          const unresolved = journal.unresolved();
+          const busy = new Set(unresolved.map(intent => intent.subject));
+          for (const intent of unresolved) {
+            if (intent.kind !== 'open' || !intent.orderId || !['pending', 'partial'].includes(intent.state) || busy.has(`order:${intent.orderId}`)) continue;
+            const payload = intent.payload as { symbol: string };
+            const instrument = intentInstrument(intent.payload);
+            if (instrument === null) continue;
+            try {
+              const placed = await riskEngine.placeCancel(journal, broker, { orderId: intent.orderId, instrument, symbol: payload.symbol });
+              if (placed.intent) loopStore.logEvent(at, 'flatten', payload.symbol, `Flatten cancel of order ${intent.orderId}: ${placed.intent.state}`, placed.intent.detail);
+            } catch (error) {
+              loopStore.logEvent(at, 'error', payload.symbol, 'Flatten cancel skipped', error instanceof Error ? error.message : 'unknown');
+            }
+          }
+          for (const pos of positions) {
+            const nativeId = broker.native(pos.instrument);
+            if (!pos.instrument || nativeId === null || busy.has(`position:${pos.positionId}`)) continue;
+            const elig = eligibilityBySymbol.get(pos.symbol);
+            try {
+              const placed = await riskEngine.placeClose(journal, broker, pos, {
+                instrument: pos.instrument,
+                exchangeOpen: sessionState(marketStore, nativeId, at) === 'open',
+                currentlyTradable: elig?.canClose ?? true,
+              }, 'flatten');
+              if (placed.intent) {
+                journal.recordAttribution(placed.intent.id, { exitReason: 'flatten', ...provenance });
+                loopStore.logEvent(at, 'flatten', pos.symbol, `Flatten close of position ${pos.positionId}: ${placed.intent.state}`, placed.intent.detail);
+              }
+            } catch (error) {
+              loopStore.logEvent(at, 'error', pos.symbol, 'Flatten close skipped', error instanceof Error ? error.message : 'unknown');
+            }
+          }
+        };
+
         if (!valuationComplete) {
           lastError = `Incomplete position valuation in USD (${valuationGaps.join('; ')}); skipping equity mark and new buys`;
           if (!valuationErrorLogged) {
@@ -709,9 +750,19 @@ export function createTradingService(options: TradingServiceOptions) {
           const equityResult = riskEngine.markEquity(account);
           if (equityResult.closeAll.length > 0) await forceClose(equityResult.closeAll);
         }
+        const flattenState = riskEngine.flatten();
+        if (flattenState.readable && flattenState.on) await flattenAll(account.positions);
+
+        // While nothing may be bought, planner and Jev calls would only spend: they stay paused
+        // until the kill switch, flatten and the drawdown halt are all off.
+        const pausedFor = aiPauseReason();
+        if (pausedFor !== aiPausedFor) {
+          loopStore.logEvent(at, pausedFor ? 'ai-paused' : 'ai-resumed', null, pausedFor ? `Planner and Jev paused: ${pausedFor}` : 'Planner and Jev resumed');
+          aiPausedFor = pausedFor;
+        }
 
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
-        for (const market of dueScheduledMarkets(plannerStore, plannerConfig, now)) {
+        for (const market of pausedFor ? [] : dueScheduledMarkets(plannerStore, plannerConfig, now)) {
           schedulePlanForMarket(market, 'scheduled');
         }
 
@@ -721,7 +772,7 @@ export function createTradingService(options: TradingServiceOptions) {
           snapshotsBySymbol.set(stock.symbol, buildSnapshot(marketStore, stock, now));
         }
 
-        await screenNewsWithJev(account, snapshotsBySymbol);
+        if (!pausedFor) await screenNewsWithJev(account, snapshotsBySymbol);
 
         // Retry any blocked early exit only for the specific positionId held when news arrived, and only
         // when the exchange is open, close-eligible, and kill switch is off. One whose position is gone
@@ -745,7 +796,7 @@ export function createTradingService(options: TradingServiceOptions) {
         const plans = { uk: planEntries.uk?.plan ?? null, us: planEntries.us?.plan ?? null };
         const planSeqs = { uk: planEntries.uk?.seq ?? null, us: planEntries.us?.seq ?? null };
 
-        await screenChartsWithJev(plans, snapshotsBySymbol);
+        if (!pausedFor) await screenChartsWithJev(plans, snapshotsBySymbol);
 
         // 5. Evaluate strategy rules -> sizer -> 8 risk gates -> journal/broker.
         if (valuationComplete) {
@@ -910,6 +961,21 @@ export function createTradingService(options: TradingServiceOptions) {
     loopStore.logEvent(nowIso(), 'kill-switch', null, `Kill switch turned ${on ? 'ON' : 'OFF'}`, reason);
   }
 
+  function setFlatten(on: boolean, reason = 'dashboard') {
+    riskEngine.setFlatten(on, reason);
+    loopStore.logEvent(nowIso(), 'flatten', null, `Flatten turned ${on ? 'ON' : 'OFF'}`, reason);
+  }
+
+  function aiPauseReason(): string | null {
+    const switchState = riskEngine.killSwitch();
+    if (switchState.on) return `kill switch on (${switchState.reasons.join('; ')})`;
+    const flattenState = riskEngine.flatten();
+    if (!flattenState.readable) return 'flatten state cannot be read';
+    if (flattenState.on) return 'flatten on';
+    try { if (riskStore.lossHalted()) return 'drawdown halt'; } catch { return 'loss state cannot be read'; }
+    return null;
+  }
+
   function noteDashboardRefusal(action: string, detail: string) {
     loopStore.logEvent(nowIso(), 'dashboard-refused', null, `Dashboard refused ${action}`, detail);
   }
@@ -946,6 +1012,8 @@ export function createTradingService(options: TradingServiceOptions) {
         positions: lastAccount?.positions ?? [],
       },
       killSwitch,
+      flatten: riskEngine.flatten(),
+      aiPausedFor,
       plans: {
         today,
         uk: plannerStore.latestPlan(today, 'uk'),
@@ -979,6 +1047,7 @@ export function createTradingService(options: TradingServiceOptions) {
     tick,
     reconcile: runReconcile,
     setKillSwitch,
+    setFlatten,
     noteDashboardRefusal,
     getState,
     riskEngine,

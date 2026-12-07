@@ -191,13 +191,14 @@ const CONDITIONS: [string, (input: CheckInputs, proposal: Proposal) => void][] =
 type Source = 'halt file' | 'switch' | 'unreadable halt file' | 'unreadable switch';
 const SOURCES: Source[] = ['halt file', 'switch', 'unreadable halt file', 'unreadable switch'];
 
-test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} pass and fail patterns of gates 2 to 8, for each of ${SOURCES.length} ways the switch is on, for buys, sent buys and closes): the kill switch blocks every order`, async t => {
+test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} pass and fail patterns of gates 2 to 8, for each of ${SOURCES.length} ways the switch is on, for buys, sent buys, closes, flatten closes and flatten cancels): the kill switch blocks every order`, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-switch-'));
   const open: { close(): void }[] = [];
   t.after(() => { for (const item of open) item.close(); rmSync(dir, { recursive: true, force: true }); });
   const config = loadRiskConfig();
   let sends = 0, cases = 0;
-  const broker = { open: async () => { sends++; return { orderId: 13902598 }; }, close: async () => { sends++; return { orderId: 13904638 }; } };
+  const broker = { open: async () => { sends++; return { orderId: 13902598 }; }, close: async () => { sends++; return { orderId: 13904638 }; },
+    cancel: async () => { sends++; return { accepted: true as const }; } };
   const position: HeldPosition = { positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 };
   for (const source of SOURCES) {
     const store = openRiskStore(join(dir, `${source}.sqlite`));
@@ -214,6 +215,8 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
     assert.equal(createRiskEngine({ config, store: offStore, haltFile: join(dir, 'none'), now: () => NOW }).check(AAPL_BUY, inputs()).approved, true);
     if (source === 'halt file') writeFileSync(haltFile, '');
     if (source === 'switch') engine.setKillSwitch(true, 'the dashboard');
+    // Flatten is on too, so its closes and cancels are asked for and must still be frozen.
+    engine.setFlatten(true, 'the dashboard');
     for (let pattern = 0; pattern < 2 ** CONDITIONS.length; pattern++) {
       const input = inputs();
       const proposal = { ...AAPL_BUY };
@@ -236,6 +239,10 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
       assert.equal(placed.intent, null, label);
       const closed = await engine.placeClose(journal, broker, position, { instrument: etoro(1004), exchangeOpen: !failing.some(([name]) => name === 'exchange closed'), currentlyTradable: true });
       assert.equal(closed.approved ? 0 : closed.gate, 1, label);
+      const flattenClose = await engine.placeClose(journal, broker, position, { instrument: etoro(1004), exchangeOpen: !failing.some(([name]) => name === 'exchange closed'), currentlyTradable: true }, 'flatten');
+      assert.equal(flattenClose.approved ? 0 : flattenClose.gate, 1, label);
+      const cancel = await engine.placeCancel(journal, broker, { orderId: 13902598, instrument: etoro(1001), symbol: 'AAPL' });
+      assert.equal(cancel.approved ? 0 : cancel.gate, 1, label);
       assert.equal(sends, 0, label);
       cases++;
     }
@@ -261,12 +268,12 @@ function journalRows(dir: string, sources: Source[]) {
 const ENGAGES: Source[] = SOURCES;
 const MOMENTS = ['waiting for the request budget', 'reading the Write key'] as const;
 
-test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch engages at each of ${MOMENTS.length} moments between approval and write, for buys and closes): the kill switch blocks every order`, { timeout: 60_000 }, async t => {
+test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch engages at each of ${MOMENTS.length} moments between approval and write, for buys, closes, flatten closes and flatten cancels): the kill switch blocks every order`, { timeout: 60_000 }, async t => {
   const position: HeldPosition = { positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 };
   let cases = 0;
   for (const source of ENGAGES) {
     for (const moment of MOMENTS) {
-      for (const kind of ['buy', 'close'] as const) {
+      for (const kind of ['buy', 'close', 'flatten close', 'cancel'] as const) {
         const { store, haltFile, dir, keep } = engineFor(t);
         let locked = false, haltUnreadable = false;
         const reading: RiskStore = { ...store, get: key => { if (key === 'killSwitch' && locked) throw new Error('database is locked'); return store.get(key); } };
@@ -291,8 +298,10 @@ test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch en
         const vault = { read: async () => keys, write: async () => { if (moment === 'reading the Write key') engage(); return keys; } };
         const broker = createEtoroBroker({ send, vault });
         const label = `${source}, ${moment}, ${kind}`;
+        if (kind !== 'buy' && kind !== 'close') engine.setFlatten(true, 'the dashboard');
         const placing = kind === 'buy' ? engine.placeBuy(journal, broker, AAPL_BUY, inputs())
-          : engine.placeClose(journal, broker, position, { instrument: etoro(1004), exchangeOpen: true, currentlyTradable: true });
+          : kind === 'cancel' ? engine.placeCancel(journal, broker, { orderId: 13902598, instrument: etoro(1001), symbol: 'AAPL' })
+          : engine.placeClose(journal, broker, position, { instrument: etoro(1004), exchangeOpen: true, currentlyTradable: true }, kind === 'flatten close' ? 'flatten' : 'ordinary');
         let settled = false;
         void placing.finally(() => { settled = true; });
         while (clock.sleeping === 0 && !settled) await new Promise(resolve => setImmediate(resolve));
@@ -307,7 +316,73 @@ test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch en
       }
     }
   }
-  assert.equal(cases, ENGAGES.length * MOMENTS.length * 2);
+  assert.equal(cases, ENGAGES.length * MOMENTS.length * 4);
+});
+
+// Intent: the Phase 0 brief - FLATTEN blocks buys. Rule: while flatten is on, or its saved state
+// cannot be read, no buy is sent, whatever gates 2 to 8 say, whether flatten was set before the
+// check or engages between approval and write.
+const FLATTEN_WAYS = ['on', 'unreadable'] as const;
+
+test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} pass and fail patterns of gates 2 to 8, for each of ${FLATTEN_WAYS.length} ways flatten is on, for checks and sent buys): flatten blocks every buy`, async t => {
+  let cases = 0;
+  for (const way of FLATTEN_WAYS) {
+    const { engine, store, dir, keep, clock } = engineFor(t);
+    const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+    let sends = 0;
+    const broker = { open: async () => { sends++; return { orderId: 13902598 }; } };
+    if (way === 'on') engine.setFlatten(true, 'the dashboard'); else store.set('flatten', { on: 'yes' });
+    for (let pattern = 0; pattern < 2 ** CONDITIONS.length; pattern++) {
+      const input = inputs();
+      const proposal = { ...AAPL_BUY };
+      const failing = CONDITIONS.filter((_, bit) => pattern & (1 << bit));
+      for (const [, apply] of failing) apply(input, proposal);
+      const restartAt = NOW.getTime() - 1_000 + pattern * 2;
+      clock.now = new Date(restartAt);
+      engine.restart(input.account.equityCents);
+      clock.now = new Date(restartAt + 1);
+      if (failing.some(([name]) => name.startsWith('halted'))) engine.markEquity({ ...input.account, at: clock.now.toISOString(), equityCents: Math.floor(input.account.equityCents * 0.9) });
+      const label = `flatten ${way}, failing: ${failing.map(([name]) => name).join(', ') || 'none'}`;
+      const verdict = engine.check(proposal, input);
+      assert.equal(verdict.approved ? 0 : verdict.gate, 1, label);
+      const placed = await engine.placeBuy(journal, broker, proposal, input);
+      assert.equal(placed.intent, null, label);
+      assert.equal(sends, 0, label);
+      cases++;
+    }
+  }
+  assert.equal(cases, FLATTEN_WAYS.length * 2 ** CONDITIONS.length);
+});
+
+test(`Formal verification (bounded, each of ${FLATTEN_WAYS.length} ways flatten engages at each of ${MOMENTS.length} moments between approval and write): flatten blocks every buy`, { timeout: 60_000 }, async t => {
+  let cases = 0;
+  for (const way of FLATTEN_WAYS) {
+    for (const moment of MOMENTS) {
+      const { engine, store, dir, keep } = engineFor(t);
+      const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+      const engage = () => { if (way === 'on') engine.setFlatten(true, 'the dashboard'); else store.set('flatten', 'on'); };
+      const clock = manualClock();
+      const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{"orderId":13902598}' }));
+      const send = createTransport({ request, clock, limits: { trading: 1, data: 60 } });
+      const keys = { app: 'example-public-key', user: 'example-demo-write-key' };
+      await send({ ...routes.eligibility(), credentials: keys, body: {} });
+      const vault = { read: async () => keys, write: async () => { if (moment === 'reading the Write key') engage(); return keys; } };
+      const placing = engine.placeBuy(journal, createEtoroBroker({ send, vault }), AAPL_BUY, inputs());
+      let settled = false;
+      void placing.finally(() => { settled = true; });
+      while (clock.sleeping === 0 && !settled) await new Promise(resolve => setImmediate(resolve));
+      const label = `flatten ${way}, ${moment}`;
+      assert.equal(settled, false, `the buy waited for the request budget: ${label}`);
+      if (moment === 'waiting for the request budget') engage();
+      clock.advance(60_000);
+      const placed = await placing;
+      assert.equal(placed.verdict.approved, true, `approved before flatten: ${label}`);
+      assert.equal(placed.intent?.state, 'refused', label);
+      assert.equal(sent.length, 1, `only the first request was written: ${label}`);
+      cases++;
+    }
+  }
+  assert.equal(cases, FLATTEN_WAYS.length * MOMENTS.length);
 });
 
 // An order of unknown outcome is never resent. Two layers hold it: the journal refuses a second

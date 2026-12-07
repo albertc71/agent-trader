@@ -224,7 +224,7 @@ export interface BrokerAdapter<Native = number> {
   lookupOpen(expected: { orderId: number; instrument: InstrumentKey; symbol?: string }): Promise<OpenState>;
   close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }>;
   lookupClose(orderId: number): Promise<CloseState>;
-  cancel(orderId: number, requestId: string): Promise<{ accepted: true }>;
+  cancel(orderId: number, requestId: string, beforeWrite?: () => void): Promise<{ accepted: true }>;
   editStops(positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }, requestId: string): Promise<{ accepted: true }>;
   search(symbol: string): Promise<Instrument<Native>[]>;
   instruments(ids: readonly Native[]): Promise<Record<string, unknown>[]>;

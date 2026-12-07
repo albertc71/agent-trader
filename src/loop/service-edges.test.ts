@@ -5,7 +5,7 @@
 // are shaped as eToro Demo returned them for Vodafone (instrument 7078) and Apple (1001).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrokerAdapter } from '../broker/adapter.ts';
@@ -27,7 +27,7 @@ import { openLoopStore } from './store.ts';
 
 const VOD_POSITION = { positionId: 9001, instrument: etoroKey(7078), units: 100, openRate: 106, stopLossRate: 100, takeProfitRate: 115 };
 
-function vodBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: number; refuseNextClose: boolean }): BrokerAdapter {
+function vodBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: number; refuseNextClose: boolean; cancelCalls?: number }): BrokerAdapter {
   return {
     ...ETORO_VENUE,
     async portfolio() {
@@ -51,7 +51,11 @@ function vodBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: nu
       return { orderId: 9901 + state.closeCalls };
     },
     async lookupClose() { return { state: 'pending' }; },
-    async cancel() { return { accepted: true }; },
+    async cancel(_orderId, _requestId, guard) {
+      guard?.();
+      state.cancelCalls = (state.cancelCalls ?? 0) + 1;
+      return { accepted: true };
+    },
     async editStops() { return { accepted: true }; },
     async search() {
       return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isOpen: state.exchangeOpen, isExchangeOpen: state.exchangeOpen, currentRate: 106 }];
@@ -75,7 +79,7 @@ function openStores(dir: string, now: () => number) {
 
 async function withService(
   setup: { nowMs: () => number; broker: BrokerAdapter; stocks: WatchedStock[]; gbpUsd: () => number | null; extra?: Partial<TradingServiceOptions> },
-  run: (ctx: ReturnType<typeof openStores> & { service: ReturnType<typeof createTradingService> }) => Promise<void>,
+  run: (ctx: ReturnType<typeof openStores> & { service: ReturnType<typeof createTradingService>; haltFile: string }) => Promise<void>,
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-edges-'));
   const stores = openStores(dir, setup.nowMs);
@@ -96,7 +100,7 @@ async function withService(
     ...setup.extra,
   });
   try {
-    await run({ ...stores, service });
+    await run({ ...stores, service, haltFile: join(dir, 'HALT') });
   } finally {
     await service.stop();
     for (const store of Object.values(stores)) {
@@ -204,4 +208,41 @@ test('Spec escalation: a second escalating item while the US re-plan it started 
     releasePlanner();
     await service.flush();
   });
+});
+
+// Intent: the Phase 0 brief - FLATTEN cancels the app's resting orders and closes its positions
+// while leaving the data/HALT freeze-all in force: with a halt file present nothing is written.
+test('Spec flatten: a halt file freezes flatten; without it the resting buy is cancelled and the position closed once, and AI stays paused', async () => {
+  const state = { nowMs: Date.parse('2026-12-07T10:00:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false, cancelCalls: 0 };
+  let plannerRuns = 0;
+  const runPlanner = (async () => { plannerRuns++; throw new Error('the planner is not called under flatten'); }) as unknown as TradingServiceOptions['runPlanner'];
+  await withService({ nowMs: () => state.nowMs, broker: vodBroker(state), stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25, extra: { runPlanner } },
+    async ({ service, journal, riskStore, loopStore, haltFile }) => {
+      // A Vodafone buy eToro holds as WaitingForMarket (status 11).
+      const resting = await journal.submitOpen({ open: async () => ({ orderId: 55501 }) }, { symbol: 'VOD.L', instrument: etoroKey(7078), units: 10, limitRate: 68.2, stopLossRate: 66.84, takeProfitRate: 70.93 });
+      await journal.reconcile({ lookupOpen: async () => ({ state: 'pending', waitingForMarket: true }), lookupClose: async () => ({ state: 'pending' }), portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }) });
+      assert.equal(journal.get(resting.id)!.state, 'pending');
+
+      service.setFlatten(true, 'the dashboard');
+      writeFileSync(haltFile, '');
+      await service.tick();
+      assert.deepEqual([state.cancelCalls, state.closeCalls], [0, 0]);
+      assert.deepEqual(journal.unresolved().map(intent => intent.id), [resting.id]);
+      assert.ok(riskStore.events(5).some(event => event.kind === 'block' && event.gate === 1 && /^Kill switch on: halt file/.test(event.limit)));
+
+      rmSync(haltFile);
+      state.nowMs += 60_000;
+      await service.tick();
+      assert.deepEqual([state.cancelCalls, state.closeCalls], [1, 1]);
+      const close = journal.recent(5).find(intent => intent.kind === 'close')!;
+      assert.equal(journal.attributionOf(close.id)!.exitReason, 'flatten');
+      assert.deepEqual(journal.unresolved().map(intent => intent.subject).sort(), ['instrument:etoro:7078', 'order:55501', 'position:9001']);
+
+      state.nowMs += 60_000;
+      await service.tick();
+      assert.deepEqual([state.cancelCalls, state.closeCalls], [1, 1]);
+      assert.equal(plannerRuns, 0);
+      assert.equal(service.getState().aiPausedFor, 'flatten on');
+      assert.deepEqual(loopStore.events(40).filter(event => event.kind === 'ai-paused').map(event => event.summary), ['Planner and Jev paused: flatten on', `Planner and Jev paused: kill switch on (halt file ${haltFile} exists)`]);
+    });
 });

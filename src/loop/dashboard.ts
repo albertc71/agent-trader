@@ -6,6 +6,7 @@ import type { DashboardState } from './service.ts';
 export interface DashboardController {
   getState(): DashboardState;
   setKillSwitch(on: boolean, reason?: string): void;
+  setFlatten(on: boolean, reason?: string): void;
   tick(): Promise<void>;
   // Keeps a refused dashboard write, such as a wrong off code, where the operator will see it.
   noteDashboardRefusal?(action: string, detail: string): void;
@@ -96,10 +97,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <div>
       <h1>agent-trader <span class="pill" id="service-pill">starting</span></h1>
       <div class="sub" id="status-line">Waiting for first tick...</div>
+      <div class="sub" id="halt-line"></div>
     </div>
     <div class="controls">
       <span class="pill" id="kill-pill">Kill switch: --</span>
       <button id="kill-btn" type="button">Toggle Kill Switch</button>
+      <span class="pill" id="flatten-pill">Flatten: --</span>
+      <button id="flatten-btn" type="button">Toggle Flatten</button>
       <button id="tick-btn" class="primary" type="button">Run Tick</button>
     </div>
   </header>
@@ -205,6 +209,22 @@ function render(state) {
   kb.className = ks.on ? 'ok' : 'danger';
   kb.dataset.nextOn = ks.on ? 'false' : 'true';
 
+  const fl = state.flatten;
+  const flatOn = fl.on || !fl.readable;
+  const fp = document.getElementById('flatten-pill');
+  fp.textContent = 'Flatten: ' + (!fl.readable ? 'UNREADABLE' : fl.on ? 'ON' : 'OFF');
+  fp.className = 'pill ' + (flatOn ? 'warn' : 'ok');
+  const fb = document.getElementById('flatten-btn');
+  fb.textContent = fl.on ? 'Turn Flatten OFF' : 'Flatten Everything';
+  fb.className = fl.on ? 'ok' : 'danger';
+  fb.dataset.nextOn = fl.on ? 'false' : 'true';
+  const haltLines = [];
+  if (ks.on) haltLines.push('Kill switch: ' + ks.reasons.join('; '));
+  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, resting orders cancelled, positions closed');
+  if (!fl.readable) haltLines.push('Flatten state cannot be read: buys blocked');
+  if (state.aiPausedFor) haltLines.push('Planner and Jev paused: ' + state.aiPausedFor);
+  document.getElementById('halt-line').textContent = haltLines.join(' | ');
+
   const a = state.account;
   document.getElementById('equity-val').textContent = usd(a.equityCents);
   document.getElementById('cash-val').textContent = 'Cash: ' + usd(a.cashCents) + ' | Start: ' + usd(a.dayStartCents);
@@ -294,21 +314,27 @@ async function refresh() {
   if (res.ok) render(await res.json());
 }
 
-document.getElementById('kill-btn').addEventListener('click', async (e) => {
-  const on = e.currentTarget.dataset.nextOn === 'true';
+async function toggle(path, on) {
   const body = { on, reason: 'dashboard' };
   if (!on) {
     const offCode = window.prompt('Enter the off code printed in the console when agent-trader started');
     if (offCode === null) return;
     body.offCode = offCode.trim();
   }
-  const res = await fetch('/api/kill-switch', {
+  const res = await fetch(path, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF_TOKEN },
     body: JSON.stringify(body),
   });
   if (!res.ok) window.alert((await res.json()).error);
   await refresh();
+}
+
+document.getElementById('kill-btn').addEventListener('click', (e) => toggle('/api/kill-switch', e.currentTarget.dataset.nextOn === 'true'));
+document.getElementById('flatten-btn').addEventListener('click', (e) => {
+  const on = e.currentTarget.dataset.nextOn === 'true';
+  if (on && !window.confirm('Flatten cancels the app\\'s resting orders and closes every open position. Continue?')) return;
+  toggle('/api/flatten', on);
 });
 
 document.getElementById('tick-btn').addEventListener('click', async () => {
@@ -341,8 +367,8 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
 }
 
 // The CSRF token is in the page, so any script that can read the page can send it. Turning the kill
-// switch off also needs the off code, which only the console that started the app shows; turning it
-// on needs no code, so stopping trading is never harder than resuming it.
+// switch or flatten off also needs the off code, which only the console that started the app shows;
+// turning either on needs no code, so stopping trading is never harder than resuming it.
 export function createDashboardServer(controller: DashboardController, options: { offCode?: string } = {}) {
   const csrfToken = randomBytes(24).toString('hex');
   const offCode = options.offCode ?? randomBytes(5).toString('hex');
@@ -387,19 +413,21 @@ export function createDashboardServer(controller: DashboardController, options: 
           return;
         }
       }
-      if (req.method === 'POST' && url === '/api/kill-switch') {
+      if (req.method === 'POST' && (url === '/api/kill-switch' || url === '/api/flatten')) {
         const body = await readJsonBody(req);
         if (typeof body.on !== 'boolean') {
           sendJson(res, 400, { error: 'Expected boolean "on"' });
           return;
         }
+        const name = url === '/api/flatten' ? 'flatten' : 'kill switch';
         if (!body.on && !offCodeMatches(body.offCode)) {
-          controller.noteDashboardRefusal?.('kill-switch-off', body.offCode === undefined ? 'no off code given' : 'wrong off code');
-          sendJson(res, 403, { error: 'Turning the kill switch off needs the off code printed in the console when agent-trader started' });
+          controller.noteDashboardRefusal?.(`${name.replace(' ', '-')}-off`, body.offCode === undefined ? 'no off code given' : 'wrong off code');
+          sendJson(res, 403, { error: `Turning ${name} off needs the off code printed in the console when agent-trader started` });
           return;
         }
         const reason = typeof body.reason === 'string' ? body.reason : 'dashboard';
-        controller.setKillSwitch(body.on, reason);
+        if (url === '/api/flatten') controller.setFlatten(body.on, reason);
+        else controller.setKillSwitch(body.on, reason);
         sendJson(res, 200, controller.getState());
         return;
       }

@@ -301,6 +301,35 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     return { on: reasons.length > 0, reasons };
   }
 
+  // Flatten winds the account down: buys are blocked, the app's resting orders are cancelled and
+  // its positions closed. It sits under the kill switch, never beside it: while the switch or a halt
+  // file is on, a flatten cancel or close is blocked like any other write. A flatten state that
+  // cannot be read blocks buys but starts no cancel or close.
+  function flatten(): { on: boolean; readable: boolean; by: string | null; at: string | null } {
+    try {
+      const saved = store.get('flatten');
+      if (saved === undefined) return { on: false, readable: true, by: null, at: null };
+      if (saved === null || typeof saved !== 'object' || typeof (saved as { on?: unknown }).on !== 'boolean') return { on: false, readable: false, by: null, at: null };
+      const { on, by, at } = saved as { on: boolean; by?: unknown; at?: unknown };
+      return { on, readable: true, by: typeof by === 'string' ? by : null, at: typeof at === 'string' ? at : null };
+    } catch { return { on: false, readable: false, by: null, at: null }; }
+  }
+
+  function flattenBlock(): string | null {
+    const state = flatten();
+    if (!state.readable) return 'Flatten state cannot be read';
+    return state.on ? `Flatten on: set by ${state.by} at ${state.at}` : null;
+  }
+
+  function flattenActive() {
+    const state = flatten();
+    return state.readable && state.on;
+  }
+
+  function setFlatten(on: boolean, by: string) {
+    store.set('flatten', { on, by, at: now().toISOString() });
+  }
+
   // Given to the broker so the switch is read again immediately before an order is written to
   // the venue: an order waiting for credentials or the request budget when the switch engages is not
   // sent, and the journal records it as not sent.
@@ -324,6 +353,8 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   function buyGuard(approved: { day: string; quoteAt: number; halved: boolean }) {
     return () => {
       sendGuard();
+      const flattening = flattenBlock();
+      if (flattening) throw new NotSentError(flattening);
       sameDay(approved.day);
       const age = now().getTime() - approved.quoteAt;
       if (!(age < config.quoteMaxAgeSeconds * 1000)) throw new NotSentError(`Quote is ${Math.floor(age / 1000)} s old at the write`);
@@ -338,9 +369,14 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
 
   // A counted close must still be on the day it was counted; a forced close must still be under the
   // halt that exempted it, since a restart in between makes it an ordinary close to be counted.
-  function closeGuard(approved: { day: string; forced: boolean }) {
+  // A flatten close must still be under flatten, as it was approved uncounted for that reason.
+  function closeGuard(approved: { day: string; forced: boolean; flatten: boolean }) {
     return () => {
       sendGuard();
+      if (approved.flatten && !approved.forced) {
+        if (!flattenActive()) throw new NotSentError('Flatten has been turned off; the close needs a fresh check');
+        return;
+      }
       if (!approved.forced) return sameDay(approved.day);
       let halted: boolean;
       try { halted = store.lossHalted(); } catch { throw new NotSentError('Saved halt cannot be read'); }
@@ -478,6 +514,8 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       // reason reported.
       const switchState = killSwitch();
       if (switchState.on) return block(1, `Kill switch on: ${switchState.reasons.join('; ')}`, size);
+      const flattening = flattenBlock();
+      if (flattening) return block(1, flattening, size);
       if (typeof proposal.symbol !== 'string' || !Number.isSafeInteger(proposal.notionalCents) || proposal.notionalCents <= 0 || !isInstrumentKey(proposal.instrument)) return block(0, 'Invalid proposal', size);
       let fromJournal: PendingOpen[] | null;
       try { fromJournal = readPending ? readPending() : given.pending; } catch { fromJournal = null; }
@@ -612,7 +650,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     return decision.approved ? { approved: true } : { approved: false, gate: decision.gate, reason: decision.reason };
   }
 
-  function decideClose(position: HeldPosition, market: CloseMarket): ({ approved: true; forced: boolean } | { approved: false; gate: number; reason: string }) & { approval: number | null; day: string } {
+  // A flatten close is approved only while flatten is on. Like a forced close it never adds
+  // exposure and is not counted, so the day's order count cannot keep a position open under flatten.
+  function decideClose(position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten' = 'ordinary'): ({ approved: true; forced: boolean; flatten: boolean } | { approved: false; gate: number; reason: string }) & { approval: number | null; day: string } {
     const at = now();
     const day = londonDate(at);
     const switchState = killSwitch();
@@ -620,7 +660,8 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       : !positiveId(position?.positionId) || !isInstrumentKey(position.instrument) ? { gate: 0, reason: 'Invalid position' }
       : market?.instrument !== position.instrument ? { gate: 2, reason: 'Market inputs are for another stock' }
       : market.exchangeOpen !== true ? { gate: 2, reason: 'Exchange closed' }
-      : market.currentlyTradable !== true ? { gate: 2, reason: 'The venue says the stock is not currently tradable' } : null;
+      : market.currentlyTradable !== true ? { gate: 2, reason: 'The venue says the stock is not currently tradable' }
+      : purpose === 'flatten' && !flattenActive() ? { gate: 1, reason: 'Flatten is not on' } : null;
     const block = (found: { gate: number; reason: string }) => {
       logBlock(at, found.gate, found.reason, typeof position?.symbol === 'string' ? position.symbol : '?', position?.valueCents, `close position ${position?.positionId}`);
       return { approved: false as const, ...found, approval: null, day };
@@ -633,31 +674,61 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         // part. A halt that cannot be read gives no exemption, so the close is counted.
         let forced = false;
         try { forced = store.lossHalted(); } catch { forced = false; }
-        if (!forced) {
+        const flattening = purpose === 'flatten' && !forced;
+        if (!forced && !flattening) {
           const ordersToday = store.ordersApprovedOn(day);
           if (ordersToday >= config.maxOrdersPerDay) return block({ gate: 8, reason: `${ordersToday} orders approved today, the most is ${config.maxOrdersPerDay}` });
         }
         const value = wholeCents(position.valueCents) ? position.valueCents : 0;
-        const approval = store.logEvent(at, { kind: 'approve', gate: forced ? 7 : 8, gateName: forced ? GATES[6] : GATES[7], limit: forced ? 'forced close' : 'close', symbol: position.symbol,
+        const gate = forced ? 7 : flattening ? 1 : 8;
+        const approval = store.logEvent(at, { kind: 'approve', gate, gateName: GATES[gate - 1], limit: forced ? 'forced close' : flattening ? 'flatten close' : 'close', symbol: position.symbol,
           beforeCents: value, afterCents: value, detail: `close position ${position.positionId}` });
-        return { approved: true as const, forced, approval: forced ? null : approval, day };
+        return { approved: true as const, forced, flatten: flattening, approval: forced || flattening ? null : approval, day };
       });
     } catch (error) {
       return block({ gate: 8, reason: `Engine error: ${error instanceof Error ? error.message : 'unknown'}` });
     }
   }
 
-  async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<BrokerAdapter, 'close'>, position: HeldPosition, market: CloseMarket) {
-    const { approval, day, ...verdict } = decideClose(position, market);
+  async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<BrokerAdapter, 'close'>, position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten' = 'ordinary') {
+    const { approval, day, ...verdict } = decideClose(position, market, purpose);
     if (!verdict.approved) return { ...verdict, intent: null };
-    const guard = closeGuard({ day, forced: verdict.forced });
+    const guard = closeGuard({ day, forced: verdict.forced, flatten: verdict.flatten });
     const intent = await submitApproved(approval, notSent => journal.submitClose({
       close: (positionId: number, instrument: InstrumentKey, requestId: string) => markNotSent(notSent, () => broker.close(positionId, instrument, requestId, guard)),
     }, position.positionId, position.instrument!));
     return { approved: true as const, intent };
   }
 
-  return { check, checkClose, placeBuy, placeClose, markEquity, restart, killSwitch, setKillSwitch, events: store.events };
+  // Cancels one of the app's own resting orders under flatten. A cancel adds no exposure and is not
+  // counted, but it is a write, so the kill switch and halt file block it at the check and again
+  // immediately before it is written, and so does flatten being turned off in between.
+  async function placeCancel(journal: Pick<Journal, 'submitCancel'>, broker: Pick<BrokerAdapter, 'cancel'>, target: { orderId: number; instrument: InstrumentKey; symbol: string }) {
+    const at = now();
+    const switchState = killSwitch();
+    const reason = switchState.on ? `Kill switch on: ${switchState.reasons.join('; ')}`
+      : !positiveId(target?.orderId) || !isInstrumentKey(target.instrument) ? 'Invalid order'
+      : !flattenActive() ? 'Flatten is not on' : null;
+    if (reason) {
+      logBlock(at, reason === 'Invalid order' ? 0 : 1, reason, typeof target?.symbol === 'string' ? target.symbol : '?', 0, `cancel order ${target?.orderId}`);
+      return { approved: false as const, gate: reason === 'Invalid order' ? 0 : 1, reason, intent: null };
+    }
+    try {
+      store.logEvent(at, { kind: 'approve', gate: 1, gateName: GATES[0], limit: 'flatten cancel', symbol: target.symbol, beforeCents: 0, afterCents: 0, detail: `cancel order ${target.orderId}` });
+    } catch (error) {
+      const failed = `Engine error: ${error instanceof Error ? error.message : 'unknown'}`;
+      logBlock(at, 1, failed, target.symbol, 0, `cancel order ${target.orderId}`);
+      return { approved: false as const, gate: 1, reason: failed, intent: null };
+    }
+    const guard = () => {
+      sendGuard();
+      if (!flattenActive()) throw new NotSentError('Flatten has been turned off; the cancel needs a fresh check');
+    };
+    const intent = await journal.submitCancel({ cancel: (orderId: number, requestId: string) => broker.cancel(orderId, requestId, guard) }, target);
+    return { approved: true as const, intent };
+  }
+
+  return { check, checkClose, placeBuy, placeClose, placeCancel, markEquity, restart, killSwitch, setKillSwitch, flatten, setFlatten, events: store.events };
 }
 
 export type RiskEngine = ReturnType<typeof createRiskEngine>;

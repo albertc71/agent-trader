@@ -239,10 +239,10 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
 
   // eToro's 200 confirms the cancel was accepted, not that the order was cancelled; the order's own
   // lookup settles that.
-  async function cancel(orderId: number, requestId: string): Promise<{ accepted: true }> {
+  async function cancel(orderId: number, requestId: string, beforeWrite?: () => void): Promise<{ accepted: true }> {
     if (!positiveInt(orderId)) throw new NotSentError('Invalid cancel');
     const credentials = await writeCredentials();
-    await send({ ...routes.cancel(orderId), credentials, requestId });
+    await send({ ...routes.cancel(orderId), credentials, requestId, beforeWrite });
     return { accepted: true };
   }
 

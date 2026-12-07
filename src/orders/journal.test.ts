@@ -234,7 +234,7 @@ test('Spec operator resolve: a stuck unknown open and a part-filled close are re
   assert.equal(stuckOpen.state, 'unknown');
   assert.equal(stuckOpen.orderId, null);
   const broker = closeBroker();
-  const close = await journal.submitClose(broker, 3384520391, 1001);
+  const close = await journal.submitClose(broker, 3384520391, 'etoro:1001');
   broker.answers.push({ state: 'terminal-partial' });
   await journal.reconcile(broker);
   const lookable = await journal.submitOpen({ open: async () => ({ orderId: 13902598 }) }, MSFT);
@@ -265,7 +265,7 @@ test('Spec operator resolve: a stuck unknown open and a part-filled close are re
   const again = await journal.submitOpen({ open: async () => { sends++; return { orderId: 13902599 }; } }, AAPL);
   assert.equal(again.state, 'accepted');
   assert.equal(sends, 1);
-  await journal.submitClose(broker, 3384520391, 1001);
+  await journal.submitClose(broker, 3384520391, 'etoro:1001');
   assert.equal(broker.sends(), 2);
   journal.close();
 });
@@ -279,14 +279,14 @@ test('Spec orders CLI: resolve needs --reason and --confirm, writes nothing with
   const stuck = await journal.submitOpen(createEtoroBroker({ send: createTransport({ request }), vault: keys }), AAPL);
   void journal.submitOpen({ open: () => new Promise(() => {}) }, MSFT);
   await new Promise(resolve => setImmediate(resolve));
-  const midSend = journal.unresolved().find(i => i.subject === 'instrument:1004')!;
+  const midSend = journal.unresolved().find(i => i.subject === 'instrument:etoro:1004')!;
   assert.equal(midSend.state, 'saved');
   const cli = (...args: string[]) => spawnSync(process.execPath, ['scripts/orders.ts', ...args, '--data', dir], { encoding: 'utf8' });
 
   const listed = cli('list');
   assert.equal(listed.status, 0, listed.stderr);
-  assert.match(listed.stdout, new RegExp(`${stuck.id} open instrument:1001 unknown[^\\n]*\\n  RESOLVABLE: unknown with no order number to look up`));
-  assert.match(listed.stdout, new RegExp(`${midSend.id} open instrument:1004 saved[^\\n]*\\n  settles by lookup`));
+  assert.match(listed.stdout, new RegExp(`${stuck.id} open instrument:etoro:1001 unknown[^\\n]*\\n  RESOLVABLE: unknown with no order number to look up`));
+  assert.match(listed.stdout, new RegExp(`${midSend.id} open instrument:etoro:1004 saved[^\\n]*\\n  settles by lookup`));
   const noReason = cli('resolve', stuck.id, '--confirm');
   assert.notEqual(noReason.status, 0);
   assert.match(noReason.stderr, /--reason is required/);
@@ -298,7 +298,7 @@ test('Spec orders CLI: resolve needs --reason and --confirm, writes nothing with
 
   const done = cli('resolve', stuck.id, '--reason', 'No order in eToro', '--confirm', '--operator', 'ops');
   assert.equal(done.status, 0, done.stderr);
-  assert.match(done.stdout, new RegExp(`RESOLVED ${stuck.id} open instrument:1001: Resolved by ops: No order in eToro`));
+  assert.match(done.stdout, new RegExp(`RESOLVED ${stuck.id} open instrument:etoro:1001: Resolved by ops: No order in eToro`));
   assert.equal(journal.get(stuck.id)!.state, 'operator-resolved');
   assert.equal(journal.get(midSend.id)!.state, 'saved');
   assert.match(cli('audit').stdout, new RegExp(`resolve ${stuck.id} from unknown by ops: No order in eToro`));

@@ -340,6 +340,68 @@ test('Spec daily count: after a 10% drawdown halt every close is sent past the l
   assert.equal(broker.sent.length, 24);
 });
 
+// Intent: the Phase 0 brief - FLATTEN blocks buys, cancels resting orders through a guarded
+// placeCancel and closes open positions, beside the kill switch rather than replacing it.
+test('Spec flatten: buys are blocked at gate 1, and a flatten state that cannot be read blocks them too', t => {
+  const { engine, store } = engineFor(t);
+  engine.setFlatten(true, 'the command line');
+  assert.equal(blockedAt(engine.check(AAPL_BUY, inputs())), '1: Flatten on: set by the command line at 2026-12-04T15:00:00.000Z');
+  store.set('flatten', 'on');
+  assert.equal(blockedAt(engine.check(AAPL_BUY, inputs())), '1: Flatten state cannot be read');
+  engine.setFlatten(false, 'the command line');
+  assert.equal(blockedAt(engine.check(AAPL_BUY, inputs())), 'approved');
+});
+
+test('Spec flatten: a buy approved before flatten engages is not sent', async t => {
+  const { engine, dir, keep } = engineFor(t);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  let writes = 0;
+  const broker = { open: async (_order: OpenOrder, _requestId: string, guard?: () => void) => { engine.setFlatten(true, 'the dashboard'); guard?.(); writes++; return { orderId: 13902598 }; } };
+  const placed = await engine.placeBuy(journal, broker, AAPL_BUY, inputs());
+  assert.equal(placed.verdict.approved, true);
+  assert.equal(placed.intent?.state, 'refused');
+  assert.match(placed.intent!.detail!, /^Flatten on: set by the dashboard/);
+  assert.equal(writes, 0);
+});
+
+test('Spec flatten: closes are sent past the day\'s order limit and not counted; with flatten off a flatten close is refused', async t => {
+  const { engine, store, dir, keep } = engineFor(t);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const broker = recordingBroker();
+  await sendUnfilledBuys(engine, journal, broker, 20);
+  assert.deepEqual(await engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001), 'flatten'), { approved: false, gate: 1, reason: 'Flatten is not on', intent: null });
+  engine.setFlatten(true, 'the dashboard');
+  for (let i = 0; i < 2; i++) assert.equal((await engine.placeClose(journal, broker, heldPosition(i), OPEN_MARKET(2001 + i), 'flatten')).approved, true);
+  assert.deepEqual(broker.sent.slice(20), ['close 3384520391', 'close 3384520392']);
+  assert.equal(store.ordersApprovedOn('2026-12-04'), 20);
+  assert.deepEqual(store.events(2).map(event => [event.kind, event.gate, event.limit]), Array(2).fill(['approve', 1, 'flatten close']));
+  assert.equal(blockedAt(await engine.placeClose(journal, broker, heldPosition(2), OPEN_MARKET(2003))), '8: 20 orders approved today, the most is 20');
+});
+
+test('Spec flatten: a cancel is sent only under flatten, and flatten turned off before the write stops it', async t => {
+  const { engine, dir, keep } = engineFor(t);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const cancelled: number[] = [];
+  let turnOffFirst = false;
+  const broker = { cancel: async (orderId: number, _requestId: string, guard?: () => void) => {
+    if (turnOffFirst) engine.setFlatten(false, 'the dashboard');
+    guard?.();
+    cancelled.push(orderId);
+    return { accepted: true as const };
+  } };
+  const order = { orderId: 13902598, instrument: etoro(1001), symbol: 'AAPL' };
+  assert.deepEqual(await engine.placeCancel(journal, broker, order), { approved: false, gate: 1, reason: 'Flatten is not on', intent: null });
+  engine.setFlatten(true, 'the dashboard');
+  const placed = await engine.placeCancel(journal, broker, order);
+  assert.equal(placed.intent?.state, 'accepted');
+  assert.equal(placed.intent?.subject, 'order:13902598');
+  turnOffFirst = true;
+  const stopped = await engine.placeCancel(journal, broker, { ...order, orderId: 13902599 });
+  assert.equal(stopped.intent?.state, 'refused');
+  assert.equal(stopped.intent?.detail, 'Flatten has been turned off; the cancel needs a fresh check');
+  assert.deepEqual(cancelled, [13902598]);
+});
+
 test('Spec daily count: an order shown never to have been sent gives its slot back, and one whose answer was lost keeps it', async t => {
   const { engine, store, dir, keep } = engineFor(t);
   const journal = keep(openJournal(join(dir, 'journal.sqlite')));

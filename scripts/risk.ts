@@ -2,6 +2,7 @@
 // try a proposal, mark equity, restart after a halt and keep the AI spend ledger. It sends no order.
 //   npm run risk -- show
 //   npm run risk -- switch on|off
+//   npm run risk -- flatten on|off   (block buys, cancel the app's resting orders, close every position)
 //   npm run risk -- try proposal.json
 //   npm run risk -- try-close close.json   (a position and its market: exchangeOpen, currentlyTradable)
 //   npm run risk -- equity account.json
@@ -48,6 +49,8 @@ switch (command) {
     for (const row of describeRiskConfig(config)) console.log(`  ${row.gate.padEnd(16)} ${row.label}: ${row.value}${row.unit.startsWith('%') ? '' : row.unit ? ' ' : ''}${row.unit}`);
     const switchState = engine.killSwitch();
     console.log(`Kill switch: ${switchState.on ? `ON (${switchState.reasons.join('; ')})` : 'off'}`);
+    const flattenState = engine.flatten();
+    console.log(`Flatten: ${!flattenState.readable ? 'state cannot be read (buys blocked)' : flattenState.on ? `ON (set by ${flattenState.by} at ${flattenState.at})` : 'off'}`);
     const loss = store.lossState();
     console.log(`Loss rules: day ${loss.day ?? '-'} start ${loss.dayStartCents === null ? '-' : dollars(loss.dayStartCents)}, high-water mark ${loss.peakCents === null ? '-' : dollars(loss.peakCents)}, drawdown measured from ${loss.drawdownPeakCents === null ? '- (no earlier reading)' : dollars(loss.drawdownPeakCents)}, ${pauseStatus(loss.pausedDay)}, halted ${loss.halted}`);
     console.log(`Orders approved today: ${store.ordersApprovedOn(londonDate(now()))} of ${config.maxOrdersPerDay}, forced closes not counted`);
@@ -61,6 +64,13 @@ switch (command) {
     engine.setKillSwitch(rest[0] === 'on', 'the command line');
     const switchState = engine.killSwitch();
     console.log(`Kill switch: ${switchState.on ? `ON (${switchState.reasons.join('; ')})` : 'off'}`);
+    break;
+  }
+  case 'flatten': {
+    if (rest[0] !== 'on' && rest[0] !== 'off') throw new Error('Use flatten on or flatten off');
+    engine.setFlatten(rest[0] === 'on', 'the command line');
+    const state = engine.flatten();
+    console.log(`Flatten: ${state.on ? `ON (set by ${state.by} at ${state.at}); a running agent-trader cancels its resting orders and closes every position on its next tick` : 'off'}`);
     break;
   }
   case 'try': {
@@ -120,6 +130,6 @@ switch (command) {
     break;
   }
   default:
-    throw new Error('Commands: show, switch, try, try-close, equity, restart, spend');
+    throw new Error('Commands: show, switch, flatten, try, try-close, equity, restart, spend');
 }
 store.close();

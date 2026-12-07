@@ -108,7 +108,7 @@ if (values.fixtures) {
       }
       return { state: 'filled' as const, positionId: orderId, remainingUnits: 0 as const };
     },
-    async cancel() { return { accepted: true as const }; },
+    async cancel(_orderId, _reqId, guard) { guard?.(); return { accepted: true as const }; },
     async editStops() { return { accepted: true as const }; },
     async search(symbol: string) { return fx.search?.[symbol] ?? []; },
     async instruments(ids: readonly number[]) { return ids.map(id => fx.instruments?.[String(id)] ?? { instrumentId: id, symbol: null }); },

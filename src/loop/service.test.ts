@@ -179,9 +179,12 @@ async function recordedJourney(identity: VenueIdentity) {
 
   // The real screener over a recorded Jev answer, so each call goes through the AI spend ledger:
   // 100 news input tokens cost round(100 x 0.042) = 4 micros and 80 chart tokens round(3.36) = 3.
+  let jevCalls = 0;
+  let plannerRuns = 0;
   const recordedJev = createJevScreener({
     client: {
       async systemOne(request) {
+        jevCalls++;
         const news = 'ticker_forward' in request.questions;
         const answers = news
           ? {
@@ -215,6 +218,7 @@ async function recordedJourney(identity: VenueIdentity) {
   const loopStore = openLoopStore(join(dir, 'loop.sqlite'));
 
   const runPlanner = async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }): Promise<SessionPlan> => {
+    plannerRuns++;
     const plan: SessionPlan = {
       version: 'tradingagents-v0.7.1',
       date: '2026-12-07',
@@ -275,16 +279,22 @@ async function recordedJourney(identity: VenueIdentity) {
 
   try {
     service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
-    // Engage kill switch before start/first tick and verify Gate 1 blocks the buy.
+    // Intent (Phase 0: pause AI during a kill switch or halt): with the kill switch engaged before
+    // the first tick, nothing is bought and neither the planner nor Jev is called.
     service.setKillSwitch(true, 'pre-buy-test');
     await service.start();
     await service.flush();
     await service.tick();
     assert.equal(openCalls, 0);
-    assert.ok(riskStore.events(10).some(e => e.kind === 'block' && e.gate === 1));
+    assert.deepEqual([plannerRuns, jevCalls], [0, 0]);
+    assert.match(loopStore.events(20).find(e => e.kind === 'ai-paused')!.summary, /^Planner and Jev paused: kill switch on \(switched on by pre-buy-test/);
 
-    // Disengage kill switch and verify the next tick places the buy.
+    // Disengage kill switch: the next tick plans and screens, and the one after places the buy.
     service.setKillSwitch(false, 'pre-buy-test-clear');
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerRuns, 1);
+    assert.ok(loopStore.events(20).some(e => e.kind === 'ai-resumed'));
     await service.tick();
     assert.equal(openCalls, 1);
     assert.equal(openRequests.length, 1);
@@ -374,6 +384,18 @@ async function recordedJourney(identity: VenueIdentity) {
     });
     assert.equal(onAgain.status, 200);
     assert.equal(service.getState().killSwitch.on, true);
+    // Flatten follows the same rule: on needs no code, off needs the off code.
+    const flattenTo = (body: Record<string, unknown>) => fetch(`${addr.url}/api/flatten`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': dashboard.csrfToken },
+      body: JSON.stringify({ reason: 'e2e-test', ...body }),
+    });
+    assert.equal((await flattenTo({ on: true })).status, 200);
+    assert.equal(service.getState().flatten.on, true);
+    assert.equal((await flattenTo({ on: false })).status, 403);
+    assert.equal(service.getState().flatten.on, true);
+    assert.equal((await flattenTo({ on: false, offCode: dashboard.offCode })).status, 200);
+    assert.equal(service.getState().flatten.on, false);
 
     await service.flush();
     await service.stop();
