@@ -16,8 +16,8 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import type { MarketCosts, VenueCostModel } from '../src/broker/adapter.ts';
-import { ETORO, ETORO_COSTS } from '../src/broker/adapters/etoro/venue.ts';
+import type { MarketCosts } from '../src/broker/adapter.ts';
+import { ETORO } from '../src/broker/adapters/etoro/venue.ts';
 import { costLegs } from '../src/lab/backtest.ts';
 import { importDataset, loadDataset } from '../src/lab/data.ts';
 import type { Dataset } from '../src/lab/data.ts';
@@ -30,9 +30,8 @@ import { parityReplay } from '../src/lab/parity.ts';
 import type { ApprovedEntry } from '../src/lab/registry.ts';
 import { approve, credentialKeys, generateOperatorKey, loadRegistry, PUBLIC_ENTRY } from '../src/lab/registry.ts';
 import { parseTemplate } from '../src/lab/templates.ts';
+import { costsFor, parseAssumptions } from '../src/lab/venues.ts';
 import { runTrial } from '../src/lab/trial.ts';
-
-const VENUE_COSTS: Record<string, VenueCostModel> = { [ETORO]: ETORO_COSTS };
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   dataset: { type: 'string' }, out: { type: 'string' }, db: { type: 'string', default: 'data/market.sqlite' }, at: { type: 'string' },
@@ -49,22 +48,6 @@ const whole = (text: string | undefined, name: string, fallback: number) => {
   return value;
 };
 const fixed = (value: number | null | undefined, places = 4) => (value === null || value === undefined ? 'unknown' : value.toFixed(places));
-const costsFor = (venue: string) => {
-  const model = VENUE_COSTS[venue];
-  if (!model) throw new Error(`The lab knows no venue ${venue}; it knows ${Object.keys(VENUE_COSTS).join(', ')}`);
-  return model;
-};
-
-// --assume us.spreadBps=4 fills one figure the venue has not measured.
-function assumptions(): Record<string, Partial<MarketCosts>> {
-  const out: Record<string, Partial<MarketCosts>> = {};
-  for (const text of values.assume as string[]) {
-    const match = /^([a-z][a-z0-9-]*)\.([A-Za-z]+)=(\d+(\.\d+)?)$/.exec(text);
-    if (!match) throw new Error(`--assume ${text} is not market.field=number`);
-    out[match[1]] = { ...out[match[1]], [match[2]]: Number(match[3]) };
-  }
-  return out;
-}
 
 function gitHead(): string | null {
   try { return execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); } catch { return null; }
@@ -137,7 +120,7 @@ switch (command) {
     const dataset = loadDataset(values.dataset);
     const venue = values.venue as string;
     const options = {
-      ...DEFAULT_OPTIONS, stress: Number(values.stress), notionalCents: Math.round(Number(values['notional-usd']) * 100), assumedCosts: assumptions(), seed: values.seed as string,
+      ...DEFAULT_OPTIONS, stress: Number(values.stress), notionalCents: Math.round(Number(values['notional-usd']) * 100), assumedCosts: parseAssumptions(values.assume as string[]), seed: values.seed as string,
       inSamplePermutations: whole(values['is-permutations'], '--is-permutations', DEFAULT_OPTIONS.inSamplePermutations),
       walkForwardPermutations: whole(values['wf-permutations'], '--wf-permutations', DEFAULT_OPTIONS.walkForwardPermutations),
     };

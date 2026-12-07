@@ -4,7 +4,7 @@
 //   npm run research -- universe --candidates <symbols.txt> --eligibility <probe.json> [--out research/universe.json]
 //   npm run research -- edgar [--universe research/universe.json] [--days 90] [--out research/signals.json]
 //   npm run research -- run --dataset <folder> [--signals research/signals.json] [--budget-usd 1]
-//                        [--spend-ledger <risk.sqlite>] [--seed <text>]
+//                        [--assume us.spreadBps=4 ...] [--spend-ledger <risk.sqlite>] [--seed <text>]
 //   npm run research -- status
 // Options: --journal <folder> (default journal), --runs <folder> (default research/runs).
 import { execFileSync } from 'node:child_process';
@@ -12,11 +12,11 @@ import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync } from 
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Entry } from '@napi-rs/keyring';
-import { ETORO, ETORO_COSTS } from '../src/broker/adapters/etoro/venue.ts';
 import { readSecContact } from '../src/keystore.ts';
 import { loadDataset } from '../src/lab/data.ts';
 import { DEFAULT_OPTIONS } from '../src/lab/gates.ts';
 import { readJournal } from '../src/lab/journal.ts';
+import { costsFor, parseAssumptions } from '../src/lab/venues.ts';
 import { createLlmCaller } from '../src/llm/caller.ts';
 import { loadLlmConfig, requireRoutes } from '../src/llm/config.ts';
 import { credentialKeyReader } from '../src/llm/keys.ts';
@@ -39,7 +39,7 @@ import { buildUniverse, parseUniverse, tickerMap } from '../src/research/univers
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   candidates: { type: 'string' }, eligibility: { type: 'string' }, universe: { type: 'string', default: join('research', 'universe.json') },
   days: { type: 'string', default: '90' }, out: { type: 'string' }, signals: { type: 'string', default: join('research', 'signals.json') },
-  dataset: { type: 'string' }, 'budget-usd': { type: 'string', default: '1' }, 'spend-ledger': { type: 'string' }, seed: { type: 'string' },
+  dataset: { type: 'string' }, 'budget-usd': { type: 'string', default: '1' }, 'spend-ledger': { type: 'string' }, seed: { type: 'string' }, assume: { type: 'string', multiple: true, default: [] },
   journal: { type: 'string', default: 'journal' }, runs: { type: 'string', default: join('research', 'runs') }, data: { type: 'string', default: 'data' } } });
 const [command] = positionals;
 
@@ -107,6 +107,7 @@ switch (command) {
     if (!(budgetUsd > 0 && budgetUsd <= 3)) throw new Error('--budget-usd must be above 0 and at most the US$3 daily cap');
     const signals = JSON.parse(readFileSync(values.signals as string, 'utf8'));
     const universe = parseUniverse(JSON.parse(readFileSync(values.universe as string, 'utf8')));
+    const costs = costsFor(universe.venue);
     const dataset = loadDataset(values.dataset);
     const journal = existsSync(values.journal as string) ? readJournal(values.journal as string) : [];
     const evidence = buildEvidence({ clusters: signals.clusters, eightKs: signals.eightKs, journal, dataset: {
@@ -124,8 +125,8 @@ switch (command) {
       const { call } = createLlmCaller({ routes, allowFableModels: llm.allowFableModels, spendCap: budget, readKey: credentialKeyReader(Entry),
         purposePrefix: 'research', timeoutMs: 300_000, maxOutputBytes: 64 * 1024, claudeProgram: null });
       const record = await runResearch({
-        call, routes, budget, evidence, universe: universe.stocks.map(s => s.symbol), dataset, venue: ETORO, costs: ETORO_COSTS,
-        options: { ...DEFAULT_OPTIONS, assumedCosts: {}, seed: values.seed ?? `research-${isoWeek(new Date())}` },
+        call, routes, budget, evidence, universe: universe.stocks.map(s => s.symbol), dataset, venue: universe.venue, costs,
+        options: { ...DEFAULT_OPTIONS, assumedCosts: parseAssumptions(values.assume as string[]), seed: values.seed ?? `research-${isoWeek(new Date())}` },
         journalDir: values.journal as string, runsDir: values.runs as string, gitHead: git('rev-parse', 'HEAD'), now: () => new Date(),
       });
       printRun(record);

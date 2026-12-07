@@ -9,6 +9,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ETORO_COSTS } from '../broker/adapters/etoro/venue.ts';
+import { UnknownCostError } from '../lab/backtest.ts';
 import { DEFAULT_OPTIONS } from '../lab/gates.ts';
 import { readJournal } from '../lab/journal.ts';
 import type { LlmCall } from '../llm/caller.ts';
@@ -20,7 +21,7 @@ import type { SpendCap } from '../planner/claude-api.ts';
 import type { Candle } from '../broker/adapter.ts';
 import { runBudget } from './budget.ts';
 import { buildEvidence } from './evidence.ts';
-import { checkFamilies, isoWeek, ResearchFamilyError, runResearch, WeeklyRunTakenError } from './run.ts';
+import { checkFamilies, isoWeek, ResearchFamilyError, ResearchRouteError, runResearch, WeeklyRunTakenError } from './run.ts';
 
 const fixtures = new URL('../fixtures/', import.meta.url);
 const form4Dir = new URL('form4/', fixtures);
@@ -156,4 +157,23 @@ test('Spec research run: a refused spend reservation stops the run and keeps wha
 test('Spec research run: a Validator of the same family as the Alpha Researcher or the Author is refused', () => {
   assert.throws(() => checkFamilies({ ...ROUTES, alphaResearcher: route('alphaResearcher', 'anthropic-api', 'claude-sonnet-5-5', 'anthropic') }), ResearchFamilyError);
   assert.doesNotThrow(() => checkFamilies(ROUTES));
+});
+
+// eToro has not measured its US spread, and research runs have no Claude Code program: either would
+// fail only at the first trial or call, after the week was claimed and earlier roles were paid.
+test('Spec research run: a run with no assumed US spread, or a claude-cli role, is refused before the week is claimed or any model is asked', async () => {
+  const { dir, base } = setup();
+  try {
+    for (const [input, error] of [
+      [{ ...base, options: { ...OPTIONS, assumedCosts: {} } }, UnknownCostError],
+      [{ ...base, routes: { ...ROUTES, strategyAuthor: { ...route('strategyAuthor', 'claude-cli', 'sonnet', 'anthropic'), needsKey: false }, adversarialValidator: route('adversarialValidator', 'google', 'gemini-4-neon', 'google') } }, ResearchRouteError],
+    ] as const) {
+      const { call, calls } = scripted({ alphaResearcher: [HYPOTHESES], strategyAuthor: [TEMPLATE], adversarialValidator: [NO_OBJECTION] });
+      await assert.rejects(runResearch({ ...input, call }), error);
+      assert.equal(calls.length, 0);
+      assert.equal(existsSync(base.runsDir), false, 'the week stays unclaimed');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

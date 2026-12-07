@@ -5,6 +5,7 @@
 import { closeSync, mkdirSync, openSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import type { VenueCostModel } from '../broker/adapter.ts';
+import { costLegs } from '../lab/backtest.ts';
 import type { Dataset, Manifest } from '../lab/data.ts';
 import type { ValidationOptions } from '../lab/gates.ts';
 import type { Template } from '../lab/templates.ts';
@@ -24,6 +25,7 @@ import {
 
 export class WeeklyRunTakenError extends Error {}
 export class ResearchFamilyError extends Error {}
+export class ResearchRouteError extends Error {}
 
 // ISO 8601 week, such as 2026-W50: weeks start on Monday and belong to the year of their Thursday.
 export function isoWeek(at: Date): string {
@@ -40,6 +42,14 @@ export function checkFamilies(routes: Record<string, Route>): void {
   const validator = routes[VALIDATOR_ROLE];
   for (const role of [ALPHA_ROLE, AUTHOR_ROLE]) {
     if (routes[role].family === validator.family) throw new ResearchFamilyError(`${role} and ${VALIDATOR_ROLE} both use the ${validator.family} family; the Validator must come from another`);
+  }
+}
+
+// The research run has no Claude Code program in reach, so a claude-cli role would fail only when
+// called, after the week is claimed and the roles before it are paid.
+export function checkProviders(routes: Record<string, Route>): void {
+  for (const role of [ALPHA_ROLE, AUTHOR_ROLE, VALIDATOR_ROLE]) {
+    if (routes[role].provider === 'claude-cli') throw new ResearchRouteError(`${role} is routed to claude-cli, which research runs cannot call; route it to an API provider`);
   }
 }
 
@@ -98,6 +108,11 @@ function claimWeek(runsDir: string, record: RunRecord): string {
 
 export async function runResearch(input: ResearchInput): Promise<RunRecord> {
   checkFamilies(input.routes);
+  checkProviders(input.routes);
+  // A market the venue cannot cost would throw at the first trial, after the paid calls before it.
+  for (const market of new Set(input.dataset.securities.map(s => s.market))) {
+    costLegs(input.costs, market, input.options.notionalCents, input.options.stress, input.options.assumedCosts[market] ?? {});
+  }
   const startedAt = input.now();
   const record: RunRecord = {
     week: isoWeek(startedAt), startedAt: startedAt.toISOString(), finishedAt: null, status: 'running', stopReason: null,
