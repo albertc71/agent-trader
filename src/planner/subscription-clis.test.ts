@@ -423,6 +423,11 @@ test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a u
       result: grokResult({ modelUsage: { 'grok-4.7': { inputTokens: 2210, outputTokens: 154, modelCalls: 2 } } }),
     });
     await assert.rejects(sendWithGrokCli(extraCall.program, spec('grok-4.7')), /more than one model turn/);
+    // Grok updates itself, so a newer one may leave out either count: each is enough to refuse.
+    const turnsOnly = grokStandIn(dir, home, { result: grokResult({ num_turns: 2, modelUsage: undefined }) });
+    await assert.rejects(sendWithGrokCli(turnsOnly.program, spec('grok-4.7')), /more than one model turn/);
+    const noTurnCount = grokStandIn(dir, home, { result: grokResult({ num_turns: undefined }) });
+    await assert.rejects(sendWithGrokCli(noTurnCount.program, spec('grok-4.7')), /did not say how many model turns/);
   });
 });
 
