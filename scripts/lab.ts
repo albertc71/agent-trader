@@ -19,13 +19,14 @@ import type { MarketCosts, VenueCostModel } from '../src/broker/adapter.ts';
 import { ETORO, ETORO_COSTS } from '../src/broker/adapters/etoro/venue.ts';
 import { costLegs } from '../src/lab/backtest.ts';
 import { importDataset, loadDataset } from '../src/lab/data.ts';
-import { DEFAULT_OPTIONS, validate } from '../src/lab/gates.ts';
+import { DEFAULT_OPTIONS } from '../src/lab/gates.ts';
 import { atr, bollinger, directional, ema, rsi } from '../src/lab/indicators.ts';
-import { appendTrial, readJournal } from '../src/lab/journal.ts';
+import { readJournal } from '../src/lab/journal.ts';
 import { exportMarket } from '../src/lab/market-export.ts';
 import { parityReplay } from '../src/lab/parity.ts';
 import { approve, credentialKeys, generateOperatorKey, loadRegistry, PUBLIC_ENTRY } from '../src/lab/registry.ts';
 import { parseTemplate } from '../src/lab/templates.ts';
+import { runTrial } from '../src/lab/trial.ts';
 
 const VENUE_COSTS: Record<string, VenueCostModel> = { [ETORO]: ETORO_COSTS };
 
@@ -126,23 +127,8 @@ switch (command) {
     };
     if (!(options.stress >= 1) || !(options.notionalCents > 0)) throw new Error('--stress must be at least 1 and --notional-usd above 0');
     const started = Date.now();
-    let result: ReturnType<typeof validate> | null = null;
-    const { stored } = appendTrial(values.journal as string, (prior) => {
-      result = validate(dataset.securities, template, costsFor(venue), options, prior);
-      return {
-        combinations: result.combinations, combination_daily_sharpes: result.combinationDailySharpes, verdict: result.pass ? 'PASS' : 'REJECT',
-        ts: new Date().toISOString(), author: values.author, hypothesis: template.description, template, chosen: result.chosen,
-        failed: result.failed, gates: result.gates, info: result.info, trades: result.trades, in_sample_end: result.inSampleEnd,
-        data: { digest: dataset.digest, firstDate: dataset.manifest.firstDate, lastDate: dataset.manifest.lastDate, stocks: dataset.securities.length,
-          delisted: dataset.securities.filter(s => s.delisted).length, survivorshipFree: dataset.manifest.survivorshipFree },
-        costs: { venue, stress: options.stress, notionalCents: options.notionalCents, assumed: options.assumedCosts,
-          legs: Object.fromEntries([...new Set(dataset.securities.map(s => s.market))].map(market => [market, costLegs(costsFor(venue), market, options.notionalCents, options.stress, options.assumedCosts[market] ?? {})])) },
-        options: { seed: options.seed, inSamplePermutations: options.inSamplePermutations, walkForwardPermutations: options.walkForwardPermutations, trainBars: options.trainBars, stepBars: options.stepBars },
-        git_head: gitHead(),
-        returns: { dates: result.dates, values: result.returns },
-      };
-    });
-    const r = result!;
+    const { stored, result: r } = runTrial({ journalDir: values.journal as string, template, dataset, venue, costs: costsFor(venue), options, author: values.author as string, gitHead: gitHead(), now: () => new Date() });
+
     console.log(`${stored.record.id} ${template.id}: ${stored.record.verdict} after ${((Date.now() - started) / 1000).toFixed(1)} s`);
     console.log(`Chosen settings: ${Object.entries(r.chosen).map(([k, v]) => `${k}=${v}`).join(' ')}`);
     console.log(`Trials: ${stored.record.n_trials_before} before, ${r.combinations} in this search, n_trials_to_date ${stored.record.n_trials_to_date}`);
