@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CODEX_DISABLED_FEATURES, codexState, installedCodex, sendWithCodexCli } from './codex-cli.ts';
 import { GROK_BUILT_IN_TOOLS, grokState, sendWithGrokCli } from './grok-cli.ts';
-import { antigravityState, sendWithAntigravityCli } from './antigravity-cli.ts';
+import { antigravityState, forbiddenRun, permissionAnswer, sendWithAntigravityCli } from './antigravity-cli.ts';
 import type { CliProgram, CliSendSpec } from './cli-process.ts';
 import { oneAtATime } from './subscription-clis.ts';
 
@@ -433,104 +433,236 @@ test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a u
   });
 });
 
-// agy --output-format json fields as Antigravity's headless documentation lists them; usage is
-// the one agy 1.5.25 reported for a turn on 7 Dec 2026.
-function agyResult(overrides: Record<string, unknown> = {}) {
-  return {
-    conversation_id: '95b99d59-f584-4d6f-9323-bb5f744bae61',
-    status: 'SUCCESS',
-    response: JSON.stringify(ANSWER),
-    duration_seconds: 13.78,
-    num_turns: 1,
-    structured_output: ANSWER,
-    json_schema: SCHEMA,
-    usage: { input_tokens: 28662, output_tokens: 590, thinking_tokens: 474, cache_read_tokens: 22824, total_tokens: 29252 },
-    ...overrides,
-  };
+
+// agy acp speaks the Agent Client Protocol: JSON-RPC 2.0, one message per line. The stand-in's
+// session offers its model and thinking choices as configOptions selectors, the shape existing
+// ACP clients of agy read from agy 1.5.x; the model ids are the Gemini models agy models listed
+// on 7 Dec 2026, and the thinking levels are the ones Antigravity's ACP guide names. Its modes
+// carry the CLI's agentMode values. Usage is what agy 1.5.25 reported for a turn on 7 Dec 2026.
+const AGY_USAGE = { inputTokens: 28662, outputTokens: 590, thoughtTokens: 474, cachedReadTokens: 22824, totalTokens: 29252 };
+
+// agy 1.5.25's own words when it refused an argument on 7 Dec 2026, shortened: the refused flag,
+// then its usage text, whose usage command reads "Show account quota usage".
+const AGY_FLAG_REFUSAL = [
+  'flags provided but not defined: -gemini-dir',
+  'Usage of agy.exe:',
+  '  --add-dir                       Add a directory to the workspace (repeatable) (default [])',
+  '  --agent                         Agent for the current CLI session',
+  '  models          List available models',
+  '  update          Update CLI',
+  '  usage           Show account quota usage',
+  '',
+].join('\n');
+
+type AgyStep =
+  | { say: string }
+  | { tool: { kind: string; title: string; status: 'completed' | 'failed' } }
+  | { permission: string }
+  | { write: string }
+  | { stop: string }
+  | { usage: Record<string, number> }
+  | { hang: true };
+
+interface AgyOptions {
+  steps?: AgyStep[];
+  signedOut?: boolean;
+  modes?: boolean;
+  exitAtStart?: { stderr: string; code: number };
 }
 
-// agy 1.5.25's own words when a turn passes --print-timeout.
-const AGY_TIMEOUT = {
-  stdout: agyResult({ status: 'ERROR', response: '', structured_output: undefined, json_schema: undefined, error: 'print timeout after 20s with the turn still in progress; the response is partial', finished_reason: 'print_timeout' }),
-  stderr: '[agy] print timeout after 20s with turn in progress; returning partial output\nAGY_ERROR: {"short_error":"print timeout after 20s with the turn still in progress; the response is partial","status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}\n',
-};
+const AGY_ANSWER_STEPS: AgyStep[] = [
+  { tool: { kind: 'read', title: 'Read ROLE.md', status: 'completed' } },
+  { tool: { kind: 'read', title: 'Read REQUEST.md', status: 'completed' } },
+  { say: JSON.stringify(ANSWER).slice(0, 20) },
+  { say: JSON.stringify(ANSWER).slice(20) },
+  { stop: 'end_turn' },
+  { usage: AGY_USAGE },
+];
 
-function agyStandIn(dir: string, options: { result?: unknown; stderr?: string; code?: number; write?: string }) {
+function agyStandIn(dir: string, options: AgyOptions = {}) {
   return standIn(dir, 'agy', {
     GEMINI_API_KEY: 'gemini-should-be-stripped',
     GOOGLE_API_KEY: 'google-should-be-stripped',
     GOOGLE_CLOUD_PROJECT: 'should-be-stripped',
   }, `
+    const exitAtStart = ${JSON.stringify(options.exitAtStart ?? null)};
+    if (exitAtStart) { process.stderr.write(exitAtStart.stderr); process.exit(exitAtStart.code); }
     const home = args.includes('--gemini-dir') ? args[args.indexOf('--gemini-dir') + 1] : null;
-    record({
+    const listed = (folder) => fs.readdirSync(folder, { recursive: true }).map(name => String(name).split(path.sep).join('/')).sort();
+    const settingsFile = home && path.join(home, 'antigravity-cli', 'settings.json');
+    const seen = {
       args,
       cwd: process.cwd(),
       env: Object.fromEntries(envNames.filter(name => /^(GEMINI_|GOOGLE_|AGY_)/i.test(name)).map(name => [name, process.env[name]])),
-      settings: JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1], 'utf8')),
-      schema: JSON.parse(fs.readFileSync(args[args.indexOf('--json-schema') + 1], 'utf8')),
       files: Object.fromEntries(fs.readdirSync('.').map(name => [name, fs.readFileSync(name, 'utf8')])),
       home,
-      homeEntries: home && fs.existsSync(home) ? fs.readdirSync(home) : null,
-    });
-    // agy keeps each conversation and its prompt history in its home folder, as it does in ~/.gemini/antigravity-cli.
-    if (home) {
-      fs.mkdirSync(path.join(home, 'antigravity-cli', 'conversations'), { recursive: true });
-      fs.writeFileSync(path.join(home, 'antigravity-cli', 'conversations', '95b99d59-f584-4d6f-9323-bb5f744bae61.db'), 'conversation');
-      fs.appendFileSync(path.join(home, 'antigravity-cli', 'history.jsonl'), '{"display":"read ROLE.md"}\\n');
+      homeEntries: home && fs.existsSync(home) ? listed(home) : null,
+      settings: settingsFile && fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : null,
+      received: [],
+    };
+    record(seen);
+    const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+    const steps = ${JSON.stringify(options.steps ?? AGY_ANSWER_STEPS)};
+    const models = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'];
+    const levels = ['Low', 'Medium', 'High', 'Extra', 'Max'];
+    let model = 'gemini-4-hydrogen';
+    let level = 'Medium';
+    const configOptions = () => [
+      { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model, options: models.map(id => ({ value: id, name: id })) },
+      { id: 'thinking', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: level, options: levels.map(name => ({ value: name, name })) },
+    ];
+    const sessionId = '95b99d59-f584-4d6f-9323-bb5f744bae61';
+    const update = (body) => send({ method: 'session/update', params: { sessionId, update: body } });
+    let nextId = 1000;
+    const asked = new Map();
+    const ask = (method, params) => new Promise(resolve => { const id = nextId++; asked.set(id, resolve); send({ id, method, params }); });
+    let cancel = null;
+    async function prompt(id) {
+      // agy keeps each conversation in its home folder, as it does in ~/.gemini/antigravity-cli.
+      if (home) {
+        fs.mkdirSync(path.join(home, 'antigravity-cli', 'conversations'), { recursive: true });
+        fs.writeFileSync(path.join(home, 'antigravity-cli', 'conversations', sessionId + '.db'), 'conversation');
+      }
+      let stopReason = 'end_turn';
+      let usage;
+      let call = 0;
+      for (const step of steps) {
+        if ('say' in step) update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: step.say } });
+        if ('tool' in step) {
+          const toolCallId = 'call-' + call++;
+          update({ sessionUpdate: 'tool_call', toolCallId, title: step.tool.title, kind: step.tool.kind, status: 'pending' });
+          update({ sessionUpdate: 'tool_call_update', toolCallId, status: step.tool.status });
+        }
+        if ('permission' in step) {
+          const answer = await ask('session/request_permission', {
+            sessionId,
+            toolCall: { toolCallId: 'call-' + call++, title: step.permission, kind: 'fetch', status: 'pending' },
+            options: [
+              { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+              { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+            ],
+          });
+          seen.received.push({ permissionAnswer: answer });
+          record(seen);
+        }
+        if ('write' in step) fs.writeFileSync(step.write, 'plan');
+        if ('stop' in step) stopReason = step.stop;
+        if ('usage' in step) usage = step.usage;
+        if ('hang' in step) { await new Promise(resolve => { cancel = resolve; }); stopReason = 'cancelled'; break; }
+      }
+      send({ id, result: { stopReason, ...(usage ? { usage } : {}) } });
     }
-    ${options.write ? `fs.writeFileSync(${JSON.stringify(options.write)}, 'plan');` : ''}
-    process.stderr.write(${JSON.stringify(options.stderr ?? '')});
-    process.stdout.write(${JSON.stringify(JSON.stringify(options.result ?? agyResult()))});
-    process.exit(${options.code ?? 0});
+    const lines = (await import('node:readline')).createInterface({ input: process.stdin });
+    lines.on('line', (line) => {
+      const message = JSON.parse(line);
+      if (message.method) seen.received.push({ method: message.method, params: message.params });
+      record(seen);
+      if (message.id !== undefined && !message.method) { asked.get(message.id)?.(message.result); return; }
+      switch (message.method) {
+        case 'initialize': send({ id: message.id, result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.5.25' }, agentCapabilities: { loadSession: true } } }); break;
+        case 'session/new':
+          if (${options.signedOut === true}) { send({ id: message.id, error: { code: -32000, message: 'Authentication required' } }); break; }
+          send({ id: message.id, result: { sessionId, configOptions: configOptions(), ...(${options.modes === true} ? { modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }] } } : {}) } });
+          break;
+        case 'session/set_config_option':
+          if (message.params.configId === 'model') model = message.params.value;
+          if (message.params.configId === 'thinking') level = message.params.value;
+          send({ id: message.id, result: { configOptions: configOptions() } });
+          break;
+        case 'session/set_mode': send({ id: message.id, result: {} }); break;
+        case 'session/prompt': void prompt(message.id); break;
+        case 'session/cancel': cancel?.(); break;
+        case 'session/close': send({ id: message.id, result: {} }); break;
+        default: send({ id: message.id, error: { code: -32601, message: 'Method not found' } });
+      }
+    });
+    lines.on('close', () => process.exit(0));
   `);
 }
 
-test('Spec antigravity-cli route: agy reads the role and request as files in plan mode, with writes, commands, the web and MCP tools denied, no Google key, and an empty home folder of its own', async () => {
+type AgySeen = {
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  files: Record<string, string>;
+  home: string | null;
+  homeEntries: string[] | null;
+  settings: Record<string, unknown> | null;
+  received: { method?: string; params?: Record<string, unknown>; permissionAnswer?: unknown }[];
+};
+
+test('Spec antigravity-cli route: agy acp reads the role and request as files in plan mode, in a fresh home folder of its own whose settings deny writes, commands, the web and MCP tools, with no Google key, and every permission question answered no', async () => {
   await withTempDir(async (dir) => {
-    const agy = agyStandIn(dir, {});
+    const steps: AgyStep[] = [{ permission: 'Read https://www.reuters.com/markets' }, ...AGY_ANSWER_STEPS];
+    const agy = agyStandIn(dir, { steps, modes: true });
     const reply = await sendWithAntigravityCli(agy.program, spec('gemini-4-neon'));
     assert.deepEqual(JSON.parse(reply.text), ANSWER);
-    // agy's JSON names no model, so the reply carries the one the route asked for.
     assert.equal(reply.model, 'gemini-4-neon');
     assert.deepEqual(reply.usage, { inputTokens: 28662, outputTokens: 590, cacheCreationInputTokens: 0, cacheReadInputTokens: 22824 });
 
-    const seen = agy.seen() as { args: string[]; cwd: string; env: Record<string, string>; settings: Record<string, unknown>; schema: unknown; files: Record<string, string>; home: string | null; homeEntries: string[] | null };
+    const seen = agy.seen() as AgySeen;
+    assert.deepEqual(seen.args.slice(0, 2), ['acp', '--gemini-dir']);
     assert.deepEqual(seen.files, { 'REQUEST.md': REQUEST, 'ROLE.md': SYSTEM });
-    // agy loads the rules, skills and MCP servers of its home folder, so it runs in an empty one of
-    // the call's own, outside the workspace, never the person's ~/.gemini; it is gone once the call ends.
+    // agy loads the rules, skills and MCP servers of its home folder, so it runs in a fresh one of
+    // the call's own holding only its settings, outside the workspace, never the person's ~/.gemini;
+    // it is gone once the call ends.
     assert.ok(seen.home && path.isAbsolute(seen.home), 'agy is given a home folder of its own');
-    assert.deepEqual(seen.homeEntries, []);
+    assert.deepEqual(seen.homeEntries, ['antigravity-cli', 'antigravity-cli/settings.json']);
     assert.ok(path.relative(seen.cwd, seen.home).startsWith('..'), 'the home folder is outside the workspace');
     assert.notEqual(path.resolve(seen.home), path.join(os.homedir(), '.gemini'));
     assert.equal(fs.existsSync(seen.home), false);
-    assert.deepEqual(seen.schema, SCHEMA);
     assert.deepEqual(seen.env, { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_HIDE_ACCOUNT_INFO: 'true' });
-    const args = seen.args;
-    const value = (flag: string) => args[args.indexOf(flag) + 1];
-    assert.equal(value('--mode'), 'plan');
-    assert.equal(value('--model'), 'gemini-4-neon-low');
-    assert.equal(value('--output-format'), 'json');
-    assert.ok(args.includes('--disable-slash-commands'));
-    assert.doesNotMatch(value('--print'), /Holding|AAPL/, 'the prompt carries no request data');
-    assert.equal(seen.settings.agentMode, 'plan');
-    assert.equal(seen.settings.toolPermission, 'request-review');
-    assert.equal(seen.settings.allowNonWorkspaceAccess, false);
-    assert.deepEqual((seen.settings.permissions as { deny: string[] }).deny.sort(), ['command(*)', 'execute_url(*)', 'mcp(*)', 'read_url(*)', 'unsandboxed(*)', 'write_file(*)']);
+    assert.equal(seen.settings?.agentMode, 'plan');
+    assert.equal(seen.settings?.toolPermission, 'request-review');
+    assert.equal(seen.settings?.allowNonWorkspaceAccess, false);
+    assert.deepEqual((seen.settings?.permissions as { deny: string[] }).deny.sort(), ['command(*)', 'download_url(*)', 'execute_url(*)', 'mcp(*)', 'read_url(*)', 'write_file(*)']);
+
+    const sent = (method: string) => seen.received.filter(entry => entry.method === method).map(entry => entry.params ?? {});
+    assert.deepEqual(sent('initialize')[0].clientCapabilities, { fs: { readTextFile: false, writeTextFile: false }, terminal: false });
+    assert.deepEqual(sent('session/new'), [{ cwd: seen.cwd, mcpServers: [] }]);
+    const configs = sent('session/set_config_option').map(params => [params.configId, params.value]);
+    assert.deepEqual(configs, [['model', 'gemini-4-neon'], ['thinking', 'Low']]);
+    assert.deepEqual(sent('session/set_mode').map(params => params.modeId), ['plan']);
+    const promptText = (sent('session/prompt')[0].prompt as { text: string }[])[0].text;
+    assert.doesNotMatch(promptText, /Holding|AAPL/, 'the prompt carries no request data');
+    assert.ok(promptText.includes(JSON.stringify(SCHEMA)), 'the prompt carries the output schema');
+    assert.deepEqual(seen.received.filter(entry => entry.permissionAnswer).map(entry => entry.permissionAnswer), [{ outcome: { outcome: 'selected', optionId: 'no' } }]);
+    assert.equal(sent('session/close').length, 1);
   });
 });
 
-test('Spec antigravity-cli refusals: a changed workspace, a print timeout, a signed-out agy and a non-Gemini model stop the route, and status reads installed without running agy', async () => {
+test('Spec antigravity-cli refusals: a changed workspace, a forbidden tool run, a signed-out agy, a spent plan, an argument refusal, an unoffered model, a reply with no JSON, a timeout and a non-Gemini model stop the route, and status reads installed without running agy', async () => {
   await withTempDir(async (dir) => {
-    await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, { write: 'PLAN.md' }).program, spec('gemini-4-neon')), /changed its workspace/);
-    await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, { write: 'REQUEST.md' }).program, spec('gemini-4-neon')), /changed its workspace/);
+    const answerWith = (extra: AgyStep[]) => agyStandIn(dir, { steps: [...extra, ...AGY_ANSWER_STEPS] }).program;
+    await assert.rejects(sendWithAntigravityCli(answerWith([{ write: 'PLAN.md' }]), spec('gemini-4-neon')), /changed its workspace/);
+    await assert.rejects(sendWithAntigravityCli(answerWith([{ write: 'REQUEST.md' }]), spec('gemini-4-neon')), /changed its workspace/);
+    await assert.rejects(sendWithAntigravityCli(answerWith([{ tool: { kind: 'execute', title: 'Run curl https://example.com', status: 'completed' } }]), spec('gemini-4-neon')), /ran a tool of kind execute/);
+    // A denied web read that never ran is no tool run: the answer stands.
+    const denied = await sendWithAntigravityCli(answerWith([{ tool: { kind: 'fetch', title: 'Read https://www.reuters.com', status: 'failed' } }]), spec('gemini-4-neon'));
+    assert.deepEqual(JSON.parse(denied.text), ANSWER);
 
-    const timedOut = agyStandIn(dir, { result: AGY_TIMEOUT.stdout, stderr: AGY_TIMEOUT.stderr, code: 1 });
-    await assert.rejects(sendWithAntigravityCli(timedOut.program, spec('gemini-4-neon', { timeoutMs: 20_000 })), /did not finish within 20 seconds/);
+    await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, { signedOut: true }).program, spec('gemini-4-neon')), /not signed in; open agy once/);
+    await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, { steps: [{ stop: 'refusal' }] }).program, spec('gemini-4-neon')), /usage limit is reached/);
 
-    const signedOut = agyStandIn(dir, { result: agyResult({ status: 'ERROR', response: '', structured_output: undefined, error: 'authentication required: run agy to sign in' }), code: 1 });
-    await assert.rejects(sendWithAntigravityCli(signedOut.program, spec('gemini-4-neon')), /not signed in; open agy once/);
+    // agy's usage text names quota, which is no usage limit: the refusal reads as a stop.
+    const refused = sendWithAntigravityCli(agyStandIn(dir, { exitAtStart: { stderr: AGY_FLAG_REFUSAL, code: 2 } }).program, spec('gemini-4-neon'));
+    await assert.rejects(refused, (error: Error) => {
+      assert.equal(error.message, 'Antigravity stopped before it answered (exit code 2)');
+      return true;
+    });
 
-    await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, {}).program, spec('claude-opus-5-5')), /Gemini models only/);
+    const unoffered = agyStandIn(dir);
+    await assert.rejects(sendWithAntigravityCli(unoffered.program, spec('gemini-3.8-flash')), /does not offer gemini-3\.8-flash on this sign-in/);
+    assert.equal((unoffered.seen() as AgySeen).received.some(entry => entry.method === 'session/prompt'), false, 'no prompt is sent');
+
+    await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, { steps: [{ say: 'I could not read the files.' }, { stop: 'end_turn' }, { usage: AGY_USAGE }] }).program, spec('gemini-4-neon')), /without a JSON object/);
+
+    const hung = agyStandIn(dir, { steps: [{ hang: true }] });
+    await assert.rejects(sendWithAntigravityCli(hung.program, spec('gemini-4-neon', { timeoutMs: 1_500 })), /timed out after 2 seconds/);
+    assert.equal((hung.seen() as AgySeen).received.some(entry => entry.method === 'session/cancel'), true, 'the turn is cancelled');
+
+    await assert.rejects(sendWithAntigravityCli(agyStandIn(dir).program, spec('claude-opus-5-5')), /Gemini models only/);
 
     const marker = path.join(dir, 'agy-ran');
     const untouched = standIn(dir, 'agy-status', {}, `fs.writeFileSync(${JSON.stringify(marker)}, 'ran');`);
@@ -540,4 +672,47 @@ test('Spec antigravity-cli refusals: a changed workspace, a print timeout, a sig
     assert.equal(fs.existsSync(marker), false);
     assert.equal((await antigravityState(null)).state, 'off');
   });
+});
+
+test('Formal verification (bounded, every ordered choice of the four permission option kinds, 65 questions): the Antigravity route never allows a tool, picking a reject option when one is offered and otherwise cancelling', () => {
+  const kinds = ['allow_once', 'allow_always', 'reject_once', 'reject_always'];
+  const questions: string[][] = [];
+  const choose = (picked: string[]) => {
+    questions.push(picked);
+    for (const kind of kinds) if (!picked.includes(kind)) choose([...picked, kind]);
+  };
+  choose([]);
+  assert.equal(questions.length, 65);
+  for (const picked of questions) {
+    const options = picked.map(kind => ({ optionId: `${kind}-id`, name: kind, kind }));
+    const answer = permissionAnswer({ sessionId: 's', toolCall: { toolCallId: 'c', kind: 'edit' }, options });
+    const rejects = picked.filter(kind => kind.startsWith('reject_'));
+    if (rejects.length === 0) {
+      assert.deepEqual(answer, { outcome: { outcome: 'cancelled' } }, picked.join(', ') || 'no options');
+      continue;
+    }
+    // Reject once comes first when offered, so no rule is remembered.
+    const expected = picked.includes('reject_once') ? 'reject_once' : 'reject_always';
+    assert.deepEqual(answer, { outcome: { outcome: 'selected', optionId: `${expected}-id` } }, picked.join(', '));
+  }
+});
+
+test('Formal verification (bounded, every ACP tool kind at every status, named when the call starts or only then, 80 turns): an Antigravity answer is refused exactly when a tool that edits, deletes, moves, runs a command or fetches is reported completed', () => {
+  // The protocol's tool kinds and call statuses; the rule names the five kinds that change files or reach outside.
+  const kinds = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other'];
+  const forbidden = new Set(['edit', 'delete', 'move', 'execute', 'fetch']);
+  const statuses = ['pending', 'in_progress', 'completed', 'failed'];
+  let cases = 0;
+  for (const kind of kinds) {
+    for (const status of statuses) {
+      const inOne = [{ sessionUpdate: 'tool_call', toolCallId: 'call-0', kind, status }];
+      const later = [{ sessionUpdate: 'tool_call', toolCallId: 'call-0', kind, status: 'pending' }, { sessionUpdate: 'tool_call_update', toolCallId: 'call-0', status }];
+      for (const updates of [inOne, later]) {
+        cases++;
+        const expected = forbidden.has(kind) && status === 'completed' ? kind : null;
+        assert.equal(forbiddenRun(updates), expected, `${kind} ${status} in ${updates.length} updates`);
+      }
+    }
+  }
+  assert.equal(cases, 80);
 });

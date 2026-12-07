@@ -85,7 +85,7 @@ function collect(stream: NodeJS.ReadableStream, limit: number, onLimit: () => vo
   return state;
 }
 
-function killTree(pid: number) {
+export function killTree(pid: number) {
   if (process.platform === 'win32') {
     try {
       spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
