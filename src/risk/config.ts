@@ -33,7 +33,9 @@ export interface RiskConfig {
 
 interface Field { name: keyof RiskConfig; label: string; unit: string; gate: string; min: number; max: number; integer?: boolean; hundredths?: boolean }
 
-// Percentages are kept to two decimal places so every limit compares as whole basis points.
+// Percentages are kept to two decimal places so every limit compares as whole basis points. Each
+// ceiling bounds what one edit of this file can risk: no single stock above a quarter of equity, no
+// more than 50 positions, 200 orders or 24 re-plans a day, and no more than US$50 of AI a day.
 const FIELDS: Field[] = [
   { name: 'quoteMaxAgeSeconds', label: 'Oldest quote a buy may use', unit: 's', gate: '3 fresh inputs', min: 1, max: 600, integer: true },
   { name: 'entryMatchMin', label: 'Lowest Jev entry_match for a buy', unit: '', gate: '5 two signals', min: 0, max: 1 },
@@ -41,10 +43,10 @@ const FIELDS: Field[] = [
   { name: 'newsBlockScore', label: 'Contradicts or promotional score that blocks a buy', unit: '', gate: '5 two signals', min: 0, max: 1 },
   { name: 'newsBlockMinutes', label: 'How long such a news item blocks buys on its stock', unit: 'min', gate: '5 two signals', min: 0, max: 1440, integer: true },
   { name: 'escalateScore', label: 'Jev escalate score that asks for a re-plan', unit: '', gate: 'Jev fast lane', min: 0, max: 1 },
-  { name: 'maxEscalationsPerDay', label: 'Most Jev re-plan escalations in a London day', unit: 'escalations', gate: 'Jev fast lane', min: 0, max: 100, integer: true },
-  { name: 'perStockPct', label: 'Largest buy per stock', unit: '% of equity', gate: '6 size caps', min: 0.01, max: 100, hundredths: true },
+  { name: 'maxEscalationsPerDay', label: 'Most Jev re-plan escalations in a London day', unit: 'escalations', gate: 'Jev fast lane', min: 0, max: 24, integer: true },
+  { name: 'perStockPct', label: 'Largest buy per stock', unit: '% of equity', gate: '6 size caps', min: 0.01, max: 25, hundredths: true },
   { name: 'grossPct', label: 'Largest total invested', unit: '% of equity', gate: '6 size caps', min: 0.01, max: 100, hundredths: true },
-  { name: 'maxPositions', label: 'Most open positions', unit: 'positions', gate: '6 size caps', min: 1, max: 100, integer: true },
+  { name: 'maxPositions', label: 'Most open positions', unit: 'positions', gate: '6 size caps', min: 1, max: 50, integer: true },
   { name: 'dayLossPausePct', label: 'Day loss that pauses buys until the next day', unit: '% of day start', gate: '7 loss rules', min: 0.01, max: 100, hundredths: true },
   { name: 'drawdownHalvePct', label: 'Drawdown from peak that halves buy sizes', unit: '% of peak', gate: '7 loss rules', min: 0.01, max: 100, hundredths: true },
   { name: 'drawdownHaltPct', label: 'Drawdown from peak that closes all and halts', unit: '% of peak', gate: '7 loss rules', min: 0.01, max: 100, hundredths: true },
@@ -52,8 +54,8 @@ const FIELDS: Field[] = [
   { name: 'limitBandPct', label: 'Largest gap between limit and quote', unit: '% of quote', gate: '8 order shape', min: 0.01, max: 10, hundredths: true },
   { name: 'stopLossPct', label: 'Stop loss under the limit', unit: '%', gate: '8 order shape', min: 0.01, max: 50, hundredths: true },
   { name: 'takeProfitPct', label: 'Take profit over the limit', unit: '%', gate: '8 order shape', min: 0.01, max: 100, hundredths: true },
-  { name: 'maxOrdersPerDay', label: 'Most orders approved in a day, forced closes under the drawdown halt excepted', unit: 'orders', gate: '8 order shape', min: 0, max: 1000, integer: true },
-  { name: 'aiDailySpendCapUsd', label: 'AI spend a day before planning calls stop', unit: 'US$', gate: 'AI spend cap', min: 0, max: 1000, hundredths: true },
+  { name: 'maxOrdersPerDay', label: 'Most orders approved in a day, forced closes under the drawdown halt excepted', unit: 'orders', gate: '8 order shape', min: 0, max: 200, integer: true },
+  { name: 'aiDailySpendCapUsd', label: 'AI spend a day before planning calls stop', unit: 'US$', gate: 'AI spend cap', min: 0, max: 50, hundredths: true },
 ];
 
 export function parseRiskConfig(value: unknown): RiskConfig {
@@ -75,6 +77,9 @@ export function parseRiskConfig(value: unknown): RiskConfig {
   config.buyRatings = [...new Set(ratings)];
   const result = config as unknown as RiskConfig;
   if (result.drawdownHalvePct >= result.drawdownHaltPct) throw new RangeError('drawdownHalvePct must be under drawdownHaltPct');
+  if (result.perStockPct > result.grossPct) throw new RangeError('perStockPct must not be over grossPct');
+  if (result.dayLossPausePct > result.drawdownHaltPct) throw new RangeError('dayLossPausePct must not be over drawdownHaltPct');
+  if (result.invalidatedMax >= result.entryMatchMin) throw new RangeError('invalidatedMax must be under entryMatchMin');
   return result;
 }
 

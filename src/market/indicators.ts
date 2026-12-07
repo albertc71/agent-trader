@@ -64,6 +64,10 @@ export interface IndicatorInput {
 }
 
 const BAR_MS = 5 * 60_000;
+// The longest a market goes between sessions is 5 days: London's Christmas and Boxing Day falling on
+// a weekend move to Monday and Tuesday, so Friday's bar precedes Wednesday's session. One more day
+// is slack.
+const MAX_PRIOR_GAP_DAYS = 6;
 const day = (value: string) => new Date(value).toISOString().slice(0, 10);
 const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
 const sum = (candles: readonly Candle[]) => candles.reduce((total, candle) => total + candle.volume!, 0);
@@ -103,7 +107,12 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const today = local.date;
   const sorted = [...daily].sort((a, b) => Date.parse(a.fromDate) - Date.parse(b.fromDate));
   const current = sorted.length > 0 && day(sorted[sorted.length - 1].fromDate) === today ? sorted[sorted.length - 1] : null;
-  const complete = current ? sorted.slice(0, -1) : sorted;
+  // A daily history whose newest finished bar is more than MAX_PRIOR_GAP_DAYS before today has
+  // stopped updating: its prior day, averages and ATR describe an older market, so they are unknown.
+  const finishedBars = current ? sorted.slice(0, -1) : sorted;
+  const newestFinished = finishedBars.length > 0 ? finishedBars[finishedBars.length - 1] : null;
+  const stale = newestFinished !== null && Date.parse(today) - Date.parse(day(newestFinished.fromDate)) > MAX_PRIOR_GAP_DAYS * 86_400_000;
+  const complete = stale ? [] : finishedBars;
   const prior = complete.length > 0 ? complete[complete.length - 1] : null;
 
   // Regular-session 5-minute bars, grouped by the exchange's local date, oldest first.

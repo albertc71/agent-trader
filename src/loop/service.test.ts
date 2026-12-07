@@ -414,6 +414,7 @@ async function recordedJourney(identity: VenueIdentity) {
           chartCondition: true,
           entryMatch: 0.9,
           invalidated: 0.05,
+          chartScreenedAt: new Date(nowMs - 60_000).toISOString(),
           news: [],
         },
         plan: { date: '2026-12-07', market: 'us', ratings: { AAPL: 'Buy' } },

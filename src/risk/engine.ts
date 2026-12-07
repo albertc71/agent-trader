@@ -54,9 +54,10 @@ export interface StockInputs {
   eligibility: { instrument: InstrumentKey; minimumCents: number | null; maxUnits: number | null; fractionalUnits: boolean } | null;
   // The code's own chart condition, computed from candles.
   chartCondition: boolean;
-  // Jev's entry_match and invalidated for the stock's latest chart check.
+  // Jev's entry_match and invalidated for the stock's latest chart check, and when that check ran.
   entryMatch: number | null;
   invalidated: number | null;
+  chartScreenedAt: string | null;
   // Screened news items about this stock.
   news: NewsItem[];
 }
@@ -153,6 +154,10 @@ function drawdownBps(loss: LossState) {
   return Math.max(0, Math.floor((peak - loss.lastCents) * 10_000 / peak));
 }
 
+// A Jev chart check older than one 5-minute screening cycle plus a minute of polling slack no
+// longer describes the chart a buy would be placed on.
+export const CHART_SCREEN_MAX_AGE_MS = 6 * 60_000;
+
 const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
   // 1 kill switch
   ({ killSwitch }) => killSwitch.on ? { block: `Kill switch on: ${killSwitch.reasons.join('; ')}` } : null,
@@ -172,6 +177,11 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     const age = now.getTime() - quoteAt;
     if (age >= config.quoteMaxAgeSeconds * 1000) return { block: `Quote is ${Math.floor(age / 1000)} s old` };
     if (age < -config.quoteMaxAgeSeconds * 1000) return { block: 'Quote is dated in the future' };
+    // Cash, positions and held orders size the buy, so the portfolio is held to the quote's age.
+    const readAt = typeof inputs.account?.at === 'string' ? Date.parse(inputs.account.at) : NaN;
+    if (!Number.isFinite(readAt)) return { block: 'The portfolio reading has no time' };
+    const readAge = now.getTime() - readAt;
+    if (readAge >= config.quoteMaxAgeSeconds * 1000) return { block: `Portfolio was read ${Math.floor(readAge / 1000)} s ago` };
     const plan = inputs.plan;
     if (!plan) return { block: 'No plan' };
     if (plan.date !== londonDate(now) || plan.market !== marketOf(proposal.symbol)) return { block: `Plan is for ${plan.date} ${plan.market}, not the current ${londonDate(now)} ${marketOf(proposal.symbol)} session` };
@@ -192,6 +202,11 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     const match = inputs.stock.entryMatch;
     if (match !== null && match !== undefined && !score(match)) return { block: `Jev entry_match ${match} is not a score from 0 to 1` };
     if (typeof match !== 'number' || !(match >= config.entryMatchMin)) return { block: `Jev entry_match ${match ?? 'missing'} is under ${config.entryMatchMin}` };
+    const screenedAt = typeof inputs.stock.chartScreenedAt === 'string' ? Date.parse(inputs.stock.chartScreenedAt) : NaN;
+    if (!Number.isFinite(screenedAt)) return { block: 'Jev chart check has no time' };
+    const screenAge = now.getTime() - screenedAt;
+    if (screenAge >= CHART_SCREEN_MAX_AGE_MS) return { block: `Jev chart check is ${Math.floor(screenAge / 60_000)} min old` };
+    if (screenAge < -CHART_SCREEN_MAX_AGE_MS) return { block: 'Jev chart check is dated in the future' };
     const invalidated = inputs.stock.invalidated;
     if (invalidated !== null && invalidated !== undefined && !score(invalidated)) return { block: `Jev invalidated ${invalidated} is not a score from 0 to 1` };
     if (typeof invalidated !== 'number' || !(invalidated <= config.invalidatedMax)) return { block: `Jev invalidated ${invalidated ?? 'missing'} is over ${config.invalidatedMax}` };

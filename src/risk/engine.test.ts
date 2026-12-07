@@ -43,12 +43,17 @@ const BLOCKS: [string, (input: CheckInputs, proposal: Proposal) => void, string]
   ['not currently tradable on eToro', input => { input.stock.currentlyTradable = false; }, '2: The venue says the stock is not currently tradable'],
   ['quote 60 s old', input => { input.stock.quote!.at = '2026-12-04T14:59:00Z'; }, '3: Quote is 60 s old'],
   ['no quote', input => { input.stock.quote = null; }, '3: No quote'],
+  // Phase 0 freshness: the portfolio that sizes the buy is held to the quote's 60 s.
+  ['portfolio read 60 s ago', input => { input.account.at = '2026-12-04T14:59:00Z'; }, '3: Portfolio was read 60 s ago'],
   ['plan from yesterday', input => { input.plan!.date = '2026-12-03'; }, '3: Plan is for 2026-12-03 us, not the current 2026-12-04 us session'],
   ['plan for the UK session', input => { input.plan!.market = 'uk'; }, '3: Plan is for 2026-12-04 uk, not the current 2026-12-04 us session'],
   ['rated Hold', input => { input.plan!.ratings.AAPL = 'Hold'; }, '4: Plan rates AAPL Hold'],
   ['a sell, which would open a short', (_input, proposal) => { proposal.side = 'sell'; }, '4: Only buys are allowed; a sell would open a short'],
   ['chart condition false: news alone never buys', input => { input.stock.chartCondition = false; input.stock.entryMatch = 0.99; }, '5: Chart condition is false'],
   ['entry_match 0.79', input => { input.stock.entryMatch = 0.79; }, '5: Jev entry_match 0.79 is under 0.8'],
+  // Phase 0 freshness: Jev's chart check must be from the last 5-minute cycle plus a minute.
+  ['a Jev chart check 6 minutes old', input => { input.stock.chartScreenedAt = '2026-12-04T14:54:00Z'; }, '5: Jev chart check is 6 min old'],
+  ['a Jev chart check with no time', input => { input.stock.chartScreenedAt = null; }, '5: Jev chart check has no time'],
   ['invalidated 0.31', input => { input.stock.invalidated = 0.31; }, '5: Jev invalidated 0.31 is over 0.3'],
   ['a promotional item 10 minutes old', input => { input.stock.news = [{ at: '2026-12-04T14:50:00Z', contradicts: 0.1, promotional: 0.92 }]; }, '5: A news item from 2026-12-04T14:50:00Z is promotional (0.92)'],
   ['a contradicting item 30 minutes old', input => { input.stock.news = [{ at: '2026-12-04T14:30:00Z', contradicts: 0.7, promotional: 0 }]; }, '5: A news item from 2026-12-04T14:30:00Z contradicts the stock (0.7)'],
@@ -279,6 +284,8 @@ test('Spec daily count: the 21st order in a day is blocked, and the next day ord
   const monday = inputs();
   monday.plan!.date = '2026-12-07';
   monday.stock.quote!.at = '2026-12-07T14:59:50Z';
+  monday.stock.chartScreenedAt = '2026-12-07T14:57:00Z';
+  monday.account.at = '2026-12-07T14:59:40Z';
   assert.equal(engine.check({ ...AAPL_BUY, notionalCents: 10_000 }, monday).approved, true);
 });
 
@@ -520,8 +527,20 @@ test('Spec loss rules: a 2% day loss pauses buys until the next London day', t =
   clock.now = new Date('2026-12-05T00:00:30Z');
   input.plan!.date = '2026-12-05';
   input.stock.quote!.at = '2026-12-05T00:00:10Z';
+  input.stock.chartScreenedAt = '2026-12-04T23:58:00Z';
+  input.account.at = '2026-12-05T00:00:20Z';
   assert.equal(engine.check(AAPL_BUY, input).approved, true);
 });
+
+// Inputs for a check at the given moment of 4 December: a quote 10 s and a Jev chart check 2 min
+// before it, both inside Gate 3's and Gate 5's age limits.
+function checkedAt(clock: { now: Date }, iso: string) {
+  clock.now = new Date(iso);
+  const input = inputs();
+  input.stock.quote!.at = new Date(clock.now.getTime() - 10_000).toISOString();
+  input.stock.chartScreenedAt = new Date(clock.now.getTime() - 120_000).toISOString();
+  return input;
+}
 
 // Inputs for a check at 15:00 London time on another day, with that day's plan and a fresh quote.
 function onDay(clock: { now: Date }, day: string, equityCents: number) {
@@ -530,6 +549,7 @@ function onDay(clock: { now: Date }, day: string, equityCents: number) {
   input.plan!.date = day;
   input.stock.quote!.at = `${day}T14:59:50Z`;
   input.account.at = `${day}T14:59:40Z`;
+  input.stock.chartScreenedAt = `${day}T14:57:00Z`;
   input.account.equityCents = equityCents;
   input.account.positions = [{ positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 }];
   return input;
@@ -913,9 +933,10 @@ test('Spec loss rules: a snapshot read before London midnight that arrives after
   engine.markEquity(reading('2026-12-05T00:01:00Z', 9_900_000));
   // US$96,500 is 2.53% under the day's first reading of US$99,000 and 3.5% under the peak.
   const input = inputs();
-  input.account = reading('2026-12-05T00:04:00Z', 9_650_000);
+  input.account = reading('2026-12-05T00:04:10Z', 9_650_000);
   input.plan!.date = '2026-12-05';
   input.stock.quote!.at = '2026-12-05T00:04:50Z';
+  input.stock.chartScreenedAt = '2026-12-05T00:02:00Z';
   assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '7: Buys paused after a 2% day loss until the next day');
 });
 
@@ -950,8 +971,9 @@ test('Spec loss rules: a reading taken before a restart that arrives after it do
   // US$90,500 read after it: 9.5% under that old peak must not halve sizes.
   assert.equal(engine.markEquity(reading('2026-12-04T13:00:00Z', 10_000_000)).drawdownBps, 0);
   const input = inputs();
-  input.account = reading('2026-12-04T15:02:00Z', 9_000_000);
+  input.account = reading('2026-12-04T15:02:10Z', 9_000_000);
   input.stock.quote!.at = '2026-12-04T15:02:50Z';
+  input.stock.chartScreenedAt = '2026-12-04T15:01:00Z';
   assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '7: Buys paused after a 2% day loss until the next day');
   assert.equal(store.lossHalted(), false);
   assert.equal(store.lossState().peakCents, 9_050_000);
@@ -1051,25 +1073,26 @@ test('Spec loss rules: two different equities read at the same time cannot be or
 
 test('Spec loss rules: two different equities read at the same time give the same buy decision in either arrival order, and a strictly later reading decides afresh', t => {
   for (const order of [[10_000_000, 9_400_000], [9_400_000, 10_000_000]]) {
-    const { engine, store } = engineFor(t);
+    const { engine, store, clock } = engineFor(t, { now: new Date('2026-12-04T08:00:20Z') });
     engine.markEquity(reading('2026-12-03T15:00:00Z', 10_000_000));
     // The day's opening read twice at 08:00: US$94,000 is 6% under the US$100,000 peak of the day before.
     for (const equity of order) engine.markEquity(reading('2026-12-04T08:00:00Z', equity));
-    const input = inputs();
+    const input = checkedAt(clock, '2026-12-04T08:00:20Z');
     input.account = reading('2026-12-04T08:00:00Z', 9_400_000);
     const tied = engine.check(AAPL_BUY, input);
     assert.equal(store.lossState().lastCents, 9_400_000, `${order}`);
     assert.equal(store.lossState().pausedDay, null, `${order}`);
     assert.equal(tied.approved, true, `${order}`);
     assert.deepEqual(tied.clamps.filter(clamp => clamp.gate === 7).map(clamp => clamp.limit), ['5% drawdown halves sizes'], `${order}`);
-    input.account = reading('2026-12-04T09:00:00Z', 10_000_000);
-    assert.deepEqual(engine.check(AAPL_BUY, input).clamps.filter(clamp => clamp.gate === 7), [], `${order}`);
+    const later = checkedAt(clock, '2026-12-04T09:00:20Z');
+    later.account = reading('2026-12-04T09:00:00Z', 10_000_000);
+    assert.deepEqual(engine.check(AAPL_BUY, later).clamps.filter(clamp => clamp.gate === 7), [], `${order}`);
   }
   for (const order of [[10_000_000, 9_400_000], [9_400_000, 10_000_000]]) {
-    const { engine, store } = engineFor(t);
+    const { engine, store, clock } = engineFor(t, { now: new Date('2026-12-04T08:00:20Z') });
     // With no reading before them, the two 08:00 readings are not a fall from a peak.
     for (const equity of order) engine.markEquity(reading('2026-12-04T08:00:00Z', equity));
-    const input = inputs();
+    const input = checkedAt(clock, '2026-12-04T08:00:20Z');
     input.account = reading('2026-12-04T08:00:00Z', 9_400_000);
     assert.equal(store.lossState().lastCents, 9_400_000, `${order}`);
     assert.deepEqual(engine.check(AAPL_BUY, input).clamps.filter(clamp => clamp.gate === 7), [], `${order}`);
@@ -1148,13 +1171,13 @@ test('Spec loss rules: a reading with the restart\'s own time belongs to before 
 });
 
 test('Spec loss rules: a delayed reading higher than the peak before the latest one raises it, so a 5.5% drawdown halves the next buy', t => {
-  const { engine } = engineFor(t);
+  const { engine, clock } = engineFor(t, { now: new Date('2026-12-04T14:00:20Z') });
   engine.markEquity(reading('2026-12-04T10:00:00Z', 9_600_000));
   engine.markEquity(reading('2026-12-04T14:00:00Z', 9_450_000));
   // Read at noon and arriving late, US$100,000 puts the latest US$94,500 5.5% under it; the day
   // started at US$96,000, so the fall from the start is 1.56% and buys are not paused.
   assert.equal(engine.markEquity(reading('2026-12-04T12:00:00Z', 10_000_000)).drawdownBps, 550);
-  const input = inputs();
+  const input = checkedAt(clock, '2026-12-04T14:00:20Z');
   input.account = reading('2026-12-04T14:00:00Z', 9_450_000);
   const verdict = engine.check(AAPL_BUY, input);
   assert.deepEqual(verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[7, 400_000, 200_000]]);
@@ -1169,13 +1192,14 @@ test('Spec loss rules: a delayed reading reports the drawdown of the latest equi
 });
 
 test('Spec loss rules: a check passed a portfolio older than the latest one still halves the buy by the latest equity', t => {
-  const { engine } = engineFor(t);
+  const { engine, clock } = engineFor(t, { now: new Date('2026-12-04T14:00:30Z') });
   engine.markEquity(reading('2026-12-04T10:00:00Z', 9_600_000));
-  engine.markEquity(reading('2026-12-04T14:00:00Z', 9_450_000));
-  engine.markEquity(reading('2026-12-04T12:00:00Z', 10_000_000));
-  // The portfolio read at noon shows no fall, but the latest US$94,500 is 5.5% under the noon peak.
-  const input = inputs();
-  input.account = reading('2026-12-04T12:00:00Z', 10_000_000);
+  engine.markEquity(reading('2026-12-04T14:00:20Z', 9_450_000));
+  engine.markEquity(reading('2026-12-04T14:00:00Z', 10_000_000));
+  // The portfolio read at 14:00:00 shows no fall, but the latest US$94,500, read 20 s after it, is
+  // 5.5% under that peak.
+  const input = checkedAt(clock, '2026-12-04T14:00:30Z');
+  input.account = reading('2026-12-04T14:00:00Z', 10_000_000);
   const verdict = engine.check(AAPL_BUY, input);
   assert.deepEqual(verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[7, 400_000, 200_000]]);
 });
@@ -1252,6 +1276,7 @@ for (const kind of ['buy', 'close'] as const) {
     const input = inputs();
     input.account.at = '2026-12-04T23:59:25Z';
     input.stock.quote!.at = '2026-12-04T23:59:20Z';
+    input.stock.chartScreenedAt = '2026-12-04T23:58:00Z';
     const placing = kind === 'buy' ? engine.placeBuy(journal, broker, AAPL_BUY, input) : engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001));
     await waitThenEngage(() => undefined);
     const placed = await placing;

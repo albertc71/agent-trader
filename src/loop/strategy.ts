@@ -24,19 +24,27 @@ export function evaluateChartCondition(entryCondition: EntryCondition, snapshot:
   }
 }
 
-// Conviction (0..1) times the per-stock cap (e.g. 5% of equity), floored to whole US cents.
+// Conviction (0..1) times the stock's share of equity, floored to whole US cents. The share is the
+// plan's positionSharePct when it gives one, never more than the per-stock cap (e.g. 5% of equity):
+// the plan may size a stock below the cap but not above it.
 export function sizeProposalCents(params: {
   equityCents: number;
   perStockPct: number;
   conviction: number;
+  positionSharePct?: number | null;
   maxOrderCents?: number | null;
 }): number {
-  const { equityCents, perStockPct, conviction, maxOrderCents } = params;
+  const { equityCents, perStockPct, conviction, positionSharePct, maxOrderCents } = params;
   if (!Number.isSafeInteger(equityCents) || equityCents <= 0) return 0;
   if (typeof perStockPct !== 'number' || !Number.isFinite(perStockPct) || perStockPct <= 0) return 0;
   if (typeof conviction !== 'number' || !Number.isFinite(conviction) || conviction <= 0) return 0;
+  let sharePct = perStockPct;
+  if (positionSharePct != null) {
+    if (typeof positionSharePct !== 'number' || !Number.isFinite(positionSharePct) || positionSharePct <= 0) return 0;
+    sharePct = Math.min(perStockPct, positionSharePct);
+  }
   const clampedConviction = Math.min(1, conviction);
-  const maxStockCents = Math.floor((equityCents * Math.round(perStockPct * 100)) / 10_000);
+  const maxStockCents = Math.floor((equityCents * Math.round(sharePct * 100)) / 10_000);
   const sized = Math.floor(maxStockCents * clampedConviction);
   if (typeof maxOrderCents === 'number' && Number.isSafeInteger(maxOrderCents) && maxOrderCents > 0) {
     return Math.min(sized, maxOrderCents);
@@ -119,6 +127,7 @@ export function evaluateBuyCandidate(params: {
     equityCents: account.equityCents,
     perStockPct: riskConfig.perStockPct,
     conviction: planned.conviction,
+    positionSharePct: planned.positionSharePct,
     maxOrderCents,
   });
   if (notionalCents <= 0) {

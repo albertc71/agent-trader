@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { londonDate } from '../risk/store.ts';
+import { CHART_SCREEN_MAX_AGE_MS } from '../risk/engine.ts';
 import type { CloseMarket, HeldPosition, NewsItem, RiskEngine } from '../risk/engine.ts';
 import type { BrokerAdapter } from '../broker/adapter.ts';
 import type { Journal } from '../orders/journal.ts';
@@ -12,8 +13,8 @@ import type { NewsPolicyAction, NewsPolicyThresholds } from './policy.ts';
 // Persists Jev fast-lane screening results, enforces the daily re-plan cap atomically across
 // concurrent runs or restarts, and feeds recent news/chart scores to the risk engine's Gate 5.
 
-// One 5-minute screening cycle plus 1 minute of polling slack; older chart screens are stale.
-export const DEFAULT_CHART_MAX_AGE_MS = 6 * 60_000;
+// The risk engine's own limit, so a screen the loop reads as fresh is one Gate 5 accepts.
+export const DEFAULT_CHART_MAX_AGE_MS = CHART_SCREEN_MAX_AGE_MS;
 const FUTURE_SLACK_MS = 60_000;
 
 const SCHEMA = `

@@ -103,6 +103,7 @@ const stockInputs: StockInputs = {
   chartCondition: true,
   entryMatch: 0.9,
   invalidated: 0.1,
+  chartScreenedAt: '2026-12-07T14:58:00.000Z',
   news: [],
 };
 
@@ -114,6 +115,15 @@ test('Spec sizer: conviction times 5% per-stock cap', () => {
   assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: -0.5 }), 0);
   assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 0.8, maxOrderCents: 1_000 }), 1_000);
   assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 0.1, maxOrderCents: 10_000 }), 5_000);
+});
+
+// Intent (Phase 0: fix the dead positionSharePct): the plan's share sizes the buy, capped at perStockPct.
+test('Spec sizer: the plan positionSharePct sizes below the per-stock cap, never above it, and 0 means no buy', () => {
+  // US$10,000 equity: a 2.5% share at conviction 0.8 is 250.00 x 0.8 = 200.00.
+  assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 0.8, positionSharePct: 2.5 }), 20_000);
+  // A share above the 5% cap is held to 500.00 x 0.8 = 400.00.
+  assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 0.8, positionSharePct: 7 }), 40_000);
+  assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 0.8, positionSharePct: 0 }), 0);
 });
 
 test('Spec chart conditions: matches each EntryCondition against code buckets', () => {

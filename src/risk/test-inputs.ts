@@ -30,13 +30,14 @@ export const stock = (): StockInputs => ({
   chartCondition: true,
   entryMatch: 0.86,
   invalidated: 0.1,
+  chartScreenedAt: '2026-12-04T14:57:00Z',
   news: [],
 });
 
 // Vodafone on the London session: quoted in pence, with the pound at US$1.2715, so one penny is
 // US$0.012715.
 export const VOD_BUY: Proposal = { side: 'buy', symbol: 'VOD.L', instrument: etoro(3001), notionalCents: 300_000, limitRate: 72.4 };
-export const vodStock = (): StockInputs => ({ ...stock(), symbol: 'VOD.L', instrument: etoro(3001), quote: { instrument: etoro(3001), ask: 72.36, bid: 72.3, at: '2026-12-04T10:59:40Z' },
+export const vodStock = (): StockInputs => ({ ...stock(), symbol: 'VOD.L', instrument: etoro(3001), quote: { instrument: etoro(3001), ask: 72.36, bid: 72.3, at: '2026-12-04T10:59:40Z' }, chartScreenedAt: '2026-12-04T10:57:00Z',
   usdPerQuoteUnit: 0.012715, eligibility: { instrument: etoro(3001), minimumCents: 1000, maxUnits: 10_000, fractionalUnits: true } });
 export const VOD_NOW = new Date('2026-12-04T11:00:00Z');
 // The portfolio as read 20 s before VOD_NOW.

@@ -183,3 +183,15 @@ test('Spec indicators: without the opening bar the session open is unknown', () 
   const aapl = computeIndicators({ market: 'US', daily, fiveMinute, quote: null, now: new Date(now) });
   assert.deepEqual([aapl.sessionOpen, aapl.gapAtr, aapl.sessionComplete], [null, null, false]);
 });
+
+// Intent (Phase 0: daily-bar recency): a daily history that stopped updating must not pass off an
+// old day as the prior day. The AAPL fixture's newest finished bar is Thursday 3 Dec 2026.
+test('Spec indicators: a daily history last updated more than 6 days ago gives no prior day, averages or ATR', () => {
+  const { daily } = fixture.cases.AAPL;
+  // Wednesday 9 Dec is 6 days on: Thursday still counts.
+  const sixDays = computeIndicators({ market: 'US', daily, fiveMinute: [], quote: null, now: new Date('2026-12-09T15:00:00Z') });
+  assert.deepEqual([sixDays.priorHigh, sixDays.priorLow, sixDays.priorClose], [237.80, 231.93, 236.40]);
+  // Thursday 10 Dec is 7 days on: the history has stopped.
+  const sevenDays = computeIndicators({ market: 'US', daily, fiveMinute: [], quote: null, now: new Date('2026-12-10T15:00:00Z') });
+  assert.deepEqual([sevenDays.priorHigh, sevenDays.priorLow, sevenDays.priorClose, sevenDays.average20, sevenDays.atr14], [null, null, null, null, null]);
+});

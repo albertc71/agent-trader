@@ -456,7 +456,9 @@ export function createTradingService(options: TradingServiceOptions) {
         },
       });
       if (exitResult.placed) {
-        if (exitResult.closeResult.approved) {
+        // An approved close whose send was refused reached no one, so the exit stays pending.
+        const sent = exitResult.closeResult.approved && exitResult.closeResult.intent?.state !== 'refused';
+        if (sent) {
           loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
         }
         loopStore.logEvent(at, 'early-exit', heldPos.symbol, label, JSON.stringify(exitResult.closeResult));
@@ -667,32 +669,37 @@ export function createTradingService(options: TradingServiceOptions) {
         const gbpUsd = needsGbpUsd ? await getGbpUsdRate() : null;
         const { account, valuationComplete, valuationGaps } = await buildAccountInputs(portfolio, gbpUsd);
 
+        const forceClose = async (positions: HeldPosition[]) => {
+          for (const pos of positions) {
+            const nativeId = broker.native(pos.instrument);
+            if (!pos.instrument || nativeId === null) continue;
+            const open = sessionState(marketStore, nativeId, at) === 'open';
+            const elig = eligibilityBySymbol.get(pos.symbol);
+            try {
+              await riskEngine.placeClose(journal, broker, pos, {
+                instrument: pos.instrument,
+                exchangeOpen: open,
+                currentlyTradable: elig?.canClose ?? true,
+              });
+            } catch (error) {
+              loopStore.logEvent(at, 'error', pos.symbol, 'Forced close skipped', error instanceof Error ? error.message : 'unknown');
+            }
+          }
+        };
+
         if (!valuationComplete) {
           lastError = `Incomplete position valuation in USD (${valuationGaps.join('; ')}); skipping equity mark and new buys`;
           if (!valuationErrorLogged) {
             loopStore.logEvent(at, 'error', null, lastError);
             valuationErrorLogged = true;
           }
+          // Equity cannot be marked without every position's value, but a drawdown halt already in
+          // force needs none: it closes every position this fresh portfolio read lists.
+          if (riskStore.lossHalted()) await forceClose(account.positions);
         } else {
           valuationErrorLogged = false;
           const equityResult = riskEngine.markEquity(account);
-          if (equityResult.closeAll.length > 0) {
-            for (const pos of equityResult.closeAll) {
-              const nativeId = broker.native(pos.instrument);
-              if (!pos.instrument || nativeId === null) continue;
-              const open = sessionState(marketStore, nativeId, at) === 'open';
-              const elig = eligibilityBySymbol.get(pos.symbol);
-              try {
-                await riskEngine.placeClose(journal, broker, pos, {
-                  instrument: pos.instrument,
-                  exchangeOpen: open,
-                  currentlyTradable: elig?.canClose ?? true,
-                });
-              } catch (error) {
-                loopStore.logEvent(at, 'error', pos.symbol, 'Forced close skipped', error instanceof Error ? error.message : 'unknown');
-              }
-            }
-          }
+          if (equityResult.closeAll.length > 0) await forceClose(equityResult.closeAll);
         }
 
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
@@ -708,11 +715,15 @@ export function createTradingService(options: TradingServiceOptions) {
 
         await screenNewsWithJev(account, snapshotsBySymbol);
 
-        // Retry any blocked same-day early exits only for the specific positionId held when news arrived,
-        // and only when the exchange is open, close-eligible, and kill switch is off.
-        for (const pending of loopStore.pendingEarlyExits(today)) {
+        // Retry any blocked early exit only for the specific positionId held when news arrived, and only
+        // when the exchange is open, close-eligible, and kill switch is off. One whose position is gone
+        // is dropped.
+        for (const pending of loopStore.pendingEarlyExits()) {
           const heldPos = account.positions.find(p => p.symbol === pending.symbol && p.positionId === pending.positionId);
-          if (!heldPos) continue;
+          if (!heldPos) {
+            loopStore.dropPendingEarlyExit(pending.symbol, pending.positionId);
+            continue;
+          }
           await tryEarlyExitForPosition({
             heldPos,
             today,
@@ -768,6 +779,7 @@ export function createTradingService(options: TradingServiceOptions) {
                 : false,
               entryMatch: chartScreen?.entryMatch ?? null,
               invalidated: chartScreen?.invalidated ?? null,
+              chartScreenedAt: chartScreen?.screenedAt ?? null,
               news,
             };
 

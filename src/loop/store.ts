@@ -64,7 +64,11 @@ export function openLoopStore(dbPath: string) {
   const hasExitStmt = db.prepare('SELECT 1 FROM submitted_early_exits WHERE london_date = ? AND symbol = ? AND position_id = ? LIMIT 1');
   const markExitStmt = db.prepare('INSERT OR IGNORE INTO submitted_early_exits (london_date, symbol, position_id, submitted_at) VALUES (?, ?, ?, ?)');
   const addPendingExitStmt = db.prepare('INSERT OR IGNORE INTO pending_early_exits (london_date, symbol, position_id, created_at) VALUES (?, ?, ?, ?)');
-  const listPendingExitStmt = db.prepare('SELECT symbol, position_id FROM pending_early_exits WHERE london_date = ?');
+  // A pending early exit stays until a close is sent for that position, whichever London day it was
+  // raised on, so an exit blocked by a closed market at 23:59 is still tried after midnight.
+  const listPendingExitStmt = db.prepare(`SELECT DISTINCT p.symbol, p.position_id FROM pending_early_exits p
+    WHERE NOT EXISTS (SELECT 1 FROM submitted_early_exits s WHERE s.symbol = p.symbol AND s.position_id = p.position_id)`);
+  const dropPendingExitStmt = db.prepare('DELETE FROM pending_early_exits WHERE symbol = ? AND position_id = ?');
   const insertEventStmt = db.prepare('INSERT INTO loop_events (at, kind, symbol, summary, detail) VALUES (?, ?, ?, ?, ?)');
   const listEventsStmt = db.prepare('SELECT seq, at, kind, symbol, summary, detail FROM loop_events ORDER BY seq DESC LIMIT ?');
 
@@ -90,8 +94,11 @@ export function openLoopStore(dbPath: string) {
     addPendingEarlyExit(day: string, symbol: string, positionId: number, at: string) {
       addPendingExitStmt.run(day, symbol, positionId, at);
     },
-    pendingEarlyExits(day: string): { symbol: string; positionId: number }[] {
-      return (listPendingExitStmt.all(day) as { symbol: string; position_id: number }[]).map(r => ({
+    dropPendingEarlyExit(symbol: string, positionId: number) {
+      dropPendingExitStmt.run(symbol, positionId);
+    },
+    pendingEarlyExits(): { symbol: string; positionId: number }[] {
+      return (listPendingExitStmt.all() as { symbol: string; position_id: number }[]).map(r => ({
         symbol: r.symbol,
         positionId: r.position_id,
       }));

@@ -31,6 +31,7 @@ function dayInputs(day: number): { now: Date; input: CheckInputs } {
   input.plan!.date = now.toISOString().slice(0, 10);
   input.stock.quote!.at = new Date(now.getTime() - 5_000).toISOString();
   input.account.at = new Date(now.getTime() - 20_000).toISOString();
+  input.stock.chartScreenedAt = new Date(now.getTime() - 120_000).toISOString();
   return { now, input };
 }
 
