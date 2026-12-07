@@ -2,12 +2,13 @@
 // 1,2,6,11; filled 3; partial 5; rejected 4; cancelled 7,8; terminal 9,10), closed-state-wins and both
 // positionID spellings; opens are limitIOC buys, leverage 1, settlementType real, orderCurrency usd,
 // with stopLossRate and takeProfitRate. Fixtures are eToro's live Demo answers recorded by practice-desk
-// on 5 Dec 2026, or eToro's reference examples where no live answer was recorded.
+// on 5 Dec 2026 and from the closed-trade history on 7 Dec 2026, or eToro's reference examples where
+// no live answer was recorded.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from './broker.ts';
 import { documentedHistoryTrade } from './documented-history.ts';
-import { recordedCloseLookup, recordedOpenLookup } from './recorded-lookups.ts';
+import { recordedCloseLookup, recordedHistoryTrade, recordedOpenLookup } from './recorded-lookups.ts';
 import { NotSentError } from '../../errors.ts';
 import type { SendInput } from './transport.ts';
 import type { InstrumentKey, OpenOrder } from '../../adapter.ts';
@@ -309,10 +310,11 @@ test('Spec venue closes: a closed trade is read with its close rate, time, net p
     closedAt: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53, exit: 'stop-loss', netProfitUsd: -1.1775, feesUsd: 0 });
 });
 
-test('Spec venue closes: a trade without a stop or a target is another close at any rate', () => {
-  const { trades } = parseTradeHistory([{ ...documentedHistoryTrade({ positionId: 3653860078, closeRate: 300, closeTimestamp: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53 }),
-    stopLossRate: 0, takeProfitRate: null }]);
-  assert.deepEqual(trades.map(trade => [trade.exit, trade.stopLossRate, trade.takeProfitRate]), [['other', null, null]]);
+// Intent (review finding): eToro's live history writes a trade's stop as 0.0001 and its target as 0
+// where it holds neither; the trade reads with no stop and no target, as another close.
+test("Spec venue closes: eToro's live row with its placeholders for no stop and no target reads with neither, as another close", () => {
+  assert.deepEqual(parseTradeHistory([recordedHistoryTrade]), { rows: 1, trades: [{ positionId: 3653860078, instrument: 'etoro:1001', units: 0.25,
+    closeRate: 235.69, closedAt: '2026-12-04T02:21:02.947Z', stopLossRate: null, takeProfitRate: null, exit: 'other', netProfitUsd: -0.21, feesUsd: 0 }] });
 });
 
 // Intent: only long, unleveraged trades are this app's, the only kind its buys open.

@@ -176,6 +176,9 @@ export function parseCloseLookup(answer: unknown, orderId: number): CloseState {
 // opens; a trade missing any required field is left out. rows counts every trade in the answer,
 // read or not.
 export function parseTradeHistory(answer: unknown): { trades: ClosedPosition[]; rows: number } {
+  // A stop of 0.0001 or under and a target of 0 are eToro's placeholders, as every row of its live
+  // Demo history of 7 Dec 2026 shows, not rates a stock trades at: they read as no stop and no target.
+  const NO_STOP_RATE = 0.0001;
   if (!Array.isArray(answer)) throw new TypeError('Incomplete trade history');
   const trades: ClosedPosition[] = [];
   for (const item of answer) {
@@ -186,7 +189,7 @@ export function parseTradeHistory(answer: unknown): { trades: ClosedPosition[]; 
     if (!positiveInt(positionId) || !positiveInt(instrumentId) || trade.isBuy !== true || trade.leverage !== 1 ||
         !positiveNumber(trade.units) || !positiveNumber(trade.closeRate) || !time(trade.closeTimestamp) ||
         typeof trade.netProfit !== 'number' || !Number.isFinite(trade.netProfit)) continue;
-    const stopLossRate = positiveNumber(trade.stopLossRate) ? trade.stopLossRate : null;
+    const stopLossRate = positiveNumber(trade.stopLossRate) && trade.stopLossRate > NO_STOP_RATE ? trade.stopLossRate : null;
     const takeProfitRate = positiveNumber(trade.takeProfitRate) ? trade.takeProfitRate : null;
     trades.push({ positionId, instrument: etoroKey(instrumentId), units: trade.units, closeRate: trade.closeRate,
       closedAt: trade.closeTimestamp, stopLossRate, takeProfitRate, exit: venueExit(trade.closeRate, stopLossRate, takeProfitRate),

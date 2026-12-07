@@ -1,8 +1,8 @@
-// Closed trades in the field spellings eToro's reference documents for the Demo closed-trade
-// history. The reference gives no example answer and no live answer has been recorded, so each row
-// is the recorded 0.25-unit AAPL buy of 4 Dec 2026 (see recorded-lookups.ts): its position, open
-// rate and times as eToro answered them, closed at the rate and with the stop and target each row
-// names. netProfit is units x (close - open), since eToro charged that buy no fees.
+// Closed trades in the field spellings of eToro's Demo closed-trade history. The one live answer
+// recorded (recordedHistoryTrade in recorded-lookups.ts) lists only trades whose stop and target are
+// eToro's placeholders for none, so each row here is that recorded 0.25-unit AAPL buy of 4 Dec 2026:
+// its position, open rate and times as eToro answered them, closed at the rate and with the stop and
+// target each row names. netProfit is units x (close - open), since eToro charged that buy no fees.
 export function documentedHistoryTrade(close: { positionId: number; closeRate: number; closeTimestamp: string; stopLossRate: number; takeProfitRate: number }) {
   return { netProfit: Math.round(0.25 * (close.closeRate - 236.44) * 10_000) / 10_000, closeRate: close.closeRate, closeTimestamp: close.closeTimestamp,
     positionId: close.positionId, instrumentId: 1001, isBuy: true, leverage: 1, openRate: 236.44, openTimestamp: '2026-12-04T02:05:06.983Z',
