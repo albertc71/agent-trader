@@ -1,0 +1,75 @@
+// What the panel knows about the engine: its request names, the shapes they answer, and formatting.
+import type { DashboardState } from "../../../src/loop/service.ts"
+import type { RouteSettings } from "../../../src/loop/route-settings.ts"
+import { WATCHLIST } from "../../../src/watchlist.ts"
+
+declare global {
+  interface Window {
+    traderRequest(name: string, input?: unknown): Promise<unknown>
+  }
+}
+
+export type EngineInfo = {
+  pid: number
+  dataDir: string
+  lockPath: string
+  venue: string
+  recorded: boolean
+  startedAt: string | null
+  haltFile: boolean
+}
+
+export type TraderState = DashboardState & { engine: EngineInfo }
+export type Routes = RouteSettings & { changed?: string[] }
+export type ChartData = {
+  symbol: string
+  bars: Array<{ time: string; open: number; high: number; low: number; close: number }>
+  fills: Array<{ kind: "open" | "close"; price: number; executedAt: string }>
+  jev: Array<{ screenedAt: string; entryMatch: number; invalidated: number }>
+}
+
+export type View = "overview" | "plans" | "orders" | "signals" | "models" | "risk" | "activity"
+
+export const SYMBOLS = WATCHLIST.map((stock) => stock.symbol)
+
+type Requests = {
+  "trader.state": [undefined, TraderState]
+  "trader.halt": [undefined, TraderState]
+  "trader.resume": [{ confirm: string }, TraderState]
+  "trader.flatten": [undefined, TraderState]
+  "trader.tick": [undefined, TraderState]
+  "trader.restart": [undefined, TraderState]
+  "trader.config": [undefined, Routes]
+  "trader.routes.save": [{ mode: string; roles: Record<string, { provider: string; model: string; effort: string }> }, Routes]
+  "trader.chart": [{ symbol: string }, ChartData]
+}
+
+export function request<N extends keyof Requests>(name: N, input?: Requests[N][0]): Promise<Requests[N][1]> {
+  return window.traderRequest(name, input) as Promise<Requests[N][1]>
+}
+
+export const usd = (cents: number | null | undefined) =>
+  cents == null ? "--" : `${cents < 0 ? "-" : ""}US$${(Math.abs(cents) / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+
+export const signedUsd = (cents: number | null | undefined) => (cents == null ? "--" : `${cents > 0 ? "+" : ""}${usd(cents)}`)
+
+export const microsUsd = (micros: number) => `US$${(micros / 1e6).toFixed(4)}`
+
+// Times show in London time, which the planner's schedule and the loss day are kept in.
+export function time(iso: string | null | undefined, withDate = false): string {
+  if (!iso) return "--"
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleString("en-GB", {
+    timeZone: "Europe/London",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    ...(withDate ? { day: "numeric", month: "short" } : {}),
+  })
+}
+
+export const fixed = (n: number | null | undefined, digits = 2) => (n == null ? "--" : n.toFixed(digits))
+
+// Trading is stopped when the kill switch is on (the button or the HALT file) or flatten is on.
+export const stopped = (state: TraderState) => state.killSwitch.on || state.flatten.on || !state.flatten.readable

@@ -11,6 +11,7 @@
     "test": "node --test \"src/**/*.test.ts\"",
     "check": "tsc --noEmit",
     "start": "node scripts/start.ts",
+    "desktop": "npm --prefix desktop run desktop --",
     "keys:store": "node scripts/store-keys.ts",
     "probe:demo": "node scripts/demo-probe.ts",
     "risk": "node scripts/risk.ts",

@@ -1,0 +1,230 @@
+/* Tailwind reads class names from src/ui and the panel's screens only, so node_modules adds nothing. */
+@import "tailwindcss" source("../");
+@import "tw-animate-css";
+/* shadcn's variants for Base UI state attributes (data-open, data-checked, data-horizontal and others). */
+@import "shadcn/tailwind.css";
+@source "../../panel";
+
+/* Geist is bundled (latin and latin-ext, about 46 KB) so Linux, which has no Segoe UI, does not fall
+   back to the wider DejaVu Sans. build.mjs copies the files into ./fonts beside ui.css, for the panel
+   and its tests. */
+@font-face {
+  font-family: "Geist Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("./fonts/geist-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Geist Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("./fonts/geist-latin-ext-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+/* The window follows the system theme. data-theme="light" or "dark" on an element forces one theme
+   for it and everything inside, which a page can use to show both themes side by side. A forced
+   theme may sit inside the other forced theme one level deep (a light column on a page forced dark);
+   the inner one wins. Deeper nesting is not supported. */
+@custom-variant dark {
+  @media (prefers-color-scheme: dark) {
+    &:not(:where([data-theme="light"], [data-theme="light"] *)) {
+      @slot;
+    }
+  }
+  &:where([data-theme="dark"], [data-theme="dark"] *):not(:where([data-theme="dark"] [data-theme="light"], [data-theme="dark"] [data-theme="light"] *)) {
+    @slot;
+  }
+}
+
+/* Packdeck's light and dark colours with agent-trader's blue accent in place of its indigo. The light success and
+   warning text colours are darker than that panel's so their labels keep 4.5:1 contrast on the tinted fills;
+   -foreground names are the text colours for those fills.
+   [data-theme] repeats them so a forced theme takes its own colours inside a page of the other one. */
+:root,
+[data-theme] {
+  color-scheme: light;
+  --radius: 0.625rem;
+  --background: #ffffff;
+  --foreground: #18181b;
+  --surface: #fafafa;
+  --card: #ffffff;
+  --card-foreground: #18181b;
+  --popover: #ffffff;
+  --popover-foreground: #18181b;
+  --primary: #18181b;
+  --primary-foreground: #ffffff;
+  --secondary: #ececef;
+  --secondary-foreground: #18181b;
+  --muted: #f1f1f3;
+  --muted-foreground: #6b6b75;
+  --accent: #f1f1f3;
+  --accent-foreground: #18181b;
+  --destructive: #dc2626;
+  --destructive-foreground: #b91c1c;
+  --border: #e4e4e7;
+  --input: #d4d4d8;
+  --ring: #2563eb;
+  --chart-1: #2563eb;
+  --chart-2: #16a34a;
+  --chart-3: #d97706;
+  --chart-4: #dc2626;
+  --chart-5: #6b6b75;
+  --sidebar: #f6f6f7;
+  --sidebar-foreground: #52525b;
+  --sidebar-primary: #2563eb;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #ececef;
+  --sidebar-accent-foreground: #18181b;
+  --sidebar-border: #e4e4e7;
+  --sidebar-ring: #2563eb;
+  --brand: #2563eb;
+  --brand-soft: rgba(37, 99, 235, 0.09);
+  --brand-border: rgba(37, 99, 235, 0.3);
+  --brand-foreground: #1d4ed8;
+  --success: #16a34a;
+  --success-soft: rgba(22, 163, 74, 0.1);
+  --success-border: rgba(22, 163, 74, 0.3);
+  --success-foreground: #166534;
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.09);
+  --warning-border: rgba(217, 119, 6, 0.35);
+  --warning-foreground: #92400e;
+  --switch: #16a34a;
+  --switch-off: #ececef;
+  --switch-thumb: #ffffff;
+  --switch-thumb-off: #52525b;
+
+  @variant dark {
+    color-scheme: dark;
+    --background: #111113;
+    --foreground: #ededef;
+    --surface: #17171a;
+    --card: #1b1b1f;
+    --card-foreground: #ededef;
+    --popover: #1b1b1f;
+    --popover-foreground: #ededef;
+    --primary: #ededef;
+    --primary-foreground: #111113;
+    --secondary: #26262d;
+    --secondary-foreground: #ededef;
+    --muted: #212126;
+    --muted-foreground: #8a8a96;
+    --accent: #212126;
+    --accent-foreground: #ededef;
+    --destructive: #ef4444;
+    --destructive-foreground: #fca5a5;
+    --border: #28282f;
+    --input: #373742;
+    --ring: #3b82f6;
+    --chart-1: #3b82f6;
+    --chart-2: #22c55e;
+    --chart-3: #f59e0b;
+    --chart-4: #ef4444;
+    --chart-5: #8a8a96;
+    --sidebar: #0c0c0e;
+    --sidebar-foreground: #b4b4bd;
+    --sidebar-primary: #3b82f6;
+    --sidebar-primary-foreground: #ffffff;
+    --sidebar-accent: #1b1b1f;
+    --sidebar-accent-foreground: #ededef;
+    --sidebar-border: #28282f;
+    --sidebar-ring: #3b82f6;
+    --brand: #3b82f6;
+    --brand-soft: rgba(59, 130, 246, 0.16);
+    --brand-border: rgba(59, 130, 246, 0.42);
+    --brand-foreground: #93c5fd;
+    --success: #22c55e;
+    --success-soft: rgba(34, 197, 94, 0.14);
+    --success-border: rgba(34, 197, 94, 0.35);
+    --success-foreground: #86efac;
+    --warning: #f59e0b;
+    --warning-soft: rgba(245, 158, 11, 0.13);
+    --warning-border: rgba(245, 158, 11, 0.38);
+    --warning-foreground: #fcd34d;
+    --switch: #22c55e;
+    --switch-off: #26262d;
+    --switch-thumb: #ffffff;
+    --switch-thumb-off: #b4b4bd;
+  }
+}
+
+@theme inline {
+  --font-sans: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-brand: var(--brand);
+  --color-brand-soft: var(--brand-soft);
+  --color-brand-border: var(--brand-border);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-success-border: var(--success-border);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-warning-border: var(--warning-border);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-switch: var(--switch);
+  --color-switch-off: var(--switch-off);
+  --color-switch-thumb: var(--switch-thumb);
+  --color-switch-thumb-off: var(--switch-thumb-off);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html,
+  body {
+    height: 100%;
+  }
+  /* The panel's body text is 13 px, as Packdeck's. Components set their own sizes with text-xs and text-sm. */
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+}

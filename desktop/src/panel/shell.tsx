@@ -1,0 +1,182 @@
+// The frame around the screens: sidebar with its Engine and Lanes footer, top bar with the controls,
+// and the notices line, laid out as Packdeck's shell.
+import * as React from "react"
+
+import {
+  ActivityIcon,
+  BotIcon,
+  CandlestickChartIcon,
+  ClipboardListIcon,
+  CommandIcon,
+  LayoutDashboardIcon,
+  OctagonXIcon,
+  PlayIcon,
+  RefreshCwIcon,
+  ShieldIcon,
+  TrendingDownIcon,
+} from "@/components/icons"
+import { TraderBrand } from "@/components/trader-brand"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+} from "@/components/ui/sidebar"
+
+import { stopped, time, type View } from "./model"
+import { usePanel } from "./panel-state"
+import { Cap } from "./parts"
+
+export const SCREENS: Array<[View, string, React.ComponentType, string]> = [
+  ["overview", "Overview", LayoutDashboardIcon, "Account, positions and controls"],
+  ["plans", "Plans", ClipboardListIcon, "Today's UK and US session plans"],
+  ["orders", "Orders", ActivityIcon, "Order journal, fills and unresolved orders"],
+  ["signals", "Signals", CandlestickChartIcon, "Five-minute chart and Jev news and chart screens"],
+  ["models", "Models", BotIcon, "Planner mode and each role's route"],
+  ["risk", "Risk", ShieldIcon, "Limits, loss state, kill switch and risk gates"],
+  ["activity", "Activity", RefreshCwIcon, "Loop events"],
+]
+
+function Dot({ tone }: { tone: "ok" | "warn" | "off" }) {
+  return <i className={`size-[7px] shrink-0 rounded-full ${tone === "ok" ? "bg-success" : tone === "warn" ? "bg-warning" : "bg-muted-foreground/40"}`} />
+}
+
+function FooterRow({ tone, name, value, title }: { tone: "ok" | "warn" | "off"; name: string; value: string; title?: string }) {
+  return (
+    <div title={title ?? `${name}: ${value}`} className="flex items-center gap-x-[7px] px-1.5 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+      <Dot tone={tone} />
+      <span className="whitespace-nowrap group-data-[collapsible=icon]:hidden">{name}</span>
+      <span className="ml-auto truncate font-mono text-[11px] text-muted-foreground group-data-[collapsible=icon]:hidden">{value}</span>
+    </div>
+  )
+}
+
+export function PanelSidebar() {
+  const { trader, engineError, ui, actions } = usePanel()
+  const s = trader?.status
+  return (
+    <Sidebar role="complementary">
+      <SidebarHeader>
+        <TraderBrand stopped={trader ? stopped(trader) : null} />
+      </SidebarHeader>
+      <SidebarContent>
+        <SidebarGroup>
+          <nav id="nav" aria-label="agent-trader screens">
+            <SidebarMenu>
+              {SCREENS.map(([id, name, Icon]) => (
+                <SidebarMenuItem key={id}>
+                  <SidebarMenuButton isActive={ui.view === id} aria-current={ui.view === id ? "page" : undefined} tooltip={name} onClick={() => actions.go(id)}>
+                    <Icon />
+                    <span>{name}</span>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              ))}
+            </SidebarMenu>
+          </nav>
+        </SidebarGroup>
+      </SidebarContent>
+      <SidebarFooter id="engine-footer" className="gap-1.5 border-t border-sidebar-border">
+        <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Engine</Cap>
+        {trader ? (
+          <>
+            <FooterRow tone={s!.running ? "ok" : "warn"} name={trader.engine.recorded ? "Recorded" : trader.engine.venue} value={s!.running ? `pid ${trader.engine.pid}` : "stopped"} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}`} />
+            <FooterRow tone="off" name="Last tick" value={time(s!.lastTickAt)} />
+          </>
+        ) : (
+          <FooterRow tone="warn" name="Engine" value={engineError ? "not running" : "starting"} title={engineError ?? undefined} />
+        )}
+        <Cap className="mt-1 px-1.5 group-data-[collapsible=icon]:hidden">Lanes</Cap>
+        {trader ? (
+          <>
+            <FooterRow tone={trader.aiPausedFor ? "warn" : "ok"} name="Planner" value={s!.plannerMode} title={trader.aiPausedFor ? `Paused: ${trader.aiPausedFor}` : undefined} />
+            <FooterRow tone={!s!.jevConfigured ? "off" : trader.aiPausedFor ? "warn" : "ok"} name="Jev" value={s!.jevConfigured ? (trader.aiPausedFor ? "paused" : "screening") : "not set up"} />
+          </>
+        ) : null}
+      </SidebarFooter>
+    </Sidebar>
+  )
+}
+
+// HALT, Flatten, Resume and Run tick sit in the top bar on every screen, so stopping is always one click.
+export function TopBar() {
+  const { trader, ui, set, actions } = usePanel()
+  const [, title, , sub] = SCREENS.find(([id]) => id === ui.view)!
+  const halted = trader?.killSwitch.on ?? false
+  const isStopped = trader ? stopped(trader) : false
+  const busy = ui.busy !== null
+  return (
+    <header id="top" className="flex min-w-0 items-center gap-2 px-[18px] pt-3.5 pb-2.5">
+      <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">{title}</h1>
+      <span className="sub min-w-0 truncate text-xs text-muted-foreground max-[1100px]:hidden">{sub}</span>
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <Button variant="outline" size="sm" aria-label="Open command palette" onClick={() => set({ paletteOpen: true })} className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground">
+          <CommandIcon className="size-3.5" />
+          <span className="max-[900px]:hidden">Command</span>
+          <kbd className="rounded border bg-muted px-1 font-mono text-[10px] max-[900px]:hidden">Ctrl+K</kbd>
+        </Button>
+        <Button id="tick" variant="outline" disabled={!trader || busy} onClick={actions.tick}>
+          <PlayIcon data-icon="inline-start" />Run tick
+        </Button>
+        {isStopped ? (
+          <Button id="resume" variant="outline" disabled={!trader || busy} onClick={() => set({ resumeOpen: true, error: null })}>
+            Resume
+          </Button>
+        ) : null}
+        <Button id="flatten" variant="outline" disabled={!trader || busy || halted || trader.flatten.on} title={halted ? "Off while HALT is on" : undefined} onClick={() => set({ flattenOpen: true, error: null })}>
+          <TrendingDownIcon data-icon="inline-start" />Flatten
+        </Button>
+        <Button id="halt" variant="destructive" disabled={!trader || busy || halted} onClick={actions.halt}>
+          <OctagonXIcon data-icon="inline-start" />{halted ? "HALT is on" : "HALT"}
+        </Button>
+      </div>
+    </header>
+  )
+}
+
+export function Notices() {
+  const { trader, engineError, ui, set, actions } = usePanel()
+  const lines: React.ReactNode[] = []
+  if (engineError) {
+    lines.push(
+      <Alert key="engine" variant="destructive" id="engine-error">
+        <AlertTitle>The engine is not running</AlertTitle>
+        <AlertDescription>
+          <span>{engineError}</span>
+          <Button size="sm" variant="outline" className="mt-1.5 w-fit" disabled={ui.busy !== null} onClick={actions.restart}>Try again</Button>
+        </AlertDescription>
+      </Alert>,
+    )
+  }
+  if (trader?.killSwitch.on) {
+    lines.push(
+      <Alert key="halt" id="halt-banner" className="border-warning-border bg-warning-soft">
+        <AlertTitle>HALT is on</AlertTitle>
+        <AlertDescription>{trader.killSwitch.reasons.join("; ")}</AlertDescription>
+      </Alert>,
+    )
+  }
+  if (trader?.flatten.on) {
+    lines.push(
+      <Alert key="flatten" id="flatten-banner" className="border-warning-border bg-warning-soft">
+        <AlertTitle>Flatten is on</AlertTitle>
+        <AlertDescription>Set by {trader.flatten.by} at {time(trader.flatten.at, true)}: buys are blocked, resting orders cancelled and positions closed.</AlertDescription>
+      </Alert>,
+    )
+  }
+  if (ui.error) lines.push(<p key="error" id="error" role="alert" className="error rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground">{ui.error}</p>)
+  if (ui.notice) lines.push(<p key="notice" id="notice" role="status" className="rounded-lg bg-brand-soft px-3 py-2 text-xs text-brand-foreground">{ui.notice}</p>)
+  if (ui.busy) lines.push(<Badge key="busy" variant="secondary" className="w-fit">{ui.busy}…</Badge>)
+  if (!lines.length) return null
+  return (
+    <div id="messages" className="flex flex-col gap-2 px-[18px] pb-2.5" onClick={() => (ui.notice ? set({ notice: null }) : undefined)}>
+      {lines}
+    </div>
+  )
+}

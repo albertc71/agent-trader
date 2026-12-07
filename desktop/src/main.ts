@@ -1,0 +1,111 @@
+// The desktop app's main process, built as Packdeck's: one sandboxed window that loads only its own
+// panel files, one request channel answered only for that panel, and the engine in a utility process.
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { app, BrowserWindow, ipcMain, nativeTheme, session, utilityProcess } from "electron";
+import { createRequests, type EngineProcess } from "./requests.ts";
+
+const panelDir = path.join(import.meta.dirname, "panel");
+const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
+// dist sits in desktop, which sits in the repository: the app reads the repository's config and data,
+// as npm start does when run from the repository.
+const repo = path.resolve(import.meta.dirname, "..", "..");
+
+// npm run desktop -- --data <folder> points the engine elsewhere, as npm start's own options do.
+// Relative paths are read from the folder npm was run in. Electron and Chromium switches are left alone.
+const { values } = parseArgs({
+  args: process.argv.slice(1),
+  strict: false,
+  allowPositionals: true,
+  options: {
+    data: { type: "string" },
+    "risk-config": { type: "string" },
+    "planner-config": { type: "string" },
+    "llm-config": { type: "string" },
+    "max-order-cents": { type: "string" },
+    fixtures: { type: "string" },
+  },
+});
+const from = process.env.INIT_CWD ?? process.cwd();
+const given = (name: keyof typeof values, fallback: string) => path.resolve(from, typeof values[name] === "string" ? values[name] : fallback);
+const engineArgs = [
+  "--data", given("data", path.join(repo, "data")),
+  "--risk-config", given("risk-config", path.join(repo, "config", "risk.json")),
+  "--planner-config", given("planner-config", path.join(repo, "config", "planner.json")),
+  "--llm-config", given("llm-config", path.join(repo, "config", "llm.json")),
+  ...(typeof values["max-order-cents"] === "string" ? ["--max-order-cents", values["max-order-cents"]] : []),
+  ...(typeof values.fixtures === "string" ? ["--fixtures", given("fixtures", "")] : []),
+];
+// Recorded runs write their stores into the folder they are given, so they never use the live one.
+if (typeof values.fixtures === "string" && engineArgs[1] === path.join(repo, "data")) {
+  console.error('--fixtures requires an explicit --data folder other than "data"');
+  process.exit(1);
+}
+
+let window: BrowserWindow | null = null;
+
+const requests = createRequests({
+  fork: () => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), engineArgs, { serviceName: "agent-trader engine", cwd: repo, stdio: "inherit" }) as EngineProcess,
+  quit: () => app.quit(),
+});
+
+function isFromPanel(event: Electron.IpcMainInvokeEvent): boolean {
+  const frame = event.senderFrame;
+  return event.sender === window?.webContents && frame !== null && frame.parent === null && frame.url === panelUrl;
+}
+
+function isPanelFile(url: string): boolean {
+  if (!url.startsWith("file:")) return false;
+  const relative = path.relative(panelDir, fileURLToPath(url));
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
+
+function createWindow(): void {
+  window = new BrowserWindow({
+    width: 1180,
+    height: 760,
+    minWidth: 760,
+    minHeight: 560,
+    // The panel's own window colour, so the window shows no other colour before the page paints.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
+    title: "agent-trader",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(import.meta.dirname, "preload.cjs"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  });
+  // The chart's TradingView attribution is a link; it stays visible, and like every other link it opens nothing.
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-navigate", (event) => event.preventDefault());
+  // The page's own <title> would replace the window's; the window keeps the app's name.
+  window.on("page-title-updated", (event) => event.preventDefault());
+  window.on("closed", () => { window = null; });
+  void window.loadURL(panelUrl);
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on("second-instance", () => {
+    if (window?.isMinimized()) window.restore();
+    window?.focus();
+  });
+  app.whenReady().then(() => {
+    // The panel needs only its own files; nothing else loads, so the page stays offline.
+    session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
+    session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    ipcMain.handle("trader:request", (event, name: unknown, input: unknown) =>
+      isFromPanel(event) ? requests.request(name, input) : { ok: false, message: "Unknown sender" },
+    );
+    createWindow();
+  });
+  // Closing the window ends the app, and with it the engine: nothing keeps trading in the background.
+  app.on("window-all-closed", () => app.quit());
+  app.on("before-quit", (event) => {
+    if (requests.beginQuit()) event.preventDefault();
+  });
+  app.on("will-quit", () => requests.stop());
+}

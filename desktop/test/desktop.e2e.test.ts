@@ -1,0 +1,400 @@
+// End-to-end journey for the desktop app the approved plan asks for: every screen and control, driven
+// through the desktop window, its request bridge and its engine process, on recorded eToro answers in a
+// scratch data folder. Nothing here reads a key or sends an order anywhere.
+// Set AGENT_TRADER_DESKTOP_SHOTS to a folder to keep a picture of each screen.
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium, type Browser, type Page } from "playwright-core";
+import { acquireEngineLock } from "../../src/loop/runtime.ts";
+
+const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repo = path.resolve(desktop, "..");
+const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
+const NOTICE = "TradingView Lightweight Charts™ Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/";
+
+// Five-minute bars ending at the recorded moment, as eToro's candles answer them, newest first.
+function bars(instrumentId: number, nowMs: number, count: number, close: number) {
+  return Array.from({ length: count }, (_, i) => ({
+    instrumentId,
+    fromDate: new Date(nowMs - (i + 1) * 5 * 60_000).toISOString(),
+    open: close - 1, high: close + 1, low: close - 2, close, volume: 10_000,
+  }));
+}
+
+function eligible(symbol: string, instrumentId: number) {
+  return {
+    symbol, instrumentId, canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true, fractionalUnits: true,
+    maxUnits: 1000, minimumCents: 1000, allowedOrderQuantityType: "All", unitsQuantityType: "Fractional",
+  };
+}
+
+// Recorded eToro, news, Jev and planner answers at 14:15 London time on a trading day, inside the US
+// plan's window: an MSFT position Flatten can close, and an AAPL buy plan the first tick can act on.
+function recordedRun(root: string) {
+  const now = "2026-12-07T14:15:00.000Z";
+  const nowMs = Date.parse(now);
+  const daily = (instrumentId: number, close: number) => [
+    { instrumentId, fromDate: "2026-12-07T00:00:00.000Z", open: close - 2, high: close + 1, low: close - 3, close, volume: 100_000 },
+    { instrumentId, fromDate: "2026-12-04T00:00:00.000Z", open: close - 7, high: close - 3, low: close - 8, close: close - 5, volume: 100_000 },
+  ];
+  const fixtures = {
+    now,
+    portfolio: { cashCents: 1_000_000, heldOrders: [], positions: [{ positionId: 3384520392, instrumentId: 1002, units: 2, openRate: 410, stopLossRate: 389.5, takeProfitRate: 451, currentPrice: 415 }] },
+    eligibility: { AAPL: eligible("AAPL", 1001), MSFT: eligible("MSFT", 1002) },
+    search: {
+      AAPL: [{ instrumentId: 1001, symbol: "AAPL", displayName: "Apple Inc", exchangeId: 4, isOpen: true, isExchangeOpen: true, currentRate: 205 }],
+      MSFT: [{ instrumentId: 1002, symbol: "MSFT", displayName: "Microsoft Corp", exchangeId: 4, isOpen: true, isExchangeOpen: true, currentRate: 415 }],
+    },
+    rates: {
+      "1001": { instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: "2026-12-07T14:14:55.000Z" },
+      "1002": { instrumentId: 1002, ask: 415, bid: 414.8, lastExecution: 415, date: "2026-12-07T14:14:55.000Z" },
+    },
+    candles: {
+      "1001": { OneDay: daily(1001, 205), FiveMinutes: bars(1001, nowMs, 20, 205) },
+      "1002": { OneDay: daily(1002, 415), FiveMinutes: bars(1002, nowMs, 20, 415) },
+    },
+    news: { AAPL: [], MSFT: [] },
+    filings: { AAPL: [], MSFT: [] },
+    jevNews: { ticker: "none", tickerAgreed: true, material: 0.1, direction: "neutral", contradicts: 0, promo: 0, escalate: 0, model: "jev-latest", inputTokens: 50, outputTokens: 5, costMicros: 2 },
+    jevChart: { entryMatch: 0.9, invalidated: 0.05, model: "jev-latest", inputTokens: 80, outputTokens: 5, costMicros: 3 },
+    plan: {
+      version: "tradingagents-v0.7.1",
+      date: "2026-12-07",
+      generatedAt: now,
+      mode: "jev-only",
+      marketView: "Recorded desktop run: Apple breaking out, Microsoft held",
+      noTradeReasons: [],
+      stocks: {
+        AAPL: { symbol: "AAPL", rating: "Buy", conviction: 0.8, thesis: "Breakout above Friday's high", entryCondition: "breakout_above_prior_high", invalidation: "Below 200", positionSharePct: 4 },
+      },
+      ratings: { AAPL: "Buy" },
+      usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
+    },
+  };
+  const config = path.join(root, "config");
+  fs.mkdirSync(config, { recursive: true });
+  for (const file of ["risk.json", "planner.json", "llm.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
+  const fixturesPath = path.join(root, "fixtures.json");
+  fs.writeFileSync(fixturesPath, JSON.stringify(fixtures));
+  return {
+    data: path.join(root, "data"),
+    config,
+    fixturesPath,
+    args: [
+      "--data", path.join(root, "data"),
+      "--risk-config", path.join(config, "risk.json"),
+      "--planner-config", path.join(config, "planner.json"),
+      "--llm-config", path.join(config, "llm.json"),
+      "--max-order-cents", "1000",
+      "--fixtures", fixturesPath,
+    ],
+  };
+}
+
+async function freePort(): Promise<number> {
+  const server = net.createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as net.AddressInfo;
+  server.close();
+  return port;
+}
+
+type App = { page: Page; process: ChildProcess; exited: Promise<unknown> };
+
+async function launch(t: import("node:test").TestContext, root: string, args: string[]): Promise<App> {
+  const exe = createRequire(import.meta.url)("electron") as string;
+  const port = await freePort();
+  // Its own Electron profile keeps the app's single-instance lock away from an agent-trader already open.
+  const child = spawn(exe, [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: "ignore" });
+  const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
+  let browser: Browser | undefined;
+  t.after(async () => {
+    await browser?.close().catch(() => undefined);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+  });
+  const endpoint = `http://127.0.0.1:${port}`;
+  for (let tries = 0; ; tries++) {
+    if (child.exitCode !== null) throw new Error(`Desktop app exited with ${child.exitCode}`);
+    if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
+    if (tries === 300) throw new Error("Desktop app did not open its debugging port");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  browser = await chromium.connectOverCDP(endpoint);
+  const context = browser.contexts()[0];
+  // The debugger can answer before the window has created or loaded its page.
+  const page = context.pages()[0] ?? (await context.waitForEvent("page"));
+  await page.waitForURL(/panel\.html$/);
+  return { page, process: child, exited };
+}
+
+async function shot(page: Page, name: string): Promise<void> {
+  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`) });
+}
+
+// While a request runs the panel disables Run tick; it is enabled again once the answer arrives.
+async function idle(page: Page): Promise<void> {
+  await page.waitForFunction(() => document.querySelector("#tick:not([disabled])") !== null);
+}
+
+async function screen(page: Page, name: string): Promise<void> {
+  await page.getByRole("navigation", { name: "agent-trader screens" }).getByRole("button", { name, exact: true }).click();
+  await page.locator(`#screen-${name.toLowerCase()}`).waitFor();
+}
+
+function state(page: Page): Promise<any> {
+  return page.evaluate(() => (window as any).traderRequest("trader.state"));
+}
+
+async function until(what: string, deadline: number, done: () => boolean | Promise<boolean>): Promise<void> {
+  while (!(await done())) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+async function mainPid(app: App): Promise<number> {
+  const cdp = await app.page.context().browser()!.newBrowserCDPSession();
+  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
+  return processInfo.find((info) => info.type === "browser")!.id;
+}
+
+// npm start on the same data folder, as a person might run it beside the app.
+async function npmStart(args: string[]): Promise<{ code: number | null; output: string }> {
+  const child = spawn(process.execPath, ["scripts/start.ts", "--port", "0", ...args], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  const timer = setTimeout(() => child.kill(), 20_000);
+  const [code] = (await once(child, "exit")) as [number | null];
+  clearTimeout(timer);
+  return { code, output };
+}
+
+// Intent: the captain's ask for an agent-trader app built from shadcn components as Packdeck is, running
+// the trader itself, with the controls, screens and route editing of the approved plan.
+test("desktop window drives every screen and control through its own engine", { timeout: 240_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const run = recordedRun(root);
+  const app = await launch(t, root, run.args);
+  const { page } = app;
+
+  // The page gets the request bridge and nothing of Node.
+  assert.deepEqual(await page.evaluate(() => [typeof (globalThis as any).require, typeof (globalThis as any).process, typeof (window as any).traderRequest]), ["undefined", "undefined", "function"]);
+  assert.equal(await page.title(), "agent-trader");
+
+  // Overview, once the engine's first tick has run on the recorded answers.
+  await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { timeout: 60_000 });
+  const first = await state(page);
+  assert.equal(first.engine.recorded, true);
+  assert.equal(first.engine.dataDir, run.data);
+  assert.equal(first.status.running, true);
+  assert.match(await page.locator("#engine-footer").innerText(), new RegExp(`pid ${first.engine.pid}`));
+  assert.match(await page.locator("[data-testid=positions]").innerText(), /3384520392/);
+  assert.match(await page.locator("[data-testid=equity]").innerText(), /US\$/);
+  await shot(page, "overview");
+
+  // A second engine on the same data folder is refused and names the app's engine.
+  const second = await npmStart(["--data", run.data, "--fixtures", run.fixturesPath]);
+  assert.equal(second.code, 1);
+  assert.match(second.output, new RegExp(`Another trading engine already runs on this data folder: .*engine\\.lock is held by process ${first.engine.pid}`));
+
+  await screen(page, "Plans");
+  assert.match(await page.locator("[data-testid=plan-us]").innerText(), /Recorded desktop run/);
+  assert.match(await page.locator("[data-testid=plan-us]").innerText(), /AAPL/);
+  await shot(page, "plans");
+
+  await screen(page, "Orders");
+  await shot(page, "orders");
+
+  await screen(page, "Signals");
+  await page.locator("#chart-counts").waitFor();
+  assert.match(await page.locator("#chart-counts").innerText(), /^20 five-minute bars/);
+  await page.locator("#price-chart canvas").first().waitFor();
+  assert.equal((await page.locator("#chart-notice").innerText()).trim(), NOTICE);
+  // TradingView's attribution logo is drawn in the chart, and like every link in the window it opens nothing.
+  const logo = page.locator("#price-chart a[href*='tradingview.com']");
+  assert.equal(await logo.count(), 1);
+  assert.equal(await page.evaluate(() => window.open("https://www.tradingview.com/") === null), true);
+  await shot(page, "signals");
+
+  await screen(page, "Risk");
+  assert.match(await page.locator("[data-testid=limits]").innerText(), /Per stock/);
+  await shot(page, "risk");
+
+  await screen(page, "Activity");
+  assert.ok((await page.locator("[data-testid=loop-events] tbody tr").count()) > 0);
+  await shot(page, "activity");
+
+  // Run tick from the top bar. The recorded clock stands still, so the tick shows by its answer, which
+  // the notice reports only once the engine's tick has finished.
+  await page.click("#tick");
+  await idle(page);
+  assert.equal(await page.locator("#notice").innerText(), "Tick finished.");
+
+  // The palette opens on Ctrl+K and offers the same commands and the screens.
+  await page.keyboard.press("Control+K");
+  await page.locator("#palette-search").waitFor();
+  const offered = await page.locator("[data-command]").evaluateAll((items) => items.map((item) => item.getAttribute("data-command")));
+  for (const command of ["halt", "flatten", "tick", "restart", "view:overview", "view:models"]) assert.ok(offered.includes(command), `${command} is offered: ${offered}`);
+  assert.equal(offered.includes("resume"), false, "Resume is not offered while trading runs");
+  await page.locator("#palette-search").fill("Overview");
+  await page.keyboard.press("Enter");
+  await page.locator("#screen-overview").waitFor();
+  assert.equal(await page.locator("#palette-search").count(), 0);
+
+  // HALT is one click, from the top bar, with the reason "desktop".
+  await page.click("#halt");
+  await idle(page);
+  await page.locator("#halt-banner").waitFor();
+  assert.match(await page.locator("#halt-banner").innerText(), /desktop/);
+  assert.equal(await page.locator("#flatten").isDisabled(), true);
+  const halted = await state(page);
+  assert.equal(halted.killSwitch.on, true);
+  await shot(page, "halt");
+
+  // Resume needs RESUME typed, and is refused while data\HALT exists.
+  fs.writeFileSync(path.join(run.data, "HALT"), "");
+  await page.click("#resume");
+  await page.locator("#resume-dialog").waitFor();
+  await page.fill("#resume-word", "resume");
+  assert.equal(await page.locator("#resume-confirm").isDisabled(), true);
+  await page.fill("#resume-word", "RESUME");
+  await page.click("#resume-confirm");
+  await page.locator("#resume-error").waitFor();
+  assert.match(await page.locator("#resume-error").innerText(), /Resume refused: the halt file .*HALT exists/);
+  assert.equal((await state(page)).killSwitch.on, true);
+  await shot(page, "resume-refused");
+  fs.rmSync(path.join(run.data, "HALT"));
+  await page.click("#resume-confirm");
+  await page.locator("#resume-dialog").waitFor({ state: "detached" });
+  await idle(page);
+  assert.equal(await page.locator("#notice").innerText(), "Trading resumed.");
+  assert.equal((await state(page)).killSwitch.on, false);
+  assert.equal(await page.locator("#halt-banner").count(), 0);
+
+  // Flatten asks once, then turns flatten on and closes the MSFT position through the order journal.
+  await page.click("#flatten");
+  await page.locator("#flatten-dialog").waitFor();
+  assert.match(await page.locator("#flatten-dialog").innerText(), /the 1 open position/);
+  await page.click("#flatten-confirm");
+  await page.locator("#flatten-dialog").waitFor({ state: "detached" });
+  await idle(page);
+  await page.locator("#flatten-banner").waitFor();
+  const flattened = await state(page);
+  assert.equal(flattened.flatten.on, true);
+  assert.equal(flattened.flatten.by, "desktop");
+  assert.ok(flattened.orders.recentIntents.some((intent: any) => intent.kind === "close" && intent.subject.includes("3384520392")), "Flatten sent a close for the MSFT position");
+  await shot(page, "flatten");
+  // The close's fill sits on MSFT's chart as a sell marker.
+  await screen(page, "Signals");
+  await page.selectOption("#chart-symbol", "MSFT");
+  await page.waitForFunction(() => /^20 five-minute bars · [1-9]\d* fills?/.test(document.querySelector("#chart-counts")?.textContent ?? ""));
+  if (shots) await page.locator("[data-testid=chart-section]").screenshot({ path: path.join(shots, "chart-msft.png") });
+  await page.click("#resume");
+  await page.fill("#resume-word", "RESUME");
+  await page.click("#resume-confirm");
+  await page.locator("#resume-dialog").waitFor({ state: "detached" });
+  await idle(page);
+  assert.equal((await state(page)).flatten.on, false);
+
+  // Models: edit the planner mode and one role's effort, save them through npm start's loaders, restart.
+  await screen(page, "Models");
+  await page.locator("[data-role=manager]").waitFor();
+  assert.equal(await page.locator("#planner-mode").inputValue(), "claude-cli");
+  await page.selectOption("#planner-mode", "jev-only");
+  await page.selectOption("[aria-label='manager effort']", "high");
+  await page.click("#routes-save");
+  await idle(page);
+  assert.equal(await page.locator("#notice").innerText(), "Saved planner.json and llm.json. Restart the engine to use them.");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(run.config, "planner.json"), "utf8")).mode, "jev-only");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(run.config, "llm.json"), "utf8")).roles.manager.effort, "high");
+  await shot(page, "models");
+  const enginePid = (await state(page)).engine.pid;
+  await page.click("#engine-restart");
+  await idle(page);
+  assert.equal(await page.locator("#notice").innerText(), "Engine restarted with the saved settings.");
+  const restarted = await state(page);
+  assert.equal(restarted.status.plannerMode, "jev-only");
+  assert.equal(restarted.engine.pid, enginePid, "the engine restarts inside its own process");
+
+  // A route npm start would refuse is refused here too, and nothing is written.
+  const llmBefore = fs.readFileSync(path.join(run.config, "llm.json"), "utf8");
+  await page.fill("[aria-label='analyst model']", "");
+  await page.click("#routes-save");
+  await idle(page);
+  assert.ok((await page.locator("#error").innerText()).length > 0);
+  assert.equal(fs.readFileSync(path.join(run.config, "llm.json"), "utf8"), llmBefore);
+
+  // Near the 760 px minimum the sidebar becomes its icon rail.
+  await page.setViewportSize({ width: 760, height: 560 });
+  await page.locator("[data-collapsible=icon]").waitFor();
+  await shot(page, "narrow");
+
+  // Closing the window stops the engine and lets data\engine.lock go.
+  const main = await mainPid(app);
+  const engine = restarted.engine.pid as number;
+  page.evaluate(() => window.close()).catch(() => undefined);
+  await until("the app to quit", Date.now() + 60_000, () => !alive(main));
+  await until("the engine to stop", Date.now() + 10_000, () => !alive(engine));
+  assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false);
+  const lock = acquireEngineLock(run.data);
+  lock.release();
+});
+
+// Intent: the approved plan's isolation of the window: only its own panel files load, nothing outside
+// loads or opens, and only the panel's own top frame reaches the engine.
+test("the window loads only its own panel and only the panel reaches the engine", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const run = recordedRun(root);
+  let hits = 0;
+  const server = http.createServer((_request, response) => { hits++; response.end("outside"); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const elsewhere = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`;
+  const { page } = await launch(t, root, run.args);
+
+  await assert.rejects(page.evaluate(() => (window as any).traderRequest("trader.nothing")), /Unknown agent-trader request: trader\.nothing/);
+  assert.equal(await page.evaluate((url) => window.open(url) === null, elsewhere), true);
+
+  // The panel's content security policy refuses an outside fetch; with the policy bypassed, only the
+  // window's request filter can refuse it, which Chromium reports as blocked by client.
+  await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Page.setBypassCSP", { enabled: true });
+  await page.reload();
+  const refused = page.waitForEvent("requestfailed", { predicate: (request) => request.url() === elsewhere, timeout: 5000 });
+  await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
+  assert.match((await refused).failure()?.errorText ?? "", /ERR_BLOCKED_BY_CLIENT/);
+  await page.evaluate((url) => { location.href = url; }, elsewhere);
+  await assert.rejects(page.waitForURL(elsewhere, { timeout: 3000 }));
+  assert.match(page.url(), /panel\.html$/);
+  assert.equal(hits, 0);
+
+  // A frame inside the panel gets no request bridge, so it cannot reach the engine.
+  await page.evaluate(() => new Promise((resolve) => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<p>inner</p>";
+    frame.onload = resolve;
+    document.body.append(frame);
+  }));
+  const inner = page.frames().find((frame) => frame !== page.mainFrame());
+  assert.ok(inner, "the inner frame loaded");
+  assert.equal(await inner.evaluate(() => typeof (window as any).traderRequest), "undefined");
+  assert.equal(await page.evaluate(() => typeof (window as any).traderRequest), "function");
+});
