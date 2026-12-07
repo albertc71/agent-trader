@@ -27,7 +27,8 @@
     "jev:calibrate": "node scripts/jev-calibrate.ts",
     "plan": "node scripts/plan.ts",
     "lab": "node scripts/lab.ts",
-    "research": "node scripts/research.ts"
+    "research": "node scripts/research.ts",
+    "ops": "node scripts/ops.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
