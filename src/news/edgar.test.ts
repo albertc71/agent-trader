@@ -4,8 +4,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createEdgar, form4XmlUrl, parseSubmissions, SEC_USER_AGENT, SecContactMissingError } from './edgar.ts';
-import { manualClock } from '../broker/test-request.ts';
+import { createEdgar, form4XmlUrl, OtherIssuerForm4Error, parseSubmissions, SEC_HOST, SEC_SUBMISSIONS_MAX_BYTES, SEC_USER_AGENT, SecContactMissingError } from './edgar.ts';
+import { createJsonGetter } from './http.ts';
+import { manualClock, scriptedRequest } from '../broker/test-request.ts';
 
 const apple = JSON.parse(readFileSync(new URL('../fixtures/edgar-aapl-submissions.json', import.meta.url), 'utf8'));
 const AAPL = { symbol: 'AAPL', cik: 320193 };
@@ -99,6 +100,21 @@ test('Spec Form 4 fetch: the request carries the contact, and a filing naming an
   assert.equal(filing.issuer.symbol, 'GME');
   assert.deepEqual(sent, [{ url: new URL('https://www.sec.gov/Archives/edgar/data/1326380/000092189526002531/form4.xml'), headers: { 'user-agent': 'Sample Company admin@sample.example' } }]);
   const wrongFolder = { ...GME_FILING, cik: 320193, url: 'https://www.sec.gov/Archives/edgar/data/320193/000092189526002531/form4.xml' };
-  await assert.rejects(edgar.form4(wrongFolder), /names another issuer/);
+  await assert.rejects(edgar.form4(wrongFolder), OtherIssuerForm4Error);
   await assert.rejects(edgar.form4({ ...GME_FILING, form: '8-K' }), /not a Form 4/);
+});
+
+// Bug found by the live SEC check on 7 Dec 2026: JPMorgan's submissions answer measured 4.43 MB and
+// the feeds' 4 MB limit refused it, so the weekly pull lost every JPMorgan filing.
+test('Spec filings: a submissions answer as large as the JPMorgan one is read, though the default feed limit refuses it', async () => {
+  const recent = apple.filings.recent as Record<string, unknown[]>;
+  const repeated = (copies: number) => JSON.stringify({ ...apple, filings: { recent: Object.fromEntries(Object.entries(recent).map(([key, list]) => [key, Array.from({ length: copies }, () => list).flat()])) } });
+  const perCopy = repeated(2).length - repeated(1).length;
+  const copies = 1 + Math.ceil((4.43 * 1_048_576 - repeated(1).length) / perCopy);
+  const body = repeated(copies);
+  const { request } = scriptedRequest(() => ({ status: 200, body }));
+  const url = new URL(`https://${SEC_HOST}/submissions/CIK0000320193.json`);
+  await assert.rejects(createJsonGetter({ hosts: [SEC_HOST], request })(url, {}), /larger than 4 MB/);
+  const read = await createJsonGetter({ hosts: [SEC_HOST], request, maxBytes: SEC_SUBMISSIONS_MAX_BYTES })(url, {});
+  assert.equal(parseSubmissions(read, AAPL, '2026-11-25').length, 5 * copies);
 });

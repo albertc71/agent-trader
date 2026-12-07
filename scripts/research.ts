@@ -20,7 +20,7 @@ import { costsFor, parseAssumptions } from '../src/lab/venues.ts';
 import { createLlmCaller } from '../src/llm/caller.ts';
 import { loadLlmConfig, requireRoutes } from '../src/llm/config.ts';
 import { credentialKeyReader } from '../src/llm/keys.ts';
-import { createEdgar, SEC_ARCHIVE_HOST, SEC_HOST } from '../src/news/edgar.ts';
+import { createEdgar, OtherIssuerForm4Error, SEC_ARCHIVE_HOST, SEC_HOST, SEC_SUBMISSIONS_MAX_BYTES } from '../src/news/edgar.ts';
 import type { EightKEvent } from '../src/news/eightk.ts';
 import { clusters, DEFAULT_CLUSTER_RULE, purchases, withoutAmended } from '../src/news/form4.ts';
 import type { Form4Filing } from '../src/news/form4.ts';
@@ -84,23 +84,27 @@ switch (command) {
     const days = Number(values.days);
     if (!Number.isInteger(days) || days < 1 || days > 365) throw new Error('--days must be 1 to 365');
     const since = new Date(Date.now() - days * 86_400_000);
-    const edgar = createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST] }), getText: createTextGetter({ hosts: [SEC_ARCHIVE_HOST] }), contactUserAgent: secContact() });
+    const edgar = createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST], maxBytes: SEC_SUBMISSIONS_MAX_BYTES }), getText: createTextGetter({ hosts: [SEC_ARCHIVE_HOST] }), contactUserAgent: secContact() });
     const filings: Form4Filing[] = [];
     const eightKs: EightKEvent[] = [];
     const failures: string[] = [];
+    let otherIssuer = 0;
     for (const stock of universe.stocks) {
       try {
         const listed = await edgar.recentFilingsAndEightKs(stock, since);
         eightKs.push(...listed.eightKs);
         for (const filing of listed.filings.filter(f => f.form === '4' || f.form === '4/A')) {
-          try { filings.push(await edgar.form4(filing)); } catch (error) { failures.push(`${stock.symbol} ${filing.accession}: ${(error as Error).message}`); }
+          try { filings.push(await edgar.form4(filing)); } catch (error) {
+            if (error instanceof OtherIssuerForm4Error) otherIssuer++;
+            else failures.push(`${stock.symbol} ${filing.accession}: ${(error as Error).message}`);
+          }
         }
       } catch (error) { failures.push(`${stock.symbol}: ${(error as Error).message}`); }
     }
     const found = clusters(withoutAmended(filings).flatMap(purchases), DEFAULT_CLUSTER_RULE);
     const out = values.out ?? values.signals as string;
-    writeJson(out, { at: new Date().toISOString(), since: since.toISOString(), stocks: universe.stocks.length, form4s: filings.length, clusters: found, eightKs, failures });
-    console.log(`${universe.stocks.length} stocks: ${filings.length} Form 4s, ${found.length} purchase clusters, ${eightKs.length} 8-Ks, ${failures.length} failures; wrote ${out}`);
+    writeJson(out, { at: new Date().toISOString(), since: since.toISOString(), stocks: universe.stocks.length, form4s: filings.length, otherIssuerForm4s: otherIssuer, clusters: found, eightKs, failures });
+    console.log(`${universe.stocks.length} stocks: ${filings.length} Form 4s (${otherIssuer} about another issuer skipped), ${found.length} purchase clusters, ${eightKs.length} 8-Ks, ${failures.length} failures; wrote ${out}`);
     for (const failure of failures.slice(0, 20)) console.log(`FAILED ${failure}`);
     break;
   }

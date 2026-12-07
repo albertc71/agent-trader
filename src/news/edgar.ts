@@ -15,6 +15,10 @@ export const SEC_HOST = 'data.sec.gov';
 export const SEC_PER_SECOND = 5;
 export const SEC_USER_AGENT = 'agent-trader/0.1 (personal research tool)';
 
+// A submissions answer lists a company's last thousand or so filings; JPMorgan's (CIK 19617), full of
+// structured-note prospectuses, measured 4.43 MB on 7 Dec 2026, past the feeds' 4 MB default.
+export const SEC_SUBMISSIONS_MAX_BYTES = 16 * 1_048_576;
+
 const record = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === 'string') ? value as string[] : null;
 
@@ -54,6 +58,15 @@ export class SecContactMissingError extends Error {
   constructor() {
     super('www.sec.gov/Archives refuses requests without a contact User-Agent; store one with npm run keys:store-sec-contact');
     this.name = 'SecContactMissingError';
+  }
+}
+
+// A company's filing list also holds the Form 4s it filed as an insider of another company, such as a
+// bank's 10% holdings; those name the other company as issuer and say nothing about this one.
+export class OtherIssuerForm4Error extends Error {
+  constructor(accession: string) {
+    super(`Form 4 ${accession} names another issuer`);
+    this.name = 'OtherIssuerForm4Error';
   }
 }
 
@@ -98,7 +111,7 @@ export function createEdgar({ getJson, getText, contactUserAgent = null, clock =
       const url = form4XmlUrl(filing);
       await budget.acquire();
       const parsed = parseForm4(await getText(url, { 'user-agent': contactUserAgent }), filing.accession);
-      if (Number(parsed.issuer.cik) !== filing.cik) throw new TypeError(`Form 4 ${filing.accession} names another issuer`);
+      if (Number(parsed.issuer.cik) !== filing.cik) throw new OtherIssuerForm4Error(filing.accession);
       return parsed;
     },
   };

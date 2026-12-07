@@ -1,7 +1,8 @@
 import https from 'node:https';
 
 // A JSON GET for the news feeds. It reaches only the hosts it is built for, so a feed's key cannot
-// be sent anywhere else, gives up after 10 seconds and refuses answers over 4 MB.
+// be sent anywhere else, gives up after 10 seconds and refuses answers over 4 MB unless it is built
+// with a larger limit.
 
 export const NEWS_DEADLINE_MS = 10_000;
 export const NEWS_MAX_BYTES = 4 * 1_048_576;
@@ -18,7 +19,7 @@ export class FeedStatusError extends Error {
 export type GetJson = (url: URL, headers: Record<string, string>) => Promise<unknown>;
 export type GetText = (url: URL, headers: Record<string, string>) => Promise<string>;
 
-interface GetterOptions { hosts: readonly string[]; request?: typeof https.request; deadlineMs?: number }
+interface GetterOptions { hosts: readonly string[]; request?: typeof https.request; deadlineMs?: number; maxBytes?: number }
 
 export function createJsonGetter(options: GetterOptions): GetJson {
   const get = createGetter(options, 'application/json');
@@ -33,7 +34,7 @@ export function createTextGetter(options: GetterOptions): GetText {
   return createGetter(options, 'application/xml, text/xml, text/plain');
 }
 
-function createGetter({ hosts, request = https.request, deadlineMs = NEWS_DEADLINE_MS }: GetterOptions, accept: string): GetText {
+function createGetter({ hosts, request = https.request, deadlineMs = NEWS_DEADLINE_MS, maxBytes = NEWS_MAX_BYTES }: GetterOptions, accept: string): GetText {
   return (url, headers) => new Promise((resolve, reject) => {
     if (url.protocol !== 'https:' || !hosts.includes(url.hostname)) { reject(new Error(`Host not allowed: ${url.hostname}`)); return; }
     let settled = false;
@@ -51,7 +52,7 @@ function createGetter({ hosts, request = https.request, deadlineMs = NEWS_DEADLI
         let size = 0;
         res.on('data', (chunk: Buffer) => {
           size += chunk.length;
-          if (size > NEWS_MAX_BYTES) { res.destroy(); finish(new Error('answer larger than 4 MB')); return; }
+          if (size > maxBytes) { res.destroy(); finish(new Error(`answer larger than ${maxBytes / 1_048_576} MB`)); return; }
           chunks.push(chunk);
         });
         res.on('error', () => finish(new Error('answer interrupted')));
