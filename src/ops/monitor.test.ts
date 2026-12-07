@@ -2,7 +2,7 @@
 // whose only authority is switching HALT or FLATTEN on.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -148,4 +148,22 @@ test('Spec ops command: three failing readings in a row switch HALT on for the r
     assert.match(engine.killSwitch().reasons[0], /^switched on by ops-monitor at /);
     assert.equal(engine.flatten().on, false);
   } finally { store.close(); }
+});
+
+// The watch is the watchdog the README says runs until stopped: a reading that throws, here a
+// half-written state file, is printed and the watch keeps its timer for the next reading.
+test('Spec ops watch: a reading that fails is printed and the watch keeps running', async t => {
+  const dir = tempDir(t);
+  writeFileSync(join(dir, 'ops-state.json'), '{"streaks":');
+  const child = spawn(process.execPath, ['scripts/ops.ts', 'watch', '--every', '10', '--data', dir], { cwd: ROOT });
+  let stderr = '';
+  const exited = new Promise<{ code: number | null; signal: string | null }>(done => child.on('exit', (code, signal) => done({ code, signal })));
+  const failed = await new Promise<boolean>(done => {
+    child.stderr.on('data', chunk => { stderr += chunk; if (/reading failed: /.test(stderr)) done(true); });
+    child.on('exit', () => done(false));
+  });
+  assert.equal(failed, true, stderr);
+  assert.equal(child.exitCode, null, 'the watch is still running after the failed reading');
+  child.kill();
+  assert.notEqual((await exited).signal, null, 'the watch ended only when the test stopped it');
 });

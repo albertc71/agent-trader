@@ -36,8 +36,11 @@ switch (positionals[0]) {
   case 'watch': {
     const every = Number(values.every);
     if (!Number.isInteger(every) || every < 10 || every > 3600) throw new Error('--every must be 10 to 3600 seconds');
-    tick();
-    setInterval(tick, every * 1000);
+    // One failed reading, such as a busy risk store, must not end the watch: the next reading
+    // assesses again and retries the action.
+    const guarded = () => { try { tick(); } catch (error) { console.error(`${new Date().toISOString()} reading failed: ${error instanceof Error ? error.message : String(error)}`); } };
+    guarded();
+    setInterval(guarded, every * 1000);
     break;
   }
   case 'status': {
