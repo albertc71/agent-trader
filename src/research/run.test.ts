@@ -159,14 +159,15 @@ test('Spec research run: a Validator of the same family as the Alpha Researcher 
   assert.doesNotThrow(() => checkFamilies(ROUTES));
 });
 
-// eToro has not measured its US spread, and research runs have no Claude Code program: either would
-// fail only at the first trial or call, after the week was claimed and earlier roles were paid.
-test('Spec research run: a run with no assumed US spread, or a claude-cli role, is refused before the week is claimed or any model is asked', async () => {
+// eToro has not measured its US spread, and research runs have no subscription CLI: either would fail
+// only at the first trial or call, after the week was claimed and earlier roles were paid.
+test('Spec research run: a run with no assumed US spread, or a role on a subscription CLI, is refused before the week is claimed or any model is asked', async () => {
   const { dir, base } = setup();
   try {
     for (const [input, error] of [
       [{ ...base, options: { ...OPTIONS, assumedCosts: {} } }, UnknownCostError],
       [{ ...base, routes: { ...ROUTES, strategyAuthor: { ...route('strategyAuthor', 'claude-cli', 'sonnet', 'anthropic'), needsKey: false }, adversarialValidator: route('adversarialValidator', 'google', 'gemini-4-neon', 'google') } }, ResearchRouteError],
+      [{ ...base, routes: { ...ROUTES, strategyAuthor: { ...route('strategyAuthor', 'codex-cli', 'gpt-6-luna', 'openai'), needsKey: false } } }, ResearchRouteError],
     ] as const) {
       const { call, calls } = scripted({ alphaResearcher: [HYPOTHESES], strategyAuthor: [TEMPLATE], adversarialValidator: [NO_OBJECTION] });
       await assert.rejects(runResearch({ ...input, call }), error);

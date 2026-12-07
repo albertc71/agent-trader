@@ -12,6 +12,7 @@ import type { Template } from '../lab/templates.ts';
 import { runTrial } from '../lab/trial.ts';
 import type { LlmCall, LlmReply } from '../llm/caller.ts';
 import type { Route } from '../llm/config.ts';
+import { isSubscriptionCli } from '../llm/models.ts';
 import { SpendCapError } from '../planner/claude-api.ts';
 import type { runBudget } from './budget.ts';
 import { numberCitations, sourceLine } from './citations.ts';
@@ -45,11 +46,11 @@ export function checkFamilies(routes: Record<string, Route>): void {
   }
 }
 
-// The research run has no Claude Code program in reach, so a claude-cli role would fail only when
-// called, after the week is claimed and the roles before it are paid.
+// The research run has no subscription CLI (Claude Code, Codex, Grok or Antigravity) in reach, so a
+// role routed to one would fail only when called, after the week is claimed and earlier roles are paid.
 export function checkProviders(routes: Record<string, Route>): void {
   for (const role of [ALPHA_ROLE, AUTHOR_ROLE, VALIDATOR_ROLE]) {
-    if (routes[role].provider === 'claude-cli') throw new ResearchRouteError(`${role} is routed to claude-cli, which research runs cannot call; route it to an API provider`);
+    if (isSubscriptionCli(routes[role].provider)) throw new ResearchRouteError(`${role} is routed to ${routes[role].provider}, a subscription CLI research runs cannot call; route it to an API provider`);
   }
 }
 
