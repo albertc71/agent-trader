@@ -21,9 +21,12 @@ export type IntentKind = 'open' | 'close' | 'cancel' | 'edit';
 // and gave an order number where it has one. unknown: no usable answer, or a 3xx, 5xx, 408 or 409
 // answer that does not show whether eToro acted, so the order may or may not exist. terminal-partial: a close eToro
 // ended part-filled, which a person reconciles in eToro, so it keeps holding its position.
+// operator-resolved: a person checked in eToro an intent the journal cannot settle by lookup and
+// released it, with a reason kept in operator_actions.
 export type IntentState =
   | 'saved' | 'refused' | 'accepted' | 'unknown' | 'pending' | 'partial'
-  | 'filled' | 'partial-terminal' | 'filled-closed' | 'rejected' | 'cancelled' | 'closed' | 'terminal-partial' | 'done';
+  | 'filled' | 'partial-terminal' | 'filled-closed' | 'rejected' | 'cancelled' | 'closed' | 'terminal-partial' | 'done'
+  | 'operator-resolved';
 
 export const UNRESOLVED: readonly IntentState[] = ['saved', 'accepted', 'unknown', 'pending', 'partial', 'terminal-partial'];
 
@@ -104,6 +107,15 @@ CREATE TABLE IF NOT EXISTS fills (
   recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS fills_position ON fills (position_id, kind);
+CREATE TABLE IF NOT EXISTS operator_actions (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  intent_id TEXT NOT NULL REFERENCES intents(id),
+  action TEXT NOT NULL,
+  operator TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  from_state TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS attributions (
   intent_id TEXT PRIMARY KEY REFERENCES intents(id),
   strategy_id TEXT,
@@ -162,7 +174,17 @@ function toIntent(row: Record<string, any>): Intent {
     createdAt: row.created_at, updatedAt: row.updated_at };
 }
 
-export function openJournal(path: string, now: () => Date = () => new Date()) {
+// Why an intent cannot be settled by lookup, or null when a lookup can still settle it. Only these
+// may be resolved by a person.
+export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>): string | null {
+  if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) return 'unknown with no order number to look up';
+  if (intent.kind === 'close' && intent.state === 'terminal-partial') return 'close ended part-filled; eToro is not asked again';
+  return null;
+}
+
+// recoverSaved: false opens the journal for reading and operator actions beside a running service,
+// whose saved intents may be mid-send and must not be turned unknown.
+export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean } = {}) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
@@ -192,8 +214,42 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
   }
 
   // An intent left saved by an earlier run may have reached eToro before that run stopped.
-  for (const row of db.prepare("SELECT id FROM intents WHERE state = 'saved'").all() as { id: string }[]) {
-    update(row.id, 'unknown', { detail: 'The app stopped before the send was answered' });
+  if (options.recoverSaved !== false) {
+    for (const row of db.prepare("SELECT id FROM intents WHERE state = 'saved'").all() as { id: string }[]) {
+      update(row.id, 'unknown', { detail: 'The app stopped before the send was answered' });
+    }
+  }
+
+  // Releases an intent no lookup can settle, after a person checked it in eToro. The state check
+  // and both writes share one transaction, so an intent a reconcile round settles meanwhile is not
+  // resolved over.
+  function operatorResolve(intentId: string, operator: string, reason: string): Intent {
+    if (!operator.trim()) throw new Error('An operator name is required');
+    if (!reason.trim()) throw new Error('A reason is required');
+    const at = stamp();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = getRow.get(intentId) as Record<string, any> | undefined;
+      if (!row) throw new Error(`No intent ${intentId}`);
+      const intent = toIntent(row);
+      if (!stuckReason(intent)) throw new Error(`Intent ${intentId} is ${intent.state}${intent.orderId ? ` with order ${intent.orderId}` : ''}; a lookup can still settle it, so it is not resolved by hand`);
+      const detail = `Resolved by ${operator.trim()}: ${reason.trim()}`.slice(0, 500);
+      db.prepare('UPDATE intents SET state = ?, detail = ?, updated_at = ? WHERE id = ?').run('operator-resolved', detail, at, intentId);
+      insertEvent.run(intentId, at, 'operator-resolved', detail);
+      db.prepare('INSERT INTO operator_actions (at, intent_id, action, operator, reason, from_state) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(at, intentId, 'resolve', operator.trim(), reason.trim(), intent.state);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    return get(intentId)!;
+  }
+
+  function operatorActions(limit = 50): { seq: number; at: string; intentId: string; action: string; operator: string; reason: string; fromState: string }[] {
+    return (db.prepare('SELECT * FROM operator_actions ORDER BY seq DESC LIMIT ?').all(limit) as Record<string, any>[]).map(row => ({
+      seq: row.seq, at: row.at, intentId: row.intent_id, action: row.action, operator: row.operator, reason: row.reason, fromState: row.from_state }));
+  }
+
+  function events(intentId: string): { at: string; state: string; detail: string | null }[] {
+    return db.prepare('SELECT at, state, detail FROM intent_events WHERE intent_id = ? ORDER BY seq').all(intentId) as { at: string; state: string; detail: string | null }[];
   }
 
   function unresolved(): Intent[] {
@@ -341,8 +397,8 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
 
   // Settles each unresolved intent by lookup. It never sends an order. An unknown open or close
   // without an order number cannot be looked up, and a terminal-partial close is not looked up
-  // again; both stay unresolved and keep their stock or position locked, because the journal has
-  // no way to mark them settled. A person checks them in eToro.
+  // again; both stay unresolved and keep their stock or position locked until a person checks them
+  // in eToro and releases them with operatorResolve.
   async function reconcile(broker: Lookups): Promise<Intent[]> {
     let portfolio: Awaited<ReturnType<Lookups['portfolio']>> | null = null;
     const loadPortfolio = async () => portfolio ??= await broker.portfolio();
@@ -408,7 +464,7 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return (db.prepare('SELECT * FROM intents ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?').all(limit) as Record<string, any>[]).map(toIntent);
   }
 
-  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills, close: () => db.close() };
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills, operatorResolve, operatorActions, events, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

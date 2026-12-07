@@ -14,6 +14,7 @@
     "keys:store": "node scripts/store-keys.ts",
     "probe:demo": "node scripts/demo-probe.ts",
     "risk": "node scripts/risk.ts",
+    "orders": "node scripts/orders.ts",
     "keys:store-finnhub": "node scripts/store-finnhub-key.ts",
     "keys:store-claude": "node scripts/store-claude-key.ts",
     "keys:store-typesafe": "node scripts/store-typesafe-key.ts",

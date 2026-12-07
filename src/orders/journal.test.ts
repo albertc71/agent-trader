@@ -2,6 +2,7 @@
 // outcome is looked up by order number, never resent; reconcile every minute.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -221,6 +222,86 @@ test('Spec journal: a close that ended part-filled keeps its position locked and
   assert.equal(journal.get(close.id)!.lookups, lookupsBefore);
   await assert.rejects(journal.submitClose(broker, 3384520391, 'etoro:1001'), /unresolved intent already covers position:3384520391/);
   assert.equal(broker.sends(), 1);
+  journal.close();
+});
+
+// Intent: the Phase 0 brief - an audited unlock for stuck unknown intents. Only an intent no lookup
+// can settle is released, with a reason kept in an audit row and the intent's own history.
+test('Spec operator resolve: a stuck unknown open and a part-filled close are released with an audit row; a lookup-able intent is refused', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const { request } = scriptedRequest(() => ({ status: 504, body: '{"errorCode":"Internal"}' }));
+  const stuckOpen = await journal.submitOpen(createEtoroBroker({ send: createTransport({ request }), vault: keys }), AAPL);
+  assert.equal(stuckOpen.state, 'unknown');
+  assert.equal(stuckOpen.orderId, null);
+  const broker = closeBroker();
+  const close = await journal.submitClose(broker, 3384520391, 1001);
+  broker.answers.push({ state: 'terminal-partial' });
+  await journal.reconcile(broker);
+  const lookable = await journal.submitOpen({ open: async () => ({ orderId: 13902598 }) }, MSFT);
+  assert.equal(lookable.state, 'accepted');
+
+  assert.throws(() => journal.operatorResolve(stuckOpen.id, 'ops', '  '), /reason is required/);
+  assert.throws(() => journal.operatorResolve(lookable.id, 'ops', 'checked eToro'), /a lookup can still settle it/);
+  assert.throws(() => journal.operatorResolve('no-such-intent', 'ops', 'checked eToro'), /No intent no-such-intent/);
+  assert.equal(journal.get(stuckOpen.id)!.state, 'unknown');
+  assert.equal(journal.get(lookable.id)!.state, 'accepted');
+  assert.deepEqual(journal.operatorActions(), []);
+
+  const resolved = journal.operatorResolve(stuckOpen.id, 'ops', 'No AAPL order or position in eToro history');
+  assert.equal(resolved.state, 'operator-resolved');
+  assert.equal(resolved.detail, 'Resolved by ops: No AAPL order or position in eToro history');
+  journal.operatorResolve(close.id, 'ops', 'Position 3384520391 shows 0.1 units left in eToro');
+  const actions = journal.operatorActions();
+  assert.deepEqual(actions.map(a => [a.intentId, a.action, a.operator, a.fromState, a.reason]), [
+    [close.id, 'resolve', 'ops', 'terminal-partial', 'Position 3384520391 shows 0.1 units left in eToro'],
+    [stuckOpen.id, 'resolve', 'ops', 'unknown', 'No AAPL order or position in eToro history'],
+  ]);
+  assert.equal(journal.events(stuckOpen.id).at(-1)!.state, 'operator-resolved');
+  assert.equal(journal.events(close.id).at(-1)!.state, 'operator-resolved');
+  assert.deepEqual(journal.unresolved().map(i => i.id), [lookable.id]);
+  assert.throws(() => journal.operatorResolve(stuckOpen.id, 'ops', 'again'), /a lookup can still settle it/);
+
+  let sends = 0;
+  const again = await journal.submitOpen({ open: async () => { sends++; return { orderId: 13902599 }; } }, AAPL);
+  assert.equal(again.state, 'accepted');
+  assert.equal(sends, 1);
+  await journal.submitClose(broker, 3384520391, 1001);
+  assert.equal(broker.sends(), 2);
+  journal.close();
+});
+
+// Intent: the Phase 0 brief - the unlock is a command-line step needing a reason and a confirm flag,
+// and it must not turn a running service's mid-send intents unknown.
+test('Spec orders CLI: resolve needs --reason and --confirm, writes nothing without them, and leaves saved intents alone', async t => {
+  const dir = tempDir(t);
+  const journal = openJournal(join(dir, 'orders.sqlite'));
+  const { request } = scriptedRequest(() => ({ status: 504, body: '{"errorCode":"Internal"}' }));
+  const stuck = await journal.submitOpen(createEtoroBroker({ send: createTransport({ request }), vault: keys }), AAPL);
+  void journal.submitOpen({ open: () => new Promise(() => {}) }, MSFT);
+  await new Promise(resolve => setImmediate(resolve));
+  const midSend = journal.unresolved().find(i => i.subject === 'instrument:1004')!;
+  assert.equal(midSend.state, 'saved');
+  const cli = (...args: string[]) => spawnSync(process.execPath, ['scripts/orders.ts', ...args, '--data', dir], { encoding: 'utf8' });
+
+  const listed = cli('list');
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, new RegExp(`${stuck.id} open instrument:1001 unknown[^\\n]*\\n  RESOLVABLE: unknown with no order number to look up`));
+  assert.match(listed.stdout, new RegExp(`${midSend.id} open instrument:1004 saved[^\\n]*\\n  settles by lookup`));
+  const noReason = cli('resolve', stuck.id, '--confirm');
+  assert.notEqual(noReason.status, 0);
+  assert.match(noReason.stderr, /--reason is required/);
+  const noConfirm = cli('resolve', stuck.id, '--reason', 'No order in eToro');
+  assert.notEqual(noConfirm.status, 0);
+  assert.match(noConfirm.stderr, /--confirm is required/);
+  assert.equal(journal.get(stuck.id)!.state, 'unknown');
+  assert.deepEqual(journal.operatorActions(), []);
+
+  const done = cli('resolve', stuck.id, '--reason', 'No order in eToro', '--confirm', '--operator', 'ops');
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, new RegExp(`RESOLVED ${stuck.id} open instrument:1001: Resolved by ops: No order in eToro`));
+  assert.equal(journal.get(stuck.id)!.state, 'operator-resolved');
+  assert.equal(journal.get(midSend.id)!.state, 'saved');
+  assert.match(cli('audit').stdout, new RegExp(`resolve ${stuck.id} from unknown by ops: No order in eToro`));
   journal.close();
 });
 
