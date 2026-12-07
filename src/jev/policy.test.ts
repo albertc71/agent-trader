@@ -67,6 +67,16 @@ test('Spec news policy: blocks on contradicts/promo >= 0.7, proposes exit on hel
   });
   assert.equal(none.blockBuy, false);
   assert.equal(none.proposeEarlyExit, false);
+
+  // Intent (Phase 0: unify escalation accounting): an item tied to no watched stock has no plan to
+  // re-read, so even a top escalate score asks for no re-plan and uses no slot.
+  const unmatchedEscalation = evaluateNewsPolicy({
+    result: makeScreen({ ticker: 'none', tickerForward: 'none', tickerReversed: 'none', escalate: 0.95 }),
+    isHeld: false,
+    escalationsToday: 0,
+    thresholds,
+  });
+  assert.equal(unmatchedEscalation.requestReplan, false);
 });
 
 test('Spec store & early exit: 4/day cap, 30-min Gate 5 window, chart staleness, and placeClose order count', async t => {
@@ -136,6 +146,28 @@ test('Spec store & early exit: 4/day cap, 30-min Gate 5 window, chart staleness,
     thresholds: config,
   });
   assert.equal(afterReopen.action.requestReplan, false);
+
+  // Intent (Phase 0: one escalation counter): the cap is judged on the planner store's admitted
+  // count when given, not on this store's count of items that asked. On a fresh day this store holds
+  // none, yet 4 admitted re-plans close the cap and 0 leave it open.
+  const plannerSaysFull = store2.recordNewsScreenAndApplyPolicy({
+    result: makeScreen({ ticker: 'MSFT', tickerForward: 'MSFT', tickerReversed: 'MSFT', escalate: 0.99 }),
+    headline: 'Next-day item, planner cap full',
+    at: new Date('2026-12-08T10:00:00.000Z'),
+    isHeld: false,
+    thresholds: config,
+    escalationsToday: 4,
+  });
+  assert.equal(plannerSaysFull.action.requestReplan, false);
+  const plannerSaysOpen = store2.recordNewsScreenAndApplyPolicy({
+    result: makeScreen({ ticker: 'MSFT', tickerForward: 'MSFT', tickerReversed: 'MSFT', escalate: 0.99 }),
+    headline: 'Next-day item, planner cap open',
+    at: new Date('2026-12-08T10:01:00.000Z'),
+    isHeld: false,
+    thresholds: config,
+    escalationsToday: 0,
+  });
+  assert.equal(plannerSaysOpen.action.requestReplan, true);
 
   const recent = store2.recentNewsForRiskEngine('AAPL', now, config.newsBlockMinutes);
   assert.equal(recent.length, 6);

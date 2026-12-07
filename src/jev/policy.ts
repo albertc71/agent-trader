@@ -37,6 +37,7 @@ export function evaluateNewsPolicy(input: NewsPolicyInput): NewsPolicyAction {
     symbol,
     blockBuy: matched && (contradicts || promo),
     proposeEarlyExit: matched && input.isHeld && contradicts,
-    requestReplan: escalate && capOk,
+    // An item Jev cannot tie to one watched stock has no plan to re-read, so it asks for no re-plan.
+    requestReplan: matched && escalate && capOk,
   };
 }

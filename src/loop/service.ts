@@ -501,7 +501,7 @@ export function createTradingService(options: TradingServiceOptions) {
         },
         watchlist: stocks.map(s => s.symbol),
         theses,
-      });
+      }, spendCap);
       const isHeld = account.positions.some(p => p.symbol === result.ticker);
       const recorded = jevStore.recordNewsScreenAndApplyPolicy({
         result,
@@ -513,6 +513,7 @@ export function createTradingService(options: TradingServiceOptions) {
           escalateScore: riskConfig.escalateScore,
           maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
         },
+        escalationsToday: plannerStore.escalationsOn(today),
       });
       params.markScreened();
       loopStore.logEvent(
@@ -541,9 +542,13 @@ export function createTradingService(options: TradingServiceOptions) {
         const targetStock = result.ticker !== 'none'
           ? stocks.find(s => s.symbol === result.ticker) ?? params.feedStock
           : params.feedStock;
-        const admission = admitEscalation(plannerStore, riskConfig.maxEscalationsPerDay, now, params.headline);
-        if (admission.admitted) {
-          schedulePlanForMarket(targetStock.market === 'UK' ? 'uk' : 'us', 'jev-escalation');
+        const market = targetStock.market === 'UK' ? 'uk' : 'us';
+        // A re-plan already running for the market will read the plan afresh, so the item takes no
+        // slot from the day's escalation cap.
+        if (plannerInFlight.has(market)) {
+          loopStore.logEvent(at, 'jev-news', result.ticker, 'Re-plan already running; no escalation slot used', params.headline);
+        } else if (admitEscalation(plannerStore, riskConfig.maxEscalationsPerDay, now, params.headline).admitted) {
+          schedulePlanForMarket(market, 'jev-escalation');
         }
       }
     }
@@ -612,7 +617,7 @@ export function createTradingService(options: TradingServiceOptions) {
           buckets: snapshot.buckets,
           entry: planned.entryCondition,
           invalidation: planned.invalidation,
-        });
+        }, spendCap);
         jevStore.recordChartScreen({ symbol: stock.symbol, result, at: now });
         loopStore.logEvent(
           at,
@@ -917,7 +922,7 @@ export function createTradingService(options: TradingServiceOptions) {
       jev: {
         newsScreens: jevStore.recentNewsScreens(40),
         chartScreens: jevStore.recentChartScreens(40),
-        escalationsToday: jevStore.escalationsOn(today),
+        escalationsToday: plannerStore.escalationsOn(today),
         maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
       },
       orders: {
@@ -926,7 +931,7 @@ export function createTradingService(options: TradingServiceOptions) {
         riskEvents: riskStore.events(50),
       },
       spend: {
-        dayMicros: riskStore.spentOn(today) + jevStore.costMicrosOn(today),
+        dayMicros: riskStore.spentOn(today),
         capUsd: riskConfig.aiDailySpendCapUsd,
       },
       limits: riskConfig,

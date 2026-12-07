@@ -4,9 +4,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { SystemOneRequest, SystemOneResult } from '@typesafe-ai/sdk';
-import { costMicrosFromInputTokens, createJevScreener, JEV_MODEL } from './client.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { costMicrosFromInputTokens, createJevScreener, JEV_MODEL, JevSpendRefused } from './client.ts';
 import type { SystemOneCaller } from './client.ts';
 import type { Buckets } from '../market/buckets.ts';
+import { loadRiskConfig } from '../risk/config.ts';
+import { createSpendCap } from '../risk/spend.ts';
+import { openRiskStore } from '../risk/store.ts';
 
 const SAMPLE_BUCKETS: Buckets = {
   session: 'market open',
@@ -180,4 +186,33 @@ test('Spec validation: out-of-range noul score throws RangeError', async () => {
     }),
     RangeError,
   );
+});
+
+// Intent (Phase 0: unify Jev and Claude spend accounting): a Jev call is charged to the same daily
+// AI spend ledger as the planner's paid calls; a call the ledger refuses is never sent.
+test('Spec spend: a budgeted chart screen reserves on the AI spend ledger, settles at its real charge, and is not sent when refused', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'jev-spend-'));
+  const store = openRiskStore(join(dir, 'risk.sqlite'));
+  const at = new Date('2026-12-07T15:00:00.000Z');
+  try {
+    const answers = () => ({ entry_match: { type: 'noul', noul: 0.9 }, invalidated: { type: 'noul', noul: 0.1 } });
+    const chart = { symbol: 'AAPL', buckets: SAMPLE_BUCKETS, entry: 'Entry', invalidation: 'Invalidation' };
+
+    // The shipped US$3 cap grants the call; 1000 input tokens settle at 42 micros.
+    const granted = stubClient(answers, 1000);
+    const ledger = createSpendCap({ config: loadRiskConfig(), store, now: () => at });
+    await createJevScreener({ client: granted.client }).screenChart(chart, ledger);
+    assert.equal(granted.calls.length, 1);
+    assert.equal(store.spentOn('2026-12-07'), 42);
+
+    // A US$0.00005 (50 micro) cap is below this call's worst case, so the ledger refuses it.
+    const refused = stubClient(answers, 1000);
+    const tight = createSpendCap({ config: { ...loadRiskConfig(), aiDailySpendCapUsd: 0.00005 }, store, now: () => new Date('2026-12-08T15:00:00.000Z') });
+    await assert.rejects(createJevScreener({ client: refused.client }).screenChart(chart, tight), JevSpendRefused);
+    assert.equal(refused.calls.length, 0);
+    assert.equal(store.spentOn('2026-12-08'), 0);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });

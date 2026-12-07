@@ -279,6 +279,11 @@ test('Spec Claude API & spend cap: uses 5.5 rates, sends structured output_confi
       );
       assert.equal(apiCalls, callsBefore);
       assert.ok(worstCaseMicros('claude-opus-5-5', 'sys', 'req', 4096) > 0);
+      // Intent (Phase 0 spend accounting): the structured output schema is billed as input, so the
+      // reservation covers it. Opus 5.5 input is US$4/M (4 micros a token), output US$20/M:
+      // (3 + 3 + 256) tokens x 4 + 10 x 20 = 1248 without a schema; the 17-byte schema adds 68.
+      assert.equal(worstCaseMicros('claude-opus-5-5', 'sys', 'req', 10), 1248);
+      assert.equal(worstCaseMicros('claude-opus-5-5', 'sys', 'req', 10, { type: 'object' }), 1316);
     } finally {
       riskStore.close();
     }

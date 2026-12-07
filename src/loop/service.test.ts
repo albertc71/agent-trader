@@ -8,6 +8,7 @@ import test from 'node:test';
 import type { BrokerAdapter } from '../broker/adapter.ts';
 import { instrumentKey, parseInstrumentKey } from '../broker/adapter.ts';
 import { ETORO_CAPABILITIES, ETORO_VENUE } from '../broker/adapters/etoro/venue.ts';
+import { createJevScreener } from '../jev/client.ts';
 import { openJevStore } from '../jev/store.ts';
 import { openMarketStore } from '../market/store.ts';
 import type { Edgar } from '../news/edgar.ts';
@@ -176,35 +177,31 @@ async function recordedJourney(identity: VenueIdentity) {
     },
   };
 
-  const recordedJev = {
-    async screenNewsItem() {
-      return {
-        ticker: 'AAPL',
-        tickerForward: 'AAPL',
-        tickerReversed: 'AAPL',
-        tickerAgreed: true,
-        material: 0.7,
-        direction: 'positive' as const,
-        contradicts: 0.05,
-        promo: 0.1,
-        escalate: 0.2,
-        model: 'jev-latest',
-        inputTokens: 100,
-        outputTokens: 10,
-        costMicros: 4,
-      };
+  // The real screener over a recorded Jev answer, so each call goes through the AI spend ledger:
+  // 100 news input tokens cost round(100 x 0.042) = 4 micros and 80 chart tokens round(3.36) = 3.
+  const recordedJev = createJevScreener({
+    client: {
+      async systemOne(request) {
+        const news = 'ticker_forward' in request.questions;
+        const answers = news
+          ? {
+            ticker_forward: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
+            ticker_reversed: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
+            material: { type: 'noul', noul: 0.7 },
+            direction: { type: 'choice', choice: 'positive', confidence: 0.8, probabilities: {} },
+            contradicts: { type: 'noul', noul: 0.05 },
+            promo: { type: 'noul', noul: 0.1 },
+            escalate: { type: 'noul', noul: 0.2 },
+          }
+          : { entry_match: { type: 'noul', noul: 0.9 }, invalidated: { type: 'noul', noul: 0.05 } };
+        return {
+          model: 'jev-latest',
+          answers: answers as any,
+          usage: { input_tokens: news ? 100 : 80, output_tokens: news ? 10 : 5 },
+        };
+      },
     },
-    async screenChart() {
-      return {
-        entryMatch: 0.9,
-        invalidated: 0.05,
-        model: 'jev-latest',
-        inputTokens: 80,
-        outputTokens: 5,
-        costMicros: 3,
-      };
-    },
-  };
+  });
 
   const stocks: WatchedStock[] = [{ symbol: 'AAPL', market: 'US', cik: 320193 }];
   const riskConfig = loadRiskConfig(DEFAULT_CONFIG_PATH);
@@ -337,6 +334,9 @@ async function recordedJourney(identity: VenueIdentity) {
     assert.equal(state.jev.newsScreens.length, 1);
     assert.equal(state.jev.chartScreens.length, 1);
     assert.equal(state.spend.dayMicros, 7);
+    // Intent (Phase 0: unify Jev and Claude spend): Jev's 4 + 3 micros are charged to the same
+    // risk.sqlite ledger the planner's paid calls reserve against.
+    assert.equal(riskStore.spentOn('2026-12-07'), 7);
     assert.equal(state.orders.recentIntents[0].state, 'filled');
 
     // Toggle kill switch ON via dashboard API and verify it blocks a new eligible buy.

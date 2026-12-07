@@ -67,6 +67,24 @@ export function costMicrosFromInputTokens(inputTokens: number | null): number {
   return Math.round(inputTokens * JEV_INPUT_USD_PER_MILLION);
 }
 
+// The daily AI spend ledger a Jev call is charged to (src/risk/spend.ts), the same one the planner's
+// paid calls use.
+export interface JevBudget {
+  reservePlanningCall(maxMicros: number, purpose: string): { allowed: boolean; reservationId: number | null; reason: string | null };
+  settle(reservationId: number, micros: number): unknown;
+}
+
+export class JevSpendRefused extends Error {}
+
+// Jev bills input tokens only. A tokenizer makes no more tokens than the request has UTF-8 bytes, and
+// JEV_FRAMING_TOKENS allows for the instructions the service wraps around the request, so this is the
+// most one call is reserved for. A charge past it is still recorded in full by the ledger as an overage.
+const JEV_FRAMING_TOKENS = 2_000;
+export function jevWorstCaseMicros(request: unknown): number {
+  const bytes = Buffer.byteLength(JSON.stringify(request), 'utf8');
+  return Math.max(1, Math.ceil((bytes + JEV_FRAMING_TOKENS) * JEV_INPUT_USD_PER_MILLION));
+}
+
 function choiceMap(labels: readonly string[]): Record<string, null> {
   const out: Record<string, null> = {};
   for (const label of labels) out[label] = null;
@@ -91,14 +109,32 @@ export function createJevClient(options: { apiKey: string; baseURL?: string; fet
 }
 
 export function createJevScreener({ client, model = JEV_MODEL }: { client: SystemOneCaller; model?: string }) {
-  async function screenNewsItem(input: NewsScreenInput): Promise<NewsScreenResult> {
+  // With a budget, the call is sent only after the ledger grants its worst case, and is then settled
+  // at its real charge. A call that fails after the grant keeps its full reservation, as the ledger
+  // does for any charge that is never known.
+  async function send<const Q extends SystemOneRequest['questions']>(
+    request: SystemOneRequest<Q>,
+    budget: JevBudget | undefined,
+    purpose: string,
+  ): Promise<SystemOneResult<Q>> {
+    if (!budget) return client.systemOne(request);
+    const reservation = budget.reservePlanningCall(jevWorstCaseMicros(request), purpose);
+    if (!reservation.allowed || reservation.reservationId === null) {
+      throw new JevSpendRefused(`Jev call not sent: ${reservation.reason ?? 'the AI spend ledger refused it'}`);
+    }
+    const response = await client.systemOne(request);
+    budget.settle(reservation.reservationId, costMicrosFromInputTokens(response.usage.input_tokens));
+    return response;
+  }
+
+  async function screenNewsItem(input: NewsScreenInput, budget?: JevBudget): Promise<NewsScreenResult> {
     const watchlist = [...new Set((input.watchlist ?? WATCHLIST.map(stock => stock.symbol)).filter(s => s !== 'none'))];
     if (watchlist.length === 0) throw new TypeError('Watchlist must contain at least one symbol');
     const forwardLabels = [...watchlist, 'none'];
     const reversedLabels = [...forwardLabels].reverse();
     const watchlistSet = new Set(watchlist);
 
-    const response = await client.systemOne({
+    const response = await send({
       model,
       state: {
         // Item text is untrusted external data; mark it explicitly so prompt injection inside
@@ -135,7 +171,7 @@ export function createJevScreener({ client, model = JEV_MODEL }: { client: Syste
         promo: noul('Is this item promotion, rumour, or paid placement?'),
         escalate: noul('Would a careful analyst re-read the plan because of this item?'),
       },
-    });
+    }, budget, 'jev news screen');
 
     const tickerForward = response.answers.ticker_forward.choice;
     const tickerReversed = response.answers.ticker_reversed.choice;
@@ -161,8 +197,8 @@ export function createJevScreener({ client, model = JEV_MODEL }: { client: Syste
     };
   }
 
-  async function screenChart(input: ChartScreenInput): Promise<ChartScreenResult> {
-    const response = await client.systemOne({
+  async function screenChart(input: ChartScreenInput, budget?: JevBudget): Promise<ChartScreenResult> {
+    const response = await send({
       model,
       state: {
         symbol: input.symbol,
@@ -176,7 +212,7 @@ export function createJevScreener({ client, model = JEV_MODEL }: { client: Syste
         entry_match: noul('Do the current chart buckets match the plan entry text?'),
         invalidated: noul('Do the current chart buckets trigger the plan invalidation text?'),
       },
-    });
+    }, budget, `jev chart screen ${input.symbol}`);
 
     const inputTokens = response.usage.input_tokens;
     return {

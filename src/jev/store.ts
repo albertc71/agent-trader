@@ -111,13 +111,16 @@ export function openJevStore(dbPath: string) {
     at: Date;
     isHeld: boolean;
     thresholds: NewsPolicyThresholds;
+    // The day's admitted re-plans from the planner store, which alone admits them. Without it the
+    // cap is judged on this store's own count of items that asked.
+    escalationsToday?: number;
   }): { id: number; action: NewsPolicyAction; escalationsToday: number } {
     const atIso = params.at.toISOString();
     const day = londonDate(params.at);
     // Atomic transaction ensures concurrent writers cannot both pass the 4/day re-plan cap.
     db.exec('BEGIN IMMEDIATE');
     try {
-      const currentEscalations = escalationsOn(day);
+      const currentEscalations = params.escalationsToday ?? escalationsOn(day);
       const action = evaluateNewsPolicy({
         result: params.result,
         isHeld: params.isHeld,
