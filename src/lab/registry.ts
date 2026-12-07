@@ -98,10 +98,15 @@ export interface ApproveRequest {
 
 export const MIN_DATA_YEARS = 10;
 
-// Calendar years from the first bar's date to the last, as fractional 365.25-day years.
-function yearsBetween(first: unknown, last: unknown): number {
-  if (typeof first !== 'string' || typeof last !== 'string') return NaN;
-  return (Date.parse(`${last}T00:00:00Z`) - Date.parse(`${first}T00:00:00Z`)) / (365.25 * 86_400_000);
+// True when the last bar falls on or after the first bar's calendar date `years` later. Calendar
+// dates, not a day count: leap days make exactly ten years anything from 3,652 to 3,653 days. A 29
+// February start moves to 1 March, as Date.UTC rolls it.
+function spansYears(first: unknown, last: unknown, years: number): boolean {
+  const date = /^(\d{4})-(\d{2})-(\d{2})$/;
+  const a = typeof first === 'string' ? date.exec(first) : null;
+  if (!a || typeof last !== 'string' || !date.test(last)) return false;
+  const due = new Date(Date.UTC(Number(a[1]) + years, Number(a[2]) - 1, Number(a[3]))).toISOString().slice(0, 10);
+  return last >= due;
 }
 
 // Adds the trial's strategy to the registry and signs the whole list again. Refuses a trial that did
@@ -116,8 +121,7 @@ export function approve(request: ApproveRequest, keys: OperatorKeys): ApprovedEn
   const record = stored.record as Record<string, any>;
   if (record.verdict !== 'PASS') throw new Error(`Trial ${request.seq} did not pass every gate (failed: ${(record.failed ?? []).join(', ') || 'unknown'}); only a trial that passed can be approved`);
   if (record.data?.survivorshipFree !== true) throw new Error(`Trial ${request.seq} ran on data with no delisted stock, which sees only survivors; only a survivorship-free dataset can be approved`);
-  const years = yearsBetween(record.data?.firstDate, record.data?.lastDate);
-  if (!(years >= MIN_DATA_YEARS)) throw new Error(`Trial ${request.seq} ran on ${Number.isFinite(years) ? `${years.toFixed(1)} years` : 'an unknown span'} of data; approval needs at least ${MIN_DATA_YEARS} years`);
+  if (!spansYears(record.data?.firstDate, record.data?.lastDate, MIN_DATA_YEARS)) throw new Error(`Trial ${request.seq} ran on data from ${record.data?.firstDate ?? 'an unknown date'} to ${record.data?.lastDate ?? 'an unknown date'}; approval needs at least ${MIN_DATA_YEARS} years`);
   const publicKeyPem = keys.publicKeyPem();
   const entries = loadRegistry(request.registryPath, publicKeyPem);
   const strategyId = `${record.template.id}@${request.seq}`;

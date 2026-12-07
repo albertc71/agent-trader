@@ -53,11 +53,17 @@ test('Spec lab registry: a trial that failed a gate is refused and nothing is wr
 
 test('Spec lab registry: a passed trial on survivors-only data, or on under 10 years, is refused and nothing is written', () => lab(({ journal, registry }) => {
   appendTrial(journal, trial('breakout-d', 'PASS', { ...TEN_YEARS, delisted: 0, survivorshipFree: false }));
-  // 3 December 2017 to 3 December 2026 is 9 years.
-  appendTrial(journal, trial('breakout-e', 'PASS', { ...TEN_YEARS, firstDate: '2017-12-03' }));
+  // 4 December 2016 to 3 December 2026 is one day short of ten calendar years.
+  appendTrial(journal, trial('breakout-e', 'PASS', { ...TEN_YEARS, firstDate: '2016-12-04' }));
   assert.throws(() => approve({ registryPath: registry, journalDir: journal, seq: 4, operator: 'Operator One', now: NOW }, keysOf()), /no delisted stock, which sees only survivors/);
-  assert.throws(() => approve({ registryPath: registry, journalDir: journal, seq: 5, operator: 'Operator One', now: NOW }, keysOf()), /ran on 9\.0 years of data; approval needs at least 10 years/);
+  assert.throws(() => approve({ registryPath: registry, journalDir: journal, seq: 5, operator: 'Operator One', now: NOW }, keysOf()), /ran on data from 2016-12-04 to 2026-12-03; approval needs at least 10 years/);
   assert.equal(existsSync(registry), false);
+}));
+
+test('Spec lab registry: exactly ten calendar years is enough, whatever the leap days', () => lab(({ journal, registry }) => {
+  // 3 December 2016 to 3 December 2026 holds two leap days and is 3,652 days, under 10 x 365.25.
+  appendTrial(journal, trial('breakout-f', 'PASS', { ...TEN_YEARS, firstDate: '2016-12-03' }));
+  assert.equal(approve({ registryPath: registry, journalDir: journal, seq: 4, operator: 'Operator One', now: NOW }, keysOf()).strategyId, 'breakout-f@4');
 }));
 
 test('Spec lab registry: a strategy is approved once', () => lab(({ journal, registry }) => {
