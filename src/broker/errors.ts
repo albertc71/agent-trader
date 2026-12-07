@@ -9,17 +9,29 @@ export class NotSentError extends Error {
   }
 }
 
+// A venue's error code is kept only when it is letters alone, as eToro's are (InvalidLimitRate);
+// one with digits, spaces or punctuation could be request text the venue echoed back.
+const SAFE_CODE = /^[A-Za-z]{1,64}$/;
+
 // The venue answered with a status outside 2xx. Only some statuses prove the request was not
-// carried out; see refusedBeforeExecution. It keeps no text from the answer's body: a venue's error
-// body can echo the request, keys included, and what this error holds is printed and saved.
+// carried out; see refusedBeforeExecution. Of the answer's body it keeps only the venue's error code,
+// and only a safe one: a venue's error body can echo the request, keys included, and what this
+// error holds is printed and saved.
 export class BrokerStatusError extends Error {
   readonly status: number;
   readonly retryAfterMs: number | null;
-  constructor(status: number, retryAfterMs: number | null, venue = 'The broker') {
+  readonly code: string | null;
+  constructor(status: number, retryAfterMs: number | null, venue = 'The broker', code: unknown = null) {
     super(`${venue} answered HTTP ${status}`);
     this.name = 'BrokerStatusError';
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.code = typeof code === 'string' && SAFE_CODE.test(code) ? code : null;
+  }
+
+  // What the Demo probe prints and the order journal saves for this answer.
+  get diagnostic(): string {
+    return this.code === null ? `HTTP ${this.status}` : `HTTP ${this.status} ${this.code}`;
   }
 }
 

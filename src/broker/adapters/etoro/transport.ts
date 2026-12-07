@@ -34,6 +34,15 @@ export type Send = (input: SendInput) => Promise<unknown>;
 const VENUE = 'eToro';
 const unconfirmed = (reason: string) => new BrokerUnconfirmedError(reason, VENUE);
 
+// eToro names an error answer's cause in its errorCode field; BrokerStatusError decides whether the
+// code is safe to keep.
+function errorCodeOf(text: string): unknown {
+  try {
+    const body: unknown = JSON.parse(text);
+    return body !== null && typeof body === 'object' ? (body as { errorCode?: unknown }).errorCode : null;
+  } catch { return null; }
+}
+
 type RequestFn = typeof https.request;
 
 interface TransportOptions {
@@ -77,7 +86,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
             if (!Number.isInteger(status)) { finish(unconfirmed('answer without a status')); return; }
             if (status! < 200 || status! >= 300) {
               const wait = status === 429 ? retryAfterMs(res.headers['retry-after'], clock.now()) : null;
-              finish(new BrokerStatusError(status!, wait, VENUE));
+              finish(new BrokerStatusError(status!, wait, VENUE, errorCodeOf(text)));
               return;
             }
             if (text.trim() === '') { finish(null, null); return; }

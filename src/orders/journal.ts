@@ -445,7 +445,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     } catch (error) {
       if (error instanceof NotSentError) update(id, 'refused', { detail: error.message });
       else if (error instanceof BrokerStatusError) {
-        update(id, refusedBeforeExecution(error) ? 'refused' : 'unknown', { detail: `HTTP ${error.status}` });
+        update(id, refusedBeforeExecution(error) ? 'refused' : 'unknown', { detail: error.diagnostic });
       } else update(id, 'unknown', { detail: error instanceof Error ? error.message : 'Unknown failure' });
       return get(id)!;
     }
