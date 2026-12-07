@@ -547,6 +547,14 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
       assert.equal(safeHoldPlan.stocks.AAPL.positionSharePct, 0);
       assert.ok(safeHoldPlan.noTradeReasons.some(r => r.includes('AAPL: jevFallbackCanPermitBuys is off')));
       assert.ok(safeHoldPlan.noTradeReasons.some(r => r.includes('MSFT: chart buckets do not align')));
+      // With the setting on, an aligned chart that a plan-time Jev entry_match of 0.6 disagrees with
+      // holds with the Jev reason, not the chart-alignment one.
+      const jevDisagrees = buildJevFallbackPlan({
+        date: '2026-12-07', market: 'us', generatedAt: '2026-12-07T14:05:00.000Z', trigger: 'manual', snapshots,
+        jevSignals: { AAPL: { symbol: 'AAPL', entryMatch: 0.6 } }, allowBuys: true,
+      });
+      assert.equal(jevDisagrees.stocks.AAPL.rating, 'Hold');
+      assert.ok(jevDisagrees.noTradeReasons.includes('AAPL: Jev entry_match 0.60 is under 0.8'), jevDisagrees.noTradeReasons.join('; '));
 
       // With jevFallbackCanPermitBuys=true, jev-only mode and both Claude fallbacks pass allowBuys.
       const jevModeOptIn = await runSessionPlan({

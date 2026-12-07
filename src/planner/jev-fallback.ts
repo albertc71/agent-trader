@@ -89,10 +89,11 @@ export function buildJevFallbackPlan(input: {
       thesis = `Jev-only fallback: ${b.trend} with ${b.dayMove}.`;
       noTradeReasons.push(`${snap.symbol}: downtrend with sharp daily drop`);
     } else {
+      const chartAligned = b.trend === '20-day average above 50-day average' && entryCondition !== 'none';
       noTradeReasons.push(
-        b.trend === '20-day average above 50-day average' && entryCondition !== 'none' && !allowBuys
-          ? `${snap.symbol}: jevFallbackCanPermitBuys is off and no qualifying Jev signal was supplied`
-          : `${snap.symbol}: chart buckets do not align for a buy`,
+        !chartAligned ? `${snap.symbol}: chart buckets do not align for a buy`
+          : !allowBuys ? `${snap.symbol}: jevFallbackCanPermitBuys is off, so the fallback plan permits no buys`
+          : `${snap.symbol}: Jev entry_match ${jev!.entryMatch!.toFixed(2)} is under 0.8`,
       );
     }
 
