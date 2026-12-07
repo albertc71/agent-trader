@@ -437,8 +437,10 @@ test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a u
 // agy acp speaks the Agent Client Protocol: JSON-RPC 2.0, one message per line. The stand-in's
 // session offers its model and thinking choices as configOptions selectors, the shape existing
 // ACP clients of agy read from agy 1.5.x; the model ids are the Gemini models agy models listed
-// on 7 Dec 2026, and the thinking levels are the Low, Medium and High that agy acp offers beside the
-// model, as existing ACP clients of agy record them. Its modes carry the CLI's agentMode values. Usage is what agy 1.5.25 reported for a turn on 7 Dec 2026.
+// on 7 Dec 2026. Its thought_level choice is the one agy acp 1.5.25 offered on 7 Dec 2026: values
+// low, medium, high and xhigh, named Low, Medium, High and Extra, with no xhigh on gemini-4-carbon,
+// whose combined model ids stopped at high. Its modes carry the CLI's agentMode values. Usage is
+// what agy 1.5.25 reported for a turn on 7 Dec 2026.
 const AGY_USAGE = { inputTokens: 28662, outputTokens: 590, thoughtTokens: 474, cachedReadTokens: 22824, totalTokens: 29252 };
 
 // agy 1.5.25's own words when it refused an argument on 7 Dec 2026, shortened: the refused flag,
@@ -468,8 +470,8 @@ interface AgyOptions {
   signedOut?: boolean;
   modes?: boolean;
   exitAtStart?: { stderr: string; code: number };
-  // ignored: a thinking change answers with the old level. stale: the session opens at Low, and a
-  // model switch resets it to Medium and answers with the model choice alone.
+  // ignored: a thinking change answers with the old level. stale: the session opens at low, and a
+  // model switch resets it to medium and answers with the model choice alone.
   thinking?: 'ignored' | 'stale';
 }
 
@@ -507,13 +509,13 @@ function agyStandIn(dir: string, options: AgyOptions = {}) {
     const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
     const steps = ${JSON.stringify(options.steps ?? AGY_ANSWER_STEPS)};
     const models = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'];
-    const levels = ['Low', 'Medium', 'High'];
+    const levels = [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'Extra' }];
     const thinking = ${JSON.stringify(options.thinking ?? null)};
     let model = 'gemini-4-hydrogen';
-    let level = thinking === 'stale' ? 'Low' : 'Medium';
+    let level = thinking === 'stale' ? 'low' : 'medium';
     const configOptions = () => [
       { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model, options: models.map(id => ({ value: id, name: id })) },
-      { id: 'thinking', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: level, options: levels.map(name => ({ value: name, name })) },
+      { id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: level, options: levels.filter(option => model !== 'gemini-4-carbon' || option.value !== 'xhigh') },
     ];
     const sessionId = '95b99d59-f584-4d6f-9323-bb5f744bae61';
     const update = (body) => send({ method: 'session/update', params: { sessionId, update: body } });
@@ -572,12 +574,12 @@ function agyStandIn(dir: string, options: AgyOptions = {}) {
         case 'session/set_config_option':
           if (message.params.configId === 'model' && thinking === 'stale') {
             model = message.params.value;
-            level = 'Medium';
+            level = 'medium';
             send({ id: message.id, result: { configOptions: configOptions().slice(0, 1) } });
             break;
           }
           if (message.params.configId === 'model') model = message.params.value;
-          if (message.params.configId === 'thinking' && thinking !== 'ignored') level = message.params.value;
+          if (message.params.configId === 'thought_level' && thinking !== 'ignored') level = message.params.value;
           send({ id: message.id, result: { configOptions: configOptions() } });
           break;
         case 'session/set_mode': send({ id: message.id, result: {} }); break;
@@ -602,7 +604,7 @@ type AgySeen = {
   received: { method?: string; params?: Record<string, unknown>; permissionAnswer?: unknown }[];
 };
 
-test('Spec antigravity-cli route: agy acp reads the role and request as files in plan mode, in a fresh home folder of its own whose settings deny writes, commands, the web and MCP tools, with no Google key, every permission question answered no, and the thinking level set and read back even when a model switch hides it', async () => {
+test('Spec antigravity-cli route: agy acp reads the role and request as files in plan mode, in a fresh home folder of its own whose settings deny writes, commands, the web and MCP tools, with no Google key, every permission question answered no, the thinking level set and read back even when a model switch hides it, and xhigh sent only where the model offers it', async () => {
   await withTempDir(async (dir) => {
     const steps: AgyStep[] = [{ permission: 'Read https://www.reuters.com/markets' }, ...AGY_ANSWER_STEPS];
     const agy = agyStandIn(dir, { steps, modes: true });
@@ -632,7 +634,7 @@ test('Spec antigravity-cli route: agy acp reads the role and request as files in
     assert.deepEqual(sent('initialize')[0].clientCapabilities, { fs: { readTextFile: false, writeTextFile: false }, terminal: false });
     assert.deepEqual(sent('session/new'), [{ cwd: seen.cwd, mcpServers: [] }]);
     const configs = sent('session/set_config_option').map(params => [params.configId, params.value]);
-    assert.deepEqual(configs, [['model', 'gemini-4-neon'], ['thinking', 'Low']]);
+    assert.deepEqual(configs, [['model', 'gemini-4-neon'], ['thought_level', 'low']]);
     assert.deepEqual(sent('session/set_mode').map(params => params.modeId), ['plan']);
     const promptText = (sent('session/prompt')[0].prompt as { text: string }[])[0].text;
     assert.doesNotMatch(promptText, /Holding|AAPL/, 'the prompt carries no request data');
@@ -640,11 +642,18 @@ test('Spec antigravity-cli route: agy acp reads the role and request as files in
     assert.deepEqual(seen.received.filter(entry => entry.permissionAnswer).map(entry => entry.permissionAnswer), [{ outcome: { outcome: 'selected', optionId: 'no' } }]);
     assert.equal(sent('session/close').length, 1);
 
-    // A model switch that resets the level without showing it: the route still sets Low.
+    // A model switch that resets the level without showing it: the route still sets low.
     const stale = agyStandIn(dir, { thinking: 'stale' });
     assert.deepEqual(JSON.parse((await sendWithAntigravityCli(stale.program, spec('gemini-4-neon'))).text), ANSWER);
     const staleConfigs = (stale.seen() as AgySeen).received.filter(entry => entry.method === 'session/set_config_option').map(entry => [entry.params?.configId, entry.params?.value]);
-    assert.deepEqual(staleConfigs, [['model', 'gemini-4-neon'], ['thinking', 'Low']]);
+    assert.deepEqual(staleConfigs, [['model', 'gemini-4-neon'], ['thought_level', 'low']]);
+
+    // xhigh is sent as agy's own xhigh value where the model offers it, and refused on gemini-4-carbon.
+    const extra = agyStandIn(dir);
+    assert.deepEqual(JSON.parse((await sendWithAntigravityCli(extra.program, spec('gemini-4-neon', { effort: 'xhigh' }))).text), ANSWER);
+    const extraConfigs = (extra.seen() as AgySeen).received.filter(entry => entry.method === 'session/set_config_option').map(entry => [entry.params?.configId, entry.params?.value]);
+    assert.deepEqual(extraConfigs, [['model', 'gemini-4-neon'], ['thought_level', 'xhigh']]);
+    await assert.rejects(sendWithAntigravityCli(agyStandIn(dir).program, spec('gemini-4-carbon', { effort: 'xhigh' })), /does not offer xhigh thinking for gemini-4-carbon/);
   });
 });
 

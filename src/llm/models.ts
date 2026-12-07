@@ -165,11 +165,13 @@ const ACCEPTED_EFFORTS: Record<'openai' | 'xai' | 'google' | Exclude<Subscriptio
     'grok-4.5': ['low', 'medium', 'high'],
   },
   // Antigravity also offers Claude models; this route takes Gemini models only. agy acp sets
-  // thinking apart from the model and offers Low, Medium and High there.
+  // thinking apart from the model, as its thought_level choice. On 7 Dec 2026 that choice offered
+  // low, medium, high and xhigh with gemini-4-neon, and agy's combined model ids showed xhigh for
+  // gemini-4-neon and gemini-4-hydrogen and only low to high for gemini-4-carbon.
   'antigravity-cli': {
-    'gemini-4-neon': ['low', 'medium', 'high'],
+    'gemini-4-neon': REASONING,
     'gemini-4-carbon': ['low', 'medium', 'high'],
-    'gemini-4-hydrogen': ['low', 'medium', 'high'],
+    'gemini-4-hydrogen': REASONING,
   },
 };
 

@@ -149,14 +149,14 @@ test('Formal verification (bounded, 9 providers x 4 model kinds x 6 efforts x 2 
   const efforts = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
   // Efforts the vendor documents for each priced model (Claude and compatible endpoints take any);
   // Codex's and Grok's efforts are those each CLI's model list showed on 7 Dec 2026, and
-  // Antigravity's the thinking levels agy acp offers beside the model.
+  // Antigravity's the thinking levels agy acp offered with gemini-4-neon that day.
   const takes: Record<string, string[]> = {
     openai: ['none', 'low', 'medium', 'high', 'xhigh'],
     xai: ['none'],
     google: ['low', 'medium', 'high', 'xhigh'],
     'codex-cli': ['low', 'medium', 'high', 'xhigh'],
     'grok-cli': ['low', 'medium', 'high', 'xhigh'],
-    'antigravity-cli': ['low', 'medium', 'high'],
+    'antigravity-cli': ['low', 'medium', 'high', 'xhigh'],
   };
   let cases = 0;
   for (const [provider, names] of Object.entries(models)) {

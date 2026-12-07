@@ -154,9 +154,9 @@ function offeredModels(answer: unknown): { configId?: string; current?: string; 
   };
 }
 
-// agy acp names its thinking levels in words: Low, Medium and High. It offers no level above High,
-// so xhigh matches none, and models.ts refuses it when the config loads.
-const EFFORT_WORDS: Record<CliSendSpec['effort'], readonly string[]> = { low: ['low'], medium: ['medium'], high: ['high'], xhigh: [] };
+// agy acp's thought_level values are low, medium, high and xhigh, named Low, Medium, High and Extra.
+// A model offers only some of them, gemini-4-carbon none above high.
+const EFFORT_WORDS: Record<CliSendSpec['effort'], readonly string[]> = { low: ['low'], medium: ['medium'], high: ['high'], xhigh: ['xhigh'] };
 const bare = (text: string) => text.toLowerCase().replace(/[^a-z]/g, '');
 
 function thinkingValue(selector: Select, effort: CliSendSpec['effort']): string | undefined {
