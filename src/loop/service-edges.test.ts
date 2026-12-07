@@ -2,7 +2,8 @@
 // tried after London midnight, a close eToro never received leaves the exit pending, a drawdown
 // halt already in force still closes positions while a valuation gap stops equity marking, and a
 // news item that arrives while its market's re-plan runs takes no escalation slot. Broker answers
-// are shaped as eToro Demo returned them for Vodafone (instrument 7078) and Apple (1001).
+// are shaped as eToro Demo returned them for Vodafone (instrument 7078), Apple (1001) and
+// Microsoft (1004).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -17,9 +18,11 @@ import { openMarketStore } from '../market/store.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { openJournal } from '../orders/journal.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../planner/config.ts';
+import type { SessionPlan } from '../planner/schema.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
+import { random } from '../risk/test-inputs.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import { createTradingService } from './service.ts';
 import type { TradingServiceOptions } from './service.ts';
@@ -247,4 +250,186 @@ test('Spec flatten: a halt file freezes flatten; without it the resting buy is c
       assert.equal(service.getState().aiPausedFor, 'flatten on');
       assert.deepEqual(loopStore.events(40).filter(event => event.kind === 'ai-paused').map(event => event.summary), ['Planner and Jev paused: flatten on', `Planner and Jev paused: kill switch on (halt file ${haltFile} exists)`]);
     });
+});
+
+// Intent: the fix for a tick that decided on the previous tick's market data. The poller stamps each
+// row with the moment its answer arrived and the store reads only rows stamped by the moment asked
+// for, so a tick must decide at a moment that reads what its own poll stored.
+const AFTER_EVERY_ROW = '9999-12-31T23:59:59.999Z';
+const LISTED: Record<string, { instrumentId: number; displayName: string; exchangeId: number }> = {
+  AAPL: { instrumentId: 1001, displayName: 'Apple Inc', exchangeId: 4 },
+  MSFT: { instrumentId: 1004, displayName: 'Microsoft', exchangeId: 4 },
+  'VOD.L': { instrumentId: 7078, displayName: 'Vodafone', exchangeId: 7 },
+};
+
+// A broker whose market reads, portfolio, eligibility and orders answer delay() ms after their request
+// on the test's clock. Its daily bars are the prior weekday's, topping out at priorHigh, and today's;
+// its 5-minute bars are the twenty that ended by the read.
+function timedBroker(market: {
+  clock: { nowMs: number };
+  delay: () => number;
+  ask: (instrumentId: number) => number;
+  isOpen: (instrumentId: number) => boolean;
+  priorHigh: (instrumentId: number) => number;
+  orders: { limitRate: number }[];
+}): BrokerAdapter {
+  const answerLater = () => { market.clock.nowMs += market.delay(); };
+  const symbolOf = (instrumentId: number) => Object.keys(LISTED).find(symbol => LISTED[symbol].instrumentId === instrumentId) ?? null;
+  const day = (ms: number) => `${new Date(ms).toISOString().slice(0, 10)}T00:00:00.000Z`;
+  return {
+    ...ETORO_VENUE,
+    async portfolio() {
+      answerLater();
+      return { cashCents: 1_000_000, heldOrders: [], positions: [] };
+    },
+    async eligibility(symbols) {
+      answerLater();
+      return symbols.map(symbol => ({
+        symbol, instrument: etoroKey(LISTED[symbol].instrumentId), canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true,
+        fractionalUnits: true, maxUnits: 1000, minimumCents: 1000, allowedOrderQuantityType: 'All', unitsQuantityType: 'Fractional',
+      }));
+    },
+    async open(order, _requestId, guard) {
+      guard?.();
+      answerLater();
+      market.orders.push(order);
+      return { orderId: 77001 };
+    },
+    async lookupOpen() { return { state: 'unknown' }; },
+    async close() { return { orderId: 77002 }; },
+    async lookupClose() { return { state: 'pending' }; },
+    async closedPositions() { return []; },
+    async cancel() { return { accepted: true }; },
+    async editStops() { return { accepted: true }; },
+    async search(symbol) {
+      answerLater();
+      const item = LISTED[symbol];
+      if (!item) return [];
+      const open = market.isOpen(item.instrumentId);
+      return [{ ...item, symbol, isOpen: open, isExchangeOpen: open, currentRate: market.ask(item.instrumentId) }];
+    },
+    async instruments(ids) {
+      answerLater();
+      return ids.map(id => ({ instrumentId: id, symbol: symbolOf(id) }));
+    },
+    async rates(ids) {
+      answerLater();
+      const quoted = new Date(market.clock.nowMs).toISOString();
+      return ids.map(id => {
+        const ask = market.ask(id);
+        return { instrumentId: id, ask, bid: Number((ask - 0.1).toFixed(2)), lastExecution: Number((ask - 0.05).toFixed(2)), date: quoted };
+      });
+    },
+    async candles(id, interval) {
+      const readMs = market.clock.nowMs;
+      answerLater();
+      const price = market.ask(id);
+      if (interval === 'OneDay') {
+        let priorMs = Date.parse(day(readMs)) - 86_400_000;
+        while ([0, 6].includes(new Date(priorMs).getUTCDay())) priorMs -= 86_400_000;
+        const high = market.priorHigh(id);
+        return { bars: [
+          { instrumentId: id, fromDate: day(priorMs), open: high - 4, high, low: high - 5, close: high - 2, volume: 41_000_000 },
+          { instrumentId: id, fromDate: day(readMs), open: high - 1, high: high - 0.1, low: high - 2.5, close: price, volume: 18_000_000 },
+        ], rejected: 0 };
+      }
+      const ended = Math.floor(readMs / 300_000) * 300_000;
+      return { bars: Array.from({ length: 20 }, (_, i) => ({
+        instrumentId: id, fromDate: new Date(ended - (i + 1) * 300_000).toISOString(), open: price - 0.4, high: price + 0.3, low: price - 0.6, close: price - 0.5, volume: 210_000,
+      })), rejected: 0 };
+    },
+  };
+}
+
+const AAPL_BREAKOUT_PLAN: SessionPlan = {
+  version: 'tradingagents-v0.7.1', date: '2026-12-07', market: 'us', generatedAt: '2026-12-07T14:00:00.000Z', trigger: 'scheduled', mode: 'jev-only',
+  marketView: 'US tech leadership', noTradeReasons: [],
+  stocks: { AAPL: { symbol: 'AAPL', rating: 'Buy', conviction: 0.8, thesis: 'Breakout above prior-day high', entryCondition: 'breakout_above_prior_high', invalidation: 'Break below prior-day low', positionSharePct: 4 } },
+  ratings: { AAPL: 'Buy' },
+  usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
+};
+
+const chartJev = () => createJevScreener({
+  client: {
+    async systemOne() {
+      return {
+        model: 'jev-latest',
+        answers: { entry_match: { type: 'noul', noul: 0.9 }, invalidated: { type: 'noul', noul: 0.05 } } as any,
+        usage: { input_tokens: 80, output_tokens: 5 },
+      };
+    },
+  },
+});
+
+test('Spec tick moment: a breakout first seen by a tick\'s own poll is bought in that tick, at the ask that poll read', async () => {
+  // Every eToro answer arrives 250 ms after its request, as the clock moves during a real poll.
+  const clock = { nowMs: Date.parse('2026-12-07T15:00:00.000Z') };
+  const quote = { ask: 201.5 };
+  const orders: { limitRate: number }[] = [];
+  const broker = timedBroker({ clock, delay: () => 250, ask: () => quote.ask, isOpen: () => true, priorHigh: () => 202, orders });
+  await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null, extra: { jevScreener: chartJev() } },
+    async ({ service, plannerStore }) => {
+      plannerStore.savePlan(AAPL_BREAKOUT_PLAN);
+      // 201.50 is under the 202.00 prior-day high: no breakout yet.
+      await service.tick();
+      assert.deepEqual(orders.map(order => order.limitRate), []);
+
+      // A minute later, when the 30-second quote job is due again, the poll reads 205.40, above the high.
+      clock.nowMs = Date.parse('2026-12-07T15:01:00.000Z');
+      quote.ask = 205.4;
+      await service.tick();
+      assert.deepEqual(orders.map(order => order.limitRate), [205.4]);
+    });
+});
+
+// Rule: whatever time each answer of a tick's poll takes, the moment that tick decides at reads every
+// instrument, quote, bar and open flag its own poll stored.
+test('Formal tick moment: a tick decides at a moment that reads every row its own poll stored, across answer delays, stocks and tick spacings', async () => {
+  const next = random(20261207);
+  const pick = <T>(items: readonly T[]) => items[Math.floor(next() * items.length)];
+  const CASES = 30;
+  let ticks = 0;
+  let quotedTicks = 0;
+  for (let n = 0; n < CASES; n++) {
+    // A weekday from 7 to 11 Dec 2026, between 07:00 and 21:00 UTC, to the millisecond.
+    const clock = { nowMs: Date.parse('2026-12-07T07:00:00.000Z') + Math.floor(next() * 5) * 86_400_000 + Math.floor(next() * 14 * 3_600_000) };
+    const watched: WatchedStock[] = [{ symbol: 'AAPL', market: 'US', cik: 320193 }, { symbol: 'MSFT', market: 'US', cik: 789019 }, { symbol: 'VOD.L', market: 'UK' }];
+    const stocks = watched.filter(() => next() < 0.7);
+    if (stocks.length === 0) stocks.push(watched[0]);
+    // From answers at once to answers that take seconds, as after a wait for the rate budget.
+    const delays = pick([[0], [1], [250], [0, 120, 480], [40, 250, 1_500], [250, 4_000, 9_000]]);
+    const asks = new Map<number, number>();
+    const askOf = (id: number) => {
+      if (!asks.has(id)) asks.set(id, Number((50 + next() * 400).toFixed(2)));
+      return asks.get(id)!;
+    };
+    const broker = timedBroker({ clock, delay: () => pick(delays), ask: askOf, isOpen: () => next() < 0.8, priorHigh: id => Math.ceil(askOf(id)) + 1, orders: [] });
+    const runPlanner = (async () => { throw new Error('no plan is made in this check'); }) as unknown as TradingServiceOptions['runPlanner'];
+    await withService({ nowMs: () => clock.nowMs, broker, stocks, gbpUsd: () => 1.27, extra: { runPlanner } }, async ({ service, marketStore }) => {
+      for (let tick = 0, count = 1 + Math.floor(next() * 3); tick < count; tick++) {
+        if (tick > 0) clock.nowMs += pick([30_000, 31_000, 60_000, 300_000, 1_800_000]);
+        for (const id of asks.keys()) asks.set(id, Number((asks.get(id)! + (next() - 0.5) * 2).toFixed(2)));
+        await service.tick();
+        const at = service.getState().status.lastTickAt!;
+        const where = `case ${n}, tick ${tick + 1}, decided at ${at}`;
+        let quoted = false;
+        for (const stock of stocks) {
+          const id = marketStore.instrumentId(stock.symbol);
+          assert.equal(marketStore.instrumentId(stock.symbol, at), id, `${where}: ${stock.symbol}'s instrument`);
+          if (id === null) continue;
+          const read = marketStore.latestRate(id, at);
+          assert.deepEqual(read, marketStore.latestRate(id, AFTER_EVERY_ROW), `${where}: ${stock.symbol}'s quote`);
+          quoted ||= read !== null;
+          for (const interval of ['OneDay', 'FiveMinutes'] as const) {
+            assert.deepEqual(marketStore.candles(id, interval, at), marketStore.candles(id, interval, AFTER_EVERY_ROW), `${where}: ${stock.symbol}'s ${interval} bars`);
+          }
+          assert.deepEqual(marketStore.sessionFlag(id, at), marketStore.sessionFlag(id, AFTER_EVERY_ROW), `${where}: ${stock.symbol}'s open flag`);
+        }
+        ticks++;
+        if (quoted) quotedTicks++;
+      }
+    });
+  }
+  // Most ticks read a quote, so the rule is checked on stores the poll filled, not on empty ones.
+  assert.ok(quotedTicks * 2 >= ticks, `${quotedTicks} of ${ticks} ticks read a quote`);
 });

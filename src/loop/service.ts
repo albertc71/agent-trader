@@ -668,13 +668,16 @@ export function createTradingService(options: TradingServiceOptions) {
     if (tickPromise) return tickPromise;
     tickPromise = (async () => {
       try {
-        const now = nowDate();
-        const at = now.toISOString();
-        const today = londonDate(now);
-
         // 1. Poll eToro market data, Finnhub news, and SEC filings.
         await poller.runDue();
         await refreshMetadataIfNeeded();
+
+        // The poller stamps each row with the moment its answer arrived, and the store reads only rows
+        // stamped by the moment asked for, so the tick takes its moment once the poll has finished:
+        // taken before it, the tick would decide on the previous tick's quotes, bars and open flags.
+        const now = nowDate();
+        const at = now.toISOString();
+        const today = londonDate(now);
 
         // 2. Refresh portfolio and mark equity only when every open position is valued in USD.
         const portfolio = await broker.portfolio();
