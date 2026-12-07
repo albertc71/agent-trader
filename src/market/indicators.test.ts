@@ -9,7 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { computeIndicators } from './indicators.ts';
-import type { Candle } from '../broker/etoro.ts';
+import type { Candle } from '../broker/adapter.ts';
 import type { StoredCandle } from './store.ts';
 
 const readBy = (bars: readonly Candle[], moment: string): StoredCandle[] => bars.map(bar => {

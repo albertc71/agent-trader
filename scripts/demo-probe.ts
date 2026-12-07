@@ -6,9 +6,10 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Entry } from '@napi-rs/keyring';
 import { createVault } from '../src/secrets.ts';
-import { createTransport, BrokerStatusError } from '../src/broker/transport.ts';
-import { createEtoroBroker } from '../src/broker/etoro.ts';
-import { marketDataGaps } from '../src/broker/market-data-check.ts';
+import { createTransport } from '../src/broker/adapters/etoro/transport.ts';
+import { BrokerStatusError } from '../src/broker/errors.ts';
+import { createEtoroBroker } from '../src/broker/adapters/etoro/broker.ts';
+import { marketDataGaps } from '../src/broker/adapters/etoro/market-data-check.ts';
 
 const WATCHLIST = ['AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'VOD.L', 'BARC.L', 'HSBA.L', 'BP.L', 'AZN.L'];
 const MARKET_DATA = ['AAPL', 'VOD.L'];
@@ -37,16 +38,16 @@ if (portfolio) console.log(`portfolio: available cash US$${(portfolio.cashCents 
 
 const eligibility = await step('eligibility', () => broker.eligibility(WATCHLIST));
 if (eligibility) {
-  console.log('eligibility: symbol | instrumentId | canOpen | open positions | limit orders | canClose | quantity | units | maxUnits | minimum US$');
+  console.log('eligibility: symbol | instrument | canOpen | open positions | limit orders | canClose | quantity | units | maxUnits | minimum US$');
   for (const item of eligibility) {
-    console.log(`  ${item.symbol} | ${item.instrumentId ?? '-'} | ${item.canOpen} | ${item.allowOpenPosition} | ${item.allowEntryOrders} | ${item.canClose} | ${item.allowedOrderQuantityType ?? '-'} | ${item.unitsQuantityType ?? '-'} | ${item.maxUnits ?? '-'} | ${item.minimumCents === null ? '-' : (item.minimumCents / 100).toFixed(2)}`);
+    console.log(`  ${item.symbol} | ${item.instrument ?? '-'} | ${item.canOpen} | ${item.allowOpenPosition} | ${item.allowEntryOrders} | ${item.canClose} | ${item.allowedOrderQuantityType ?? '-'} | ${item.unitsQuantityType ?? '-'} | ${item.maxUnits ?? '-'} | ${item.minimumCents === null ? '-' : (item.minimumCents / 100).toFixed(2)}`);
   }
 }
 
 for (const symbol of MARKET_DATA) {
   const found = await step(`search ${symbol}`, () => broker.search(symbol));
   if (found) console.log(`search ${symbol}: ${found.map(item => `${item.instrumentId} ${item.symbol} "${item.displayName}" open=${item.isOpen} rate=${item.currentRate}`).join('; ') || 'no exact match'}`);
-  const eligibilityId = eligibility?.find(item => item.symbol === symbol)?.instrumentId ?? null;
+  const eligibilityId = broker.native(eligibility?.find(item => item.symbol === symbol)?.instrument ?? null);
   const id = found?.[0]?.instrumentId ?? eligibilityId;
   let meta = null, rate = null, daily = null;
   if (id) {

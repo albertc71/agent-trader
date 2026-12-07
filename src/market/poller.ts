@@ -1,7 +1,7 @@
-import type { EtoroBroker } from '../broker/etoro.ts';
-import type { CandleInterval } from '../broker/routes.ts';
-import { BrokerStatusError, systemClock, withRequestStarts } from '../broker/transport.ts';
-import type { Clock } from '../broker/transport.ts';
+import type { BrokerAdapter, CandleInterval } from '../broker/adapter.ts';
+import { systemClock, withRequestStarts } from '../broker/budget.ts';
+import type { Clock } from '../broker/budget.ts';
+import { BrokerStatusError } from '../broker/errors.ts';
 import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { FeedStatusError } from '../news/http.ts';
@@ -37,7 +37,7 @@ const FILINGS_LOOKBACK_MS = 30 * 24 * 60 * 60_000;
 const reason = (error: unknown) => error instanceof BrokerStatusError || error instanceof FeedStatusError ? `HTTP ${error.status}`
   : error instanceof Error ? error.message : 'failed';
 
-export type MarketBroker = Pick<EtoroBroker, 'search' | 'rates' | 'candles'>;
+export type MarketBroker = Pick<BrokerAdapter, 'search' | 'rates' | 'candles'>;
 
 export interface PollerOptions {
   broker: MarketBroker;

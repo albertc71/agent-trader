@@ -9,16 +9,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openJournal } from '../orders/journal.ts';
 import type { Journal, Lookups } from '../orders/journal.ts';
-import { BrokerStatusError, BrokerUnconfirmedError, createTransport } from '../broker/transport.ts';
-import { createEtoroBroker } from '../broker/etoro.ts';
-import { routes } from '../broker/routes.ts';
+import { BrokerStatusError, BrokerUnconfirmedError } from '../broker/errors.ts';
+import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
+import { routes } from '../broker/adapters/etoro/routes.ts';
 import { manualClock, scriptedRequest } from '../broker/test-request.ts';
 import { loadRiskConfig } from './config.ts';
 import { openRiskStore } from './store.ts';
 import type { RiskStore } from './store.ts';
 import { createRiskEngine } from './engine.ts';
 import type { CheckInputs, HeldPosition, Proposal } from './engine.ts';
-import { AAPL_BUY, NOW, engineFor, inputs, random } from './test-inputs.ts';
+import { AAPL_BUY, NOW, engineFor, inputs, random, etoro } from './test-inputs.ts';
 
 const SEED = 20261204;
 const DAY_MS = 86_400_000;
@@ -52,8 +53,8 @@ function randomCase(next: () => number, day: number) {
   input.account.equityCents = equity;
   input.account.cashCents = pick(next, [0, 1, Math.floor(equity * next()), equity, equity * 2]);
   const holdings = between(next, 0, 9);
-  input.account.positions = Array.from({ length: holdings }, (_, i) => ({ positionId: 900 + i, instrumentId: 2000 + i, symbol: `H${i}`, valueCents: Math.floor(equity * next() * 0.2) }));
-  input.pending = Array.from({ length: between(next, 0, 2) }, (_, i) => ({ instrumentId: 3000 + i, notionalCents: Math.floor(equity * next() * 0.1), orderId: null }));
+  input.account.positions = Array.from({ length: holdings }, (_, i) => ({ positionId: 900 + i, instrument: etoro(2000 + i), symbol: `H${i}`, valueCents: Math.floor(equity * next() * 0.2) }));
+  input.pending = Array.from({ length: between(next, 0, 2) }, (_, i) => ({ instrument: etoro(3000 + i), notionalCents: Math.floor(equity * next() * 0.1), orderId: null }));
   // A third of cases are London stocks quoted in pence, at a pound worth US$1.05 to US$1.45.
   const uk = next() < 0.3;
   input.plan!.market = uk ? 'uk' : 'us';
@@ -61,10 +62,10 @@ function randomCase(next: () => number, day: number) {
   const limitRate = price(next);
   const spread = next() < 0.8 ? 0.94 + next() * 0.12 : 0.85 + next() * 0.3;
   input.stock.quote!.ask = Number((limitRate * spread).toFixed(between(next, 2, 4))) || limitRate;
-  input.stock.eligibility = { instrumentId: 0, minimumCents: pick(next, [0, 1000, 5000]), maxUnits: pick(next, [0.5, 1, 10, 10_000]), fractionalUnits: next() < 0.7 };
+  input.stock.eligibility = { instrument: input.stock.instrument, minimumCents: pick(next, [0, 1000, 5000]), maxUnits: pick(next, [0.5, 1, 10, 10_000]), fractionalUnits: next() < 0.7 };
   const symbol = uk ? 'VOD.L' : 'AAPL';
   input.plan!.ratings[symbol] = 'Buy';
-  const proposal: Proposal = { side: 'buy', symbol, instrumentId: next() < 0.1 ? 2000 : 1001, limitRate,
+  const proposal: Proposal = { side: 'buy', symbol, instrument: etoro(next() < 0.1 ? 2000 : 1001), limitRate,
     notionalCents: pick(next, [1, 999, 1000, between(next, 1, equity * 2), Math.floor(equity / 20), Math.floor(equity / 20) + 1, equity]) || 1 };
   forStock(input, proposal);
   const peak = Math.floor(equity * (1 + next() * 0.12)) || 1;
@@ -74,9 +75,9 @@ function randomCase(next: () => number, day: number) {
 // Names the proposal's stock on every market input, as the data part reads them for that stock.
 function forStock(input: CheckInputs, proposal: Proposal) {
   input.stock.symbol = proposal.symbol;
-  input.stock.instrumentId = proposal.instrumentId;
-  input.stock.quote!.instrumentId = proposal.instrumentId;
-  input.stock.eligibility!.instrumentId = proposal.instrumentId;
+  input.stock.instrument = proposal.instrument;
+  input.stock.quote!.instrument = proposal.instrument;
+  input.stock.eligibility!.instrument = proposal.instrument;
 }
 
 // What an approved order costs in US cents, worked out from its own units, limit and the quote's
@@ -124,7 +125,7 @@ test(`Formal verification (property, seed ${SEED}, 3000 cases): a clamp never gr
       assert.ok(cost.ceil <= BigInt(size) && size <= proposal.notionalCents, label);
       // Removed size stays cash: the order and the unsettled ones fit in the cash.
       assert.ok(verdict.costCents + pendingSum(input) <= input.account.cashCents, label);
-      assert.equal(verdict.order.instrumentId, proposal.instrumentId, label);
+      assert.equal(verdict.order.instrument, proposal.instrument, label);
     }
   }
   // The rule is not met by blocking everything: many cases pass, and many pass shrunk.
@@ -147,12 +148,13 @@ test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buy
     clock.now = now;
     const equity = BigInt(input.account.equityCents);
     for (let step = 0; step < 12; step++) {
-      const instrumentId = pick(next, [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 2000]);
-      const proposal: Proposal = { side: 'buy', symbol: `S${instrumentId}${uk ? '.L' : ''}`, instrumentId, limitRate: input.stock.quote!.ask,
+      const id = pick(next, [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 2000]);
+      const instrument = etoro(id);
+      const proposal: Proposal = { side: 'buy', symbol: `S${id}${uk ? '.L' : ''}`, instrument, limitRate: input.stock.quote!.ask,
         notionalCents: Math.max(1, pick(next, [Math.floor(input.account.equityCents / 10), between(next, 1, input.account.equityCents), 1000])) };
       input.plan!.ratings[proposal.symbol] = 'Buy';
       forStock(input, proposal);
-      const held = new Set([...input.account.positions.map(item => item.instrumentId), ...input.pending.map(item => item.instrumentId)]);
+      const held = new Set([...input.account.positions.map(item => item.instrument), ...input.pending.map(item => item.instrument)]);
       const gross = BigInt([...input.account.positions, ...input.pending].reduce((sum, item) => sum + ('valueCents' in item ? item.valueCents : item.notionalCents), 0));
       const verdict = engine.check(proposal, input);
       const label = `case ${i} step ${step}: ${JSON.stringify({ proposal, input })}`;
@@ -164,9 +166,9 @@ test(`Formal verification (property, seed ${SEED + 1}, 500 cases of up to 12 buy
       assert.ok(cost * 10_000n <= equity * perStockBps, `per stock: ${label}`);
       assert.ok((gross + cost) * 10_000n <= equity * grossBps, `gross: ${label}`);
       assert.ok(input.account.positions.length + input.pending.length + 1 <= config.maxPositions, `positions: ${label}`);
-      assert.ok(!held.has(instrumentId), `one per stock: ${label}`);
+      assert.ok(!held.has(instrument), `one per stock: ${label}`);
       assert.ok(cost + BigInt(pendingSum(input)) <= BigInt(input.account.cashCents), `leverage 1: ${label}`);
-      input.account.positions.push({ positionId: 10_000 + step, instrumentId, symbol: proposal.symbol, valueCents: verdict.costCents });
+      input.account.positions.push({ positionId: 10_000 + step, instrument, symbol: proposal.symbol, valueCents: verdict.costCents });
       input.account.cashCents -= verdict.costCents;
     }
   }
@@ -180,7 +182,7 @@ const CONDITIONS: [string, (input: CheckInputs, proposal: Proposal) => void][] =
   ['quote 2 minutes old', input => { input.stock.quote!.at = new Date(NOW.getTime() - 120_000).toISOString(); }],
   ['rated Hold', input => { input.plan!.ratings.AAPL = 'Hold'; }],
   ['chart condition false', input => { input.stock.chartCondition = false; }],
-  ['already holds the stock', input => { input.account.positions = [{ positionId: 3384520391, instrumentId: 1001, symbol: 'AAPL', valueCents: 70_000 }]; }],
+  ['already holds the stock', input => { input.account.positions = [{ positionId: 3384520391, instrument: etoro(1001), symbol: 'AAPL', valueCents: 70_000 }]; }],
   ['halted after a 10% drawdown', () => {}],
   ['limit outside the band', (_input, proposal) => { proposal.limitRate = 400; }],
 ];
@@ -195,7 +197,7 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
   const config = loadRiskConfig();
   let sends = 0, cases = 0;
   const broker = { open: async () => { sends++; return { orderId: 13902598 }; }, close: async () => { sends++; return { orderId: 13904638 }; } };
-  const position: HeldPosition = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
+  const position: HeldPosition = { positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 };
   for (const source of SOURCES) {
     const store = openRiskStore(join(dir, `${source}.sqlite`));
     const journal = openJournal(join(dir, `${source}-journal.sqlite`));
@@ -231,7 +233,7 @@ test(`Formal verification (bounded, every one of the ${2 ** CONDITIONS.length} p
       assert.equal(verdict.approved ? 0 : verdict.gate, 1, label);
       const placed = await engine.placeBuy(journal, broker, proposal, input);
       assert.equal(placed.intent, null, label);
-      const closed = await engine.placeClose(journal, broker, position, { instrumentId: 1004, exchangeOpen: !failing.some(([name]) => name === 'exchange closed'), currentlyTradable: true });
+      const closed = await engine.placeClose(journal, broker, position, { instrument: etoro(1004), exchangeOpen: !failing.some(([name]) => name === 'exchange closed'), currentlyTradable: true });
       assert.equal(closed.approved ? 0 : closed.gate, 1, label);
       assert.equal(sends, 0, label);
       cases++;
@@ -259,7 +261,7 @@ const ENGAGES: Source[] = SOURCES;
 const MOMENTS = ['waiting for the request budget', 'reading the Write key'] as const;
 
 test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch engages at each of ${MOMENTS.length} moments between approval and write, for buys and closes): the kill switch blocks every order`, { timeout: 60_000 }, async t => {
-  const position: HeldPosition = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
+  const position: HeldPosition = { positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 };
   let cases = 0;
   for (const source of ENGAGES) {
     for (const moment of MOMENTS) {
@@ -289,7 +291,7 @@ test(`Formal verification (bounded, each of ${ENGAGES.length} ways the switch en
         const broker = createEtoroBroker({ send, vault });
         const label = `${source}, ${moment}, ${kind}`;
         const placing = kind === 'buy' ? engine.placeBuy(journal, broker, AAPL_BUY, inputs())
-          : engine.placeClose(journal, broker, position, { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true });
+          : engine.placeClose(journal, broker, position, { instrument: etoro(1004), exchangeOpen: true, currentlyTradable: true });
         let settled = false;
         void placing.finally(() => { settled = true; });
         while (clock.sleeping === 0 && !settled) await new Promise(resolve => setImmediate(resolve));
@@ -326,8 +328,8 @@ const RESEND_REPLAYS: [string, string[]][] = [
 
 // S is AAPL, T is MSFT, P is a held NVDA position. The account snapshot was read before every
 // step and so never shows a fill.
-const NVDA: HeldPosition = { positionId: 3384520391, instrumentId: 1137, symbol: 'NVDA', valueCents: 70_000 };
-const MSFT_BUY: Proposal = { side: 'buy', symbol: 'MSFT', instrumentId: 1004, notionalCents: 300_000, limitRate: 480 };
+const NVDA: HeldPosition = { positionId: 3384520391, instrument: etoro(1137), symbol: 'NVDA', valueCents: 70_000 };
+const MSFT_BUY: Proposal = { side: 'buy', symbol: 'MSFT', instrument: etoro(1004), notionalCents: 300_000, limitRate: 480 };
 function buyInputs(proposal: Proposal) {
   const input = inputs();
   input.account.positions = [NVDA];
@@ -350,10 +352,10 @@ for (const [name, steps] of RESEND_REPLAYS) {
       sends[subject]++;
       return new Promise<{ orderId: number }>((resolve, reject) => { waiting[subject].push({ resolve, reject }); });
     };
-    const broker = { open: (order: { instrumentId: number }) => deferred(order.instrumentId === 1001 ? 'S' : 'T'), close: () => deferred('P') };
+    const broker = { open: (order: { instrument: string }) => deferred(order.instrument === etoro(1001) ? 'S' : 'T'), close: () => deferred('P') };
     let result = 'pending';
     const lookups: Lookups = {
-      lookupOpen: async ({ orderId }) => result === 'filled' ? { state: 'filled', orderId, positionId: 3384520392 } : { state: 'pending' },
+      lookupOpen: async ({ orderId }) => result === 'filled' ? { state: 'filled', orderId, positionId: 3384520392 } : { state: 'pending', waitingForMarket: false },
       lookupClose: async () => result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
       portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
     };
@@ -368,7 +370,7 @@ for (const [name, steps] of RESEND_REPLAYS) {
         const before = sends[subject];
         const proposal = subject === 'T' ? MSFT_BUY : AAPL_BUY;
         settling.push((verb === 'buy' ? engine.placeBuy(journal, broker, proposal, buyInputs(proposal))
-          : engine.placeClose(journal, broker, NVDA, { instrumentId: 1137, exchangeOpen: true, currentlyTradable: true })).catch(() => undefined));
+          : engine.placeClose(journal, broker, NVDA, { instrument: etoro(1137), exchangeOpen: true, currentlyTradable: true })).catch(() => undefined));
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(sends[subject] - before, b === 'sent' ? 1 : 0, label);
       } else if (verb === 'answer') {

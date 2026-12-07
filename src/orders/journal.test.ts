@@ -6,16 +6,17 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { openJournal, startReconciler, RECONCILE_INTERVAL_MS } from './journal.ts';
+import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from './journal.ts';
 import type { Lookups } from './journal.ts';
-import { createEtoroBroker } from '../broker/etoro.ts';
-import type { OpenOrder, OpenState } from '../broker/etoro.ts';
-import { createTransport, BrokerStatusError, BrokerUnconfirmedError } from '../broker/transport.ts';
+import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
+import type { InstrumentKey, OpenOrder, OpenState } from '../broker/adapter.ts';
+import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import { BrokerStatusError, BrokerUnconfirmedError } from '../broker/errors.ts';
 import { scriptedRequest } from '../broker/test-request.ts';
 import type { Answer, Sent } from '../broker/test-request.ts';
 
-const AAPL: OpenOrder = { symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 };
-const MSFT: OpenOrder = { symbol: 'MSFT', instrumentId: 1004, units: 0.5, limitRate: 410.2, stopLossRate: 401.99, takeProfitRate: 426.6 };
+const AAPL: OpenOrder = { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 };
+const MSFT: OpenOrder = { symbol: 'MSFT', instrument: 'etoro:1004', units: 0.5, limitRate: 410.2, stopLossRate: 401.99, takeProfitRate: 426.6 };
 const keys = { read: async () => ({ app: 'example-public-key', user: 'example-demo-read-key' }), write: async () => ({ app: 'example-public-key', user: 'example-demo-write-key' }) };
 // The live Demo lookup of order 13902598, a filled 0.25-unit AAPL buy.
 const liveFilledBuy = { orderId: 13902598, status: { id: 3, name: 'Filled', errorCode: 0 }, action: 'open', transaction: 'buy', type: 'limitIOC',
@@ -55,7 +56,7 @@ test('Spec journal journey: lost answers, a restart and reconciliation never sen
   assert.equal(aapl.orderId, 13902598);
   assert.equal(msft.state, 'unknown');
   assert.equal(msft.orderId, null);
-  await assert.rejects(journal.submitOpen(broker, MSFT), /unresolved intent already covers instrument:1004/);
+  await assert.rejects(journal.submitOpen(broker, MSFT), /unresolved intent already covers instrument:etoro:1004/);
   journal.close();
 
   journal = openJournal(path);
@@ -95,7 +96,7 @@ test('Spec journal: a second order for a stock while the first awaits its answer
   const first = journal.submitOpen(broker, AAPL);
   const second = journal.submitOpen(broker, AAPL).then(() => 'sent', error => error.message);
   answers.forEach((answer, index) => answer({ orderId: 13902598 + index }));
-  assert.match(await second, /unresolved intent already covers instrument:1001/);
+  assert.match(await second, /unresolved intent already covers instrument:etoro:1001/);
   assert.equal((await first).state, 'accepted');
   assert.equal(sends, 1);
   journal.close();
@@ -121,7 +122,7 @@ test('Spec never resend: a 5xx, 408 or 409 answer leaves the order unknown and i
     const intent = await journal.submitOpen(broker, AAPL);
     assert.equal(intent.state, 'unknown', `HTTP ${status}`);
     assert.match(intent.detail!, new RegExp(`HTTP ${status}`));
-    await assert.rejects(journal.submitOpen(broker, AAPL), /unresolved intent already covers instrument:1001/);
+    await assert.rejects(journal.submitOpen(broker, AAPL), /unresolved intent already covers instrument:etoro:1001/);
     assert.equal(sends, 1, `HTTP ${status}`);
     journal.close();
   }
@@ -144,7 +145,7 @@ function closeBroker() {
 test('Spec journal: a close is settled only by a fill of its own position with nothing left', async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   const broker = closeBroker();
-  const close = await journal.submitClose(broker, 3384520391, 1001);
+  const close = await journal.submitClose(broker, 3384520391, 'etoro:1001');
   assert.equal(close.state, 'accepted');
   assert.equal(close.orderId, 13904638);
   broker.answers.push({ state: 'filled', positionId: 3384520392, remainingUnits: 0 });
@@ -155,7 +156,7 @@ test('Spec journal: a close is settled only by a fill of its own position with n
   await journal.reconcile(broker);
   assert.equal(journal.get(close.id)!.state, 'partial');
   assert.equal(journal.get(close.id)!.detail, null);
-  await assert.rejects(journal.submitClose(broker, 3384520391, 1001), /unresolved intent already covers position:3384520391/);
+  await assert.rejects(journal.submitClose(broker, 3384520391, 'etoro:1001'), /unresolved intent already covers position:3384520391/);
   broker.answers.push({ state: 'filled', positionId: 3384520391, remainingUnits: 0 });
   await journal.reconcile(broker);
   assert.equal(journal.get(close.id)!.state, 'closed');
@@ -166,7 +167,7 @@ test('Spec journal: a close is settled only by a fill of its own position with n
 test('Spec journal: a close that ended part-filled keeps its position locked and is not looked up again', async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   const broker = closeBroker();
-  const close = await journal.submitClose(broker, 3384520391, 1001);
+  const close = await journal.submitClose(broker, 3384520391, 'etoro:1001');
   broker.answers.push({ state: 'terminal-partial' });
   await journal.reconcile(broker);
   assert.equal(journal.get(close.id)!.state, 'terminal-partial');
@@ -175,7 +176,7 @@ test('Spec journal: a close that ended part-filled keeps its position locked and
   await journal.reconcile(broker);
   assert.equal(journal.get(close.id)!.state, 'terminal-partial');
   assert.equal(journal.get(close.id)!.lookups, lookupsBefore);
-  await assert.rejects(journal.submitClose(broker, 3384520391, 1001), /unresolved intent already covers position:3384520391/);
+  await assert.rejects(journal.submitClose(broker, 3384520391, 'etoro:1001'), /unresolved intent already covers position:3384520391/);
   assert.equal(broker.sends(), 1);
   journal.close();
 });
@@ -183,7 +184,7 @@ test('Spec journal: a close that ended part-filled keeps its position locked and
 test('Spec journal: a failed lookup note is cleared by the next good lookup', async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   const broker = closeBroker();
-  const close = await journal.submitClose(broker, 3384520391, 1001);
+  const close = await journal.submitClose(broker, 3384520391, 'etoro:1001');
   await journal.reconcile({ ...broker, lookupClose: async () => { throw new Error('ECONNRESET'); } });
   assert.match(journal.get(close.id)!.detail!, /Lookup failed: ECONNRESET/);
   await journal.reconcile(broker);
@@ -200,7 +201,7 @@ test('Spec journal: what is sent is the saved intent, even if the caller changes
   const order = { ...AAPL };
   const pending = journal.submitOpen(broker, order);
   order.limitRate = 999;
-  order.instrumentId = 1002;
+  order.instrument = 'etoro:1002';
   const intent = await pending;
   const body = JSON.parse(sent[0].body);
   assert.equal(body.limitRate, 238.5);
@@ -237,8 +238,8 @@ test('Spec journal journey: a close, a cancel and a stop edit each reach eToro o
   });
   const broker = createEtoroBroker({ send: createTransport({ request }), vault: keys });
   const first = openJournal(path);
-  const close = await first.submitClose(broker, 3384520391, 1001);
-  const cancel = await first.submitCancel(broker, { orderId: 13902599, instrumentId: 1004, symbol: 'MSFT' });
+  const close = await first.submitClose(broker, 3384520391, 'etoro:1001');
+  const cancel = await first.submitCancel(broker, { orderId: 13902599, instrument: 'etoro:1004', symbol: 'MSFT' });
   const edit = await first.submitEdit(broker, 3384520392, { stopLossRate: 401.99 });
   assert.deepEqual([close.state, cancel.state, edit.state], ['accepted', 'accepted', 'unknown']);
   const writes = () => sent.filter(item => item.method !== 'GET');
@@ -261,11 +262,11 @@ test('Spec journal: cancel and stop edits are settled by lookup, not by their ac
   const broker = {
     cancel: async () => ({ accepted: true as const }),
     editStops: async () => ({ accepted: true as const }),
-    lookupOpen: async (): Promise<OpenState> => status === 6 ? { state: 'pending' } : { state: 'cancelled', executed: false },
+    lookupOpen: async (): Promise<OpenState> => status === 6 ? { state: 'pending', waitingForMarket: false } : { state: 'cancelled', executed: false },
     lookupClose: async () => ({ state: 'unknown' as const }),
-    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [{ positionId: 3384520391, instrumentId: 1001, units: 0.25, openRate: 238.4, stopLossRate, takeProfitRate: 248.04 }] }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [{ positionId: 3384520391, instrument: 'etoro:1001' as const, units: 0.25, openRate: 238.4, stopLossRate, takeProfitRate: 248.04 }] }),
   };
-  const cancel = await journal.submitCancel(broker, { orderId: 13902598, instrumentId: 1001, symbol: 'AAPL' });
+  const cancel = await journal.submitCancel(broker, { orderId: 13902598, instrument: 'etoro:1001', symbol: 'AAPL' });
   const edit = await journal.submitEdit(broker, 3384520391, { stopLossRate: 233.73 });
   await journal.reconcile(broker);
   assert.equal(journal.get(cancel.id)!.state, 'accepted');
@@ -282,7 +283,7 @@ test('Spec journal: reconciliation runs every minute', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   let rounds = 0;
-  const reconciler = startReconciler(journal, { lookupOpen: async () => ({ state: 'pending' }), lookupClose: async () => ({ state: 'pending' }), portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }) },
+  const reconciler = startReconciler(journal, { lookupOpen: async () => ({ state: 'pending', waitingForMarket: false }), lookupClose: async () => ({ state: 'pending' }), portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }) },
     RECONCILE_INTERVAL_MS, () => { rounds++; });
   assert.equal(RECONCILE_INTERVAL_MS, 60_000);
   t.mock.timers.tick(59_999);
@@ -320,7 +321,7 @@ async function runSequence(path: string, kind: Kind, sequence: Step[]) {
       if (lookupAnswer === 'lookup:filled') return { state: 'filled', orderId, positionId: POSITION };
       if (lookupAnswer === 'lookup:terminal') return { state: 'partial-terminal', orderId, positionId: POSITION };
       if (lookupAnswer === 'lookup:cancelled') return { state: 'cancelled', executed: false };
-      return { state: 'pending' };
+      return { state: 'pending', waitingForMarket: false };
     },
     lookupClose: async () => {
       if (lookupAnswer === 'lookup:fails') throw new Error('ECONNRESET');
@@ -352,7 +353,7 @@ async function runSequence(path: string, kind: Kind, sequence: Step[]) {
       };
       const submit = () => kind === 'open'
         ? journal.submitOpen({ open: (_order: OpenOrder, requestId: string) => answer(requestId) }, AAPL)
-        : journal.submitClose({ close: (_position: number, _instrument: number, requestId: string) => answer(requestId) }, POSITION, 1001);
+        : journal.submitClose({ close: (_position: number, _instrument: InstrumentKey, requestId: string) => answer(requestId) }, POSITION, 'etoro:1001');
       if (outcome === 'crash') {
         void submit().catch(() => undefined);
         await new Promise(resolve => setImmediate(resolve));
@@ -423,7 +424,7 @@ for (const [name, steps] of REPLAYS) {
     let result = 'pending';
     const lookups: Lookups = {
       lookupOpen: async ({ orderId }) => result === 'filled' ? { state: 'filled', orderId, positionId: 3384520391 }
-        : result === 'terminal' ? { state: 'partial-terminal', orderId, positionId: 3384520391 } : { state: 'pending' },
+        : result === 'terminal' ? { state: 'partial-terminal', orderId, positionId: 3384520391 } : { state: 'pending', waitingForMarket: false },
       lookupClose: async () => result === 'filled' ? { state: 'filled', positionId: 3384520391, remainingUnits: 0 }
         : result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
       portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
@@ -436,7 +437,7 @@ for (const [name, steps] of REPLAYS) {
       if (verb === 'submit') {
         const subject = a as 'S' | 'P';
         const before = sends[subject];
-        settling.push((subject === 'S' ? journal.submitOpen(broker, AAPL) : journal.submitClose(broker, 3384520391, 1001)).catch(() => undefined));
+        settling.push((subject === 'S' ? journal.submitOpen(broker, AAPL) : journal.submitClose(broker, 3384520391, 'etoro:1001')).catch(() => undefined));
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(sends[subject] - before, b === 'sent' ? 1 : 0, step);
       } else if (verb === 'answer') {
@@ -457,3 +458,66 @@ for (const [name, steps] of REPLAYS) {
     for (const item of journals) item.close();
   });
 }
+
+// An open as the eToro-only build saved it, before instrument keys: its subject names eToro's
+// numeric id alone and its payload carries that id as instrumentId.
+function savePreKeyOpen(path: string, instrumentId: number, state: string, orderId: number | null) {
+  const db = new DatabaseSync(path);
+  const at = '2026-12-04T15:00:00.000Z';
+  db.prepare('INSERT INTO intents (id, kind, subject, payload, state, order_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(`pre-key-${instrumentId}-${state}`, 'open', `instrument:${instrumentId}`,
+      JSON.stringify({ symbol: instrumentId === 1001 ? 'AAPL' : 'MSFT', instrumentId, units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 }),
+      state, orderId, at, at);
+  db.close();
+}
+
+test('Formal verification (bounded, 6 unresolved states x saved before or during the upgrade x same or other stock): an open saved before instrument keys still blocks a new open for its stock, and only for its stock', async t => {
+  const dir = tempDir(t);
+  let run = 0;
+  for (const state of UNRESOLVED) {
+    for (const moment of ['before upgrade', 'while upgraded build runs'] as const) {
+      for (const order of [AAPL, MSFT]) {
+        const path = join(dir, `journal-${run++}.sqlite`);
+        openJournal(path).close();
+        if (moment === 'before upgrade') savePreKeyOpen(path, 1001, state, 13902598);
+        const journal = openJournal(path);
+        if (moment === 'while upgraded build runs') savePreKeyOpen(path, 1001, state, 13902598);
+        let sent = 0;
+        const submitted = journal.submitOpen({ open: async () => { sent++; return { orderId: 13902599 }; } }, order);
+        const label = `${state}, ${moment}, ${order.symbol}`;
+        if (order === AAPL) {
+          await assert.rejects(submitted, /unresolved intent already covers instrument:etoro:1001/, label);
+          assert.equal(sent, 0, label);
+        } else {
+          assert.equal((await submitted).state, 'accepted', label);
+          assert.equal(sent, 1, label);
+        }
+        journal.close();
+      }
+    }
+  }
+});
+
+test('Spec journal upgrade: a pre-key open gets its etoro: subject and is looked up by its etoro: key', async t => {
+  const path = join(tempDir(t), 'journal.sqlite');
+  openJournal(path).close();
+  savePreKeyOpen(path, 1001, 'accepted', 13902598);
+  const journal = openJournal(path);
+  const reader = new DatabaseSync(path);
+  assert.deepEqual({ ...reader.prepare('SELECT subject, payload FROM intents').get() }, {
+    subject: 'instrument:etoro:1001',
+    payload: JSON.stringify({ symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 }),
+  });
+  reader.close();
+  const asked: unknown[] = [];
+  await journal.reconcile({
+    lookupOpen: async expected => { asked.push(expected); return { state: 'filled', orderId: expected.orderId, positionId: 3384520391 }; },
+    lookupClose: async () => ({ state: 'unknown' }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+  });
+  // A filled open is looked up again in the same round to see whether its position has closed.
+  assert.ok(asked.length > 0);
+  for (const expected of asked) assert.deepEqual(expected, { orderId: 13902598, instrument: 'etoro:1001', symbol: 'AAPL' });
+  assert.equal(journal.get('pre-key-1001-accepted')?.state, 'filled');
+  journal.close();
+});

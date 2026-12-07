@@ -5,7 +5,9 @@ import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import type { EtoroBroker } from '../broker/etoro.ts';
+import type { BrokerAdapter } from '../broker/adapter.ts';
+import { instrumentKey, parseInstrumentKey } from '../broker/adapter.ts';
+import { ETORO_CAPABILITIES, ETORO_VENUE } from '../broker/adapters/etoro/venue.ts';
 import { openJevStore } from '../jev/store.ts';
 import { openMarketStore } from '../market/store.ts';
 import type { Edgar } from '../news/edgar.ts';
@@ -38,7 +40,28 @@ function buildRecordedBars(nowMs: number, count: number, intervalMs: number, clo
   return bars;
 }
 
-test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, reconciliation, dashboard, and safe restart', async () => {
+type VenueIdentity = Pick<BrokerAdapter, 'venue' | 'capabilities' | 'costs' | 'key' | 'native'>;
+
+// Intent: the captain's ask to support more trading platforms than eToro. A second venue as its
+// adapter would state itself: its own name, and numeric ids, since the market store keeps ids as
+// numbers.
+const SECOND_VENUE: VenueIdentity = {
+  venue: 'paper-sim',
+  capabilities: ETORO_CAPABILITIES,
+  costs: { markets: {} },
+  key: id => instrumentKey('paper-sim', id),
+  native: key => {
+    const parsed = parseInstrumentKey(key);
+    return parsed?.venue === 'paper-sim' && /^[1-9]\d*$/.test(parsed.native) ? Number(parsed.native) : null;
+  },
+};
+
+test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, reconciliation, dashboard, and safe restart', () => recordedJourney(ETORO_VENUE));
+
+test('Spec e2e: an adapter for a second venue runs the same journey, its orders keyed to that venue', () => recordedJourney(SECOND_VENUE));
+
+async function recordedJourney(identity: VenueIdentity) {
+  const aapl = identity.key(1001);
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-loop-'));
   const nowMs = Date.parse('2026-12-07T14:15:00.000Z');
   const clock = { now: () => nowMs, sleep: async () => {} };
@@ -47,14 +70,15 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
   let lookupCalls = 0;
   const openRequests: unknown[] = [];
 
-  const recordedBroker: EtoroBroker = {
+  const recordedBroker: BrokerAdapter = {
+    ...identity,
     async portfolio() {
       return { cashCents: 1_000_000, heldOrders: [], positions: [] };
     },
     async eligibility(symbols) {
       return symbols.map(symbol => ({
         symbol,
-        instrumentId: symbol === 'AAPL' ? 1001 : null,
+        instrument: symbol === 'AAPL' ? aapl : null,
         canOpen: symbol === 'AAPL',
         canClose: symbol === 'AAPL',
         allowOpenPosition: symbol === 'AAPL',
@@ -221,7 +245,7 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     return plan;
   };
 
-  const service = createTradingService({
+  const serviceOptions = {
     broker: recordedBroker,
     journal,
     riskStore,
@@ -240,7 +264,12 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     tickIntervalMs: 60_000,
     reconcileIntervalMs: 60_000,
     runPlanner: runPlanner as any,
-  });
+  };
+  // A venue that cannot take the engine's immediate-or-cancel limit orders is refused before the
+  // loop reads or sends anything.
+  assert.throws(() => createTradingService({ ...serviceOptions, broker: { ...recordedBroker, capabilities: { ...recordedBroker.capabilities, orderTypes: ['market'] } } }),
+    { message: `The ${identity.venue} adapter cannot serve the risk engine: The venue takes no immediate-or-cancel limit orders` });
+  const service = createTradingService(serviceOptions);
 
   const dashboard = createDashboardServer(service);
   const addr = await dashboard.listen(0);
@@ -262,6 +291,8 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     await service.tick();
     assert.equal(openCalls, 1);
     assert.equal(openRequests.length, 1);
+    assert.equal((openRequests[0] as { order: { instrument: string } }).order.instrument, `${identity.venue}:1001`);
+    assert.equal(journal.recent().find(intent => intent.kind === 'open')?.subject, `instrument:${identity.venue}:1001`);
 
     // Reconcile settles the accepted order to filled.
     await service.reconcile();
@@ -331,7 +362,7 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     journal2 = openJournal(restartOrdersPath, () => new Date(nowMs));
     const unknownIntent = await journal2.submitOpen(
       { open: async () => { throw new Error('network timeout'); } },
-      { symbol: 'AAPL', instrumentId: 1001, units: 1, limitRate: 205, stopLossRate: 200.9, takeProfitRate: 213.2 },
+      { symbol: 'AAPL', instrument: aapl, units: 1, limitRate: 205, stopLossRate: 200.9, takeProfitRate: 213.2 },
     );
     assert.equal(unknownIntent.state, 'unknown');
     riskStore.bindIntentCost(unknownIntent.id, 10_000, new Date(nowMs), null);
@@ -369,17 +400,17 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     const directBlocked = await service2.riskEngine.placeBuy(
       journal3,
       recordedBroker,
-      { side: 'buy', symbol: 'AAPL', instrumentId: 1001, notionalCents: 10_000, limitRate: 205 },
+      { side: 'buy', symbol: 'AAPL', instrument: aapl, notionalCents: 10_000, limitRate: 205 },
       {
         account: { at: new Date(nowMs).toISOString(), equityCents: 1_000_000, cashCents: 1_000_000, heldOrders: [], positions: [] },
         stock: {
           symbol: 'AAPL',
-          instrumentId: 1001,
+          instrument: aapl,
           exchangeOpen: true,
           currentlyTradable: true,
-          quote: { instrumentId: 1001, ask: 205, bid: 204.9, at: new Date(nowMs - 5_000).toISOString() },
+          quote: { instrument: aapl, ask: 205, bid: 204.9, at: new Date(nowMs - 5_000).toISOString() },
           usdPerQuoteUnit: 1,
-          eligibility: { instrumentId: 1001, minimumCents: 1000, maxUnits: 1000, fractionalUnits: true },
+          eligibility: { instrument: aapl, minimumCents: 1000, maxUnits: 1000, fractionalUnits: true },
           chartCondition: true,
           entryMatch: 0.9,
           invalidated: 0.05,
@@ -412,7 +443,7 @@ test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, 
     try { riskStore.close(); } catch {}
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
-});
+}
 
 test('Spec safety: incomplete UK valuation never marks bogus zero equity, and blocked early exit retries same London day', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-safety-'));
@@ -423,18 +454,19 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
   let gbpUsdRate: number | null = null;
   let closeCalls = 0;
 
-  const broker: EtoroBroker = {
+  const broker: BrokerAdapter = {
+    ...ETORO_VENUE,
     async portfolio() {
       return {
         cashCents: 500_000,
         heldOrders: [],
-        positions: [{ positionId: 9001, instrumentId: 7078, units: 100, openRate: 106, stopLossRate: 100, takeProfitRate: 115 }],
+        positions: [{ positionId: 9001, instrument: 'etoro:7078', units: 100, openRate: 106, stopLossRate: 100, takeProfitRate: 115 }],
       };
     },
     async eligibility(symbols) {
       return symbols.map(symbol => ({
         symbol,
-        instrumentId: 7078,
+        instrument: 'etoro:7078',
         canOpen: true,
         canClose: true,
         allowOpenPosition: true,
@@ -448,7 +480,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
     },
     async open() { return { orderId: 1 }; },
     async lookupOpen() { return { state: 'unknown' }; },
-    async close(_posId, _instId, _reqId, guard) {
+    async close(_posId, _instrument, _reqId, guard) {
       guard?.();
       closeCalls++;
       return { orderId: 9901 };

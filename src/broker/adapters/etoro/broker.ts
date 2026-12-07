@@ -1,8 +1,12 @@
+// The eToro Demo adapter: it reads eToro's answers into the broker-neutral shapes of adapter.ts and
+// sends orders only through the routes in routes.ts, reads with the Read key pair and orders with
+// the Write pair.
 import { routes } from './routes.ts';
-import type { CandleInterval } from './routes.ts';
-import { BrokerUnconfirmedError, NotSentError } from './transport.ts';
 import type { Credentials, Send } from './transport.ts';
-import { decimalCents } from '../money.ts';
+import { ETORO_VENUE, etoroInstrumentId, etoroKey } from './venue.ts';
+import type { BrokerAdapter, CandleInterval, CandleReply, CloseState, Eligibility, HeldOrder, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate } from '../../adapter.ts';
+import { BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
+import { decimalCents } from '../../../money.ts';
 
 export interface Vault {
   read(): Promise<Credentials>;
@@ -25,34 +29,16 @@ const PARTIAL = 5;
 const REJECTED = 4;
 const CANCELLED = [7, 8];
 const TERMINAL = [9, 10];
+// WaitingForMarket: the order waits for its exchange to open.
+export const WAITING_FOR_MARKET = 11;
+
+const unconfirmed = (reason: string) => new BrokerUnconfirmedError(reason, 'eToro');
 
 // eToro's portfolio reference examples spell the holding id positionId, while its schema and the
 // live Demo portfolio spell it positionID.
 const holdingId = (position: Record<string, any>) => position.positionID !== undefined ? position.positionID : position.positionId;
 const instrumentOf = (value: Record<string, any>) => value.instrumentID !== undefined ? value.instrumentID : value.instrumentId;
 const optionalRate = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : null;
-
-export interface Position {
-  positionId: number;
-  instrumentId: number | null;
-  units: number | null;
-  openRate: number | null;
-  stopLossRate: number | null;
-  takeProfitRate: number | null;
-}
-
-export interface Portfolio {
-  // Credit less the money held for open orders, so those holds are already out of it.
-  cashCents: number;
-  // The holds taken out of cashCents, by order number and amount in cents, where eToro names the order.
-  heldOrders: HeldOrder[];
-  positions: Position[];
-}
-
-export interface HeldOrder {
-  orderId: number;
-  cents: number;
-}
 
 // eToro spells an order's number orderID in its portfolio schema and orderId in order answers.
 const orderNumber = (order: Record<string, any>): number | null => positiveInt(order.orderID) ? order.orderID : positiveInt(order.orderId) ? order.orderId : null;
@@ -89,29 +75,15 @@ export function parsePortfolio(response: unknown): Portfolio {
     const positionId = holdingId(position);
     if (!positiveInt(positionId)) throw new TypeError('Incomplete position');
     const instrumentId = instrumentOf(position);
-    return { positionId, instrumentId: positiveInt(instrumentId) ? instrumentId : null, units: optionalRate(position.units),
+    return { positionId, instrument: positiveInt(instrumentId) ? etoroKey(instrumentId) : null, units: optionalRate(position.units),
       openRate: optionalRate(position.openRate), stopLossRate: optionalRate(position.stopLossRate), takeProfitRate: optionalRate(position.takeProfitRate) };
   });
   if (new Set(positions.map(position => position.positionId)).size !== positions.length) throw new TypeError('Duplicate position');
   return { ...availableCash(portfolio), positions };
 }
 
-export interface Eligibility {
-  symbol: string;
-  instrumentId: number | null;
-  canOpen: boolean;
-  canClose: boolean;
-  allowOpenPosition: boolean;
-  allowEntryOrders: boolean;
-  fractionalUnits: boolean;
-  maxUnits: number | null;
-  minimumCents: number | null;
-  allowedOrderQuantityType: string | null;
-  unitsQuantityType: string | null;
-}
-
 function parseEligibility(symbol: string, item: Record<string, any> | null): Eligibility {
-  const none: Eligibility = { symbol, instrumentId: null, canOpen: false, canClose: false, allowOpenPosition: false, allowEntryOrders: false,
+  const none: Eligibility = { symbol, instrument: null, canOpen: false, canClose: false, allowOpenPosition: false, allowEntryOrders: false,
     fractionalUnits: false, maxUnits: null, minimumCents: null, allowedOrderQuantityType: null, unitsQuantityType: null };
   if (!item || !positiveInt(item.instrumentId)) return none;
   const configs = Array.isArray(item.leverageConfigs) ? item.leverageConfigs.filter((entry: Record<string, any>) => record(entry) &&
@@ -125,7 +97,7 @@ function parseEligibility(symbol: string, item: Record<string, any> | null): Eli
   // stays true for AAPL after the account's form is signed. eToro enforces the form when an order arrives.
   return {
     symbol,
-    instrumentId: item.instrumentId,
+    instrument: etoroKey(item.instrumentId),
     canOpen: item.allowOpenPosition === true && item.allowEntryOrders === true && unitOrders && positiveNumber(item.maxUnitsPerOrder) && minimum !== null,
     canClose: item.allowClosePosition === true,
     allowOpenPosition: item.allowOpenPosition === true,
@@ -138,67 +110,17 @@ function parseEligibility(symbol: string, item: Record<string, any> | null): Eli
   };
 }
 
-export interface OpenOrder {
-  symbol: string;
-  instrumentId: number;
-  units: number;
-  limitRate: number;
-  stopLossRate: number;
-  takeProfitRate: number;
-}
-
-// statusId 11 is eToro's WaitingForMarket: the order waits for its exchange to open.
-export type OpenState =
-  | { state: 'pending'; statusId?: number }
-  | { state: 'partial' | 'unknown' }
-  | { state: 'rejected' | 'cancelled'; executed: false }
-  | { state: 'filled' | 'partial-terminal'; orderId: number; positionId: number }
-  | { state: 'filled-closed'; positionId: number };
-
-export type CloseState =
-  | { state: 'pending' | 'partial' | 'terminal-partial' | 'unknown' }
-  | { state: 'rejected' | 'cancelled'; executed: false }
-  | { state: 'filled'; positionId: number; remainingUnits: 0 | 1 };
-
-export interface Rate {
-  instrumentId: number;
-  ask: number;
-  bid: number;
-  lastExecution: number | null;
-  // null when eToro sent no time. A time sent as anything but text becomes '', which no date parser
-  // reads, so the quote counts as having a broken time rather than none.
-  date: string | null;
-}
-
-export interface Candle {
-  fromDate: string;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number | null;
-}
-
-// The bars of a candles answer, and how many of its bars were dropped as unreadable.
-export interface CandleReply {
-  bars: Candle[];
-  rejected: number;
-}
-
-export interface Instrument {
-  instrumentId: number;
-  symbol: string;
-  displayName: string | null;
-  exchangeId: number | null;
-  isOpen: boolean | null;
-  isExchangeOpen: boolean | null;
-  currentRate: number | null;
-}
-
-export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault }) {
+export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault }): BrokerAdapter<number> {
   // Orders use only the Demo Write pair. A failure to read it happens before anything is sent.
   async function writeCredentials(): Promise<Credentials> {
     try { return await vault.write(); } catch { throw new NotSentError('Demo write credentials unavailable'); }
+  }
+
+  // An order for an instrument of another venue is refused before any key is read or anything sent.
+  function ownId(key: InstrumentKey): number {
+    const id = etoroInstrumentId(key);
+    if (id === null) throw new NotSentError(`${String(key)} is not an eToro instrument`);
+    return id;
   }
 
   async function portfolio(): Promise<Portfolio> {
@@ -218,30 +140,33 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
 
   // beforeWrite, when given, runs immediately before the order is written to eToro; see SendInput.
   async function open(order: OpenOrder, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }> {
-    if (!order || typeof order.symbol !== 'string' || !positiveInt(order.instrumentId) || !positiveNumber(order.units) || !positiveNumber(order.limitRate) ||
+    if (!order || typeof order.symbol !== 'string' || !positiveNumber(order.units) || !positiveNumber(order.limitRate) ||
         !positiveNumber(order.stopLossRate) || !positiveNumber(order.takeProfitRate) ||
         !(order.stopLossRate < order.limitRate && order.limitRate < order.takeProfitRate)) throw new NotSentError('Invalid open order');
+    const instrumentId = ownId(order.instrument);
     const credentials = await writeCredentials();
     const response = record(await send({ ...routes.open(), credentials, requestId, beforeWrite, body: {
-      action: 'open', transaction: 'buy', instrumentId: order.instrumentId, settlementType: 'real', orderType: 'limitIOC', leverage: 1,
+      action: 'open', transaction: 'buy', instrumentId, settlementType: 'real', orderType: 'limitIOC', leverage: 1,
       units: order.units, limitRate: order.limitRate, orderCurrency: 'usd', stopLossRate: order.stopLossRate, takeProfitRate: order.takeProfitRate,
       stopLossType: 'fixed',
     } }));
-    if (!response || !positiveInt(response.orderId)) throw new BrokerUnconfirmedError('accepted without an order number');
+    if (!response || !positiveInt(response.orderId)) throw unconfirmed('accepted without an order number');
     return { orderId: response.orderId };
   }
 
-  async function lookupOpen(expected: { orderId: number; instrumentId: number; symbol?: string }): Promise<OpenState> {
+  async function lookupOpen(expected: { orderId: number; instrument: InstrumentKey; symbol?: string }): Promise<OpenState> {
+    const instrumentId = etoroInstrumentId(expected.instrument);
+    if (instrumentId === null) return { state: 'unknown' };
     const response = record(await send({ ...routes.openLookup(expected.orderId), credentials: await vault.read() }));
     if (!response || response.orderId !== expected.orderId) return { state: 'unknown' };
     const id = record(response.status)?.id;
     const executions = response.positionExecutions;
-    if (PENDING.includes(id)) return { state: 'pending', statusId: id };
+    if (PENDING.includes(id)) return { state: 'pending', waitingForMarket: id === WAITING_FOR_MARKET };
     if ((id === REJECTED || CANCELLED.includes(id)) && Array.isArray(executions) && executions.length === 0) return { state: id === REJECTED ? 'rejected' : 'cancelled', executed: false };
     if (id === PARTIAL) return { state: 'partial' };
     const asset = record(response.asset);
     if (![FILLED, ...TERMINAL].includes(id) || response.action !== 'open' || response.transaction !== 'buy' || !asset ||
-        asset.instrumentId !== expected.instrumentId || (expected.symbol !== undefined && lower(asset.symbol) !== expected.symbol.toLowerCase()) ||
+        asset.instrumentId !== instrumentId || (expected.symbol !== undefined && lower(asset.symbol) !== expected.symbol.toLowerCase()) ||
         lower(asset.currency) !== 'usd' || asset.side !== 'long' || lower(asset.settlementType) !== 'real' || asset.leverage !== 1 ||
         !Array.isArray(executions) || executions.length !== 1) return { state: 'unknown' };
     const execution = record(executions[0]);
@@ -254,12 +179,13 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     return { state: id === FILLED ? 'filled' : 'partial-terminal', orderId: response.orderId, positionId };
   }
 
-  async function close(positionId: number, instrumentId: number, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }> {
-    if (!positiveInt(positionId) || !positiveInt(instrumentId)) throw new NotSentError('Invalid close');
+  async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }> {
+    if (!positiveInt(positionId)) throw new NotSentError('Invalid close');
+    const instrumentId = ownId(instrument);
     const credentials = await writeCredentials();
     const response = record(await send({ ...routes.close(positionId), credentials, requestId, beforeWrite, body: { InstrumentID: instrumentId } }));
     const orderId = record(response?.orderForClose)?.orderID;
-    if (!positiveInt(orderId)) throw new BrokerUnconfirmedError('close accepted without an order number');
+    if (!positiveInt(orderId)) throw unconfirmed('close accepted without an order number');
     return { orderId };
   }
 
@@ -339,7 +265,6 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     return { bars: readable, rejected: group.candles.length - readable.length };
   }
 
-  return { portfolio, eligibility, open, lookupOpen, close, lookupClose, cancel, editStops, search, instruments, rates, candles };
+  return Object.freeze({ ...ETORO_VENUE,
+    portfolio, eligibility, open, lookupOpen, close, lookupClose, cancel, editStops, search, instruments, rates, candles });
 }
-
-export type EtoroBroker = ReturnType<typeof createEtoroBroker>;

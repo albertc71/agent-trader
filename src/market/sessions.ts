@@ -1,12 +1,13 @@
-import type { Instrument, OpenState } from '../broker/etoro.ts';
+import type { Instrument, OpenState } from '../broker/adapter.ts';
 import type { MarketStore, SessionFlag } from './store.ts';
 import type { SessionState } from './buckets.ts';
 
 // eToro has no trading-hours endpoint. Whether a stock's exchange is open comes from the open flags
-// its instrument search returns, and from an order lookup answering status 11, WaitingForMarket,
-// which shows the exchange closed. The newest observation wins.
+// its instrument search returns, and from an order lookup answering that the order waits for its
+// market (eToro's status 11, WaitingForMarket), which shows the exchange closed. The newest
+// observation wins.
 
-export const WAITING_FOR_MARKET = 11;
+// The source name saved with such a flag; files written before adapters existed use it too.
 const WAITING_SOURCE = 'order-status-11';
 // A flag older than this no longer says whether the exchange is open now; the search that renews it
 // runs every 5 minutes.
@@ -21,10 +22,10 @@ export function noteSearchFlag(store: MarketStore, instrument: Instrument, at: s
 }
 
 export function noteOrderState(store: MarketStore, instrumentId: number, state: OpenState, at: string) {
-  if (state.state === 'pending' && state.statusId === WAITING_FOR_MARKET) store.putSessionFlag(instrumentId, false, WAITING_SOURCE, at);
+  if (state.state === 'pending' && state.waitingForMarket) store.putSessionFlag(instrumentId, false, WAITING_SOURCE, at);
 }
 
-// A fresh flag decides. Once flags go stale, status 11 still keeps the exchange closed until a later
+// A fresh flag decides. Once flags go stale, an order waiting for its market still keeps the exchange closed until a later
 // open flag: the order it came from waits for the market whatever the searches stopped saying.
 export function sessionState(store: MarketStore, instrumentId: number, asOf: string): SessionState {
   return sessionEvidence(store, instrumentId, asOf).state;

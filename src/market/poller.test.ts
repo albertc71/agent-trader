@@ -16,11 +16,11 @@ import { openMarketStore } from './store.ts';
 import { buildSnapshot, replaySnapshot, SNAPSHOT_RULES } from './snapshot.ts';
 import { noteOrderState, sessionState } from './sessions.ts';
 import { manualClock, scriptedRequest } from '../broker/test-request.ts';
-import { BrokerStatusError, createTransport } from '../broker/transport.ts';
-import { createEtoroBroker } from '../broker/etoro.ts';
+import { BrokerStatusError } from '../broker/errors.ts';
+import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import { FeedStatusError } from '../news/http.ts';
-import type { Candle, Instrument } from '../broker/etoro.ts';
-import type { CandleInterval } from '../broker/routes.ts';
+import type { Candle, CandleInterval, Instrument } from '../broker/adapter.ts';
 import type { WatchedStock } from '../watchlist.ts';
 
 const STOCKS: WatchedStock[] = [{ symbol: 'AAPL', market: 'US', cik: 320193 }, { symbol: 'VOD.L', market: 'UK' }];
@@ -128,9 +128,9 @@ test('Spec trading hours: an open flag of false stops quotes, and order status 1
     const at = () => new Date(env.clock.now()).toISOString();
     assert.equal(sessionState(env.store, 1001, at()), 'open');
     // Another pending status says nothing about the exchange, so an open session stays open.
-    noteOrderState(env.store, 1001, { state: 'pending', statusId: 1 }, at());
+    noteOrderState(env.store, 1001, { state: 'pending', waitingForMarket: false }, at());
     assert.equal(sessionState(env.store, 1001, at()), 'open');
-    noteOrderState(env.store, 1001, { state: 'pending', statusId: 11 }, at());
+    noteOrderState(env.store, 1001, { state: 'pending', waitingForMarket: true }, at());
     assert.equal(sessionState(env.store, 1001, at()), 'closed');
     const before = env.calls.filter(call => call.startsWith('rates')).length;
     await runFor(env, 60_000);
@@ -487,7 +487,7 @@ test('Spec replay: a write in the same millisecond as a snapshot, after it, thro
     first.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
     first.putSnapshot('AAPL', at, SNAPSHOT_RULES, () => buildSnapshot(first, STOCKS[0], new Date(at)));
     // Another connection, as another process or a poller started again would hold.
-    noteOrderState(other, 1001, { state: 'pending', statusId: 11 }, at);
+    noteOrderState(other, 1001, { state: 'pending', waitingForMarket: true }, at);
     other.putRates([{ ...RATES[1001], date: '2026-12-04T16:59:58.000Z' }], at);
     first.close();
     const reopened = openMarketStore(file);
@@ -548,7 +548,7 @@ test('Formal replay: snapshots rebuild the same whatever any writer stores in th
           else if (event === 'rates') await second.pollRates(true);
           else if (event === 'fiveMinute') await poller.pollCandles('FiveMinutes', false);
           else if (event === 'news') other.putNews({ source: 'finnhub', externalId: String(call++), headline: `Apple story ${call}`, summary: null, url: null, publisher: 'Reuters', publishedAt: '2026-12-04T16:50:00.000Z' }, 'AAPL', now());
-          else if (event === 'orderStatus') noteOrderState(other, 1001, { state: 'pending', statusId: 11 }, now());
+          else if (event === 'orderStatus') noteOrderState(other, 1001, { state: 'pending', waitingForMarket: true }, now());
           else poller.takeSnapshots();
         }
         poller.takeSnapshots();

@@ -1,7 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import type { Candle, Rate } from '../broker/etoro.ts';
-import type { CandleInterval } from '../broker/routes.ts';
+import type { Candle, CandleInterval, Rate } from '../broker/adapter.ts';
 
 // Everything the market data and news pollers read is kept here, stamped with the time it was read,
 // so a later run can rebuild exactly what the trader knew at any past moment. Candles are kept as

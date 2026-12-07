@@ -132,7 +132,7 @@ export function evaluateBuyCandidate(params: {
     proposal: {
       side: 'buy',
       symbol: stock.symbol,
-      instrumentId: stockInputs.instrumentId,
+      instrument: stockInputs.instrument,
       notionalCents,
       limitRate: stockInputs.quote.ask,
     },

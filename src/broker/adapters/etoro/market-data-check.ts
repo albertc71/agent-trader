@@ -1,4 +1,4 @@
-import type { CandleReply, Instrument, Rate } from './etoro.ts';
+import type { CandleReply, Instrument, Rate } from '../../adapter.ts';
 
 export interface MarketDataRead {
   search: Instrument[] | null;

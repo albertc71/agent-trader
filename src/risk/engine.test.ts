@@ -10,17 +10,18 @@ import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { openJournal } from '../orders/journal.ts';
 import type { Journal, Lookups } from '../orders/journal.ts';
-import { createEtoroBroker } from '../broker/etoro.ts';
-import type { OpenOrder } from '../broker/etoro.ts';
-import { routes } from '../broker/routes.ts';
-import { NotSentError, createTransport } from '../broker/transport.ts';
+import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
+import type { OpenOrder } from '../broker/adapter.ts';
+import { routes } from '../broker/adapters/etoro/routes.ts';
+import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import { NotSentError } from '../broker/errors.ts';
 import { manualClock, scriptedRequest } from '../broker/test-request.ts';
 import { createSpendCap } from './spend.ts';
 import { openRiskStore } from './store.ts';
 import type { RiskStore } from './store.ts';
 import { createRiskEngine } from './engine.ts';
 import { loadRiskConfig } from './config.ts';
-import { AAPL_BUY, MSFT_BUY, NOW, OPEN_MARKET, VOD_BUY, VOD_NOW, account, engineFor, heldPosition, inputs, msftInputs, ukPlan, vodAccount, vodStock } from './test-inputs.ts';
+import { AAPL_BUY, MSFT_BUY, NOW, OPEN_MARKET, VOD_BUY, VOD_NOW, account, engineFor, heldPosition, inputs, msftInputs, ukPlan, vodAccount, vodStock, etoro } from './test-inputs.ts';
 import type { CheckInputs, Proposal, RiskEngine } from './engine.ts';
 
 const blockedAt = (verdict: { approved: boolean; gate?: number; reason?: string }) => verdict.approved ? 'approved' : `${verdict.gate}: ${verdict.reason}`;
@@ -31,7 +32,7 @@ test('Spec buy: a buy inside every limit passes unchanged with leverage 1, a 2% 
   assert.equal(verdict.approved, true);
   if (!verdict.approved) return;
   // US$4,000 at 238.5 buys 16.771488 units (16.771488 x 238.5 = 3,999.999888); 238.5 x 0.98 = 233.73; 238.5 x 1.04 = 248.04.
-  assert.deepEqual(verdict.order, { symbol: 'AAPL', instrumentId: 1001, units: 16.771488, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 });
+  assert.deepEqual(verdict.order, { symbol: 'AAPL', instrument: etoro(1001), units: 16.771488, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 });
   assert.equal(verdict.costCents, 400_000);
   assert.deepEqual(verdict.clamps, []);
   assert.deepEqual(store.events().map(event => [event.kind, event.symbol, event.beforeCents, event.afterCents]), [['approve', 'AAPL', 400_000, 400_000]]);
@@ -39,7 +40,7 @@ test('Spec buy: a buy inside every limit passes unchanged with leverage 1, a 2% 
 
 const BLOCKS: [string, (input: CheckInputs, proposal: Proposal) => void, string][] = [
   ['exchange closed', input => { input.stock.exchangeOpen = false; }, '2: Exchange closed'],
-  ['not currently tradable on eToro', input => { input.stock.currentlyTradable = false; }, '2: eToro says the stock is not currently tradable'],
+  ['not currently tradable on eToro', input => { input.stock.currentlyTradable = false; }, '2: The venue says the stock is not currently tradable'],
   ['quote 60 s old', input => { input.stock.quote!.at = '2026-12-04T14:59:00Z'; }, '3: Quote is 60 s old'],
   ['no quote', input => { input.stock.quote = null; }, '3: No quote'],
   ['plan from yesterday', input => { input.plan!.date = '2026-12-03'; }, '3: Plan is for 2026-12-03 us, not the current 2026-12-04 us session'],
@@ -51,14 +52,14 @@ const BLOCKS: [string, (input: CheckInputs, proposal: Proposal) => void, string]
   ['invalidated 0.31', input => { input.stock.invalidated = 0.31; }, '5: Jev invalidated 0.31 is over 0.3'],
   ['a promotional item 10 minutes old', input => { input.stock.news = [{ at: '2026-12-04T14:50:00Z', contradicts: 0.1, promotional: 0.92 }]; }, '5: A news item from 2026-12-04T14:50:00Z is promotional (0.92)'],
   ['a contradicting item 30 minutes old', input => { input.stock.news = [{ at: '2026-12-04T14:30:00Z', contradicts: 0.7, promotional: 0 }]; }, '5: A news item from 2026-12-04T14:30:00Z contradicts the stock (0.7)'],
-  ['an open position in the stock', input => { input.account.positions = [{ positionId: 3384520391, instrumentId: 1001, symbol: 'AAPL', valueCents: 70_000 }]; }, '6: AAPL already has a position or an unsettled order'],
-  ['an unsettled order in the stock', input => { input.pending = [{ instrumentId: 1001, notionalCents: 7_013, orderId: null }]; }, '6: AAPL already has a position or an unsettled order'],
-  ['8 positions open', input => { input.account.positions = Array.from({ length: 8 }, (_, i) => ({ positionId: 100 + i, instrumentId: 2000 + i, symbol: `S${i}`, valueCents: 100_000 })); }, '6: 8 positions open, the most is 8'],
-  ['gross at 50%', input => { input.account.positions = [{ positionId: 1, instrumentId: 1004, symbol: 'MSFT', valueCents: 5_000_000 }]; }, '6: Gross exposure is at 50% of equity'],
+  ['an open position in the stock', input => { input.account.positions = [{ positionId: 3384520391, instrument: etoro(1001), symbol: 'AAPL', valueCents: 70_000 }]; }, '6: AAPL already has a position or an unsettled order'],
+  ['an unsettled order in the stock', input => { input.pending = [{ instrument: etoro(1001), notionalCents: 7_013, orderId: null }]; }, '6: AAPL already has a position or an unsettled order'],
+  ['8 positions open', input => { input.account.positions = Array.from({ length: 8 }, (_, i) => ({ positionId: 100 + i, instrument: etoro(2000 + i), symbol: `S${i}`, valueCents: 100_000 })); }, '6: 8 positions open, the most is 8'],
+  ['gross at 50%', input => { input.account.positions = [{ positionId: 1, instrument: etoro(1004), symbol: 'MSFT', valueCents: 5_000_000 }]; }, '6: Gross exposure is at 50% of equity'],
   ['limit 10.01% over the ask', (_input, proposal) => { proposal.limitRate = 262.4069; }, '8: Limit 262.4069 is outside 10% of the ask 238.53'],
   ['limit 10.01% under the ask', (_input, proposal) => { proposal.limitRate = 214.6531; }, '8: Limit 214.6531 is outside 10% of the ask 238.53'],
   // US$10.00 at 238.5 buys 0.03565 units (rounded down), which cost US$9.999828: under the minimum.
-  ['units that cost just under eToro\'s minimum', (_input, proposal) => { proposal.notionalCents = 1000; }, '8: Size US$9.99 is under eToro\'s minimum US$10.00'],
+  ['units that cost just under eToro\'s minimum', (_input, proposal) => { proposal.notionalCents = 1000; }, '8: Size US$9.99 is under the venue\'s minimum US$10.00'],
   ['whole units only and the size buys less than one', (input, proposal) => { input.stock.eligibility!.fractionalUnits = false; proposal.notionalCents = 28_000; }, '8: Size buys no units'],
 ];
 
@@ -88,7 +89,7 @@ test('Spec clamps: a 10% buy is cut to 5% of equity, and with 48% invested to th
   const big = engine.check({ ...AAPL_BUY, notionalCents: 1_000_000 }, inputs());
   assert.deepEqual(big.clamps, [{ gate: 6, gateName: 'size caps', limit: '5% of equity per stock', beforeCents: 1_000_000, afterCents: 500_000 }]);
   const input = inputs();
-  input.account.positions = [{ positionId: 1, instrumentId: 1004, symbol: 'MSFT', valueCents: 4_800_000 }];
+  input.account.positions = [{ positionId: 1, instrument: etoro(1004), symbol: 'MSFT', valueCents: 4_800_000 }];
   const tight = engine.check({ ...AAPL_BUY, notionalCents: 500_000 }, input);
   assert.equal(tight.approved, true);
   assert.deepEqual(tight.clamps.map(clamp => [clamp.limit, clamp.beforeCents, clamp.afterCents]), [['50% of equity gross', 500_000, 200_000]]);
@@ -100,14 +101,14 @@ test('Spec clamps: a 10% buy is cut to 5% of equity, and with 48% invested to th
 test('Spec clamps: a buy cut to the per-stock cap is still blocked when gross exposure is past 50%', t => {
   const { engine } = engineFor(t);
   const input = inputs();
-  input.account.positions = [{ positionId: 1, instrumentId: 1004, symbol: 'MSFT', valueCents: 5_500_000 }];
+  input.account.positions = [{ positionId: 1, instrument: etoro(1004), symbol: 'MSFT', valueCents: 5_500_000 }];
   assert.equal(blockedAt(engine.check({ ...AAPL_BUY, notionalCents: 1_000_000 }, input)), '6: Gross exposure is at 50% of equity');
 });
 
 test('Spec clamps: per-stock and gross caps both journal their clamp when both bind', t => {
   const { engine } = engineFor(t);
   const input = inputs();
-  input.account.positions = [{ positionId: 1, instrumentId: 1004, symbol: 'MSFT', valueCents: 4_700_000 }];
+  input.account.positions = [{ positionId: 1, instrument: etoro(1004), symbol: 'MSFT', valueCents: 4_700_000 }];
   const verdict = engine.check({ ...AAPL_BUY, notionalCents: 1_000_000 }, input);
   assert.deepEqual(verdict.clamps.map(clamp => [clamp.limit, clamp.beforeCents, clamp.afterCents]),
     [['5% of equity per stock', 1_000_000, 500_000], ['50% of equity gross', 500_000, 300_000]]);
@@ -125,10 +126,10 @@ test('Spec cash: cash promised to unsettled orders is not available to a new buy
   const { engine } = engineFor(t);
   const input = inputs();
   input.account.cashCents = 500_000;
-  input.pending = [{ instrumentId: 1004, notionalCents: 350_000, orderId: null }];
+  input.pending = [{ instrument: etoro(1004), notionalCents: 350_000, orderId: null }];
   const verdict = engine.check(AAPL_BUY, input);
   assert.deepEqual(verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 400_000, 150_000]]);
-  input.pending = [{ instrumentId: 1004, notionalCents: 500_000, orderId: null }];
+  input.pending = [{ instrument: etoro(1004), notionalCents: 500_000, orderId: null }];
   assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '8: No cash left after unsettled orders');
 });
 
@@ -139,7 +140,7 @@ test('Spec pence: a London buy is sized in dollars through the pence rate, with 
   if (!verdict.approved) return;
   // One share at 72.4p costs 72.4 x 0.012715 = US$0.920566; US$3,000 buys 3,258.864655 units.
   // 72.4 x 0.98 = 70.952; 72.4 x 1.04 = 75.296.
-  assert.deepEqual(verdict.order, { symbol: 'VOD.L', instrumentId: 3001, units: 3258.864655, limitRate: 72.4, stopLossRate: 70.952, takeProfitRate: 75.296 });
+  assert.deepEqual(verdict.order, { symbol: 'VOD.L', instrument: etoro(3001), units: 3258.864655, limitRate: 72.4, stopLossRate: 70.952, takeProfitRate: 75.296 });
   // 3258.864655 x 0.920566 = 2,999.99999... dollars, rounded up to whole cents.
   assert.equal(verdict.costCents, 300_000);
 });
@@ -164,13 +165,13 @@ const UNREADABLE: [string, (input: CheckInputs) => void, string][] = [
   ['a news item contradicting below 0', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: -0.5, promotional: 0 }]; }, '5: A news item on the stock has no readable scores'],
   ['a news item promotional below 0', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: 0, promotional: -0.1 }]; }, '5: A news item on the stock has no readable scores'],
   ['a news item contradicting over 1', input => { input.stock.news = [{ at: '2026-12-04T14:55:00Z', contradicts: 1.5, promotional: 0 }]; }, '5: A news item on the stock has no readable scores'],
-  ['a position with no stock', input => { input.account.positions = [{ positionId: 1, instrumentId: null, symbol: 'AAPL', valueCents: 70_000 }]; }, '6: A position or unsettled order has no readable stock or value'],
-  ['an unsettled order with no value', input => { input.pending = [{ instrumentId: 1004, notionalCents: Number.NaN, orderId: null }]; }, '6: A position or unsettled order has no readable stock or value'],
-  ['an unsettled order with a malformed order number', input => { input.pending = [{ instrumentId: 1004, notionalCents: 350_000, orderId: 0 }]; }, '6: A position or unsettled order has no readable stock or value'],
+  ['a position with no stock', input => { input.account.positions = [{ positionId: 1, instrument: null, symbol: 'AAPL', valueCents: 70_000 }]; }, '6: A position or unsettled order has no readable stock or value'],
+  ['an unsettled order with no value', input => { input.pending = [{ instrument: etoro(1004), notionalCents: Number.NaN, orderId: null }]; }, '6: A position or unsettled order has no readable stock or value'],
+  ['an unsettled order with a malformed order number', input => { input.pending = [{ instrument: etoro(1004), notionalCents: 350_000, orderId: 0 }]; }, '6: A position or unsettled order has no readable stock or value'],
   ['held orders that cannot be read', input => { (input.account as { heldOrders: unknown }).heldOrders = null; }, '8: Cash or the orders it already holds for cannot be read'],
   ['a hold with no readable amount', input => { input.account.heldOrders = [{ orderId: 13902598, cents: Number.NaN }]; }, '8: Cash or the orders it already holds for cannot be read'],
-  ['no unit maximum', input => { input.stock.eligibility!.maxUnits = null; }, '8: No readable eToro unit maximum for the stock'],
-  ['no minimum position', input => { input.stock.eligibility!.minimumCents = null; }, '8: No readable eToro eligibility for the stock'],
+  ['no unit maximum', input => { input.stock.eligibility!.maxUnits = null; }, '8: No readable unit maximum for the stock'],
+  ['no minimum position', input => { input.stock.eligibility!.minimumCents = null; }, '8: No readable eligibility for the stock'],
 ];
 
 for (const [name, change, expected] of UNREADABLE) {
@@ -185,7 +186,7 @@ for (const [name, change, expected] of UNREADABLE) {
 test('Spec size caps: two positions in one stock count as two toward the 8', t => {
   const { engine } = engineFor(t);
   const input = inputs();
-  input.account.positions = Array.from({ length: 8 }, (_, i) => ({ positionId: 100 + i, instrumentId: 2000 + Math.min(i, 6), symbol: `S${Math.min(i, 6)}`, valueCents: 100_000 }));
+  input.account.positions = Array.from({ length: 8 }, (_, i) => ({ positionId: 100 + i, instrument: etoro(2000 + Math.min(i, 6)), symbol: `S${Math.min(i, 6)}`, valueCents: 100_000 }));
   assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '6: 8 positions open, the most is 8');
 });
 
@@ -197,8 +198,8 @@ test('Spec unsettled orders: placeBuy costs each unsettled order at the dollars 
   // The answer is lost, so the VOD.L order stays unsettled at US$3,000.
   assert.equal((await engine.placeBuy(journal, broker, VOD_BUY, uk)).intent?.state, 'unknown');
   uk.account.cashCents = 450_000;
-  const barc = { ...vodStock(), symbol: 'BARC.L', instrumentId: 3002, quote: { ...vodStock().quote!, instrumentId: 3002 }, eligibility: { ...vodStock().eligibility!, instrumentId: 3002 } };
-  const next = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902598 }) }, { ...VOD_BUY, symbol: 'BARC.L', instrumentId: 3002, notionalCents: 300_000 }, { ...uk, stock: barc, plan: { ...ukPlan(), ratings: { 'BARC.L': 'Buy' } } });
+  const barc = { ...vodStock(), symbol: 'BARC.L', instrument: etoro(3002), quote: { ...vodStock().quote!, instrument: etoro(3002) }, eligibility: { ...vodStock().eligibility!, instrument: etoro(3002) } };
+  const next = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902598 }) }, { ...VOD_BUY, symbol: 'BARC.L', instrument: etoro(3002), notionalCents: 300_000 }, { ...uk, stock: barc, plan: { ...ukPlan(), ratings: { 'BARC.L': 'Buy' } } });
   assert.deepEqual(next.verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 300_000, 150_000]]);
 });
 
@@ -221,11 +222,11 @@ test('Spec unsettled orders: two orders with the same broker payload, approved a
   const later = engine.check(VOD_BUY, { ...capped(0.006), pending: [] });
   assert.equal(later.approved && later.costCents, 43_440);
   assert.deepEqual(later.approved && later.order, second.intent?.payload);
-  const barc = { ...vodStock(), symbol: 'BARC.L', instrumentId: 3002, quote: { ...vodStock().quote!, instrumentId: 3002 }, eligibility: { ...vodStock().eligibility!, instrumentId: 3002 } };
+  const barc = { ...vodStock(), symbol: 'BARC.L', instrument: etoro(3002), quote: { ...vodStock().quote!, instrument: etoro(3002) }, eligibility: { ...vodStock().eligibility!, instrument: etoro(3002) } };
   const uk = { ...capped(0.012715), stock: barc, plan: { ...ukPlan(), ratings: { 'BARC.L': 'Buy' as const } } };
   uk.account.cashCents = 100_000;
   // US$1,000 cash less the US$920.57 the unsettled order was approved at leaves US$79.43.
-  const next = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902598 }) }, { ...VOD_BUY, symbol: 'BARC.L', instrumentId: 3002, notionalCents: 300_000 }, uk);
+  const next = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902598 }) }, { ...VOD_BUY, symbol: 'BARC.L', instrument: etoro(3002), notionalCents: 300_000 }, uk);
   assert.deepEqual(next.verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 300_000, 7_943]]);
 });
 
@@ -233,7 +234,7 @@ test('Spec unsettled orders: an unsettled order the engine never approved blocks
   const { engine, dir, keep } = engineFor(t);
   const journal = keep(openJournal(join(dir, 'journal.sqlite')));
   const lost = await journal.submitOpen({ open: async () => { throw new Error('connection reset'); } },
-    { symbol: 'MSFT', instrumentId: 1004, units: 1, limitRate: 480, stopLossRate: 470.4, takeProfitRate: 499.2 });
+    { symbol: 'MSFT', instrument: etoro(1004), units: 1, limitRate: 480, stopLossRate: 470.4, takeProfitRate: 499.2 });
   assert.equal(lost.state, 'unknown');
   const placed = await engine.placeBuy(journal, { open: async () => ({ orderId: 1 }) }, AAPL_BUY, inputs());
   assert.equal(blockedAt(placed.verdict), '6: Unsettled orders cannot be read from the journal');
@@ -345,7 +346,7 @@ test('Spec daily count: an order shown never to have been sent gives its slot ba
   await assert.rejects(engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001)), NotSentError);
   assert.equal(store.ordersApprovedOn('2026-12-04'), 19);
   // A close stopped by its last check at the write is not sent either.
-  const stopped = await engine.placeClose(journal, { close: async (_positionId, _instrumentId, _requestId, beforeWrite) => {
+  const stopped = await engine.placeClose(journal, { close: async (_positionId, _instrument, _requestId, beforeWrite) => {
     engine.setKillSwitch(true, 'the dashboard'); beforeWrite!(); return { orderId: 1 }; } }, heldPosition(1), OPEN_MARKET(2002));
   assert.equal(stopped.intent?.state, 'refused');
   engine.setKillSwitch(false, 'the dashboard');
@@ -530,7 +531,7 @@ function onDay(clock: { now: Date }, day: string, equityCents: number) {
   input.stock.quote!.at = `${day}T14:59:50Z`;
   input.account.at = `${day}T14:59:40Z`;
   input.account.equityCents = equityCents;
-  input.account.positions = [{ positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 }];
+  input.account.positions = [{ positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 }];
   return input;
 }
 
@@ -553,8 +554,8 @@ test('Spec kill switch: the halt file and the switch each block buys and closes,
   const journal = keep(openJournal(join(dir, 'journal.sqlite')));
   let sends = 0;
   const broker = { open: async () => { sends++; return { orderId: 13902598 }; }, close: async () => { sends++; return { orderId: 13904638 }; } };
-  const position = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
-  const market = { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true };
+  const position = { positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 };
+  const market = { instrument: etoro(1004), exchangeOpen: true, currentlyTradable: true };
   writeFileSync(haltFile, '');
   assert.match(blockedAt(engine.check(AAPL_BUY, inputs())), /^1: Kill switch on: halt file .*HALT exists$/);
   assert.equal((await engine.placeClose(journal, broker, position, market)).approved, false);
@@ -566,7 +567,7 @@ test('Spec kill switch: the halt file and the switch each block buys and closes,
   engine.setKillSwitch(false, 'the dashboard');
   const placed = await engine.placeBuy(journal, broker, AAPL_BUY, inputs());
   assert.equal(placed.intent?.state, 'accepted');
-  assert.deepEqual(placed.intent?.payload as OpenOrder, { symbol: 'AAPL', instrumentId: 1001, units: 16.771488, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 });
+  assert.deepEqual(placed.intent?.payload as OpenOrder, { symbol: 'AAPL', instrument: etoro(1001), units: 16.771488, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 });
   assert.equal((await engine.placeClose(journal, broker, position, market)).approved, true);
   assert.equal(sends, 2);
 });
@@ -584,9 +585,9 @@ test('Spec kill switch: a stored switch state that is not a plain on or off coun
 
 test('Spec close: checkClose approves a close in an open market and journals it', t => {
   const { engine, store } = engineFor(t);
-  const position = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
-  assert.deepEqual(engine.checkClose(position, { instrumentId: 1004, exchangeOpen: false, currentlyTradable: true }), { approved: false, gate: 2, reason: 'Exchange closed' });
-  assert.deepEqual(engine.checkClose(position, { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true }), { approved: true });
+  const position = { positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 };
+  assert.deepEqual(engine.checkClose(position, { instrument: etoro(1004), exchangeOpen: false, currentlyTradable: true }), { approved: false, gate: 2, reason: 'Exchange closed' });
+  assert.deepEqual(engine.checkClose(position, { instrument: etoro(1004), exchangeOpen: true, currentlyTradable: true }), { approved: true });
   assert.deepEqual(store.events().map(event => [event.kind, event.limit, event.detail]), [['approve', 'close', 'close position 3384520391'], ['block', 'Exchange closed', 'close position 3384520391']]);
 });
 
@@ -679,8 +680,8 @@ test('Spec kill switch: an approved buy or close still waiting to be written whe
   assert.match(placed.intent?.detail ?? '', /^Kill switch on: switched on by the dashboard/);
   engine.setKillSwitch(false, 'the dashboard');
   engage = () => writeFileSync(haltFile, '');
-  const position = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
-  const closed = await engine.placeClose(journal, broker, position, { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true });
+  const position = { positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 };
+  const closed = await engine.placeClose(journal, broker, position, { instrument: etoro(1004), exchangeOpen: true, currentlyTradable: true });
   assert.equal(closed.approved, true);
   assert.equal(closed.intent?.state, 'refused');
   assert.equal(sent.length, 0);
@@ -1282,9 +1283,9 @@ for (const [name, engage, expected] of [
 
 // Market inputs read for one stock must never approve an order for another.
 const MISMATCHED: [string, (input: CheckInputs) => void, string][] = [
-  ['stock inputs for MSFT', input => { input.stock.symbol = 'MSFT'; input.stock.instrumentId = 1004; }, '2: Market inputs are for another stock'],
-  ['a quote for MSFT', input => { input.stock.quote!.instrumentId = 1004; }, '3: Quote is for another stock'],
-  ['eligibility for MSFT', input => { input.stock.eligibility!.instrumentId = 1004; }, '8: eToro eligibility is for another stock'],
+  ['stock inputs for MSFT', input => { input.stock.symbol = 'MSFT'; input.stock.instrument = etoro(1004); }, '2: Market inputs are for another stock'],
+  ['a quote for MSFT', input => { input.stock.quote!.instrument = etoro(1004); }, '3: Quote is for another stock'],
+  ['eligibility for MSFT', input => { input.stock.eligibility!.instrument = etoro(1004); }, '8: Eligibility is for another stock'],
 ];
 
 for (const [name, change, expected] of MISMATCHED) {
@@ -1298,8 +1299,8 @@ for (const [name, change, expected] of MISMATCHED) {
 
 test('Spec one stock: a close with market inputs for another stock is blocked', t => {
   const { engine } = engineFor(t);
-  const position = { positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 70_000 };
-  assert.deepEqual(engine.checkClose(position, { instrumentId: 1001, exchangeOpen: true, currentlyTradable: true }), { approved: false, gate: 2, reason: 'Market inputs are for another stock' });
+  const position = { positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 70_000 };
+  assert.deepEqual(engine.checkClose(position, { instrument: etoro(1001), exchangeOpen: true, currentlyTradable: true }), { approved: false, gate: 2, reason: 'Market inputs are for another stock' });
 });
 
 test('Spec dollar rate: a US stock with a dollar rate other than 1 is blocked', t => {
@@ -1314,12 +1315,12 @@ test('Spec cash: a hold eToro already took out of cash for an unsettled order is
   const input = inputs();
   input.account.cashCents = 500_000;
   input.account.heldOrders = [{ orderId: 13902598, cents: 350_000 }];
-  input.pending = [{ instrumentId: 1004, notionalCents: 350_000, orderId: 13902598 }];
+  input.pending = [{ instrument: etoro(1004), notionalCents: 350_000, orderId: 13902598 }];
   const verdict = engine.check(AAPL_BUY, input);
   assert.equal(verdict.approved, true);
   assert.deepEqual(verdict.clamps, []);
   // An order whose answer was lost has no order number, so no hold can be its own.
-  input.pending = [{ instrumentId: 1004, notionalCents: 350_000, orderId: null }];
+  input.pending = [{ instrument: etoro(1004), notionalCents: 350_000, orderId: null }];
   assert.deepEqual(engine.check(AAPL_BUY, input).clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 400_000, 150_000]]);
 });
 
@@ -1328,7 +1329,7 @@ test('Spec cash: a hold smaller than its order\'s cost covers only what it holds
   const input = inputs();
   input.account.cashCents = 500_000;
   input.account.heldOrders = [{ orderId: 13902598, cents: 175_000 }];
-  input.pending = [{ instrumentId: 1004, notionalCents: 350_000, orderId: 13902598 }];
+  input.pending = [{ instrument: etoro(1004), notionalCents: 350_000, orderId: 13902598 }];
   // US$5,000 less the US$1,750 of the order not yet held leaves US$3,250.
   assert.deepEqual(engine.check(AAPL_BUY, input).clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 400_000, 325_000]]);
 });
@@ -1338,10 +1339,10 @@ test('Spec size caps: a holding in the same stock as an unsettled order does not
   const input = inputs();
   input.account.cashCents = 500_000;
   // An MSFT position eToro already shows, which may be another holding or only part of the order.
-  input.account.positions = [{ positionId: 3384520391, instrumentId: 1004, symbol: 'MSFT', valueCents: 175_000 }];
-  input.pending = [{ instrumentId: 1004, notionalCents: 350_000, orderId: null }];
+  input.account.positions = [{ positionId: 3384520391, instrument: etoro(1004), symbol: 'MSFT', valueCents: 175_000 }];
+  input.pending = [{ instrument: etoro(1004), notionalCents: 350_000, orderId: null }];
   assert.deepEqual(engine.check(AAPL_BUY, input).clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 400_000, 150_000]]);
-  input.account.positions.push(...Array.from({ length: 6 }, (_, i) => ({ positionId: 100 + i, instrumentId: 2000 + i, symbol: `S${i}`, valueCents: 10_000 })));
+  input.account.positions.push(...Array.from({ length: 6 }, (_, i) => ({ positionId: 100 + i, instrument: etoro(2000 + i), symbol: `S${i}`, valueCents: 10_000 })));
   assert.equal(blockedAt(engine.check(AAPL_BUY, input)), '6: 8 positions open, the most is 8');
 });
 
@@ -1362,14 +1363,14 @@ test('Spec unsettled orders: a filled buy keeps its stock and cash while portfol
   later.stock.quote!.at = '2026-12-04T15:00:15Z';
   const again = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902599 }) }, AAPL_BUY, later);
   assert.equal(blockedAt(again.verdict), '6: AAPL already has a position or an unsettled order');
-  const msft = { ...later, stock: { ...later.stock, symbol: 'MSFT', instrumentId: 1004, quote: { ...later.stock.quote!, instrumentId: 1004, ask: 480.12 },
-    eligibility: { ...later.stock.eligibility!, instrumentId: 1004 } } };
-  const msftBuy: Proposal = { side: 'buy', symbol: 'MSFT', instrumentId: 1004, notionalCents: 400_000, limitRate: 480 };
+  const msft = { ...later, stock: { ...later.stock, symbol: 'MSFT', instrument: etoro(1004), quote: { ...later.stock.quote!, instrument: etoro(1004), ask: 480.12 },
+    eligibility: { ...later.stock.eligibility!, instrument: etoro(1004) } } };
+  const msftBuy: Proposal = { side: 'buy', symbol: 'MSFT', instrument: etoro(1004), notionalCents: 400_000, limitRate: 480 };
   // US$5,000 cash less the US$4,000 the AAPL buy was approved at.
   const cut = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902600 }) }, msftBuy, msft);
   assert.deepEqual(cut.verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[8, 400_000, 100_000]]);
   // eToro's lookup of the AAPL order says its position closed, as a stop would close it.
-  await journal.reconcile({ ...FILLED_LOOKUPS, lookupOpen: async ({ orderId }) => orderId === 13902598 ? { state: 'filled-closed', positionId: 3384520392 } : { state: 'pending' } });
+  await journal.reconcile({ ...FILLED_LOOKUPS, lookupOpen: async ({ orderId }) => orderId === 13902598 ? { state: 'filled-closed', positionId: 3384520392 } : { state: 'pending', waitingForMarket: false } });
   assert.equal(journal.get(placed.intent!.id)?.state, 'filled-closed');
   // US$5,000 less the US$1,000 MSFT order still unsettled.
   const freed = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902601 }) }, AAPL_BUY, later);
@@ -1388,10 +1389,10 @@ test('Spec unsettled orders: once the portfolio shows a filled buy, its cost is 
   // The portfolio lists the position by its number and its cost is already out of the cash.
   // Holdings of US$47,000 leave US$3,000 of the 50% gross; the fill must not be counted twice.
   const fresh = { ...inputs(), account: { ...account(), at: '2026-12-04T15:00:10Z', cashCents: 500_000,
-    positions: [{ positionId: 3384520392, instrumentId: 1001, symbol: 'AAPL', valueCents: 400_000 }, { positionId: 3384520391, instrumentId: 1137, symbol: 'NVDA', valueCents: 4_300_000 }] } };
-  fresh.stock = { ...fresh.stock, symbol: 'MSFT', instrumentId: 1004, quote: { ...fresh.stock.quote!, instrumentId: 1004, ask: 480.12, at: '2026-12-04T15:00:20Z' },
-    eligibility: { ...fresh.stock.eligibility!, instrumentId: 1004 } };
-  const msftBuy: Proposal = { side: 'buy', symbol: 'MSFT', instrumentId: 1004, notionalCents: 400_000, limitRate: 480 };
+    positions: [{ positionId: 3384520392, instrument: etoro(1001), symbol: 'AAPL', valueCents: 400_000 }, { positionId: 3384520391, instrument: etoro(1137), symbol: 'NVDA', valueCents: 4_300_000 }] } };
+  fresh.stock = { ...fresh.stock, symbol: 'MSFT', instrument: etoro(1004), quote: { ...fresh.stock.quote!, instrument: etoro(1004), ask: 480.12, at: '2026-12-04T15:00:20Z' },
+    eligibility: { ...fresh.stock.eligibility!, instrument: etoro(1004) } };
+  const msftBuy: Proposal = { side: 'buy', symbol: 'MSFT', instrument: etoro(1004), notionalCents: 400_000, limitRate: 480 };
   const verdict = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902600 }) }, msftBuy, fresh);
   assert.deepEqual(verdict.verdict.clamps.map(clamp => [clamp.gate, clamp.beforeCents, clamp.afterCents]), [[6, 400_000, 300_000]]);
 });
@@ -1409,9 +1410,9 @@ test('Spec unsettled orders: a portfolio listing a filled buy by its position ID
   assert.equal(journal.get(setup.intent!.id)?.positionId, 3384520392);
   clock.now = new Date('2026-12-04T15:00:30Z');
   // Seven holdings: the AAPL fill by its own position ID and six others.
-  const others = Array.from({ length: 6 }, (_, i) => ({ positionId: 100 + i, instrumentId: 2000 + i, symbol: `S${i}`, valueCents: 10_000 }));
+  const others = Array.from({ length: 6 }, (_, i) => ({ positionId: 100 + i, instrument: etoro(2000 + i), symbol: `S${i}`, valueCents: 10_000 }));
   const snapshot = { ...account(), at: '2026-12-04T15:00:10Z', cashCents: 500_000,
-    positions: [{ positionId: 3384520392, instrumentId: 1001, symbol: 'AAPL', valueCents: 400_000 }, ...others] };
+    positions: [{ positionId: 3384520392, instrument: etoro(1001), symbol: 'AAPL', valueCents: 400_000 }, ...others] };
   const input = msftInputs(snapshot);
   input.stock.quote!.at = '2026-12-04T15:00:20Z';
   const broker = recordingBroker();
