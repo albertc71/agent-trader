@@ -14,6 +14,7 @@
     "desktop": "npm --prefix desktop run desktop --",
     "keys:store": "node scripts/store-keys.ts",
     "probe:demo": "node scripts/demo-probe.ts",
+    "probe:universe": "node scripts/universe-probe.ts",
     "risk": "node scripts/risk.ts",
     "orders": "node scripts/orders.ts",
     "keys:store-finnhub": "node scripts/store-finnhub-key.ts",
@@ -25,7 +26,8 @@
     "market:snapshot": "node scripts/market-snapshot.ts",
     "jev:calibrate": "node scripts/jev-calibrate.ts",
     "plan": "node scripts/plan.ts",
-    "lab": "node scripts/lab.ts"
+    "lab": "node scripts/lab.ts",
+    "research": "node scripts/research.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
