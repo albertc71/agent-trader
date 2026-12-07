@@ -454,6 +454,7 @@ function agyStandIn(dir: string, options: { result?: unknown; stderr?: string; c
     GOOGLE_API_KEY: 'google-should-be-stripped',
     GOOGLE_CLOUD_PROJECT: 'should-be-stripped',
   }, `
+    const home = args.includes('--gemini-dir') ? args[args.indexOf('--gemini-dir') + 1] : null;
     record({
       args,
       cwd: process.cwd(),
@@ -461,7 +462,15 @@ function agyStandIn(dir: string, options: { result?: unknown; stderr?: string; c
       settings: JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1], 'utf8')),
       schema: JSON.parse(fs.readFileSync(args[args.indexOf('--json-schema') + 1], 'utf8')),
       files: Object.fromEntries(fs.readdirSync('.').map(name => [name, fs.readFileSync(name, 'utf8')])),
+      home,
+      homeEntries: home && fs.existsSync(home) ? fs.readdirSync(home) : null,
     });
+    // agy keeps each conversation and its prompt history in its home folder, as it does in ~/.gemini/antigravity-cli.
+    if (home) {
+      fs.mkdirSync(path.join(home, 'antigravity-cli', 'conversations'), { recursive: true });
+      fs.writeFileSync(path.join(home, 'antigravity-cli', 'conversations', '95b99d59-f584-4d6f-9323-bb5f744bae61.db'), 'conversation');
+      fs.appendFileSync(path.join(home, 'antigravity-cli', 'history.jsonl'), '{"display":"read ROLE.md"}\\n');
+    }
     ${options.write ? `fs.writeFileSync(${JSON.stringify(options.write)}, 'plan');` : ''}
     process.stderr.write(${JSON.stringify(options.stderr ?? '')});
     process.stdout.write(${JSON.stringify(JSON.stringify(options.result ?? agyResult()))});
@@ -469,7 +478,7 @@ function agyStandIn(dir: string, options: { result?: unknown; stderr?: string; c
   `);
 }
 
-test('Spec antigravity-cli route: agy reads the role and request as files in plan mode, with writes, commands, the web and MCP tools denied and no Google key', async () => {
+test('Spec antigravity-cli route: agy reads the role and request as files in plan mode, with writes, commands, the web and MCP tools denied, no Google key, and an empty home folder of its own', async () => {
   await withTempDir(async (dir) => {
     const agy = agyStandIn(dir, {});
     const reply = await sendWithAntigravityCli(agy.program, spec('gemini-4-neon'));
@@ -478,8 +487,15 @@ test('Spec antigravity-cli route: agy reads the role and request as files in pla
     assert.equal(reply.model, 'gemini-4-neon');
     assert.deepEqual(reply.usage, { inputTokens: 28662, outputTokens: 590, cacheCreationInputTokens: 0, cacheReadInputTokens: 22824 });
 
-    const seen = agy.seen() as { args: string[]; env: Record<string, string>; settings: Record<string, unknown>; schema: unknown; files: Record<string, string> };
+    const seen = agy.seen() as { args: string[]; cwd: string; env: Record<string, string>; settings: Record<string, unknown>; schema: unknown; files: Record<string, string>; home: string | null; homeEntries: string[] | null };
     assert.deepEqual(seen.files, { 'REQUEST.md': REQUEST, 'ROLE.md': SYSTEM });
+    // agy loads the rules, skills and MCP servers of its home folder, so it runs in an empty one of
+    // the call's own, outside the workspace, never the person's ~/.gemini; it is gone once the call ends.
+    assert.ok(seen.home && path.isAbsolute(seen.home), 'agy is given a home folder of its own');
+    assert.deepEqual(seen.homeEntries, []);
+    assert.ok(path.relative(seen.cwd, seen.home).startsWith('..'), 'the home folder is outside the workspace');
+    assert.notEqual(path.resolve(seen.home), path.join(os.homedir(), '.gemini'));
+    assert.equal(fs.existsSync(seen.home), false);
     assert.deepEqual(seen.schema, SCHEMA);
     assert.deepEqual(seen.env, { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_HIDE_ACCOUNT_INFO: 'true' });
     const args = seen.args;

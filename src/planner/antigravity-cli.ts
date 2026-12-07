@@ -4,8 +4,12 @@
 // inference backend", so the call is a task, not a bare prompt: the role brief and the request are
 // files in a fresh workspace, which agy reads in plan mode and answers with JSON matching the
 // call's schema. File writes, commands, web access and MCP tools are denied by session-only
-// settings, and an answer is refused if any workspace file changed. Gemini models only. Never
-// reads, copies or stores an Antigravity credential.
+// settings, and an answer is refused if any workspace file changed. agy runs with a fresh home
+// folder of the call's own (--gemini-dir), never the person's own ~/.gemini: agy loads the rules,
+// skills, hooks and MCP servers it finds in its home, so the person's own would otherwise reach
+// the call, and the call's conversation would stay in their history. The sign-in is kept by agy
+// in the system's credential store, not in that folder. Gemini models only. Never reads, copies
+// or stores an Antigravity credential.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -59,10 +63,11 @@ export function agyModelId(spec: Pick<CliSendSpec, 'model' | 'effort'>): string 
   return `${spec.model}-${spec.effort}`;
 }
 
-export function agyArgs(spec: Pick<CliSendSpec, 'model' | 'effort' | 'timeoutMs'>, files: { schema: string; settings: string }): string[] {
+export function agyArgs(spec: Pick<CliSendSpec, 'model' | 'effort' | 'timeoutMs'>, files: { home: string; schema: string; settings: string }): string[] {
   // agy's own limit ends the turn a little before this route's, so it stops cleanly and says why.
   const seconds = Math.max(10, Math.floor(spec.timeoutMs / 1000) - 5);
   return [
+    '--gemini-dir', files.home,
     '--print', AGY_PROMPT,
     '--mode', 'plan',
     '--output-format', 'json',
@@ -141,7 +146,9 @@ export async function sendWithAntigravityCli(program: CliProgram, spec: CliSendS
         fs.mkdirSync(workDir);
         fs.writeFileSync(path.join(workDir, ROLE_FILE), spec.system);
         fs.writeFileSync(path.join(workDir, REQUEST_FILE), spec.request);
-        const files = { schema: path.join(dir, 'schema.json'), settings: path.join(dir, 'settings.json') };
+        // The home sits beside the workspace, not in it, so agy's own files there are not workspace changes.
+        const files = { home: path.join(dir, 'antigravity'), schema: path.join(dir, 'schema.json'), settings: path.join(dir, 'settings.json') };
+        fs.mkdirSync(files.home, { mode: 0o700 });
         fs.writeFileSync(files.schema, JSON.stringify(spec.outputSchema));
         fs.writeFileSync(files.settings, JSON.stringify(AGY_SETTINGS));
         const before = snapshot(workDir);
