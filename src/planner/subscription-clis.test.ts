@@ -126,7 +126,7 @@ function codexStandIn(dir: string, options: { login?: string; loginCode?: number
   `);
 }
 
-test('Spec codex-cli route: a ChatGPT sign-in reads ready, and a call runs codex exec read-only with every tool feature off, the person\'s config.toml ignored and no API key', async () => {
+test('Spec codex-cli route: a ChatGPT sign-in reads ready, and a call runs codex exec read-only with every tool feature off, the person\'s config.toml ignored and no API key, and answers after a reconnected stream', async () => {
   await withTempDir(async (dir) => {
     const codex = codexStandIn(dir, {});
     assert.equal((await codexState(codex.program)).state, 'ready');
@@ -157,10 +157,22 @@ test('Spec codex-cli route: a ChatGPT sign-in reads ready, and a call runs codex
     for (const field of ['apply_patch_tool_type', 'web_search_tool_type', 'tool_mode', 'multi_agent_version']) assert.equal(field in entry, false, field);
     assert.deepEqual(entry.experimental_supported_tools, []);
     assert.equal(entry.supports_search_tool, false);
+
+    // Codex reports a dropped stream it reconnected as an error event; the turn still completes.
+    const reconnected = codexStandIn(dir, {
+      events: [
+        JSON.stringify({ type: 'thread.started', thread_id: '01a24ee0-9642-7a72-b79e-91f51b77737b' }),
+        JSON.stringify({ type: 'turn.started' }),
+        JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses))' }),
+        JSON.stringify({ type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: JSON.stringify(ANSWER) } }),
+        JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 2430, cached_input_tokens: 1920, output_tokens: 212 } }),
+      ].join('\n') + '\n',
+    });
+    assert.deepEqual(JSON.parse((await sendWithCodexCli(reconnected.program, spec('gpt-6-luna'))).text), ANSWER);
   });
 });
 
-test('Spec codex-cli refusals: signed out, an API-key sign-in, a Codex without --ignore-user-config, a model Codex does not offer, and a tool run all stop the route', async () => {
+test('Spec codex-cli refusals: signed out, an API-key sign-in, a Codex without --ignore-user-config, a model Codex does not offer, a tool run and a turn that never completed all stop the route', async () => {
   await withTempDir(async (dir) => {
     const signedOut = await codexState(codexStandIn(dir, { login: 'Not logged in\n', loginCode: 1 }).program);
     assert.equal(signedOut.state, 'off');
@@ -184,6 +196,17 @@ test('Spec codex-cli refusals: signed out, an API-key sign-in, a Codex without -
       ]),
     });
     await assert.rejects(sendWithCodexCli(ranCommand.program, spec('gpt-6-luna')), /Codex ran a command_execution item/);
+
+    // The stream gave up after its retries: a partial answer arrived, but the turn never completed.
+    const gaveUp = codexStandIn(dir, {
+      events: [
+        JSON.stringify({ type: 'thread.started', thread_id: '01a24ee0-9642-7a72-b79e-91f51b77737b' }),
+        JSON.stringify({ type: 'turn.started' }),
+        JSON.stringify({ type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: '{"summary":"Holding above' } }),
+        JSON.stringify({ type: 'error', message: 'stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses)' }),
+      ].join('\n') + '\n',
+    });
+    await assert.rejects(sendWithCodexCli(gaveUp.program, spec('gpt-6-luna')), /Codex stopped without an answer/);
   });
 });
 
@@ -365,7 +388,7 @@ test('Spec grok-cli route: a signed-in Grok with only borrowed MCP servers reads
   });
 });
 
-test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a usage limit and a cut-off reply all stop the route', async () => {
+test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a usage limit, a cut-off reply and a second model turn all stop the route', async () => {
   await withTempDir(async (dir) => {
     const home = path.join(dir, 'grok-home');
     fs.mkdirSync(home);
@@ -384,6 +407,22 @@ test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a u
 
     const cut = grokStandIn(dir, home, { result: grokResult({ stopReason: 'max_tokens' }) });
     await assert.rejects(sendWithGrokCli(cut.program, spec('grok-4.7')), /cut off/);
+
+    // A tool the deny list does not name still costs a second turn and a second call for its result.
+    const toolRun = grokStandIn(dir, home, {
+      result: grokResult({
+        num_turns: 2,
+        modelUsage: {
+          'grok-4.6': { inputTokens: 310, outputTokens: 7, modelCalls: 1 },
+          'grok-4.7': { inputTokens: 2210, outputTokens: 154, cacheReadInputTokens: 1280, modelCalls: 2 },
+        },
+      }),
+    });
+    await assert.rejects(sendWithGrokCli(toolRun.program, spec('grok-4.7')), /more than one model turn/);
+    const extraCall = grokStandIn(dir, home, {
+      result: grokResult({ modelUsage: { 'grok-4.7': { inputTokens: 2210, outputTokens: 154, modelCalls: 2 } } }),
+    });
+    await assert.rejects(sendWithGrokCli(extraCall.program, spec('grok-4.7')), /more than one model turn/);
   });
 });
 

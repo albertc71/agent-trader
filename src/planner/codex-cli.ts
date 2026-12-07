@@ -172,7 +172,11 @@ function readEvents(run: Finished, spec: CliSendSpec): CliResult {
   if (run.tooLong) throw new CodexCliError(`the reply is over ${spec.maxOutputBytes} bytes`);
   let text: string | null = null;
   let usage: Record<string, unknown> | null = null;
+  let completed = false;
   let failure: string | null = null;
+  // Codex also reports problems it recovered from, such as a dropped stream it reconnected, as
+  // error events, so these only explain a turn that failed or never completed.
+  let note = '';
   for (const line of run.stdout.split(/\r?\n/)) {
     if (!line.trim()) continue;
     let event: Record<string, unknown> | null;
@@ -187,12 +191,15 @@ function readEvents(run: Finished, spec: CliSendSpec): CliResult {
       throw new CodexCliError(`Codex ran a ${item.type.replace(/[^a-z_]/g, '')} item, which planner calls must not`);
     }
     if (event.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string') text = item.text;
-    if (event.type === 'turn.completed') usage = asRecord(event.usage);
+    if (event.type === 'turn.completed') {
+      completed = true;
+      usage = asRecord(event.usage);
+    }
     if (event.type === 'turn.failed') failure = String(asRecord(event.error)?.message ?? 'the turn failed');
-    if (event.type === 'error' && typeof event.message === 'string') failure = event.message;
+    if (event.type === 'error' && typeof event.message === 'string') note = `${note}\n${event.message}`;
   }
-  if (failure !== null || text === null) {
-    const said = `${failure ?? ''}\n${run.stderr}`;
+  if (failure !== null || !completed || text === null) {
+    const said = `${failure ?? ''}\n${note}\n${run.stderr}`;
     if (/usage limit|rate limit|429|too many requests/i.test(said)) throw new CodexCliError("ChatGPT says the plan's Codex usage limit is reached");
     if (/401|unauthori[sz]ed|not logged in|log ?in again|sign in/i.test(said)) throw new CodexCliError(`Codex is not signed in; ${SIGN_IN}`);
     throw new CodexCliError(`Codex stopped without an answer (exit code ${run.code})`);

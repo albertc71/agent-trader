@@ -167,13 +167,19 @@ function readResult(run: Finished, spec: CliSendSpec): CliResult {
   }
   if (run.code !== 0) throw new GrokCliError(`Grok stopped with exit code ${run.code}`);
   if (String(result.stopReason ?? '').replace(/_/g, '').toLowerCase() === 'maxtokens') throw new GrokCliError("the reply was cut off at Grok's output limit");
+  // A tool run takes a second model turn for its result, so one turn with one call to the
+  // answering model shows no tool ran, whatever tools a newer Grok adds beyond the deny list.
+  const answerer = answeringModel(result.modelUsage);
+  const calls = answerer ? count(asRecord(asRecord(result.modelUsage)?.[answerer]), 'modelCalls') : 0;
+  if (typeof result.num_turns !== 'number') throw new GrokCliError('Grok did not say how many model turns it took, so a tool run cannot be ruled out');
+  if (result.num_turns !== 1 || calls > 1) throw new GrokCliError('Grok took more than one model turn, so a tool may have run, which planner calls must not');
   const structured = result.structured_output ?? result.structuredOutput;
   const text = structured !== undefined ? JSON.stringify(structured) : (typeof result.result === 'string' ? result.result : '');
   if (!text) throw new GrokCliError('Grok stopped without an answer');
   if (Buffer.byteLength(text, 'utf8') > spec.maxOutputBytes) throw new GrokCliError(`the reply is over ${spec.maxOutputBytes} bytes`);
   const usage = asRecord(result.usage);
   return {
-    model: answeringModel(result.modelUsage) ?? spec.model,
+    model: answerer ?? spec.model,
     text,
     usage: {
       inputTokens: count(usage, 'input_tokens'),
