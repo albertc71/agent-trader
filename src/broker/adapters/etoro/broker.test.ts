@@ -305,7 +305,7 @@ test('Spec venue closes: a closed trade is read with its close rate, time, net p
   assert.deepEqual(trades.map(trade => [trade.positionId, trade.exit]), [[3653860078, 'stop-loss'], [3653860079, 'stop-loss'],
     [3653860080, 'take-profit'], [3653860081, 'take-profit'], [3653860082, 'other']]);
   // 0.25 x (231.73 - 236.44) = -US$1.1775.
-  assert.deepEqual(trades[0], { positionId: 3653860078, instrument: 'etoro:1001', units: 0.25, openRate: 236.44, closeRate: 231.73,
+  assert.deepEqual(trades[0], { positionId: 3653860078, instrument: 'etoro:1001', units: 0.25, closeRate: 231.73,
     closedAt: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53, exit: 'stop-loss', netProfitUsd: -1.1775, feesUsd: 0 });
 });
 
@@ -323,6 +323,14 @@ test('Spec venue closes: a short, leveraged or unreadable trade is left out but 
   assert.equal(rows, 7);
   assert.deepEqual(trades.map(item => item.positionId), [3653860078]);
   assert.throws(() => parseTradeHistory({ trades: [trade] }), /Incomplete trade history/);
+});
+
+// Intent (review finding): a trade is read on the fields the journal records, so a row without its
+// open rate, which nothing records, is still read rather than leaving its position waiting.
+test('Spec venue closes: a trade without its open rate is still read', () => {
+  const trade = documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.73, closeTimestamp: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53 });
+  assert.deepEqual(parseTradeHistory([{ ...trade, openRate: undefined }]).trades.map(item => [item.positionId, item.exit, item.netProfitUsd]),
+    [[3653860078, 'stop-loss', -1.1775]]);
 });
 
 // Intent: the history read stays inside eToro's shared 60-a-minute budget: pages of 100, read on

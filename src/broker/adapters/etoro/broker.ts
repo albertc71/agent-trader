@@ -169,10 +169,12 @@ export function parseCloseLookup(answer: unknown, orderId: number): CloseState {
     fill: { price: execution.rate, units: execution.units, at: execution.occurred, conversionRate: execution.conversionRate, feesUsd: 0 } };
 }
 
-// eToro's closed-trade history, each trade as its reference documents it: positionId, instrumentId,
-// isBuy, leverage, units, openRate, closeRate, closeTimestamp, stopLossRate, takeProfitRate,
-// netProfit and fees. Only real, unleveraged long trades are read, the only kind this adapter opens;
-// a trade missing any of these is left out. rows counts every trade in the answer, read or not.
+// eToro's closed-trade history, each trade in the field spellings its reference documents. A trade
+// is read on the fields the journal records or matches by - positionId, instrumentId, isBuy,
+// leverage, units, closeRate, closeTimestamp and netProfit - with stopLossRate, takeProfitRate and
+// fees read when present. Only real, unleveraged long trades are read, the only kind this adapter
+// opens; a trade missing any required field is left out. rows counts every trade in the answer,
+// read or not.
 export function parseTradeHistory(answer: unknown): { trades: ClosedPosition[]; rows: number } {
   if (!Array.isArray(answer)) throw new TypeError('Incomplete trade history');
   const trades: ClosedPosition[] = [];
@@ -182,11 +184,11 @@ export function parseTradeHistory(answer: unknown): { trades: ClosedPosition[]; 
     const positionId = holdingId(trade);
     const instrumentId = instrumentOf(trade);
     if (!positiveInt(positionId) || !positiveInt(instrumentId) || trade.isBuy !== true || trade.leverage !== 1 ||
-        !positiveNumber(trade.units) || !positiveNumber(trade.openRate) || !positiveNumber(trade.closeRate) || !time(trade.closeTimestamp) ||
+        !positiveNumber(trade.units) || !positiveNumber(trade.closeRate) || !time(trade.closeTimestamp) ||
         typeof trade.netProfit !== 'number' || !Number.isFinite(trade.netProfit)) continue;
     const stopLossRate = positiveNumber(trade.stopLossRate) ? trade.stopLossRate : null;
     const takeProfitRate = positiveNumber(trade.takeProfitRate) ? trade.takeProfitRate : null;
-    trades.push({ positionId, instrument: etoroKey(instrumentId), units: trade.units, openRate: trade.openRate, closeRate: trade.closeRate,
+    trades.push({ positionId, instrument: etoroKey(instrumentId), units: trade.units, closeRate: trade.closeRate,
       closedAt: trade.closeTimestamp, stopLossRate, takeProfitRate, exit: venueExit(trade.closeRate, stopLossRate, takeProfitRate),
       netProfitUsd: trade.netProfit, feesUsd: charge(trade.fees) });
   }

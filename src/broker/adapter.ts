@@ -119,7 +119,6 @@ export interface ClosedPosition {
   positionId: number;
   instrument: InstrumentKey;
   units: number;
-  openRate: number;
   closeRate: number;
   closedAt: string;
   stopLossRate: number | null;
@@ -245,8 +244,9 @@ export interface BrokerAdapter<Native = number> {
   lookupOpen(expected: { orderId: number; instrument: InstrumentKey; symbol?: string }): Promise<OpenState>;
   close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }>;
   lookupClose(orderId: number): Promise<CloseState>;
-  // Every position the venue reports closed from the start of since, a UTC calendar date such as
-  // 2026-12-04, to now.
+  // Positions the venue reports closed from the start of since, a UTC calendar date such as
+  // 2026-12-04, to now, as far as one read reaches: an adapter may list only part of them, so a
+  // position missing from the answer is not thereby shown never to have closed.
   closedPositions(since: string): Promise<ClosedPosition[]>;
   cancel(orderId: number, requestId: string, beforeWrite?: () => void): Promise<{ accepted: true }>;
   editStops(positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }, requestId: string): Promise<{ accepted: true }>;
