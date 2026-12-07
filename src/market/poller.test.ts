@@ -1,8 +1,8 @@
 // Intent: the approved market data part - rates every 30 s while a stock's exchange is open, 5-minute
-// and daily candles up to 1,000 bars a call, symbol-to-instrument ids cached, trading hours from
-// eToro's open flags and order status 11, UK stocks on chart and plan only (no news or filings
-// calls), every read stored in SQLite for replay. Bars and quotes are eToro Demo's answers for AAPL
-// (1001) and VOD.L (7078) read on 4 and 5 Dec 2026.
+// and daily candles up to 1,000 bars a call, symbol-to-instrument ids cached, trading hours from each
+// exchange's regular hours, eToro's tradable flag and order status 11, UK stocks on chart and plan only
+// (no news or filings calls), every read stored in SQLite for replay. Bars and quotes are eToro Demo's
+// answers for AAPL (1001) and VOD.L (7078) read on 4 and 5 Dec 2026.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -14,7 +14,7 @@ import { createPoller, currentCall } from './poller.ts';
 import type { MarketBroker } from './poller.ts';
 import { openMarketStore } from './store.ts';
 import { buildSnapshot, replaySnapshot, SNAPSHOT_RULES } from './snapshot.ts';
-import { noteOrderState, sessionState } from './sessions.ts';
+import { noteOrderState, noteSearchFlag, sessionState } from './sessions.ts';
 import { manualClock, scriptedRequest } from '../broker/test-request.ts';
 import { BrokerStatusError } from '../broker/errors.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
@@ -41,24 +41,26 @@ const reply = (bars: Candle[], rejected = 0) => ({ bars, rejected });
 const RATES = { 1001: { instrumentId: 1001, ask: 239.03, bid: 239.02, lastExecution: 239.025, date: '2026-12-04T20:59:54.2487422Z' },
   7078: { instrumentId: 7078, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-04T16:29:01.3069247Z' } };
 
-function setup() {
+function setup(start = '2026-12-04T15:00:00Z', open: Record<string, boolean | null> = { AAPL: true, 'VOD.L': false }, fiveMinuteBars = false) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-poller-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));
-  // Friday 4 Dec 2026, 15:00 London. The stand-in's flags say Nasdaq is open and VOD.L's exchange is closed,
-  // so the test sees one open and one closed stock.
-  const clock = manualClock(Date.parse('2026-12-04T15:00:00Z'));
-  const open: Record<string, boolean | null> = { AAPL: true, 'VOD.L': false };
+  // By default Friday 4 Dec 2026, 15:00 London, inside both markets' regular hours. The stand-in says AAPL
+  // is tradable and VOD.L is not, so the test sees one open and one closed stock.
+  const clock = manualClock(Date.parse(start));
   const calls: string[] = [];
   const broker: MarketBroker = {
     async search(symbol) {
       calls.push(`search ${symbol}`);
-      const item: Instrument = { instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: open[symbol], isExchangeOpen: null, currentRate: null };
+      const item: Instrument = { instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: open[symbol], currentRate: null };
       return [item];
     },
     async rates(ids) { calls.push(`rates ${ids.join(',')}`); return ids.map(id => RATES[id as 1001 | 7078]); },
     async candles(id: number, interval: CandleInterval, count: number) {
       calls.push(`candles ${id} ${interval} ${count}`);
-      return reply(interval === 'FiveMinutes' ? [] : DAILY[id].slice(0, count));
+      if (interval === 'OneDay') return reply(DAILY[id].slice(0, count));
+      // The bar of the 5-minute slot in progress, so later reads find stored bars and may be skipped.
+      const slot = new Date(Math.floor(clock.now() / 300_000) * 300_000).toISOString();
+      return reply(fiveMinuteBars ? [{ fromDate: slot, open: 100, high: 100, low: 100, close: 100, volume: 1000 }] : []);
     },
   };
   const news: string[] = [];
@@ -126,18 +128,36 @@ test('Spec trading hours: an open flag of false stops quotes, and order status 1
   try {
     await runFor(env, 60_000);
     const at = () => new Date(env.clock.now()).toISOString();
-    assert.equal(sessionState(env.store, 1001, at()), 'open');
+    assert.equal(sessionState(env.store, 'US', 1001, at()), 'open');
     // Another pending status says nothing about the exchange, so an open session stays open.
     noteOrderState(env.store, 1001, { state: 'pending', waitingForMarket: false }, at());
-    assert.equal(sessionState(env.store, 1001, at()), 'open');
+    assert.equal(sessionState(env.store, 'US', 1001, at()), 'open');
     noteOrderState(env.store, 1001, { state: 'pending', waitingForMarket: true }, at());
-    assert.equal(sessionState(env.store, 1001, at()), 'closed');
+    assert.equal(sessionState(env.store, 'US', 1001, at()), 'closed');
     const before = env.calls.filter(call => call.startsWith('rates')).length;
     await runFor(env, 60_000);
     assert.equal(env.calls.filter(call => call.startsWith('rates')).length, before);
     env.clock.advance(3 * 60_000);
     await runFor(env, 2_000);
-    assert.equal(sessionState(env.store, 1001, at()), 'open');
+    assert.equal(sessionState(env.store, 'US', 1001, at()), 'open');
+  } finally { env.cleanup(); }
+});
+
+test('Spec trading hours: inside both regular sessions each stock eToro calls tradable is quoted every 30 s and read every 5 minutes, and London stops at its 16:30 close', async () => {
+  // Friday 4 Dec 2026 from 16:20 London, 11:20 in New York. eToro's live search on 7 Dec 2026 answered
+  // isCurrentlyTradable true, isExchangeOpen false and no isOpen for every watchlist stock in such hours.
+  const env = setup('2026-12-04T16:20:00Z', { AAPL: true, 'VOD.L': true }, true);
+  try {
+    await runFor(env, 20 * 60_000);
+    const quoted = (id: number) => (env.store.db.prepare('SELECT fetched_at FROM rates WHERE instrument_id = ? ORDER BY fetched_at').all(id) as { fetched_at: string }[]).map(row => row.fetched_at.slice(11, 19));
+    const every30s = (from: number, count: number) => Array.from({ length: count }, (_, i) => new Date(from + i * 30_000).toISOString().slice(11, 19));
+    assert.deepEqual(quoted(1001), every30s(Date.parse('2026-12-04T16:20:00Z'), 40));
+    assert.deepEqual(quoted(7078), every30s(Date.parse('2026-12-04T16:20:00Z'), 20));
+    const fiveMinuteReads = (symbol: string) => (env.store.db.prepare("SELECT at FROM fetch_log WHERE source = 'etoro' AND target LIKE ? ORDER BY seq").all(`candles ${symbol} FiveMinutes %`) as { at: string }[]).map(row => row.at.slice(11, 16));
+    assert.deepEqual(fiveMinuteReads('AAPL'), ['16:20', '16:25', '16:30', '16:35']);
+    assert.deepEqual(fiveMinuteReads('VOD.L'), ['16:20', '16:25']);
+    const at = new Date(env.clock.now()).toISOString();
+    assert.deepEqual([buildSnapshot(env.store, STOCKS[0], new Date(at)).buckets!.session, buildSnapshot(env.store, STOCKS[1], new Date(at)).buckets!.session], ['market open', 'market closed']);
   } finally { env.cleanup(); }
 });
 
@@ -145,7 +165,7 @@ test('Spec polling: a failed call is logged and the other stocks are still read'
   const env = setup();
   try {
     const failing = createPoller({
-      broker: { search: async symbol => { if (symbol === 'AAPL') throw new Error('connection failed'); return [{ instrumentId: 7078, symbol, displayName: null, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }]; },
+      broker: { search: async symbol => { if (symbol === 'AAPL') throw new Error('connection failed'); return [{ instrumentId: 7078, symbol, displayName: null, exchangeId: null, isCurrentlyTradable: true, currentRate: null }]; },
         rates: async ids => ids.map(id => RATES[id as 1001 | 7078]), candles: async () => reply([]) },
       store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock,
     });
@@ -186,7 +206,7 @@ test('Spec polling: quotes keep their 30-second rhythm while a news read hangs',
     const hanging = { companyNews: () => new Promise<never[]>(resolve => { release = () => resolve([]); }) };
     const rates: number[] = [];
     const broker: MarketBroker = {
-      search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: symbol === 'AAPL', isExchangeOpen: null, currentRate: null }],
+      search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: symbol === 'AAPL', currentRate: null }],
       rates: async ids => { rates.push(env.clock.now()); return ids.map(id => RATES[id as 1001 | 7078]); },
       candles: async () => reply([]),
     };
@@ -205,8 +225,8 @@ test('Spec polling: an answer missing part of what was asked is logged as failed
   try {
     const broker: MarketBroker = {
       search: async symbol => symbol === 'AAPL'
-        ? [{ instrumentId: 1001, symbol, displayName: 'Apple', exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }]
-        : [7078, 7079].map(instrumentId => ({ instrumentId, symbol, displayName: null, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null })),
+        ? [{ instrumentId: 1001, symbol, displayName: 'Apple', exchangeId: null, isCurrentlyTradable: true, currentRate: null }]
+        : [7078, 7079].map(instrumentId => ({ instrumentId, symbol, displayName: null, exchangeId: null, isCurrentlyTradable: true, currentRate: null })),
       rates: async () => [RATES[1001]],
       // eToro's VOD.L 11:55 bar, with one more bar in the answer whose date could not be read.
       candles: async id => id === 7078 ? reply([{ fromDate: '2026-12-04T11:55:00Z', open: 67.80, high: 67.80, low: 67.7, close: 67.80, volume: 139202 }], 1) : reply([]),
@@ -215,12 +235,12 @@ test('Spec polling: an answer missing part of what was asked is logged as failed
     const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
     await poller.refreshSessions();
     await poller.refreshSessions();
-    env.store.putSessionFlag(7078, true, 'search', new Date(env.clock.now()).toISOString());
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: true }, new Date(env.clock.now()).toISOString());
     await poller.pollRates(false);
     await poller.pollCandles('FiveMinutes', true);
     const log = (env.store.db.prepare('SELECT target, ok, detail FROM fetch_log ORDER BY seq').all() as Record<string, any>[]).map(row => ({ ...row }));
     // Each stock in the batch is named with its state and the flag that decided it.
-    assert.deepEqual(log.find(row => row.target.startsWith('rates ')), { target: 'rates AAPL 1001 open (search at 2026-12-04T15:00:00.000Z), VOD.L 7078 open (search at 2026-12-04T15:00:00.000Z)', ok: 0, detail: 'no quote for 7078' });
+    assert.deepEqual(log.find(row => row.target.startsWith('rates ')), { target: 'rates AAPL 1001 open (search-tradable at 2026-12-04T15:00:00.000Z), VOD.L 7078 open (search-tradable at 2026-12-04T15:00:00.000Z)', ok: 0, detail: 'no quote for 7078' });
     assert.deepEqual(log.find(row => row.target === 'candles AAPL FiveMinutes 1000'), { target: 'candles AAPL FiveMinutes 1000', ok: 0, detail: 'no bars for this instrument' });
     assert.deepEqual(log.find(row => row.target === 'candles VOD.L FiveMinutes 1000'), { target: 'candles VOD.L FiveMinutes 1000', ok: 0, detail: '1 unreadable bars dropped, 1 kept' });
     assert.equal(env.store.counts().candles, 1);
@@ -241,7 +261,7 @@ test('Spec polling: a stock quoted twice in one answer is logged as failed and n
   const env = setup();
   try {
     // Two different AAPL quotes in one answer: neither can be told to be the right one.
-    const broker: MarketBroker = { search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }],
+    const broker: MarketBroker = { search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: true, currentRate: null }],
       rates: async () => [RATES[1001], { ...RATES[1001], lastExecution: 239.1, ask: 239.11, bid: 239.09 }, RATES[7078]], candles: async () => reply([]) };
     const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
     await poller.refreshSessions();
@@ -265,7 +285,7 @@ test('Spec polling: each eToro request start, a repeat after a 429 included, nam
     const credentials = { app: 'example-public-key', user: 'example-private-key' };
     const broker = createEtoroBroker({ send, vault: { read: async () => credentials, write: async () => credentials } });
     env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
-    env.store.putSessionFlag(1001, true, 'search', '2026-12-04T15:00:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-04T15:00:00.000Z');
     const poller = createPoller({ broker, store: env.store, stocks: [STOCKS[0]], finnhub: null, edgar: null, clock: env.clock });
     const first = poller.pollRates(false);
     while (env.clock.sleeping === 0) await tick();
@@ -305,8 +325,8 @@ test('Spec polling: quotes keep their 30-second rhythm while the open-flag searc
     // A warm start: both ids are kept and AAPL's exchange was last seen open.
     env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
     env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-04T14:00:00.000Z');
-    env.store.putSessionFlag(1001, true, 'search', '2026-12-04T14:59:00.000Z');
-    env.store.putSessionFlag(7078, false, 'search', '2026-12-04T14:59:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-04T14:59:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: false }, '2026-12-04T14:59:00.000Z');
     let release = () => {};
     const hang = new Promise<never[]>(resolve => { release = () => resolve([]); });
     const rates: number[] = [];
@@ -331,7 +351,7 @@ test('Spec polling: with ids kept, snapshots come every 5 minutes and unknown st
     // A warm start: both ids are kept, AAPL's exchange was last seen open and VOD.L's state is unknown.
     env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
     env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-04T14:00:00.000Z');
-    env.store.putSessionFlag(1001, true, 'search', '2026-12-04T14:59:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-04T14:59:00.000Z');
     // Every read that hangs stays pending until released; once released, later reads answer at once.
     let released = false;
     const releases: (() => void)[] = [];
@@ -372,7 +392,7 @@ test('Spec polling: each scheduled snapshot follows the 5-minute reads of its ro
     env.store.putCandles(1001, 'OneDay', aapl.daily, '2026-12-04T14:00:00.000Z');
     // A healthy broker: each 5-minute answer holds the bars that have started by then, the newest still forming.
     const broker: MarketBroker = {
-      search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }],
+      search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: true, currentRate: null }],
       rates: async ids => ids.map(id => ({ ...RATES[id as 1001], date: new Date(env.clock.now()).toISOString() })),
       candles: async (_id: number, interval: CandleInterval, count: number) =>
         reply((interval === 'FiveMinutes' ? today : aapl.daily).filter(bar => Date.parse(bar.fromDate) <= env.clock.now()).slice(-count)),
@@ -408,7 +428,7 @@ test('Spec polling: a stock\'s snapshot follows its own 5-minute read, and a rea
       env.store.putCandles(id, 'OneDay', FIXTURE.cases.AAPL.daily, '2026-12-04T14:00:00.000Z');
     }
     const broker: MarketBroker = {
-      search: async symbol => [{ instrumentId: symbol === 'MSFT' ? 1002 : 1001, symbol, displayName: symbol, exchangeId: null, isOpen: true, isExchangeOpen: null, currentRate: null }],
+      search: async symbol => [{ instrumentId: symbol === 'MSFT' ? 1002 : 1001, symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: true, currentRate: null }],
       rates: async ids => ids.map(id => ({ ...RATES[1001], instrumentId: id, date: new Date(env.clock.now()).toISOString() })),
       candles: async (_id: number, interval: CandleInterval, count: number) => {
         if (interval !== 'FiveMinutes') return reply(FIXTURE.cases.AAPL.daily.slice(-count));
@@ -447,7 +467,7 @@ test('Spec polling: a 5-minute read refused with a 429 before the bar ended and 
       const now = env.clock.now();
       const json = (body: unknown) => ({ status: 200, body: JSON.stringify(body) });
       if (sent.url.pathname.endsWith('/search')) {
-        return json({ items: [{ instrumentId: 1001, internalSymbolFull: 'AAPL', displayname: 'Apple', isOpen: true, isExchangeOpen: true }] });
+        return json({ items: [{ instrumentId: 1001, internalSymbolFull: 'AAPL', displayname: 'Apple', isCurrentlyTradable: true }] });
       }
       if (sent.url.pathname.endsWith('/rates')) return json({ rates: [{ ...RATES[1001], date: new Date(now).toISOString() }] });
       if (sent.url.pathname.includes('/OneDay/')) return json({ interval: 'OneDay', candles: [{ instrumentId: 1001, candles: FIXTURE.cases.AAPL.daily }] });
@@ -534,7 +554,7 @@ test('Formal replay: snapshots rebuild the same whatever any writer stores in th
         const clock = manualClock(Date.parse('2026-12-04T16:59:00Z'));
         let call = 0;
         const broker: MarketBroker = {
-          search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isOpen: (call++ % 2) === 0, isExchangeOpen: null, currentRate: null }],
+          search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: (call++ % 2) === 0, currentRate: null }],
           rates: async ids => ids.map(id => ({ ...RATES[id as 1001 | 7078], lastExecution: 345 + (call++) / 100, date: new Date(clock.now()).toISOString() })),
           candles: async (id, interval) => reply(interval === 'OneDay' ? DAILY[id] : [{ fromDate: '2026-12-04T16:55:00Z', open: 236.01, high: 346 + (call++) / 100, low: 235.8, close: 236.08, volume: 23730 + call }]),
         };

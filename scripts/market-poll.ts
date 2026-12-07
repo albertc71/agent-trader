@@ -66,7 +66,8 @@ say('Rows added: ' + Object.keys(after).map(table => `${table} +${after[table] -
 for (const start of brokerStarts) say(`${new Date(start.at).toISOString()} call ${start.call ?? '-'} etoro request start ${start.method} ${start.path}${start.attempt > 1 ? ` (attempt ${start.attempt})` : ''}`);
 const log = store.db.prepare('SELECT at, source, target, ok, detail, call_id FROM fetch_log WHERE at >= ? ORDER BY seq').all(startedAt) as Record<string, any>[];
 for (const row of log) say(`${row.at} ${row.call_id ? `call ${row.call_id} ` : ''}${row.ok ? 'ok  ' : 'FAIL'} ${row.source} ${row.target}: ${row.detail ?? ''}`);
-// The open flags this run recorded, which decide which stocks are quoted every 30 seconds.
+// The open flags this run recorded, which inside each exchange's regular hours decide which stocks are
+// quoted every 30 seconds.
 const flags = store.db.prepare(`SELECT f.at, i.symbol, f.open, f.source FROM session_flags f JOIN instruments i ON i.instrument_id = f.instrument_id
   WHERE f.at >= ? ORDER BY f.seq`).all(startedAt) as Record<string, any>[];
 for (const row of flags) say(`${row.at} flag ${row.symbol}: ${row.open === null ? 'no flag' : row.open ? 'open' : 'closed'} (${row.source})`);

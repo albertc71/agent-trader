@@ -315,13 +315,13 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
   }
 
   async function search(symbol: string): Promise<Instrument[]> {
-    const response = record(await send({ ...routes.search(symbol, ['instrumentId', 'internalSymbolFull', 'displayname', 'exchangeID', 'isOpen', 'isExchangeOpen', 'currentRate']), credentials: await vault.read() }));
+    const response = record(await send({ ...routes.search(symbol, ['instrumentId', 'internalSymbolFull', 'displayname', 'exchangeID', 'isCurrentlyTradable', 'currentRate']), credentials: await vault.read() }));
     if (!response || !Array.isArray(response.items)) throw new TypeError('Incomplete search');
     return response.items.map(record).filter((item): item is Record<string, any> => !!item && positiveInt(instrumentOf(item)) &&
       lower(item.internalSymbolFull) === symbol.toLowerCase()).map(item => ({
       instrumentId: instrumentOf(item), symbol: item.internalSymbolFull, displayName: typeof item.displayname === 'string' ? item.displayname : null,
-      exchangeId: positiveInt(item.exchangeID) ? item.exchangeID : null, isOpen: typeof item.isOpen === 'boolean' ? item.isOpen : null,
-      isExchangeOpen: typeof item.isExchangeOpen === 'boolean' ? item.isExchangeOpen : null, currentRate: optionalRate(item.currentRate) }));
+      exchangeId: positiveInt(item.exchangeID) ? item.exchangeID : null,
+      isCurrentlyTradable: typeof item.isCurrentlyTradable === 'boolean' ? item.isCurrentlyTradable : null, currentRate: optionalRate(item.currentRate) }));
   }
 
   async function instruments(ids: readonly number[]): Promise<Record<string, unknown>[]> {

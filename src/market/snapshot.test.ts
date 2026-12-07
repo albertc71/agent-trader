@@ -11,6 +11,7 @@ import { openMarketStore } from './store.ts';
 import type { MarketStore } from './store.ts';
 import { buildSnapshot, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
 import { computeIndicators } from './indicators.ts';
+import { noteSearchFlag } from './sessions.ts';
 import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import type { Candle } from '../broker/adapter.ts';
 
@@ -57,7 +58,7 @@ test('Formal replay: a snapshot rebuilt at its moment equals the one built then,
         if (r === resolveAt) { reads.push((s, at) => s.putInstrument('AAPL', ID, 'Apple', at)); continue; }
         const kind = pick(['flag', 'rate', 'rate', 'daily', 'five', 'news', 'filing'] as const);
         const price = cents(between(340, 356));
-        if (kind === 'flag') { const open = pick([true, false, null]); reads.push((s, at) => s.putSessionFlag(ID, open, 'search', at)); }
+        if (kind === 'flag') { const open = pick([true, false, null]); reads.push((s, at) => noteSearchFlag(s, { instrumentId: ID, isCurrentlyTradable: open }, at)); }
         if (kind === 'rate') reads.push((s, at) => s.putRates([{ instrumentId: ID, ask: cents(price + 0.01), bid: price, lastExecution: random() < 0.8 ? price : null, date: at }], at));
         if (kind === 'daily') {
           const low = cents(price - between(0, 4)), high = cents(price + between(0, 4)), volume = Math.round(between(1e6, 3e7));
@@ -104,7 +105,7 @@ test('Spec snapshot: the price is the last trade, else the bid-ask midpoint, and
     store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T16:00:00.000Z');
     store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T16:59:00.000Z');
     store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute, '2026-12-04T16:59:00.000Z');
-    store.putSessionFlag(ID, true, 'search', '2026-12-04T16:58:00.000Z');
+    noteSearchFlag(store, { instrumentId: ID, isCurrentlyTradable: true }, '2026-12-04T16:58:00.000Z');
     store.putRates([{ instrumentId: ID, ask: 239.21, bid: 239.19, lastExecution: 239.2, date: '2026-12-04T16:59:20.000Z' }], '2026-12-04T16:59:30.000Z');
     store.putNews({ source: 'finnhub', externalId: '137000001', headline: 'Apple supplier raises forecast', summary: null, url: 'https://www.reuters.com/technology/apple-supplier/',
       publisher: 'Reuters', publishedAt: '2026-12-04T16:48:00.000Z' }, 'AAPL', '2026-12-04T16:55:00.000Z');

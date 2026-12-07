@@ -64,7 +64,7 @@ test('Spec e2e: an adapter for a second venue runs the same journey, its orders 
 async function recordedJourney(identity: VenueIdentity) {
   const aapl = identity.key(1001);
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-loop-'));
-  const nowMs = Date.parse('2026-12-07T14:15:00.000Z');
+  let nowMs = Date.parse('2026-12-07T14:15:00.000Z');
   const clock = { now: () => nowMs, sleep: async () => {} };
 
   let openCalls = 0;
@@ -123,8 +123,7 @@ async function recordedJourney(identity: VenueIdentity) {
           symbol: 'AAPL',
           displayName: 'Apple Inc',
           exchangeId: 4,
-          isOpen: true,
-          isExchangeOpen: true,
+          isCurrentlyTradable: true,
           currentRate: 205,
         }];
       }
@@ -298,6 +297,10 @@ async function recordedJourney(identity: VenueIdentity) {
     await service.flush();
     assert.equal(plannerRuns, 1);
     assert.ok(loopStore.events(20).some(e => e.kind === 'ai-resumed'));
+    // The US plan is written in its 14:00 London window, before New York opens at 14:30 London; the buy
+    // waits for the regular session.
+    assert.equal(openCalls, 0);
+    nowMs = Date.parse('2026-12-07T14:45:00.000Z');
     await service.tick();
     assert.equal(openCalls, 1);
     assert.equal(openRequests.length, 1);
@@ -542,7 +545,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
     async cancel() { return { accepted: true }; },
     async editStops() { return { accepted: true }; },
     async search() {
-      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isOpen: exchangeOpen, isExchangeOpen: exchangeOpen, currentRate: 106 }];
+      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isCurrentlyTradable: exchangeOpen, currentRate: 106 }];
     },
     async instruments() { return [{ instrumentId: 7078, symbol: 'VOD.L' }]; },
     async rates() { return [{ instrumentId: 7078, ask: 68.2, bid: 68.0, lastExecution: 68.1, date: new Date(nowMs - 5_000).toISOString() }]; },
@@ -651,7 +654,7 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
       },
     },
     search: {
-      AAPL: [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isOpen: true, isExchangeOpen: true, currentRate: 205 }],
+      AAPL: [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isCurrentlyTradable: true, currentRate: 205 }],
     },
     rates: {
       '1001': { instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: '2026-12-07T14:14:55.000Z' },

@@ -116,7 +116,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   // answer is logged as failed and none of its quotes is stored, since none can be told to be the one.
   async function pollRates(includeUnknown: boolean) {
     const now = stamp();
-    const batch = resolved().map(item => ({ ...item, ...sessionEvidence(store, item.id, now) })).filter(({ state }) => state === 'open' || (includeUnknown && state === 'unknown'));
+    const batch = resolved().map(item => ({ ...item, ...sessionEvidence(store, item.stock.market, item.id, now) })).filter(({ state }) => state === 'open' || (includeUnknown && state === 'unknown'));
     if (batch.length === 0) return;
     const ids = batch.map(item => item.id);
     const target = `rates ${batch.map(({ stock, id, state, flag }) => `${stock.symbol} ${id} ${state}${flag ? ` (${flag.source} at ${flag.at})` : ''}`).join(', ')}`;
@@ -137,7 +137,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   async function readCandles(stock: WatchedStock, id: number, interval: 'FiveMinutes' | 'OneDay', onlyTrading: boolean): Promise<string | null> {
     const now = stamp();
     const newest = store.newestCandleDate(id, interval);
-    if (newest !== null && onlyTrading && sessionState(store, id, now) === 'closed') return null;
+    if (newest !== null && onlyTrading && sessionState(store, stock.market, id, now) === 'closed') return null;
     let asked = now;
     const count = newest === null ? MAX_CANDLES : Math.min(MAX_CANDLES, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
     const read = async () => {

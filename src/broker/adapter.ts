@@ -162,8 +162,7 @@ export interface Instrument<Native = number> {
   symbol: string;
   displayName: string | null;
   exchangeId: number | null;
-  isOpen: boolean | null;
-  isExchangeOpen: boolean | null;
+  isCurrentlyTradable: boolean | null;
   currentRate: number | null;
 }
 
