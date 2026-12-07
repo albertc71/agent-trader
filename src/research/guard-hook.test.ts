@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,4 +45,32 @@ test('Spec guard hook: outside a research worktree every edit passes, protected 
     ['Edit', { file_path: 'config\\risk.json', old_string: 'a', new_string: 'b' }],
     ['Write', { file_path: 'config/ops.json', content: '{}' }],
   ] as const) assert.equal(run(tool, input, development).status, 0, input.file_path);
+});
+
+test('Spec guard hook: npm run research marks a linked worktree only after its isolation checks pass', () => {
+  const SCRIPT = fileURLToPath(new URL('../../scripts/research.ts', import.meta.url));
+  const scratch = mkdtempSync(join(tmpdir(), 'research-marker-'));
+  try {
+    const main = join(scratch, 'main');
+    const linked = join(scratch, 'linked');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(ETORO|GIT_)/i.test(name)));
+    const git = (cwd: string, ...args: string[]) => {
+      const result = spawnSync('git', args, { cwd, encoding: 'utf8', env });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const research = (cwd: string) => spawnSync(process.execPath, [SCRIPT, 'status'], { cwd, encoding: 'utf8', env });
+    spawnSync('git', ['init', '-q', main], { encoding: 'utf8', env });
+    git(main, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'init');
+    git(main, 'worktree', 'add', '-q', linked);
+
+    const refused = research(main);
+    assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+    assert.equal(existsSync(join(main, '.research-worktree')), false);
+
+    const allowed = research(linked);
+    assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr);
+    assert.equal(existsSync(join(linked, '.research-worktree')), true);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
