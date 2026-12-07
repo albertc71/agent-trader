@@ -25,7 +25,7 @@ async function step<T>(name: string, run: () => Promise<T>): Promise<T | null> {
     out[name] = value;
     return value;
   } catch (error) {
-    const reason = error instanceof BrokerStatusError ? `HTTP ${error.status} ${error.detail}` : error instanceof Error ? error.message : 'failed';
+    const reason = error instanceof BrokerStatusError ? `HTTP ${error.status}` : error instanceof Error ? error.message : 'failed';
     out[name] = { error: reason };
     console.log(`${name}: FAILED ${reason}`);
     process.exitCode = 1;

@@ -287,7 +287,7 @@ test('Spec polling: a refusal is logged by its HTTP status only, never the provi
   try {
     const echo = 'invalid token=d4k2example in request /company-news?token=d4k2example';
     const poller = createPoller({
-      broker: { search: async () => { throw new BrokerStatusError(429, null, echo); }, rates: async () => [], candles: async () => reply([]) },
+      broker: { search: async () => { throw new BrokerStatusError(429, null); }, rates: async () => [], candles: async () => reply([]) },
       store: env.store, stocks: STOCKS, finnhub: { companyNews: async () => { throw new FeedStatusError(401, echo); } },
       edgar: { recentFilings: async () => { throw new FeedStatusError(403, echo); } }, clock: env.clock,
     });

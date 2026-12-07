@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { inspect } from 'node:util';
 import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from './journal.ts';
 import type { Journal, Lookups } from './journal.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
@@ -219,7 +220,6 @@ test('Spec journal: an eToro error answer is refused and frees the instrument', 
   const broker = createEtoroBroker({ send: createTransport({ request }), vault: keys });
   const intent = await journal.submitOpen(broker, AAPL);
   assert.equal(intent.state, 'refused');
-  assert.match(intent.detail!, /HTTP 400/);
   assert.deepEqual(journal.unresolved(), []);
   journal.close();
 });
@@ -232,10 +232,44 @@ test('Spec never resend: a 5xx, 408 or 409 answer leaves the order unknown and i
     const broker = createEtoroBroker({ send: createTransport({ request }), vault: keys });
     const intent = await journal.submitOpen(broker, AAPL);
     assert.equal(intent.state, 'unknown', `HTTP ${status}`);
-    assert.match(intent.detail!, new RegExp(`HTTP ${status}`));
     await assert.rejects(journal.submitOpen(broker, AAPL), /unresolved intent already covers instrument:etoro:1001/);
     assert.equal(sends, 1, `HTTP ${status}`);
     journal.close();
+  }
+});
+
+// Intent: the follow-up on raw eToro error bodies - the journal keeps an error answer's HTTP status
+// but never its body, which can echo the request, keys included. Rule: for every status from 300 to
+// 599, whatever the body says, the intent and its events save "HTTP <status>" alone, and the error
+// the journal was handed holds none of the body.
+const ERROR_BODIES: { name: string; body: (sent: Sent) => string; marks: (sent: Sent) => string[] }[] = [
+  // eToro's answer to made-up keys on the Demo order route, read on 7 Dec 2026.
+  { name: 'eToro refusal', body: () => '{"errorCode":"Unauthorized","errorMessage":"Unauthorized"}', marks: () => ['errorCode', 'Unauthorized'] },
+  { name: 'request echo', marks: sent => [sent.headers['x-user-key'], sent.headers['x-request-id'], 'InvalidRequest'],
+    body: sent => JSON.stringify({ errorCode: 'InvalidRequest', errorMessage: `Request ${sent.headers['x-request-id']} with key ${sent.headers['x-user-key']} refused: ${sent.body}` }) },
+  // nginx's default error page, as a gateway in front of a service sends it.
+  { name: 'gateway page', marks: () => ['Bad Gateway', 'nginx'],
+    body: () => '<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n' },
+];
+
+test(`Formal verification (bounded, every status from 300 to 599 with each of ${ERROR_BODIES.length} error bodies): an eToro error answer reaches the journal as its status alone`, async () => {
+  for (let status = 300; status <= 599; status++) {
+    for (const shape of ERROR_BODIES) {
+      const label = `HTTP ${status}, ${shape.name}`;
+      let marks: string[] = [];
+      const { request } = scriptedRequest(sent => { marks = shape.marks(sent); return { status, body: shape.body(sent) }; });
+      const broker = createEtoroBroker({ send: createTransport({ request }), vault: keys });
+      let handed: unknown;
+      const watched = { open: (...args: Parameters<typeof broker.open>) => broker.open(...args).catch(error => { handed = error; throw error; }) };
+      const journal = openJournal(':memory:');
+      const intent = await journal.submitOpen(watched, AAPL);
+      assert.ok(handed instanceof BrokerStatusError && handed.status === status, label);
+      const held = inspect(handed, { depth: null, maxStringLength: null });
+      for (const mark of marks) assert.ok(!held.includes(mark), `${label}: the error holds ${mark}`);
+      assert.equal(intent.detail, `HTTP ${status}`, label);
+      assert.deepEqual(journal.events(intent.id).map(event => event.detail), [null, `HTTP ${status}`], label);
+      journal.close();
+    }
   }
 });
 
@@ -541,8 +575,8 @@ async function runSequence(path: string, kind: Kind, sequence: Step[]) {
       const answer = async (requestId: string) => {
         sentIds.push(requestId);
         if (outcome === 'accepted') return { orderId: nextOrder++ };
-        if (outcome === 'refused') throw new BrokerStatusError(400, null, 'rejected');
-        if (outcome === '5xx') throw new BrokerStatusError(503, null, 'unavailable');
+        if (outcome === 'refused') throw new BrokerStatusError(400, null);
+        if (outcome === '5xx') throw new BrokerStatusError(503, null);
         if (outcome === 'lost') throw new BrokerUnconfirmedError('connection failed');
         return new Promise<never>(() => {});
       };
@@ -639,8 +673,8 @@ for (const [name, steps] of REPLAYS) {
       } else if (verb === 'answer') {
         const answer = waiting[a as 'S' | 'P'].shift()!;
         if (b === 'accepted') answer.resolve({ orderId: a === 'S' ? 13902598 : 13904638 });
-        else if (b === '5xx') answer.reject(new BrokerStatusError(503, null, 'unavailable'));
-        else if (b === '4xx') answer.reject(new BrokerStatusError(400, null, 'rejected'));
+        else if (b === '5xx') answer.reject(new BrokerStatusError(503, null));
+        else if (b === '4xx') answer.reject(new BrokerStatusError(400, null));
         else answer.reject(new BrokerUnconfirmedError('connection failed'));
         await new Promise(resolve => setImmediate(resolve));
       } else if (verb === 'restart') {
@@ -909,7 +943,7 @@ async function runVenueSequence(path: string, sequence: VenueStep[]) {
       await journal.submitClose({ close: async () => {
         const held = closedBy === null;
         // eToro refuses to close a position it no longer holds; a lost answer says nothing either way.
-        if (outcome === 'refused' || (outcome === 'filled' && !held)) throw new BrokerStatusError(400, null, 'rejected');
+        if (outcome === 'refused' || (outcome === 'filled' && !held)) throw new BrokerStatusError(400, null);
         if (held && (outcome === 'filled' || outcome === 'lost-acted')) { closedBy = 'app'; state.closed = true; appFilled = outcome === 'filled'; }
         if (outcome === 'filled') return { orderId: RECORDED_CLOSE_ORDER_ID };
         throw new BrokerUnconfirmedError('connection reset');

@@ -453,7 +453,7 @@ for (const [name, steps] of RESEND_REPLAYS) {
       } else if (verb === 'answer') {
         const answer = waiting[a as Subject].shift()!;
         if (b === 'accepted') answer.resolve({ orderId: a === 'S' ? 13902598 : 13904638 });
-        else answer.reject(new BrokerStatusError(503, null, 'unavailable'));
+        else answer.reject(new BrokerStatusError(503, null));
         await new Promise(resolve => setImmediate(resolve));
       } else if (verb === 'restart') {
         journal = openJournal(path, () => NOW);

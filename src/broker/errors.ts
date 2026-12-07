@@ -10,17 +10,16 @@ export class NotSentError extends Error {
 }
 
 // The venue answered with a status outside 2xx. Only some statuses prove the request was not
-// carried out; see refusedBeforeExecution.
+// carried out; see refusedBeforeExecution. It keeps no text from the answer's body: a venue's error
+// body can echo the request, keys included, and what this error holds is printed and saved.
 export class BrokerStatusError extends Error {
   readonly status: number;
   readonly retryAfterMs: number | null;
-  readonly detail: string;
-  constructor(status: number, retryAfterMs: number | null, detail: string, venue = 'The broker') {
+  constructor(status: number, retryAfterMs: number | null, venue = 'The broker') {
     super(`${venue} answered HTTP ${status}`);
     this.name = 'BrokerStatusError';
     this.status = status;
     this.retryAfterMs = retryAfterMs;
-    this.detail = detail;
   }
 }
 

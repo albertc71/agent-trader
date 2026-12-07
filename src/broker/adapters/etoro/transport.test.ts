@@ -74,8 +74,8 @@ test('Spec transport: an error status comes back with its status, a dropped conn
 // Intent: an unknown outcome is never resent, so only a status that proves eToro acted on nothing
 // may count as a refusal.
 test('Spec never resend: only a 4xx other than 408 and 409 proves the request was refused before execution', () => {
-  for (const status of [400, 401, 403, 404, 422, 429]) assert.equal(refusedBeforeExecution(new BrokerStatusError(status, null, '')), true, `HTTP ${status}`);
-  for (const status of [301, 304, 408, 409, 500, 502, 503, 504]) assert.equal(refusedBeforeExecution(new BrokerStatusError(status, null, '')), false, `HTTP ${status}`);
+  for (const status of [400, 401, 403, 404, 422, 429]) assert.equal(refusedBeforeExecution(new BrokerStatusError(status, null)), true, `HTTP ${status}`);
+  for (const status of [301, 304, 408, 409, 500, 502, 503, 504]) assert.equal(refusedBeforeExecution(new BrokerStatusError(status, null)), false, `HTTP ${status}`);
   assert.equal(refusedBeforeExecution(new BrokerUnconfirmedError('connection failed')), false);
 });
 

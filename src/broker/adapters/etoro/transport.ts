@@ -77,7 +77,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
             if (!Number.isInteger(status)) { finish(unconfirmed('answer without a status')); return; }
             if (status! < 200 || status! >= 300) {
               const wait = status === 429 ? retryAfterMs(res.headers['retry-after'], clock.now()) : null;
-              finish(new BrokerStatusError(status!, wait, text.slice(0, 500), VENUE));
+              finish(new BrokerStatusError(status!, wait, VENUE));
               return;
             }
             if (text.trim() === '') { finish(null, null); return; }
