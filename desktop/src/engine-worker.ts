@@ -177,7 +177,10 @@ const handlers: Record<string, (input: unknown) => unknown> = {
       jev: now.jev.chartScreens.filter((screen) => screen.symbol === symbol).map((screen) => ({ screenedAt: screen.screenedAt, entryMatch: screen.entryMatch, invalidated: screen.invalidated })),
     };
   },
+  // A quit during a restart waits for the restart, then stops the engine it started, so that engine's
+  // work in flight finishes too rather than being cut off when the app exits.
   async "trader.stop"() {
+    await restarting;
     await shutdown();
     return true;
   },

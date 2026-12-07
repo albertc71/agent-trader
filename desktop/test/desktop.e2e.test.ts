@@ -478,3 +478,28 @@ test("HALT pressed while a restart waits for a tick leaves the restarted engine 
   assert.equal(after.killSwitch.on, true);
   assert.ok(after.killSwitch.reasons.some((reason: string) => reason.includes("desktop")), `${after.killSwitch.reasons}`);
 });
+
+// Closing the window lets the engine's work in flight finish and lets data\engine.lock go, also when the
+// window closes during a restart: the engine the restart starts is stopped, not cut off.
+test("closing the window during a restart stops the restarted engine before the app exits", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fs.writeFileSync(run.fixturesPath, JSON.stringify({ ...fixtures, portfolioDelayMs: 1500 }));
+  const app = await launch(t, root, run.args);
+  const engine = (await state(app.page)).engine.pid as number;
+  const main = await mainPid(app);
+
+  // The restart waits for the tick in flight; the window closes while it does.
+  app.page.evaluate(() => {
+    const request = (window as any).traderRequest;
+    void request("trader.tick").catch(() => undefined);
+    void request("trader.restart").catch(() => undefined);
+    window.close();
+  }).catch(() => undefined);
+  await until("the app to quit", Date.now() + 60_000, () => !alive(main));
+  await until("the engine to stop", Date.now() + 10_000, () => !alive(engine));
+  assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false, "the restarted engine let engine.lock go");
+  const lock = acquireEngineLock(run.data);
+  lock.release();
+});
