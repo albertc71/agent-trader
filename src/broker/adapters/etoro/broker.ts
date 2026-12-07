@@ -202,8 +202,8 @@ export function venueExit(closeRate: number, stopLossRate: number | null, takePr
   return 'other';
 }
 
-// History is read 100 trades a page, at most 10 pages a read; a position on a later page is found
-// by a later read with a later minDate.
+// History is read 100 trades a page, at most 10 pages a read, so one read lists at most 1,000
+// closed trades from minDate; a position past them is not read and keeps waiting in the journal.
 export const HISTORY_PAGE_SIZE = 100;
 export const HISTORY_MAX_PAGES = 10;
 
