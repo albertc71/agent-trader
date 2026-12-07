@@ -104,8 +104,6 @@ test('Spec Form 4 fetch: the request carries the contact, and a filing naming an
   await assert.rejects(edgar.form4({ ...GME_FILING, form: '8-K' }), /not a Form 4/);
 });
 
-// Bug found by the live SEC check on 7 Dec 2026: JPMorgan's submissions answer measured 4.43 MB and
-// the feeds' 4 MB limit refused it, so the weekly pull lost every JPMorgan filing.
 test('Spec filings: a submissions answer as large as the JPMorgan one is read, though the default feed limit refuses it', async () => {
   const recent = apple.filings.recent as Record<string, unknown[]>;
   const repeated = (copies: number) => JSON.stringify({ ...apple, filings: { recent: Object.fromEntries(Object.entries(recent).map(([key, list]) => [key, Array.from({ length: copies }, () => list).flat()])) } });
