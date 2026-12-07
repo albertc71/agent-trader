@@ -167,12 +167,13 @@ function readResult(run: Finished, spec: CliSendSpec): CliResult {
   }
   if (run.code !== 0) throw new GrokCliError(`Grok stopped with exit code ${run.code}`);
   if (String(result.stopReason ?? '').replace(/_/g, '').toLowerCase() === 'maxtokens') throw new GrokCliError("the reply was cut off at Grok's output limit");
-  // A tool run takes a second model turn for its result, so one turn with one call to the
-  // answering model shows no tool ran, whatever tools a newer Grok adds beyond the deny list.
-  const answerer = answeringModel(result.modelUsage);
-  const calls = answerer ? count(asRecord(asRecord(result.modelUsage)?.[answerer]), 'modelCalls') : 0;
+  // A tool run takes a second model turn for its result, and Grok's num_turns counts every round
+  // of the main agent's tool loop, so one turn shows no tool ran, whatever tools a newer Grok adds
+  // beyond the deny list. Per-model call counts are no sign of a tool: they include the session
+  // title Grok writes with grok-4.6, which shares an entry with the answer on a grok-4.6 route.
   if (typeof result.num_turns !== 'number') throw new GrokCliError('Grok did not say how many model turns it took, so a tool run cannot be ruled out');
-  if (result.num_turns !== 1 || calls > 1) throw new GrokCliError('Grok took more than one model turn, so a tool may have run, which planner calls must not');
+  if (result.num_turns !== 1) throw new GrokCliError('Grok took more than one model turn, so a tool may have run, which planner calls must not');
+  const answerer = answeringModel(result.modelUsage);
   const structured = result.structured_output ?? result.structuredOutput;
   const text = structured !== undefined ? JSON.stringify(structured) : (typeof result.result === 'string' ? result.result : '');
   if (!text) throw new GrokCliError('Grok stopped without an answer');

@@ -351,7 +351,7 @@ function grokStandIn(dir: string, home: string, options: { result?: unknown; ser
   `);
 }
 
-test('Spec grok-cli route: a signed-in Grok with only borrowed MCP servers reads ready, and a call removes every built-in tool, web search, sub-agents and memory, with no xAI key', async () => {
+test('Spec grok-cli route: a signed-in Grok with only borrowed MCP servers reads ready, and a call removes every built-in tool, web search, sub-agents and memory, with no xAI key, and a grok-4.6 route answers although its session title runs on the same model', async () => {
   await withTempDir(async (dir) => {
     const home = path.join(dir, 'grok-home');
     fs.mkdirSync(home);
@@ -385,6 +385,14 @@ test('Spec grok-cli route: a signed-in Grok with only borrowed MCP servers reads
     assert.equal(value('--model'), 'grok-4.7');
     assert.equal(value('--reasoning-effort'), 'low');
     assert.deepEqual(JSON.parse(value('--json-schema')), SCHEMA);
+
+    // On a grok-4.6 route the session title and the answer both count under grok-4.6, in one turn.
+    const onTitleModel = grokStandIn(dir, home, {
+      result: grokResult({ modelUsage: { 'grok-4.6': { inputTokens: 1290, outputTokens: 103, cacheReadInputTokens: 640, modelCalls: 2 } } }),
+    });
+    const titled = await sendWithGrokCli(onTitleModel.program, spec('grok-4.6'));
+    assert.deepEqual(JSON.parse(titled.text), ANSWER);
+    assert.equal(titled.model, 'grok-4.6');
   });
 });
 
@@ -408,7 +416,7 @@ test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a u
     const cut = grokStandIn(dir, home, { result: grokResult({ stopReason: 'max_tokens' }) });
     await assert.rejects(sendWithGrokCli(cut.program, spec('grok-4.7')), /cut off/);
 
-    // A tool the deny list does not name still costs a second turn and a second call for its result.
+    // A tool the deny list does not name still costs a second model turn for its result.
     const toolRun = grokStandIn(dir, home, {
       result: grokResult({
         num_turns: 2,
@@ -419,13 +427,7 @@ test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a u
       }),
     });
     await assert.rejects(sendWithGrokCli(toolRun.program, spec('grok-4.7')), /more than one model turn/);
-    const extraCall = grokStandIn(dir, home, {
-      result: grokResult({ modelUsage: { 'grok-4.7': { inputTokens: 2210, outputTokens: 154, modelCalls: 2 } } }),
-    });
-    await assert.rejects(sendWithGrokCli(extraCall.program, spec('grok-4.7')), /more than one model turn/);
-    // Grok updates itself, so a newer one may leave out either count: each is enough to refuse.
-    const turnsOnly = grokStandIn(dir, home, { result: grokResult({ num_turns: 2, modelUsage: undefined }) });
-    await assert.rejects(sendWithGrokCli(turnsOnly.program, spec('grok-4.7')), /more than one model turn/);
+    // Grok updates itself, so a newer one may leave out its turn count, and then a tool run cannot be ruled out.
     const noTurnCount = grokStandIn(dir, home, { result: grokResult({ num_turns: undefined }) });
     await assert.rejects(sendWithGrokCli(noTurnCount.program, spec('grok-4.7')), /did not say how many model turns/);
   });
