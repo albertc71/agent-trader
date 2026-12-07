@@ -121,10 +121,20 @@ if (values.fixtures) {
   edgar = {
     async recentFilings(stock: { symbol: string }) { return fx.filings?.[stock.symbol] ?? []; },
   };
-  jevScreener = {
-    async screenNewsItem() { return fx.jevNews; },
-    async screenChart() { return fx.jevChart; },
-  };
+  // The real screener runs over a caller that answers with the fixture's screening results, so each
+  // call is reserved and settled on the AI spend ledger as a live Jev call is.
+  jevScreener = createJevScreener({ client: {
+    async systemOne(request: { questions: Record<string, unknown> }) {
+      const chart = 'entry_match' in request.questions;
+      const result = chart ? fx.jevChart : fx.jevNews;
+      const answers = chart
+        ? { entry_match: { noul: result.entryMatch }, invalidated: { noul: result.invalidated } }
+        : { ticker_forward: { choice: result.tickerForward ?? result.ticker }, ticker_reversed: { choice: result.tickerReversed ?? result.ticker },
+          material: { noul: result.material }, direction: { choice: result.direction }, contradicts: { noul: result.contradicts },
+          promo: { noul: result.promo }, escalate: { noul: result.escalate } };
+      return { model: result.model ?? 'jev-fixture', answers, usage: { input_tokens: result.inputTokens ?? null, output_tokens: result.outputTokens ?? null } };
+    },
+  } as any });
   if (fx.plan) {
     customRunPlanner = async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }) => {
       const p = { ...fx.plan, market: opts.market, trigger: opts.trigger };
