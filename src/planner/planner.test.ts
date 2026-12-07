@@ -714,7 +714,7 @@ test('Spec providers mode: the planner runs analysts on OpenAI, researchers on x
   });
 });
 
-test('Spec providers mode on subscriptions: analysts on Codex, researchers on Grok and the manager on Antigravity run one call at a time per CLI at no cost, and a signed-out CLI falls back to Jev before any call', async () => {
+test('Spec providers mode on subscriptions: analysts on Codex, researchers on Grok and the manager on an installed Antigravity run one call at a time per CLI at no cost, and a signed-out CLI falls back to Jev before any call', async () => {
   const llmConfig = parseLlmConfig({
     allowFableModels: false,
     roles: {
@@ -750,7 +750,8 @@ test('Spec providers mode on subscriptions: analysts on Codex, researchers on Gr
       const base = { config: cfg, market: 'us' as const, trigger: 'manual' as const, snapshots: [makeSnapshot('AAPL', 'US')], now: () => new Date('2026-12-07T14:05:00.000Z'), spendCap, llmConfig, cliPrograms, sendPlanCli };
 
       const checked: string[] = [];
-      const ok = await runSessionPlan({ ...base, checkPlanCli: async (provider) => { checked.push(provider); return { state: 'ready', note: 'ready' }; } });
+      // Antigravity's status reads installed, since its sign-in is known only once a call runs.
+      const ok = await runSessionPlan({ ...base, checkPlanCli: async (provider) => { checked.push(provider); return provider === 'antigravity-cli' ? { state: 'installed', note: 'installed' } : { state: 'ready', note: 'ready' }; } });
       assert.equal(ok.mode, 'providers');
       assert.equal(ok.stocks.AAPL.rating, 'Buy');
       assert.deepEqual(checked.sort(), ['antigravity-cli', 'codex-cli', 'grok-cli']);

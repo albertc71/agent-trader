@@ -496,7 +496,7 @@ test('Spec antigravity-cli route: agy reads the role and request as files in pla
   });
 });
 
-test('Spec antigravity-cli refusals: a changed workspace, a print timeout, a signed-out agy and a non-Gemini model stop the route, and status never runs agy', async () => {
+test('Spec antigravity-cli refusals: a changed workspace, a print timeout, a signed-out agy and a non-Gemini model stop the route, and status reads installed without running agy', async () => {
   await withTempDir(async (dir) => {
     await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, { write: 'PLAN.md' }).program, spec('gemini-4-neon')), /changed its workspace/);
     await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, { write: 'REQUEST.md' }).program, spec('gemini-4-neon')), /changed its workspace/);
@@ -512,8 +512,8 @@ test('Spec antigravity-cli refusals: a changed workspace, a print timeout, a sig
     const marker = path.join(dir, 'agy-ran');
     const untouched = standIn(dir, 'agy-status', {}, `fs.writeFileSync(${JSON.stringify(marker)}, 'ran');`);
     const state = await antigravityState(untouched.program);
-    assert.equal(state.state, 'ready');
-    assert.match(state.note, /checked by the first call/);
+    assert.equal(state.state, 'installed');
+    assert.match(state.note, /not checked until the first agy call/);
     assert.equal(fs.existsSync(marker), false);
     assert.equal((await antigravityState(null)).state, 'off');
   });

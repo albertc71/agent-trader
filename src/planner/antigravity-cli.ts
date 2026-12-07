@@ -75,10 +75,10 @@ export function agyArgs(spec: Pick<CliSendSpec, 'model' | 'effort' | 'timeoutMs'
 }
 
 // Running agy, even for --help, starts its language server and contacts Google, so the status
-// check only looks for the program; the sign-in is checked by the first call.
+// check only looks for the program and reads installed, never ready.
 export async function antigravityState(program: CliProgram | null | undefined): Promise<CliState> {
   if (!program) return { state: 'off', note: NOT_FOUND };
-  return { state: 'ready', note: 'Planner runs agy once per agent, one at a time, as a read-only subagent on its Antigravity sign-in; the sign-in is checked by the first call' };
+  return { state: 'installed', note: 'Planner runs agy once per agent, one at a time, as a read-only subagent on its Antigravity sign-in; that sign-in is not checked until the first agy call' };
 }
 
 function snapshot(dir: string): Map<string, string> {

@@ -276,8 +276,9 @@ async function readyClaude(options: RunSessionPlanOptions): Promise<ClaudeProgra
   return program!;
 }
 
-// Each CLI a route names is checked once, before the first call, so a signed-out CLI stops the
-// session up front instead of after other agents have run.
+// Each CLI a route names is checked once, before the first call, so a missing CLI or a signed-out
+// Codex or Grok stops the session up front instead of after other agents have run. Antigravity
+// reads installed, since asking agy contacts Google, so its sign-in shows only at its first call.
 async function readyPlanClis(options: RunSessionPlanOptions, providers: PlanCli[]): Promise<Partial<Record<PlanCli, CliProgram>>> {
   const ready: Partial<Record<PlanCli, CliProgram>> = {};
   for (const provider of new Set(providers)) {
@@ -287,7 +288,7 @@ async function readyPlanClis(options: RunSessionPlanOptions, providers: PlanCli[
     const state = options.checkPlanCli
       ? await options.checkPlanCli(provider, program, options.signal)
       : await cli.state(program, options.signal);
-    if (state.state !== 'ready' || !program) throw new Error(state.note);
+    if (state.state === 'off' || !program) throw new Error(state.note);
     ready[provider] = program;
   }
   return ready;

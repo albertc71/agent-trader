@@ -23,7 +23,8 @@ export interface CliResult {
 }
 
 export interface CliState {
-  state: 'ready' | 'off';
+  // installed: the program was found, but its sign-in is known only once a call runs.
+  state: 'ready' | 'installed' | 'off';
   note: string;
 }
 
