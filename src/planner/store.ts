@@ -37,6 +37,7 @@ export function openPlannerStore(path: string) {
   const insertPlan = db.prepare(`INSERT INTO session_plans (day, market, trigger, mode, generated_at, data)
     VALUES (?, ?, ?, ?, ?, ?)`);
   const selectLatest = db.prepare(`SELECT data FROM session_plans WHERE day = ? AND market = ? ORDER BY seq DESC LIMIT 1`);
+  const selectLatestEntry = db.prepare(`SELECT seq, data FROM session_plans WHERE day = ? AND market = ? ORDER BY seq DESC LIMIT 1`);
   const selectDay = db.prepare(`SELECT data FROM session_plans WHERE day = ? ORDER BY seq ASC`);
   const countScheduled = db.prepare(`SELECT COUNT(*) AS n FROM session_plans WHERE day = ? AND market = ? AND trigger = 'scheduled'`);
   const countEscalations = db.prepare(`SELECT COUNT(*) AS n FROM jev_escalations WHERE day = ?`);
@@ -49,6 +50,13 @@ export function openPlannerStore(path: string) {
   function latestPlan(day: string, market: 'uk' | 'us'): SessionPlan | null {
     const row = selectLatest.get(day, market) as { data: string } | undefined;
     return row ? (JSON.parse(row.data) as SessionPlan) : null;
+  }
+
+  // The latest plan with its sequence number, read in one statement so the number names that plan
+  // even while a re-plan saves another.
+  function latestPlanEntry(day: string, market: 'uk' | 'us'): { seq: number; plan: SessionPlan } | null {
+    const row = selectLatestEntry.get(day, market) as { seq: number; data: string } | undefined;
+    return row ? { seq: row.seq, plan: JSON.parse(row.data) as SessionPlan } : null;
   }
 
   function plansForDay(day: string): SessionPlan[] {
@@ -89,6 +97,7 @@ export function openPlannerStore(path: string) {
   return {
     savePlan,
     latestPlan,
+    latestPlanEntry,
     plansForDay,
     hasScheduledPlan,
     escalationsOn,

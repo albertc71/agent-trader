@@ -141,6 +141,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
   </section>
 
+  <section class="card">
+    <h2>Fills, Slippage &amp; Realized P&amp;L</h2>
+    <div id="fills-container"></div>
+  </section>
+
   <section class="two-col">
     <div class="card">
       <h2>Proposed &amp; Clamped Orders (Risk Gates)</h2>
@@ -230,6 +235,18 @@ function render(state) {
     : '<table><thead><tr><th>Kind</th><th>Subject</th><th>State</th><th>Order ID</th><th>Detail</th></tr></thead><tbody>' +
       intents.slice(0, 15).map(i => '<tr><td>' + esc(i.kind) + '</td><td class="mono">' + esc(i.subject) + '</td><td><span class="pill">' +
         esc(i.state) + '</span></td><td class="mono">' + (i.orderId ?? '--') + '</td><td>' + esc(i.detail ?? '') + '</td></tr>').join('') +
+      '</tbody></table>';
+
+  const fills = state.orders.fills;
+  document.getElementById('fills-container').innerHTML = fills.length === 0
+    ? '<p class="empty">No fills recorded yet.</p>'
+    : '<table><thead><tr><th>Time</th><th>Kind</th><th>Symbol</th><th>Units</th><th>Price</th><th>Slippage</th><th>P&amp;L</th><th>Why</th><th>Plan</th><th>Code / config</th></tr></thead><tbody>' +
+      fills.slice(0, 15).map(f => '<tr><td class="mono">' + shortTime(f.executedAt) + '</td><td>' + esc(f.kind) + '</td><td class="mono">' +
+        esc(f.symbol ?? '--') + '</td><td>' + f.units + '</td><td>' + f.price + '</td><td>' + (f.slippageBps == null ? '--' : f.slippageBps.toFixed(2) + ' bps') +
+        '</td><td class="' + (f.realizedPnlCents == null ? '' : f.realizedPnlCents >= 0 ? 'pos' : 'neg') + '">' + (f.realizedPnlCents == null ? '--' : usd(f.realizedPnlCents)) +
+        '</td><td>' + esc(f.kind === 'open' ? (f.entryCondition ?? '--') + (f.conviction == null ? '' : ' · conv ' + f.conviction.toFixed(2)) : (f.exitReason ?? '--')) +
+        '</td><td class="mono">' + esc(f.strategyId ?? '--') + (f.planSeq == null ? '' : ' #' + f.planSeq) +
+        '</td><td class="mono">' + esc((f.gitHead ?? '--').slice(0, 8) + ' / ' + (f.riskConfigSha256 ?? '--').slice(0, 8)) + '</td></tr>').join('') +
       '</tbody></table>';
 
   const revents = state.orders.riskEvents;

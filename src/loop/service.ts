@@ -15,7 +15,7 @@ import type { MarketStore } from '../market/store.ts';
 import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { intentInstrument, RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
-import type { Intent, Journal, Lookups } from '../orders/journal.ts';
+import type { FillRow, Intent, Journal, Lookups } from '../orders/journal.ts';
 import { runSessionPlan } from '../planner/agents.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
@@ -28,6 +28,8 @@ import type { AccountInputs, HeldPosition, StockInputs } from '../risk/engine.ts
 import { createSpendCap } from '../risk/spend.ts';
 import { londonDate } from '../risk/store.ts';
 import type { RiskStore } from '../risk/store.ts';
+import { NO_PROVENANCE } from '../provenance.ts';
+import type { Provenance } from '../provenance.ts';
 import { hasNewsFeed, WATCHLIST } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import type { LoopStore } from './store.ts';
@@ -59,6 +61,8 @@ export interface TradingServiceOptions {
   readGbpUsdRate?: () => Promise<number | null>;
   runPlanner?: typeof runSessionPlan;
   maxOrderCents?: number | null;
+  // Stamped on every order's attribution; unknown when not given.
+  provenance?: Provenance;
 }
 
 export interface DashboardPosition {
@@ -113,6 +117,7 @@ export interface DashboardState {
   orders: {
     unresolved: Intent[];
     recentIntents: Intent[];
+    fills: FillRow[];
     riskEvents: ReturnType<RiskStore['events']>;
   };
   spend: {
@@ -151,6 +156,7 @@ export function createTradingService(options: TradingServiceOptions) {
     refreshMetadataIntervalMs = DEFAULT_META_REFRESH_MS,
     runPlanner = runSessionPlan,
     maxOrderCents = null,
+    provenance = NO_PROVENANCE,
   } = options;
 
   // The engine sizes limit orders that fill now or never and attaches stops to each buy; a venue
@@ -458,6 +464,7 @@ export function createTradingService(options: TradingServiceOptions) {
       if (exitResult.placed) {
         // An approved close whose send was refused reached no one, so the exit stays pending.
         const sent = exitResult.closeResult.approved && exitResult.closeResult.intent?.state !== 'refused';
+        if (exitResult.closeResult.intent) journal.recordAttribution(exitResult.closeResult.intent.id, { exitReason: 'news-early-exit', ...provenance });
         if (sent) {
           loopStore.markEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId, at);
         }
@@ -676,11 +683,12 @@ export function createTradingService(options: TradingServiceOptions) {
             const open = sessionState(marketStore, nativeId, at) === 'open';
             const elig = eligibilityBySymbol.get(pos.symbol);
             try {
-              await riskEngine.placeClose(journal, broker, pos, {
+              const placed = await riskEngine.placeClose(journal, broker, pos, {
                 instrument: pos.instrument,
                 exchangeOpen: open,
                 currentlyTradable: elig?.canClose ?? true,
               });
+              if (placed.intent) journal.recordAttribution(placed.intent.id, { exitReason: 'drawdown-halt', ...provenance });
             } catch (error) {
               loopStore.logEvent(at, 'error', pos.symbol, 'Forced close skipped', error instanceof Error ? error.message : 'unknown');
             }
@@ -733,10 +741,9 @@ export function createTradingService(options: TradingServiceOptions) {
           });
         }
 
-        const plans = {
-          uk: plannerStore.latestPlan(today, 'uk'),
-          us: plannerStore.latestPlan(today, 'us'),
-        };
+        const planEntries = { uk: plannerStore.latestPlanEntry(today, 'uk'), us: plannerStore.latestPlanEntry(today, 'us') };
+        const plans = { uk: planEntries.uk?.plan ?? null, us: planEntries.us?.plan ?? null };
+        const planSeqs = { uk: planEntries.uk?.seq ?? null, us: planEntries.us?.seq ?? null };
 
         await screenChartsWithJev(plans, snapshotsBySymbol);
 
@@ -811,6 +818,15 @@ export function createTradingService(options: TradingServiceOptions) {
                 stock: stockInputs,
                 plan: plan ? { date: plan.date, market: plan.market, ratings: plan.ratings } : null,
               });
+              if (placed.intent) {
+                journal.recordAttribution(placed.intent.id, {
+                  strategyId: plan ? `plan:${plan.mode}` : null,
+                  planSeq: stock.market === 'UK' ? planSeqs.uk : planSeqs.us,
+                  entryCondition: decision.entryCondition,
+                  conviction: decision.conviction,
+                  ...provenance,
+                });
+              }
 
               loopStore.logEvent(
                 at,
@@ -940,6 +956,7 @@ export function createTradingService(options: TradingServiceOptions) {
       orders: {
         unresolved: journal.unresolved(),
         recentIntents: journal.recent(40),
+        fills: journal.fills(40),
         riskEvents: riskStore.events(50),
       },
       spend: {

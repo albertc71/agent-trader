@@ -83,18 +83,30 @@ export interface OpenOrder {
   takeProfitRate: number;
 }
 
+// One execution as the venue reported it: the price in the instrument's quote currency, the units,
+// when it executed, the rate that turned the quote currency into US dollars, and the fees and taxes
+// charged in US dollars.
+export interface Fill {
+  price: number;
+  units: number;
+  at: string;
+  conversionRate: number;
+  feesUsd: number;
+}
+
 // waitingForMarket: the order waits for its exchange to open, which shows the exchange closed.
+// fill is absent when the lookup lacks a readable execution; the state still stands.
 export type OpenState =
   | { state: 'pending'; waitingForMarket: boolean }
   | { state: 'partial' | 'unknown' }
   | { state: 'rejected' | 'cancelled'; executed: false }
-  | { state: 'filled' | 'partial-terminal'; orderId: number; positionId: number }
-  | { state: 'filled-closed'; positionId: number };
+  | { state: 'filled' | 'partial-terminal'; orderId: number; positionId: number; fill?: Fill }
+  | { state: 'filled-closed'; positionId: number; fill?: Fill };
 
 export type CloseState =
   | { state: 'pending' | 'partial' | 'terminal-partial' | 'unknown' }
   | { state: 'rejected' | 'cancelled'; executed: false }
-  | { state: 'filled'; positionId: number; remainingUnits: 0 | 1 };
+  | { state: 'filled'; positionId: number; remainingUnits: 0 | 1; fill?: Fill };
 
 // Market data stays in the venue's own instrument ids (Native); the loop turns them into instrument
 // keys with the adapter's key(). The market store keeps ids as whole numbers in one file for every

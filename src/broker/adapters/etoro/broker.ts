@@ -4,7 +4,7 @@
 import { routes } from './routes.ts';
 import type { Credentials, Send } from './transport.ts';
 import { ETORO_VENUE, etoroInstrumentId, etoroKey } from './venue.ts';
-import type { BrokerAdapter, CandleInterval, CandleReply, CloseState, Eligibility, HeldOrder, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate } from '../../adapter.ts';
+import type { BrokerAdapter, CandleInterval, CandleReply, CloseState, Eligibility, Fill, HeldOrder, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate } from '../../adapter.ts';
 import { BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
 import { decimalCents } from '../../../money.ts';
 
@@ -110,6 +110,65 @@ function parseEligibility(symbol: string, item: Record<string, any> | null): Eli
   };
 }
 
+const time = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value));
+const charge = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+
+// The opening execution of an open order's lookup, as the live Demo lookup of 4 Dec 2026 sent it:
+// openingData.avgPrice, units, executionTime, avgConversionRate, fees and taxes.
+function openingFill(execution: Record<string, any>): Fill | undefined {
+  const opening = record(execution.openingData);
+  if (!opening || !positiveNumber(opening.avgPrice) || !positiveNumber(opening.units) || !time(opening.executionTime) ||
+      !positiveNumber(opening.avgConversionRate)) return undefined;
+  return { price: opening.avgPrice, units: opening.units, at: opening.executionTime, conversionRate: opening.avgConversionRate,
+    feesUsd: charge(opening.fees) + charge(opening.taxes) };
+}
+
+// What an open order's lookup answer says, before any portfolio read.
+export function parseOpenLookup(answer: unknown, expected: { orderId: number; instrumentId: number; symbol?: string }): OpenState {
+  const response = record(answer);
+  if (!response || response.orderId !== expected.orderId) return { state: 'unknown' };
+  const id = record(response.status)?.id;
+  const executions = response.positionExecutions;
+  if (PENDING.includes(id)) return { state: 'pending', waitingForMarket: id === WAITING_FOR_MARKET };
+  if ((id === REJECTED || CANCELLED.includes(id)) && Array.isArray(executions) && executions.length === 0) return { state: id === REJECTED ? 'rejected' : 'cancelled', executed: false };
+  if (id === PARTIAL) return { state: 'partial' };
+  const asset = record(response.asset);
+  if (![FILLED, ...TERMINAL].includes(id) || response.action !== 'open' || response.transaction !== 'buy' || !asset ||
+      asset.instrumentId !== expected.instrumentId || (expected.symbol !== undefined && lower(asset.symbol) !== expected.symbol.toLowerCase()) ||
+      lower(asset.currency) !== 'usd' || asset.side !== 'long' || lower(asset.settlementType) !== 'real' || asset.leverage !== 1 ||
+      !Array.isArray(executions) || executions.length !== 1) return { state: 'unknown' };
+  const execution = record(executions[0]);
+  const positionId = execution && holdingId(execution);
+  if (!execution || !positiveInt(positionId) || !positiveInt(record(execution.openingData)?.orderId)) return { state: 'unknown' };
+  const fill = openingFill(execution);
+  // After a full close in Virtual Portfolio, the live Demo lookup turned the state to closed but kept
+  // remainingUnits at the units opened, so the closed state alone marks the position closed.
+  if (execution.state === 'closed') return fill ? { state: 'filled-closed', positionId, fill } : { state: 'filled-closed', positionId };
+  if (execution.state !== 'open' || !positiveNumber(execution.remainingUnits)) return { state: 'unknown' };
+  const state = id === FILLED ? 'filled' : 'partial-terminal';
+  return fill ? { state, orderId: response.orderId, positionId, fill } : { state, orderId: response.orderId, positionId };
+}
+
+// What a close order's lookup answer says; a filled close still needs a portfolio read to tell
+// whether units remain, so remainingUnits here is 0 and the caller corrects it.
+export function parseCloseLookup(answer: unknown, orderId: number): CloseState {
+  const response = record(answer);
+  if (!response || response.orderID !== orderId) return { state: 'unknown' };
+  const id = response.statusID;
+  if ((id === REJECTED || CANCELLED.includes(id)) && Array.isArray(response.positions) && response.positions.length === 0) return { state: id === REJECTED ? 'rejected' : 'cancelled', executed: false };
+  if (PENDING.includes(id)) return { state: 'pending' };
+  if (id === PARTIAL) return { state: 'partial' };
+  if (TERMINAL.includes(id)) return { state: 'terminal-partial' };
+  if (id !== FILLED || !Array.isArray(response.positions) || response.positions.length !== 1) return { state: 'unknown' };
+  const execution = record(response.positions[0]);
+  const positionId = execution && holdingId(execution);
+  if (!execution || !positiveInt(positionId) || !positiveNumber(execution.units) || !positiveNumber(execution.rate) || !time(execution.occurred)) return { state: 'unknown' };
+  // The live close lookup sent conversionRate and no fees; without a rate the US dollar value is unknown.
+  if (!positiveNumber(execution.conversionRate)) return { state: 'filled', positionId, remainingUnits: 0 };
+  return { state: 'filled', positionId, remainingUnits: 0,
+    fill: { price: execution.rate, units: execution.units, at: execution.occurred, conversionRate: execution.conversionRate, feesUsd: 0 } };
+}
+
 export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault }): BrokerAdapter<number> {
   // Orders use only the Demo Write pair. A failure to read it happens before anything is sent.
   async function writeCredentials(): Promise<Credentials> {
@@ -157,26 +216,7 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
   async function lookupOpen(expected: { orderId: number; instrument: InstrumentKey; symbol?: string }): Promise<OpenState> {
     const instrumentId = etoroInstrumentId(expected.instrument);
     if (instrumentId === null) return { state: 'unknown' };
-    const response = record(await send({ ...routes.openLookup(expected.orderId), credentials: await vault.read() }));
-    if (!response || response.orderId !== expected.orderId) return { state: 'unknown' };
-    const id = record(response.status)?.id;
-    const executions = response.positionExecutions;
-    if (PENDING.includes(id)) return { state: 'pending', waitingForMarket: id === WAITING_FOR_MARKET };
-    if ((id === REJECTED || CANCELLED.includes(id)) && Array.isArray(executions) && executions.length === 0) return { state: id === REJECTED ? 'rejected' : 'cancelled', executed: false };
-    if (id === PARTIAL) return { state: 'partial' };
-    const asset = record(response.asset);
-    if (![FILLED, ...TERMINAL].includes(id) || response.action !== 'open' || response.transaction !== 'buy' || !asset ||
-        asset.instrumentId !== instrumentId || (expected.symbol !== undefined && lower(asset.symbol) !== expected.symbol.toLowerCase()) ||
-        lower(asset.currency) !== 'usd' || asset.side !== 'long' || lower(asset.settlementType) !== 'real' || asset.leverage !== 1 ||
-        !Array.isArray(executions) || executions.length !== 1) return { state: 'unknown' };
-    const execution = record(executions[0]);
-    const positionId = execution && holdingId(execution);
-    if (!execution || !positiveInt(positionId) || !positiveInt(record(execution.openingData)?.orderId)) return { state: 'unknown' };
-    // After a full close in Virtual Portfolio, the live Demo lookup turned the state to closed but kept
-    // remainingUnits at the units opened, so the closed state alone marks the position closed.
-    if (execution.state === 'closed') return { state: 'filled-closed', positionId };
-    if (execution.state !== 'open' || !positiveNumber(execution.remainingUnits)) return { state: 'unknown' };
-    return { state: id === FILLED ? 'filled' : 'partial-terminal', orderId: response.orderId, positionId };
+    return parseOpenLookup(await send({ ...routes.openLookup(expected.orderId), credentials: await vault.read() }), { ...expected, instrumentId });
   }
 
   async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }> {
@@ -191,20 +231,10 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
 
   async function lookupClose(orderId: number): Promise<CloseState> {
     const credentials = await vault.read();
-    const response = record(await send({ ...routes.closeLookup(orderId), credentials }));
-    if (!response || response.orderID !== orderId) return { state: 'unknown' };
-    const id = response.statusID;
-    if ((id === REJECTED || CANCELLED.includes(id)) && Array.isArray(response.positions) && response.positions.length === 0) return { state: id === REJECTED ? 'rejected' : 'cancelled', executed: false };
-    if (PENDING.includes(id)) return { state: 'pending' };
-    if (id === PARTIAL) return { state: 'partial' };
-    if (TERMINAL.includes(id)) return { state: 'terminal-partial' };
-    if (id !== FILLED || !Array.isArray(response.positions) || response.positions.length !== 1) return { state: 'unknown' };
-    const execution = record(response.positions[0]);
-    const positionId = execution && holdingId(execution);
-    if (!execution || !positiveInt(positionId) || !positiveNumber(execution.units) || !positiveNumber(execution.rate) ||
-        typeof execution.occurred !== 'string' || !Number.isFinite(Date.parse(execution.occurred))) return { state: 'unknown' };
-    const remains = (await portfolio()).positions.some(position => position.positionId === positionId);
-    return { state: 'filled', positionId, remainingUnits: remains ? 1 : 0 };
+    const parsed = parseCloseLookup(await send({ ...routes.closeLookup(orderId), credentials }), orderId);
+    if (parsed.state !== 'filled') return parsed;
+    const remains = (await portfolio()).positions.some(position => position.positionId === parsed.positionId);
+    return { ...parsed, remainingUnits: remains ? 1 : 0 };
   }
 
   // eToro's 200 confirms the cancel was accepted, not that the order was cancelled; the order's own

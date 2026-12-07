@@ -5,7 +5,8 @@
 // on 5 Dec 2026, or eToro's reference examples where no live answer was recorded.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createEtoroBroker } from './broker.ts';
+import { createEtoroBroker, parseCloseLookup, parseOpenLookup } from './broker.ts';
+import { recordedCloseLookup, recordedOpenLookup } from './recorded-lookups.ts';
 import { NotSentError } from '../../errors.ts';
 import type { SendInput } from './transport.ts';
 import type { InstrumentKey, OpenOrder } from '../../adapter.ts';
@@ -116,6 +117,25 @@ test('Practice-desk lesson: a filled close is confirmed only once its position h
   assert.deepEqual(await broker.lookupClose(13904638), { state: 'filled', positionId: 3384520391, remainingUnits: 1 });
   positions = [];
   assert.deepEqual(await broker.lookupClose(13904638), { state: 'filled', positionId: 3384520391, remainingUnits: 0 });
+});
+
+const recordedOpen = recordedOpenLookup;
+const recordedClose = recordedCloseLookup;
+
+// Intent: the Phase 0 telemetry goal - keep the fill eToro reports instead of discarding it.
+test('Spec fills: the recorded Demo lookups give the open fill at US$236.44 and the close fill at US$235.69', () => {
+  assert.deepEqual(parseOpenLookup(recordedOpen, { orderId: 398209780, instrumentId: 1001, symbol: 'AAPL' }), { state: 'filled-closed', positionId: 3653860078,
+    fill: { price: 236.44, units: 0.25, at: '2026-12-04T02:05:06.983Z', conversionRate: 1, feesUsd: 0 } });
+  assert.deepEqual(parseCloseLookup(recordedClose, 398282540), { state: 'filled', positionId: 3653860078, remainingUnits: 0,
+    fill: { price: 235.69, units: 0.25, at: '2026-12-04T02:21:02.947Z', conversionRate: 1, feesUsd: 0 } });
+});
+
+test('Spec fills: an open lookup without a readable average price still settles its state, with no fill', () => {
+  const execution = recordedOpen.positionExecutions[0];
+  const { avgPrice, ...opening } = execution.openingData;
+  assert.equal(avgPrice, 236.44);
+  assert.deepEqual(parseOpenLookup({ ...recordedOpen, positionExecutions: [{ ...execution, openingData: opening }] }, { orderId: 398209780, instrumentId: 1001 }),
+    { state: 'filled-closed', positionId: 3653860078 });
 });
 
 test('Spec closes: a close is sent on the v1 Demo route with its instrument and returns the close order number', async () => {

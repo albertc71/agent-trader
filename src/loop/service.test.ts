@@ -290,6 +290,10 @@ async function recordedJourney(identity: VenueIdentity) {
     assert.equal(openRequests.length, 1);
     assert.equal((openRequests[0] as { order: { instrument: string } }).order.instrument, `${identity.venue}:1001`);
     assert.equal(journal.recent().find(intent => intent.kind === 'open')?.subject, `instrument:${identity.venue}:1001`);
+    // Intent: the Phase 0 telemetry goal - the buy carries the plan, trigger and conviction behind it.
+    const buyIntent = journal.recent(5).find(intent => intent.kind === 'open')!;
+    assert.deepEqual(journal.attributionOf(buyIntent.id), { strategyId: 'plan:jev-only', planSeq: 1, entryCondition: 'breakout_above_prior_high',
+      conviction: 0.8, exitReason: null, gitHead: null, riskConfigSha256: null, plannerConfigSha256: null });
 
     // Reconcile settles the accepted order to filled.
     await service.reconcile();

@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
-import type { BrokerAdapter, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
+import type { BrokerAdapter, Fill, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
 
 // Every order intent is written to SQLite before it is sent, and what is sent is the saved copy, so
 // a caller changing its own object later cannot send something other than what was saved. An
@@ -88,7 +88,71 @@ CREATE TABLE IF NOT EXISTS intent_events (
   detail TEXT
 );
 CREATE INDEX IF NOT EXISTS intents_open ON intents (subject, state);
+CREATE TABLE IF NOT EXISTS fills (
+  intent_id TEXT PRIMARY KEY REFERENCES intents(id),
+  kind TEXT NOT NULL CHECK (kind IN ('open', 'close')),
+  order_id INTEGER NOT NULL,
+  position_id INTEGER NOT NULL,
+  instrument TEXT NOT NULL,
+  price REAL NOT NULL,
+  units REAL NOT NULL,
+  conversion_rate REAL NOT NULL,
+  fees_usd REAL NOT NULL,
+  executed_at TEXT NOT NULL,
+  slippage_bps REAL,
+  realized_pnl_cents INTEGER,
+  recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS fills_position ON fills (position_id, kind);
+CREATE TABLE IF NOT EXISTS attributions (
+  intent_id TEXT PRIMARY KEY REFERENCES intents(id),
+  strategy_id TEXT,
+  plan_seq INTEGER,
+  entry_condition TEXT,
+  conviction REAL,
+  exit_reason TEXT,
+  git_head TEXT,
+  risk_config_sha256 TEXT,
+  planner_config_sha256 TEXT,
+  recorded_at TEXT NOT NULL
+);
 `;
+
+// Why an order was placed and what code and settings placed it. Every field may be unknown.
+export interface Attribution {
+  strategyId?: string | null;
+  planSeq?: number | null;
+  entryCondition?: string | null;
+  conviction?: number | null;
+  exitReason?: string | null;
+  gitHead?: string | null;
+  riskConfigSha256?: string | null;
+  plannerConfigSha256?: string | null;
+}
+
+export interface FillRow {
+  intentId: string;
+  kind: 'open' | 'close';
+  symbol: string | null;
+  orderId: number;
+  positionId: number;
+  instrument: InstrumentKey;
+  price: number;
+  units: number;
+  conversionRate: number;
+  feesUsd: number;
+  executedAt: string;
+  slippageBps: number | null;
+  realizedPnlCents: number | null;
+  strategyId: string | null;
+  planSeq: number | null;
+  entryCondition: string | null;
+  conviction: number | null;
+  exitReason: string | null;
+  gitHead: string | null;
+  riskConfigSha256: string | null;
+  plannerConfigSha256: string | null;
+}
 
 const placeholders = UNRESOLVED.map(() => '?').join(',');
 
@@ -149,6 +213,72 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
   function openExposure(): Intent[] {
     return (db.prepare(`SELECT * FROM intents WHERE kind = 'open' AND state IN (${placeholders}, 'filled', 'partial-terminal') ORDER BY created_at, id`)
       .all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
+  }
+
+  // A later null keeps what an earlier call recorded, so the attribution of a buy and the exit
+  // reason of its close can each be written by the step that knows it.
+  const upsertAttribution = db.prepare(`INSERT INTO attributions (intent_id, strategy_id, plan_seq, entry_condition, conviction, exit_reason,
+      git_head, risk_config_sha256, planner_config_sha256, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (intent_id) DO UPDATE SET strategy_id = COALESCE(excluded.strategy_id, strategy_id), plan_seq = COALESCE(excluded.plan_seq, plan_seq),
+      entry_condition = COALESCE(excluded.entry_condition, entry_condition), conviction = COALESCE(excluded.conviction, conviction),
+      exit_reason = COALESCE(excluded.exit_reason, exit_reason), git_head = COALESCE(excluded.git_head, git_head),
+      risk_config_sha256 = COALESCE(excluded.risk_config_sha256, risk_config_sha256),
+      planner_config_sha256 = COALESCE(excluded.planner_config_sha256, planner_config_sha256)`);
+  function recordAttribution(intentId: string, a: Attribution) {
+    if (!getRow.get(intentId)) throw new Error(`No intent ${intentId}`);
+    upsertAttribution.run(intentId, a.strategyId ?? null, a.planSeq ?? null, a.entryCondition ?? null, a.conviction ?? null, a.exitReason ?? null,
+      a.gitHead ?? null, a.riskConfigSha256 ?? null, a.plannerConfigSha256 ?? null, stamp());
+  }
+
+  function attributionOf(intentId: string): Attribution | null {
+    const row = db.prepare('SELECT * FROM attributions WHERE intent_id = ?').get(intentId) as Record<string, any> | undefined;
+    return row ? { strategyId: row.strategy_id, planSeq: row.plan_seq, entryCondition: row.entry_condition, conviction: row.conviction,
+      exitReason: row.exit_reason, gitHead: row.git_head, riskConfigSha256: row.risk_config_sha256, plannerConfigSha256: row.planner_config_sha256 } : null;
+  }
+
+  // The first readable fill of an intent is kept; a later lookup of the same order adds nothing.
+  const insertFill = db.prepare(`INSERT OR IGNORE INTO fills (intent_id, kind, order_id, position_id, instrument, price, units, conversion_rate,
+    fees_usd, executed_at, slippage_bps, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const openFillOf = db.prepare("SELECT price, units, conversion_rate, fees_usd FROM fills WHERE kind = 'open' AND position_id = ? LIMIT 1");
+  function recordFill(intent: Intent, positionId: number, fill: Fill) {
+    const instrument = intentInstrument(intent.payload);
+    if (!intent.orderId || instrument === null) return;
+    const payload = intent.payload as Record<string, any>;
+    let slippageBps: number | null = null;
+    let realizedPnlCents: number | null = null;
+    if (intent.kind === 'open' && typeof payload.limitRate === 'number' && payload.limitRate > 0) {
+      // Positive: paid more than the limit asked; a limitIOC buy fills at or under it, so this is
+      // zero or negative unless eToro broke the limit.
+      slippageBps = Math.round(((fill.price - payload.limitRate) / payload.limitRate) * 1_000_000) / 100;
+    }
+    if (intent.kind === 'close') {
+      const opened = openFillOf.get(positionId) as { price: number; units: number; conversion_rate: number; fees_usd: number } | undefined;
+      if (opened) {
+        // US dollars each side is worth at its own conversion rate; the open's fees are charged in
+        // proportion to the units this close took.
+        const proceeds = fill.units * fill.price * fill.conversionRate;
+        const cost = fill.units * opened.price * opened.conversion_rate;
+        const fees = opened.fees_usd * Math.min(1, fill.units / opened.units) + fill.feesUsd;
+        realizedPnlCents = Math.round((proceeds - cost - fees) * 100);
+      }
+    }
+    insertFill.run(intent.id, intent.kind, intent.orderId, positionId, instrument, fill.price, fill.units, fill.conversionRate,
+      fill.feesUsd, fill.at, slippageBps, realizedPnlCents, stamp());
+  }
+
+  function fills(limit = 50): FillRow[] {
+    const rows = db.prepare(`SELECT f.*, a.strategy_id, a.plan_seq, a.entry_condition, a.conviction, a.exit_reason, a.git_head,
+        a.risk_config_sha256, a.planner_config_sha256,
+        COALESCE(json_extract(i.payload, '$.symbol'), (SELECT json_extract(oi.payload, '$.symbol') FROM fills o JOIN intents oi ON oi.id = o.intent_id
+          WHERE o.kind = 'open' AND o.position_id = f.position_id LIMIT 1)) AS symbol
+      FROM fills f JOIN intents i ON i.id = f.intent_id LEFT JOIN attributions a ON a.intent_id = f.intent_id
+      ORDER BY f.executed_at DESC, f.intent_id DESC LIMIT ?`).all(limit) as Record<string, any>[];
+    return rows.map(row => ({ intentId: row.intent_id, kind: row.kind, symbol: row.symbol ?? null, orderId: row.order_id, positionId: row.position_id,
+      instrument: row.instrument, price: row.price, units: row.units, conversionRate: row.conversion_rate, feesUsd: row.fees_usd,
+      executedAt: row.executed_at, slippageBps: row.slippage_bps ?? null, realizedPnlCents: row.realized_pnl_cents ?? null,
+      strategyId: row.strategy_id ?? null, planSeq: row.plan_seq ?? null, entryCondition: row.entry_condition ?? null, conviction: row.conviction ?? null,
+      exitReason: row.exit_reason ?? null, gitHead: row.git_head ?? null, riskConfigSha256: row.risk_config_sha256 ?? null,
+      plannerConfigSha256: row.planner_config_sha256 ?? null }));
   }
 
   function get(id: string): Intent | null {
@@ -224,12 +354,14 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
           const result = await lookupOwnOpen(broker, intent.orderId, payload);
           const positionId = 'positionId' in result ? result.positionId : undefined;
           update(intent.id, result.state === 'unknown' ? intent.state : result.state, { positionId, detail: null, lookup: true });
+          if ('fill' in result && result.fill && positionId) recordFill(get(intent.id)!, positionId, result.fill);
         } else if (intent.kind === 'close' && intent.orderId) {
           const result = await broker.lookupClose(intent.orderId);
           if (result.state === 'filled' && result.positionId !== payload.positionId) {
             update(intent.id, intent.state, { detail: `Close order ${intent.orderId} reports position ${result.positionId}`, lookup: true });
           } else if (result.state === 'filled') {
             update(intent.id, result.remainingUnits === 0 ? 'closed' : 'partial', { positionId: result.positionId, detail: null, lookup: true });
+            if (result.fill) recordFill(get(intent.id)!, result.positionId, result.fill);
           } else update(intent.id, result.state === 'unknown' ? intent.state : result.state, { detail: null, lookup: true });
         } else if (intent.kind === 'cancel') {
           // A cancel is settled by its order's own lookup: once that order ends, the cancel is done.
@@ -255,7 +387,10 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
       try {
         if ((await loadPortfolio()).positions.some(position => position.positionId === intent.positionId)) continue;
         const result = await lookupOwnOpen(broker, intent.orderId, payload);
-        if (result.state === 'filled-closed') update(intent.id, 'filled-closed', { positionId: result.positionId, detail: null, lookup: true });
+        if (result.state === 'filled-closed') {
+          update(intent.id, 'filled-closed', { positionId: result.positionId, detail: null, lookup: true });
+          if (result.fill) recordFill(get(intent.id)!, result.positionId, result.fill);
+        }
       } catch { /* it stays filled, and stays counted, until a later round */ }
     }
     return unresolved();
@@ -273,7 +408,7 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     return (db.prepare('SELECT * FROM intents ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?').all(limit) as Record<string, any>[]).map(toIntent);
   }
 
-  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, close: () => db.close() };
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

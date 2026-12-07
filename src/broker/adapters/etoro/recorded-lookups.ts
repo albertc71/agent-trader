@@ -1,0 +1,15 @@
+// The live Demo lookups of 4 Dec 2026 for a 0.25-unit AAPL buy (order 398209780) limited at
+// US$360 and its close (order 398282540), as eToro answered them, account fields left out.
+export const RECORDED_OPEN_ORDER = { orderId: 398209780, instrumentId: 1001, symbol: 'AAPL', limitRate: 360, units: 0.25 };
+export const RECORDED_CLOSE_ORDER_ID = 398282540;
+export const RECORDED_POSITION_ID = 3653860078;
+
+export const recordedOpenLookup = { orderId: 398209780, action: 'open', transaction: 'buy', type: 'limitIOC', status: { id: 3, name: 'Filled', errorCode: 0 },
+  asset: { symbol: 'AAPL', instrumentId: 1001, currency: 'USD', settlementType: 'REAL', leverage: 1, side: 'long' },
+  orderCurrency: 'usd', requestedUnits: 0.25, requestedLimitRate: 360, totalCosts: 0,
+  positionExecutions: [{ positionId: 3653860078, state: 'closed', remainingUnits: 0.25,
+    openingData: { openTime: '2026-12-04T02:05:06.863Z', orderId: 398209780, executionTime: '2026-12-04T02:05:06.983Z', units: 0.25,
+      avgPrice: 236.44, avgConversionRate: 1, marketSpread: 0.15, markup: 0, fees: 0, taxes: 0 } }] };
+
+export const recordedCloseLookup = { orderID: 398282540, statusID: 3, instrumentID: 1001, requestOccurred: '2026-12-04T02:21:02.853Z', proceeds: 58.92,
+  positions: [{ positionID: 3653860078, occurred: '2026-12-04T02:21:02.947Z', rate: 235.69, units: 0.25, conversionRate: 1, amount: 59.11 }] };

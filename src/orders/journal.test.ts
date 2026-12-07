@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from './journal.ts';
 import type { Lookups } from './journal.ts';
-import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
+import { createEtoroBroker, parseCloseLookup, parseOpenLookup } from '../broker/adapters/etoro/broker.ts';
+import { RECORDED_CLOSE_ORDER_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
 import type { InstrumentKey, OpenOrder, OpenState } from '../broker/adapter.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import { BrokerStatusError, BrokerUnconfirmedError } from '../broker/errors.ts';
@@ -69,6 +70,48 @@ test('Spec journal journey: lost answers, a restart and reconciliation never sen
   assert.equal(savedBeforeSend, 2);
   assert.equal(sent.filter(entry => entry.url.pathname.endsWith('orders:lookup')).length, 1);
   assert.deepEqual(sent.filter(entry => entry.url.pathname.endsWith('orders:lookup')).map(entry => entry.url.searchParams.get('orderId')), ['13902598']);
+  journal.close();
+});
+
+// Intent: the Phase 0 telemetry goal - each fill keeps its price, units and time, the buy its
+// slippage against its limit and its attribution, and the close its exit reason and realized P&L.
+test('Spec fills: a buy and its close looked up from the recorded Demo answers keep slippage, attribution, exit reason and realized P&L', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const lookups: Lookups = {
+    lookupOpen: async expected => parseOpenLookup(recordedOpenLookup, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }),
+    lookupClose: async orderId => parseCloseLookup(recordedCloseLookup, orderId),
+    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: [] }),
+  };
+  const buy = await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
+    { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
+  journal.recordAttribution(buy.id, { strategyId: 'plan:claude-api', planSeq: 3, entryCondition: 'breakout_above_prior_high', conviction: 0.8,
+    gitHead: '5719688d1f6bb3d0e1b5c0f8f1e0c2a4b6d8e0f2', riskConfigSha256: 'a'.repeat(64) });
+  await journal.reconcile(lookups);
+  assert.equal(journal.get(buy.id)!.state, 'filled-closed');
+
+  const close = await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
+  journal.recordAttribution(close.id, { exitReason: 'news-early-exit' });
+  await journal.reconcile(lookups);
+  assert.equal(journal.get(close.id)!.state, 'closed');
+
+  const [closeFill, openFill] = journal.fills();
+  // (236.44 - 360) / 360 = -3.4939%, so -349.39 bps: the buy filled under its limit.
+  assert.deepEqual(openFill, { ...openFill, kind: 'open', symbol: 'AAPL', instrument: 'etoro:1001', price: 236.44, units: 0.25,
+    executedAt: '2026-12-04T02:05:06.983Z', slippageBps: -349.39, realizedPnlCents: null, strategyId: 'plan:claude-api', planSeq: 3,
+    entryCondition: 'breakout_above_prior_high', conviction: 0.8, gitHead: '5719688d1f6bb3d0e1b5c0f8f1e0c2a4b6d8e0f2', riskConfigSha256: 'a'.repeat(64) });
+  // 0.25 x (235.69 - 236.44) = -US$0.2075, which rounds to -21 cents.
+  assert.equal(closeFill.kind, 'close');
+  assert.equal(closeFill.symbol, 'AAPL');
+  assert.equal(closeFill.instrument, 'etoro:1001');
+  assert.equal(closeFill.price, 235.69);
+  assert.equal(closeFill.executedAt, '2026-12-04T02:21:02.947Z');
+  assert.equal(closeFill.realizedPnlCents, -21);
+  assert.equal(closeFill.exitReason, 'news-early-exit');
+  assert.equal(closeFill.slippageBps, null);
+
+  // Another lookup round of the same orders records nothing new.
+  await journal.reconcile(lookups);
+  assert.equal(journal.fills().length, 2);
   journal.close();
 });
 
