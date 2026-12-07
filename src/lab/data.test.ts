@@ -84,6 +84,15 @@ test('Spec lab data: a gap over 7 days, a negative volume and a date out of orde
   } finally { rmSync(folder, { recursive: true, force: true }); }
 });
 
+test('Spec lab data: when the only delisted stock is quarantined, the dataset is survivors only', () => {
+  const folder = dataset(lines => { lines.VOD[10] = lines.VOD[10].replace(/,\d+$/, ',-5'); });
+  try {
+    const manifest = importDataset(folder);
+    assert.deepEqual(manifest.quarantined.map(q => q.file), ['bars/VOD.csv']);
+    assert.equal(manifest.survivorshipFree, false);
+  } finally { rmSync(folder, { recursive: true, force: true }); }
+});
+
 test('Spec lab data: a bars file changed after import stops the load', () => {
   const folder = dataset();
   try {

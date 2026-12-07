@@ -54,7 +54,8 @@ export interface Manifest {
   files: Record<string, string>;
   securities: { symbol: string; market: string; firstDate: string; lastDate: string; delisted: boolean; bars: number }[];
   quarantined: Quarantined[];
-  // False when the universe lists no delisted stock: backtests on it see only survivors.
+  // False when no accepted stock is delisted, whether the universe lists none or every one was
+  // quarantined: backtests on it see only survivors.
   survivorshipFree: boolean;
   firstDate: string | null;
   lastDate: string | null;
@@ -223,7 +224,7 @@ export function importDataset(folder: string): Manifest {
     files,
     securities,
     quarantined,
-    survivorshipFree: universe.some(row => row.delisted),
+    survivorshipFree: securities.some(security => security.delisted),
     firstDate: dates[0] ?? null,
     lastDate: dates[dates.length - 1] ?? null,
   };
