@@ -26,7 +26,8 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // when a change makes the same rows give a different snapshot, so replay tells a snapshot built under
 // earlier rules apart from one that no longer rebuilds the same.
 // 2: a bar's finished version is preferred over a forming one saved after it.
-export const SNAPSHOT_RULES = 2;
+// 3: a daily history whose newest finished bar is more than 6 days old gives no prior-day values.
+export const SNAPSHOT_RULES = 3;
 
 export interface TaggedItem {
   headline: string;
