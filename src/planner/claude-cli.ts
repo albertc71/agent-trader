@@ -60,37 +60,25 @@ const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/;
 const SIGN_IN = 'open Claude Code and sign in there with your Claude account (/login), then try again';
 const NOT_FOUND = 'Claude Code was not found on this computer; install it, or switch planner mode';
 
-// Strip every env var that could divert claude away from the person's own claude.ai subscription
-// (API keys, cloud providers, OAuth tokens, or enclosing Claude Code session vars).
-const REMOVED_PREFIXES = ['ANTHROPIC_', 'AWS_', 'CLAUDE_CODE_USE_', 'CLAUDE_CODE_OAUTH_', 'CLAUDE_CODE_MESSAGING_'];
-const REMOVED = new Set([
-  'CLAUDE_CODE_SKIP_BEDROCK_AUTH',
-  'CLAUDE_CODE_SKIP_VERTEX_AUTH',
-  'CLAUDE_CODE_SKIP_FOUNDRY_AUTH',
-  'CLOUD_ML_REGION',
-  'CLAUDE_SECURESTORAGE_CONFIG_DIR',
-  'CLAUDE_CODE_SIMPLE',
-  'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
-  'CLAUDECODE',
-  'CLAUDE_PID',
-  'CLAUDE_AGENT_SDK_VERSION',
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_SESSION_ID',
-  'CLAUDE_CODE_CHILD_SESSION',
-  'CLAUDE_CODE_CHILD_NOTES_DIR',
-  'CLAUDE_CODE_SESSION_ATTENDED',
-  'CLAUDE_CODE_SHELL_PREFIX',
-  'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS',
-  'CLAUDE_CODE_SSE_PORT',
+// Only the variables a Windows, macOS or Linux process needs to start, find its own sign-in and reach
+// the network are passed on. Anything else - API keys, cloud-provider switches, OAuth tokens, an
+// enclosing Claude Code session's variables, or one a later Claude Code release adds - could divert
+// claude away from the person's own claude.ai subscription, so it is left out by default.
+const KEPT = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'OS',
+  'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'HOME', 'USER', 'USERNAME', 'USERDOMAIN', 'LOGNAME', 'SHELL',
+  'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES',
+  'TEMP', 'TMP', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
+  'COMPUTERNAME', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'CLAUDE_CONFIG_DIR',
 ]);
 
 export function claudeEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(base)) {
-    const upper = name.toUpperCase();
-    if (REMOVED.has(upper) || REMOVED_PREFIXES.some(prefix => upper.startsWith(prefix))) continue;
-    if (upper === 'CLAUDE_CODE_DISABLE_AUTO_MEMORY') continue;
-    env[name] = value;
+    if (KEPT.has(name.toUpperCase())) env[name] = value;
   }
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
   return env;

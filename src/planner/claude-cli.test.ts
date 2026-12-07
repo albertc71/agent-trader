@@ -42,7 +42,7 @@ const HELP_TEXT = [
   '  --model <model>              Model',
 ].join('\n');
 
-test('Spec Claude CLI env isolation: strips API keys, cloud providers, and session vars, disables auto-memory', () => {
+test('Spec Claude CLI env isolation: passes only allowlisted variables, so API keys, cloud providers, session vars and unknown ones are dropped; disables auto-memory', () => {
   const cleaned = claudeEnv({
     PATH: 'C:\\Windows\\System32',
     ANTHROPIC_API_KEY: 'secret',
@@ -53,8 +53,13 @@ test('Spec Claude CLI env isolation: strips API keys, cloud providers, and sessi
     CLAUDECODE: '1',
     CLAUDE_CODE_SESSION_ID: 'abc',
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0',
+    // On no denylist: a variable the allowlist does not name is dropped too.
+    GOOGLE_APPLICATION_CREDENTIALS: 'C:\\keys\\vertex.json',
+    CLAUDE_CONFIG_DIR: 'C:\\Users\\me\\.claude-other',
   });
   assert.equal(cleaned.PATH, 'C:\\Windows\\System32');
+  assert.equal(cleaned.CLAUDE_CONFIG_DIR, 'C:\\Users\\me\\.claude-other');
+  assert.equal(cleaned.GOOGLE_APPLICATION_CREDENTIALS, undefined);
   assert.equal(cleaned.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
   for (const key of Object.keys(cleaned)) {
     const upper = key.toUpperCase();

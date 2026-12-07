@@ -68,7 +68,9 @@ export function buildJevFallbackPlan(input: {
     } else if (
       b.trend === '20-day average above 50-day average' &&
       entryCondition !== 'none' &&
-      (allowBuys || (jev?.entryMatch ?? 0) >= 0.8)
+      // jevFallbackCanPermitBuys alone lets a fallback plan permit buys; a plan-time Jev signal, when
+      // given, must also agree, but never permits a buy on its own.
+      allowBuys && (jev?.entryMatch == null || jev.entryMatch >= 0.8)
     ) {
       rating = 'Overweight';
       conviction = jev?.entryMatch != null

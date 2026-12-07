@@ -285,6 +285,36 @@ test('Spec Claude API & spend cap: uses 5.5 rates, sends structured output_confi
   });
 });
 
+// Intent (Phase 0 hygiene): no licensed feed carries UK news or filings, so a UK session must not
+// pay for news and fundamentals analyst calls that could only read empty lists.
+test('Spec TradingAgents pipeline: a UK stock gets the technical analyst only, with fixed no-feed news and fundamentals reports', async () => {
+  const calls: { name: string; request: string }[] = [];
+  const plan = await runTradingAgentsPipeline({
+    date: '2026-12-07',
+    market: 'uk',
+    generatedAt: '2026-12-07T07:30:00.000Z',
+    trigger: 'scheduled',
+    mode: 'claude-cli',
+    snapshots: [makeSnapshot('VOD.L', 'UK')],
+    caller: {
+      async call(spec) {
+        calls.push({ name: spec.name, request: spec.request });
+        const text = spec.name === 'portfolio-manager'
+          ? JSON.stringify({ marketView: 'Quiet UK open.', noTradeReasons: [], stocks: { 'VOD.L': {
+            rating: 'Hold', conviction: 0, thesis: 'No setup.', entryCondition: 'none', invalidation: 'n/a', positionSharePct: 0 } } })
+          : JSON.stringify({ summary: `${spec.name} report`, keyPoints: [] });
+        return { text, usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0 } };
+      },
+    },
+  });
+  assert.deepEqual(calls.map(c => c.name), ['technical-analyst:VOD.L', 'bull-researcher:VOD.L', 'bear-researcher:VOD.L', 'research-manager:VOD.L', 'portfolio-manager']);
+  assert.equal(plan.usage.calls, 5);
+  const bullRequest = calls[1].request;
+  const noFeed = '{"summary":"No licensed news feed; chart and plan only."';
+  assert.ok(bullRequest.includes(`=== VOD.L NEWS ===\n${noFeed}`));
+  assert.ok(bullRequest.includes(`=== VOD.L FUNDAMENTALS ===\n${noFeed}`));
+});
+
 test('Spec TradingAgents pipeline: runs 3 analysts + bull/bear + research manager per stock, then 1 portfolio manager, stripping URLs', async () => {
   const snapshots = [makeSnapshot('AAPL', 'US'), makeSnapshot('MSFT', 'US')];
   const ctx = buildAnalystContext(snapshots);
@@ -404,7 +434,9 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
       });
       assert.equal(fallbackPlan.mode, 'jev-only');
       assert.equal(fallbackPlan.fallbackFrom, 'claude-cli');
-      assert.equal(fallbackPlan.stocks.AAPL.rating, 'Overweight');
+      // jevFallbackCanPermitBuys is false in the shipped config, so a strong plan-time Jev signal alone
+      // does not permit a buy (README: with the flag off, fallback plans hold every stock).
+      assert.equal(fallbackPlan.stocks.AAPL.rating, 'Hold');
       assert.equal(store.latestPlan('2026-12-07', 'us')?.mode, 'jev-only');
 
       // Gap entry requires at least 30 minutes since open.

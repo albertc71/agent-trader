@@ -109,6 +109,8 @@ export function buildAnalystContext(snapshots: Snapshot[], jevSignals?: Record<s
   return JSON.stringify(payload, null, 2);
 }
 
+const NO_FEED_REPORT = JSON.stringify({ summary: 'No licensed news feed; chart and plan only.', keyPoints: ['No news, filings or fundamentals were read for this stock.'] });
+
 const NO_WEB_NOTE = 'Use only the provided code-computed numbers, buckets, and dated news/filings. Do not invent prices, dates, or external facts. Never place orders.';
 
 function addUsage(total: PlanUsage, delta: { inputTokens: number; outputTokens: number; cacheCreationInputTokens: number; cacheReadInputTokens: number; costMicros: number }) {
@@ -143,6 +145,10 @@ export async function runTradingAgentsPipeline(input: {
   const stockBriefs: string[] = [];
   for (const snap of input.snapshots) {
     const stockContext = buildAnalystContext([snap], input.jevSignals);
+    // No licensed feed carries UK company news or filings (watchlist.ts), so a UK stock's news and
+    // fundamentals analysts would read only empty lists; their reports are fixed text and no model
+    // is called for them.
+    const fedNews = input.market === 'us';
     const [technicalReport, newsReport, fundamentalsReport] = await Promise.all([
       invoke({
         role: 'analyst',
@@ -151,14 +157,14 @@ export async function runTradingAgentsPipeline(input: {
         request: `Market snapshot:\n${stockContext}`,
         outputSchema: ROLE_REPORT_SCHEMA,
       }),
-      invoke({
+      !fedNews ? Promise.resolve(NO_FEED_REPORT) : invoke({
         role: 'analyst',
         name: `news-analyst:${snap.symbol}`,
         system: `You are the News Analyst in TradingAgents v0.7.1 for ${snap.symbol} (${input.market.toUpperCase()} session on ${input.date}). ${NO_WEB_NOTE} Return JSON matching {"summary": string, "keyPoints": string[]} covering dated news (or chart-and-plan-only for UK) and contradicting or promotional risk.`,
         request: `Market snapshot:\n${stockContext}`,
         outputSchema: ROLE_REPORT_SCHEMA,
       }),
-      invoke({
+      !fedNews ? Promise.resolve(NO_FEED_REPORT) : invoke({
         role: 'analyst',
         name: `fundamentals-analyst:${snap.symbol}`,
         system: `You are the Fundamentals Analyst in TradingAgents v0.7.1 for ${snap.symbol} (${input.market.toUpperCase()} session on ${input.date}). ${NO_WEB_NOTE} Return JSON matching {"summary": string, "keyPoints": string[]} covering SEC filings, session completeness, volatility, and data quality from the snapshot.`,
