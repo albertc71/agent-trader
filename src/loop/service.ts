@@ -557,7 +557,8 @@ export function createTradingService(options: TradingServiceOptions) {
         const market = targetStock.market === 'UK' ? 'uk' : 'us';
         // A re-plan already running for the market built its inputs, news included, when it started,
         // so it does not see this item and no second run can start beside it; the item asks for no
-        // run and takes no slot from the day's escalation cap, and the market's next plan reads it.
+        // run and takes no slot from the day's escalation cap. A plan for the market that starts while
+        // the item is inside the 24-hour news window (NEWS_WINDOW_MS) reads it; a later one does not.
         if (plannerInFlight.has(market)) {
           loopStore.logEvent(at, 'jev-news', result.ticker, 'Re-plan already running; no escalation slot used', params.headline);
         } else if (admitEscalation(plannerStore, riskConfig.maxEscalationsPerDay, now, params.headline).admitted) {
