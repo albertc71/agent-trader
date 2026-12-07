@@ -11,8 +11,8 @@ import { openMarketStore } from './store.ts';
 import type { MarketStore } from './store.ts';
 import { buildSnapshot, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
 import { computeIndicators } from './indicators.ts';
-import { createEtoroBroker } from '../broker/etoro.ts';
-import type { Candle } from '../broker/etoro.ts';
+import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
+import type { Candle } from '../broker/adapter.ts';
 
 const AAPL = { symbol: 'AAPL', market: 'US' as const, cik: 320193 };
 const ID = 1001;

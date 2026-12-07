@@ -1,9 +1,13 @@
 // The eToro Demo routes this app may call. The transport refuses any request that does not match
 // one of them, so a mistake elsewhere can never reach a Real-money route or an unknown one.
 
+import { CANDLE_INTERVALS } from '../../adapter.ts';
+import type { CandleInterval } from '../../adapter.ts';
+import type { HttpMethod } from '../../budget.ts';
+
 export const ORIGIN = 'https://public-api.etoro.com';
 
-export type Method = 'GET' | 'POST' | 'DELETE' | 'PATCH';
+export type Method = HttpMethod;
 // trading: order writes and eligibility, which eToro limits to 20 a minute on the Bronze tier.
 // data: portfolio, lookups, stop edits and market data, which eToro's guide puts at 60 a minute
 // while its reference pages say 120; 60 holds until a live measurement says otherwise.
@@ -16,8 +20,8 @@ export interface Request {
   query?: Query;
 }
 
-export const CANDLE_INTERVALS = ['OneMinute', 'FiveMinutes', 'TenMinutes', 'FifteenMinutes', 'ThirtyMinutes', 'OneHour', 'FourHours', 'OneDay', 'OneWeek'] as const;
-export type CandleInterval = typeof CANDLE_INTERVALS[number];
+export { CANDLE_INTERVALS };
+export type { CandleInterval };
 
 const ID = '[1-9]\\d{0,18}';
 const ID_LIST = /^[1-9]\d{0,18}(?:,[1-9]\d{0,18}){0,99}$/;

@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/transport.ts';
-import type { EtoroBroker, OpenOrder } from '../broker/etoro.ts';
+import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
+import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
+import type { BrokerAdapter, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
 
 // Every order intent is written to SQLite before it is sent, and what is sent is the saved copy, so
 // a caller changing its own object later cannot send something other than what was saved. An
@@ -9,6 +10,9 @@ import type { EtoroBroker, OpenOrder } from '../broker/etoro.ts';
 // saved by a stopped run becomes unknown, never resent. Its outcome is settled only by looking the
 // order up by its number. While an intent is unresolved, the journal refuses a new intent for the
 // same instrument, position or order, so a caller cannot resend it under a new id either.
+//
+// The journal serves any venue: an open's subject names its instrument by its venue-scoped key, such
+// as instrument:etoro:1001, so two venues' instruments never share a subject.
 
 export type IntentKind = 'open' | 'close' | 'cancel' | 'edit';
 
@@ -37,7 +41,30 @@ export interface Intent {
   updatedAt: string;
 }
 
-export type Lookups = Pick<EtoroBroker, 'lookupOpen' | 'lookupClose' | 'portfolio'>;
+export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio'>;
+
+// Files written before instrument keys existed came from the eToro-only build: their open subjects
+// read instrument:1001 and their payloads carry eToro's numeric instrumentId.
+const LEGACY_VENUE = 'etoro';
+const LEGACY_OPEN_SUBJECT = "subject GLOB 'instrument:[1-9]*' AND subject NOT GLOB 'instrument:*:*'";
+
+const openSubject = (instrument: InstrumentKey) => `instrument:${instrument}`;
+
+// The subjects that cover the same instrument, position or order as this one: an eToro open's
+// pre-key spelling too, so a row a pre-key build saves while this one runs still blocks.
+function sameSubjects(subject: string): string[] {
+  const legacy = /^instrument:etoro:([1-9]\d*)$/.exec(subject);
+  return legacy ? [subject, `instrument:${legacy[1]}`] : [subject];
+}
+
+// The instrument an open or cancel intent acts on, read from its saved payload in either spelling.
+export function intentInstrument(payload: unknown): InstrumentKey | null {
+  const saved = payload && typeof payload === 'object' ? payload as Record<string, unknown> : null;
+  if (!saved) return null;
+  if (isInstrumentKey(saved.instrument)) return saved.instrument;
+  const id = saved.instrumentId;
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? instrumentKey(LEGACY_VENUE, id) : null;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS intents (
@@ -75,6 +102,13 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  // Gives pre-key open subjects their eToro key, so a new intent for the same instrument finds them.
+  // Payloads stay as they were saved; intentInstrument reads both spellings.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`UPDATE intents SET subject = 'instrument:${LEGACY_VENUE}:' || substr(subject, 12) WHERE ${LEGACY_OPEN_SUBJECT}`);
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
 
   const stamp = () => now().toISOString();
   const insertEvent = db.prepare('INSERT INTO intent_events (intent_id, at, state, detail) VALUES (?, ?, ?, ?)');
@@ -123,7 +157,7 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
   }
 
   // Saves the intent, sends it once, and records the answer. The subject names what it acts on,
-  // such as instrument:1001, position:3384520391 or order:13902598.
+  // such as instrument:etoro:1001, position:3384520391 or order:13902598.
   async function submit<T>(kind: IntentKind, subject: string, payload: T, sendOnce: (requestId: string, saved: T) => Promise<{ orderId?: number }>): Promise<Intent> {
     const text = JSON.stringify(payload);
     const saved = JSON.parse(text) as T;
@@ -131,7 +165,8 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
     const at = stamp();
     db.exec('BEGIN IMMEDIATE');
     try {
-      const busy = db.prepare(`SELECT id FROM intents WHERE subject = ? AND state IN (${placeholders}) LIMIT 1`).get(subject, ...UNRESOLVED);
+      const subjects = sameSubjects(subject);
+      const busy = db.prepare(`SELECT id FROM intents WHERE subject IN (${subjects.map(() => '?').join(',')}) AND state IN (${placeholders}) LIMIT 1`).get(...subjects, ...UNRESOLVED);
       if (busy) throw new NotSentError(`An unresolved intent already covers ${subject}`);
       db.prepare('INSERT INTO intents (id, kind, subject, payload, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(id, kind, subject, text, 'saved', at, at);
@@ -156,19 +191,21 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
   }
 
   // Each builds its payload from named fields only; the subject and the send both read that payload.
-  const submitOpen = (broker: Pick<EtoroBroker, 'open'>, order: OpenOrder) => {
-    const { symbol, instrumentId, units, limitRate, stopLossRate, takeProfitRate } = order;
-    return submit('open', `instrument:${instrumentId}`, { symbol, instrumentId, units, limitRate, stopLossRate, takeProfitRate },
+  // An open whose instrument is not a readable key is refused unsaved: its subject would name nothing.
+  const submitOpen = (broker: Pick<BrokerAdapter, 'open'>, order: OpenOrder) => {
+    const { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate } = order;
+    if (!isInstrumentKey(instrument)) return Promise.reject(new NotSentError('The order names no instrument key'));
+    return submit('open', openSubject(instrument), { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate },
       (requestId, saved) => broker.open(saved, requestId));
   };
-  const submitClose = (broker: Pick<EtoroBroker, 'close'>, positionId: number, instrumentId: number) =>
-    submit('close', `position:${positionId}`, { positionId, instrumentId }, (requestId, saved) => broker.close(saved.positionId, saved.instrumentId, requestId));
-  const submitCancel = (broker: Pick<EtoroBroker, 'cancel'>, target: { orderId: number; instrumentId: number; symbol?: string }) => {
-    const { orderId, instrumentId, symbol } = target;
-    return submit('cancel', `order:${orderId}`, { orderId, instrumentId, symbol },
+  const submitClose = (broker: Pick<BrokerAdapter, 'close'>, positionId: number, instrument: InstrumentKey) =>
+    submit('close', `position:${positionId}`, { positionId, instrument }, (requestId, saved) => broker.close(saved.positionId, saved.instrument, requestId));
+  const submitCancel = (broker: Pick<BrokerAdapter, 'cancel'>, target: { orderId: number; instrument: InstrumentKey; symbol?: string }) => {
+    const { orderId, instrument, symbol } = target;
+    return submit('cancel', `order:${orderId}`, { orderId, instrument, symbol },
       async (requestId, saved) => { await broker.cancel(saved.orderId, requestId); return {}; });
   };
-  const submitEdit = (broker: Pick<EtoroBroker, 'editStops'>, positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }) =>
+  const submitEdit = (broker: Pick<BrokerAdapter, 'editStops'>, positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }) =>
     submit('edit', `position-stops:${positionId}`, { positionId, stopLossRate: stops.stopLossRate, takeProfitRate: stops.takeProfitRate },
       async (requestId, saved) => { await broker.editStops(saved.positionId, { stopLossRate: saved.stopLossRate, takeProfitRate: saved.takeProfitRate }, requestId); return {}; });
 
@@ -184,7 +221,7 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
       const payload = intent.payload as Record<string, any>;
       try {
         if (intent.kind === 'open' && intent.orderId) {
-          const result = await broker.lookupOpen({ orderId: intent.orderId, instrumentId: payload.instrumentId, symbol: payload.symbol });
+          const result = await lookupOwnOpen(broker, intent.orderId, payload);
           const positionId = 'positionId' in result ? result.positionId : undefined;
           update(intent.id, result.state === 'unknown' ? intent.state : result.state, { positionId, detail: null, lookup: true });
         } else if (intent.kind === 'close' && intent.orderId) {
@@ -196,7 +233,7 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
           } else update(intent.id, result.state === 'unknown' ? intent.state : result.state, { detail: null, lookup: true });
         } else if (intent.kind === 'cancel') {
           // A cancel is settled by its order's own lookup: once that order ends, the cancel is done.
-          const result = await broker.lookupOpen({ orderId: payload.orderId, instrumentId: payload.instrumentId, symbol: payload.symbol });
+          const result = await lookupOwnOpen(broker, payload.orderId, payload);
           const settled = !['pending', 'partial', 'unknown'].includes(result.state);
           update(intent.id, settled ? 'done' : intent.state, { detail: settled ? `Order ${result.state}` : null, lookup: true });
         } else if (intent.kind === 'edit') {
@@ -217,11 +254,19 @@ export function openJournal(path: string, now: () => Date = () => new Date()) {
       const payload = intent.payload as Record<string, any>;
       try {
         if ((await loadPortfolio()).positions.some(position => position.positionId === intent.positionId)) continue;
-        const result = await broker.lookupOpen({ orderId: intent.orderId, instrumentId: payload.instrumentId, symbol: payload.symbol });
+        const result = await lookupOwnOpen(broker, intent.orderId, payload);
         if (result.state === 'filled-closed') update(intent.id, 'filled-closed', { positionId: result.positionId, detail: null, lookup: true });
       } catch { /* it stays filled, and stays counted, until a later round */ }
     }
     return unresolved();
+  }
+
+  // An order whose saved payload names no instrument cannot be checked against the venue's answer,
+  // so its lookup counts as failed and the intent keeps its state.
+  function lookupOwnOpen(broker: Pick<Lookups, 'lookupOpen'>, orderId: number, payload: Record<string, any>) {
+    const instrument = intentInstrument(payload);
+    if (instrument === null) throw new Error('The saved order names no instrument');
+    return broker.lookupOpen({ orderId, instrument, symbol: payload.symbol });
   }
 
   function recent(limit = 50): Intent[] {

@@ -161,13 +161,13 @@ test('Spec store & early exit: 4/day cap, 30-min Gate 5 window, chart staleness,
     riskEngine: engine,
     journal,
     broker: {
-      async close(positionId, instrumentId) {
+      async close(positionId, instrument) {
         brokerCalls++;
-        return { orderId: 9001, positionId, instrumentId };
+        return { orderId: 9001, positionId, instrument };
       },
     },
-    position: { positionId: 11, instrumentId: 1004, symbol: 'MSFT', valueCents: 50_000 },
-    market: { instrumentId: 1004, exchangeOpen: true, currentlyTradable: true },
+    position: { positionId: 11, instrument: 'etoro:1004', symbol: 'MSFT', valueCents: 50_000 },
+    market: { instrument: 'etoro:1004', exchangeOpen: true, currentlyTradable: true },
   });
   assert.deepEqual(wrongStockResult, { placed: false });
   assert.equal(brokerCalls, 0);
@@ -178,13 +178,13 @@ test('Spec store & early exit: 4/day cap, 30-min Gate 5 window, chart staleness,
     riskEngine: engine,
     journal,
     broker: {
-      async close(positionId, instrumentId) {
+      async close(positionId, instrument) {
         brokerCalls++;
-        return { orderId: 9001, positionId, instrumentId };
+        return { orderId: 9001, positionId, instrument };
       },
     },
-    position: { positionId: 10, instrumentId: 1001, symbol: 'AAPL', valueCents: 50_000 },
-    market: { instrumentId: 1001, exchangeOpen: true, currentlyTradable: true },
+    position: { positionId: 10, instrument: 'etoro:1001', symbol: 'AAPL', valueCents: 50_000 },
+    market: { instrument: 'etoro:1001', exchangeOpen: true, currentlyTradable: true },
   });
   assert.equal(exitResult.placed, true);
   assert.equal(brokerCalls, 1);

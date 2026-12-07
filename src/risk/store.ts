@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import type { InstrumentKey } from '../broker/adapter.ts';
 
 // The risk engine's own SQLite record: the dashboard's kill switch, the loss-rule state, the clamp
 // journal and the AI spend ledger. Days are London calendar days, the trader's home market.
@@ -63,7 +64,7 @@ CREATE TABLE IF NOT EXISTS ai_spend (
   purpose TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS intent_costs (intent_id TEXT PRIMARY KEY, cents INTEGER NOT NULL CHECK (cents > 0), at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS buy_reservations (approval INTEGER PRIMARY KEY, day TEXT NOT NULL, instrument_id INTEGER NOT NULL, cents INTEGER NOT NULL CHECK (cents > 0), intent_id TEXT);
+CREATE TABLE IF NOT EXISTS buy_reservations (approval INTEGER PRIMARY KEY, day TEXT NOT NULL, instrument TEXT NOT NULL, cents INTEGER NOT NULL CHECK (cents > 0), intent_id TEXT);
 CREATE TABLE IF NOT EXISTS equity_readings (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -89,6 +90,21 @@ export function openRiskStore(path: string) {
   if (!(db.prepare('PRAGMA table_info(ai_spend)').all() as { name: string }[]).some(column => column.name === 'state')) {
     db.exec("ALTER TABLE ai_spend ADD COLUMN state TEXT NOT NULL DEFAULT 'charged' CHECK (state IN ('charged', 'reserved'))");
   }
+  // A file from before instrument keys keeps each reservation's eToro id; the eToro-only build wrote
+  // them all, so each becomes its etoro: key. The table is rebuilt in one transaction, so a
+  // reservation is never missing; a pre-key build still writing to the file then fails its reads,
+  // and its engine blocks the buy. The column is checked inside the transaction, so a second
+  // process opening the file at the same time finds the table already rebuilt.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if ((db.prepare('PRAGMA table_info(buy_reservations)').all() as { name: string }[]).some(column => column.name === 'instrument_id')) {
+      db.exec(`CREATE TABLE buy_reservations_keyed (approval INTEGER PRIMARY KEY, day TEXT NOT NULL, instrument TEXT NOT NULL, cents INTEGER NOT NULL CHECK (cents > 0), intent_id TEXT);
+        INSERT INTO buy_reservations_keyed (approval, day, instrument, cents, intent_id) SELECT approval, day, 'etoro:' || instrument_id, cents, intent_id FROM buy_reservations;
+        DROP TABLE buy_reservations;
+        ALTER TABLE buy_reservations_keyed RENAME TO buy_reservations;`);
+    }
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
 
   const readState = db.prepare('SELECT value FROM risk_state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO risk_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
@@ -129,14 +145,14 @@ export function openRiskStore(path: string) {
   // A buy approved to be sent holds its stock and cost here from the moment of approval until the
   // journal's intent for it carries its cost, so a writer sharing the store counts it even before
   // the journal shows it. Only today's count: one from an earlier day can no longer be sent.
-  function reserveBuy(approval: number, day: string, instrumentId: number, cents: number) {
-    db.prepare('INSERT INTO buy_reservations (approval, day, instrument_id, cents, intent_id) VALUES (?, ?, ?, ?, NULL)').run(approval, day, instrumentId, cents);
+  function reserveBuy(approval: number, day: string, instrument: InstrumentKey, cents: number) {
+    db.prepare('INSERT INTO buy_reservations (approval, day, instrument, cents, intent_id) VALUES (?, ?, ?, ?, NULL)').run(approval, day, instrument, cents);
   }
-  const openReservations = (day: string) => (db.prepare('SELECT instrument_id, cents FROM buy_reservations WHERE day = ? AND intent_id IS NULL ORDER BY approval').all(day) as { instrument_id: number; cents: number }[])
-    .map(row => ({ instrumentId: row.instrument_id, notionalCents: row.cents, orderId: null }));
+  const openReservations = (day: string) => (db.prepare('SELECT instrument, cents FROM buy_reservations WHERE day = ? AND intent_id IS NULL ORDER BY approval').all(day) as { instrument: InstrumentKey; cents: number }[])
+    .map(row => ({ instrument: row.instrument, notionalCents: row.cents, orderId: null }));
 
   // The US cents an open order intent was approved at, saved under the journal's intent id before
-  // the order is written to eToro; the buy's reservation passes to the intent in the same write.
+  // the order is written to the venue; the buy's reservation passes to the intent in the same write.
   function bindIntentCost(intentId: string, cents: number, at: Date, approval: number | null = null) {
     if (!Number.isSafeInteger(cents) || cents <= 0) throw new RangeError('Cost must be whole positive cents');
     transaction(() => {

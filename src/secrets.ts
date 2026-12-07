@@ -1,5 +1,5 @@
-import type { Credentials } from './broker/transport.ts';
-import type { Vault } from './broker/etoro.ts';
+import type { Credentials } from './broker/adapters/etoro/transport.ts';
+import type { Vault } from './broker/adapters/etoro/broker.ts';
 
 // Each eToro key comes as a public key, sent as x-api-key, and a private key, sent as x-user-key.
 // The Demo Read pair serves every read and the Demo Write pair every order, so they are stored as

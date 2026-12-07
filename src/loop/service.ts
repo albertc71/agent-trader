@@ -1,6 +1,7 @@
-import type { Eligibility, EtoroBroker, Portfolio } from '../broker/etoro.ts';
-import { systemClock } from '../broker/transport.ts';
-import type { Clock } from '../broker/transport.ts';
+import { engineOrderSupport } from '../broker/adapter.ts';
+import type { BrokerAdapter, Eligibility, InstrumentKey, Portfolio } from '../broker/adapter.ts';
+import { systemClock } from '../broker/budget.ts';
+import type { Clock } from '../broker/budget.ts';
 import type { JevScreener } from '../jev/client.ts';
 import { DEFAULT_CHART_MAX_AGE_MS, placeEarlyExitThroughRiskEngine } from '../jev/store.ts';
 import type { JevStore } from '../jev/store.ts';
@@ -13,7 +14,7 @@ import { observe } from '../market/store.ts';
 import type { MarketStore } from '../market/store.ts';
 import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
-import { RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
+import { intentInstrument, RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
 import type { Intent, Journal, Lookups } from '../orders/journal.ts';
 import { runSessionPlan } from '../planner/agents.ts';
 import type { PlannerConfig } from '../planner/config.ts';
@@ -32,7 +33,7 @@ import type { LoopStore } from './store.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
 
 export interface TradingServiceOptions {
-  broker: EtoroBroker;
+  broker: BrokerAdapter;
   journal: Journal;
   riskStore: RiskStore;
   riskConfig: RiskConfig;
@@ -58,7 +59,7 @@ export interface TradingServiceOptions {
 
 export interface DashboardPosition {
   positionId: number;
-  instrumentId: number | null;
+  instrument: InstrumentKey | null;
   symbol: string;
   units: number | null;
   openRate: number | null;
@@ -146,6 +147,11 @@ export function createTradingService(options: TradingServiceOptions) {
     maxOrderCents = null,
   } = options;
 
+  // The engine sizes limit orders that fill now or never and attaches stops to each buy; a venue
+  // that cannot take them is refused before anything is read or sent.
+  const unsupported = engineOrderSupport(broker.capabilities);
+  if (unsupported !== null) throw new Error(`The ${broker.venue} adapter cannot serve the risk engine: ${unsupported}`);
+
   const nowDate = () => new Date(clock.now());
   const nowIso = () => nowDate().toISOString();
 
@@ -171,13 +177,14 @@ export function createTradingService(options: TradingServiceOptions) {
     clock,
   });
 
-  // Wrap lookupOpen so any status 11 (WaitingForMarket) response feeds into market sessions.
+  // Wrap lookupOpen so an order the venue holds for the market's open feeds into market sessions.
   const reconcilingBroker: Lookups = {
     portfolio: () => broker.portfolio(),
     lookupClose: orderId => broker.lookupClose(orderId),
     lookupOpen: async expected => {
       const state = await broker.lookupOpen(expected);
-      noteOrderState(marketStore, expected.instrumentId, state, nowIso());
+      const id = broker.native(expected.instrument);
+      if (id !== null) noteOrderState(marketStore, id, state, nowIso());
       return state;
     },
   };
@@ -205,6 +212,8 @@ export function createTradingService(options: TradingServiceOptions) {
     cashCents: number;
     positions: DashboardPosition[];
   } | null = null;
+
+  const keyFor = (id: number | null): InstrumentKey | null => id === null ? null : broker.key(id);
 
   const symbolForInstrumentId = (instrumentId: number | null): string => {
     if (instrumentId === null) return 'UNKNOWN';
@@ -270,7 +279,7 @@ export function createTradingService(options: TradingServiceOptions) {
     const valuationGaps: string[] = [];
 
     const unknownIds = portfolio.positions
-      .map(p => p.instrumentId)
+      .map(p => broker.native(p.instrument))
       .filter((id): id is number => id !== null && symbolForInstrumentId(id).startsWith('ID:'));
     if (unknownIds.length > 0) {
       try {
@@ -284,7 +293,7 @@ export function createTradingService(options: TradingServiceOptions) {
     }
 
     const unpricedIds = portfolio.positions
-      .map(p => p.instrumentId)
+      .map(p => broker.native(p.instrument))
       .filter((id): id is number => id !== null && marketStore.latestRate(id, at) === null);
     const fallbackPrices = new Map<number, number>();
     if (unpricedIds.length > 0) {
@@ -298,16 +307,18 @@ export function createTradingService(options: TradingServiceOptions) {
     }
 
     for (const pos of portfolio.positions) {
-      const symbol = symbolForInstrumentId(pos.instrumentId);
-      const isUnknownSymbol = pos.instrumentId === null || symbol === 'UNKNOWN' || symbol.startsWith('ID:');
+      // Market data is kept under the venue's own ids; the position names its instrument by key.
+      const nativeId = broker.native(pos.instrument);
+      const symbol = symbolForInstrumentId(nativeId);
+      const isUnknownSymbol = nativeId === null || symbol === 'UNKNOWN' || symbol.startsWith('ID:');
       const stock = stocks.find(s => s.symbol === symbol);
       const isUk = symbol.toUpperCase().endsWith('.L');
       const isUs = stock?.market === 'US' || (!isUnknownSymbol && !symbol.includes('.'));
       const unitRate = isUnknownSymbol ? null : isUk ? usdPerQuoteUnitFor({ market: 'UK' }, gbpUsd) : isUs ? 1 : null;
-      const storedRate = pos.instrumentId ? marketStore.latestRate(pos.instrumentId, at) : null;
+      const storedRate = nativeId ? marketStore.latestRate(nativeId, at) : null;
       const currentPrice = storedRate
         ? observe(storedRate).price
-        : (pos.instrumentId ? fallbackPrices.get(pos.instrumentId) ?? null : null);
+        : (nativeId ? fallbackPrices.get(nativeId) ?? null : null);
 
       let valueCents = 0;
       const missing: string[] = [];
@@ -323,13 +334,13 @@ export function createTradingService(options: TradingServiceOptions) {
       positionsValueCents += valueCents;
       heldPositions.push({
         positionId: pos.positionId,
-        instrumentId: pos.instrumentId,
+        instrument: pos.instrument,
         symbol,
         valueCents,
       });
       dashPositions.push({
         positionId: pos.positionId,
-        instrumentId: pos.instrumentId,
+        instrument: pos.instrument,
         symbol,
         units: pos.units,
         openRate: pos.openRate,
@@ -418,8 +429,8 @@ export function createTradingService(options: TradingServiceOptions) {
     const { heldPos, today, at, snapshotsBySymbol, label } = params;
     if (loopStore.isEarlyExitSubmitted(today, heldPos.symbol, heldPos.positionId)) return;
     if (riskEngine.killSwitch().on) return;
-    const instId = heldPos.instrumentId ?? marketStore.instrumentId(heldPos.symbol);
-    if (!instId) return;
+    const instrument = heldPos.instrument ?? keyFor(marketStore.instrumentId(heldPos.symbol));
+    if (!instrument) return;
     const snap = snapshotsBySymbol.get(heldPos.symbol);
     const elig = eligibilityBySymbol.get(heldPos.symbol);
     if (snap?.session !== 'open' || elig?.canClose !== true) return;
@@ -431,7 +442,7 @@ export function createTradingService(options: TradingServiceOptions) {
         broker,
         position: heldPos,
         market: {
-          instrumentId: instId,
+          instrument,
           exchangeOpen: true,
           currentlyTradable: true,
         },
@@ -654,12 +665,13 @@ export function createTradingService(options: TradingServiceOptions) {
           const equityResult = riskEngine.markEquity(account);
           if (equityResult.closeAll.length > 0) {
             for (const pos of equityResult.closeAll) {
-              if (!pos.instrumentId) continue;
-              const open = sessionState(marketStore, pos.instrumentId, at) === 'open';
+              const nativeId = broker.native(pos.instrument);
+              if (!pos.instrument || nativeId === null) continue;
+              const open = sessionState(marketStore, nativeId, at) === 'open';
               const elig = eligibilityBySymbol.get(pos.symbol);
               try {
                 await riskEngine.placeClose(journal, broker, pos, {
-                  instrumentId: pos.instrumentId,
+                  instrument: pos.instrument,
                   exchangeOpen: open,
                   currentlyTradable: elig?.canClose ?? true,
                 });
@@ -706,10 +718,10 @@ export function createTradingService(options: TradingServiceOptions) {
 
         // 5. Evaluate strategy rules -> sizer -> 8 risk gates -> journal/broker.
         if (valuationComplete) {
-          const openExposureIds = new Set(
+          const openExposure = new Set(
             journal.openExposure()
-              .map(i => (i.payload as { instrumentId?: number } | null)?.instrumentId)
-              .filter((id): id is number => typeof id === 'number'),
+              .map(i => intentInstrument(i.payload))
+              .filter((key): key is InstrumentKey => key !== null),
           );
 
           for (const stock of stocks) {
@@ -717,10 +729,11 @@ export function createTradingService(options: TradingServiceOptions) {
             const snapshot = snapshotsBySymbol.get(stock.symbol) ?? null;
             const instrumentId = snapshot?.instrumentId ?? marketStore.instrumentId(stock.symbol);
             if (instrumentId === null) continue;
+            const instrument = broker.key(instrumentId);
 
             // Skip stocks already held or carrying open journal exposure so the dashboard isn't flooded.
-            if (account.positions.some(p => p.symbol === stock.symbol || p.instrumentId === instrumentId)) continue;
-            if (openExposureIds.has(instrumentId)) continue;
+            if (account.positions.some(p => p.symbol === stock.symbol || p.instrument === instrument)) continue;
+            if (openExposure.has(instrument)) continue;
 
             const storedRate = marketStore.latestRate(instrumentId, at);
             const elig = eligibilityBySymbol.get(stock.symbol);
@@ -729,13 +742,13 @@ export function createTradingService(options: TradingServiceOptions) {
 
             const stockInputs: StockInputs = {
               symbol: stock.symbol,
-              instrumentId,
+              instrument,
               exchangeOpen: sessionState(marketStore, instrumentId, at) === 'open',
               currentlyTradable: elig?.canOpen ?? false,
-              quote: storedRate ? { instrumentId: storedRate.instrumentId, ask: storedRate.ask, bid: storedRate.bid, at: storedRate.quotedAt } : null,
+              quote: storedRate ? { instrument: broker.key(storedRate.instrumentId), ask: storedRate.ask, bid: storedRate.bid, at: storedRate.quotedAt } : null,
               usdPerQuoteUnit: usdPerQuoteUnitFor(stock, gbpUsd),
-              eligibility: elig && elig.instrumentId !== null
-                ? { instrumentId: elig.instrumentId, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
+              eligibility: elig && elig.instrument !== null
+                ? { instrument: elig.instrument, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
                 : null,
               chartCondition: plan?.stocks[stock.symbol]
                 ? evaluateChartCondition(plan.stocks[stock.symbol].entryCondition, snapshot)

@@ -94,12 +94,12 @@ const account: AccountInputs = {
 
 const stockInputs: StockInputs = {
   symbol: 'AAPL',
-  instrumentId: 1001,
+  instrument: 'etoro:1001',
   exchangeOpen: true,
   currentlyTradable: true,
-  quote: { instrumentId: 1001, ask: 205, bid: 204.9, at: '2026-12-07T14:59:50.000Z' },
+  quote: { instrument: 'etoro:1001', ask: 205, bid: 204.9, at: '2026-12-07T14:59:50.000Z' },
   usdPerQuoteUnit: 1,
-  eligibility: { instrumentId: 1001, minimumCents: 1000, maxUnits: 1000, fractionalUnits: true },
+  eligibility: { instrument: 'etoro:1001', minimumCents: 1000, maxUnits: 1000, fractionalUnits: true },
   chartCondition: true,
   entryMatch: 0.9,
   invalidated: 0.1,

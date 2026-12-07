@@ -5,8 +5,9 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Entry } from '@napi-rs/keyring';
-import { createEtoroBroker } from '../src/broker/etoro.ts';
-import { createTransport } from '../src/broker/transport.ts';
+import { createEtoroBroker } from '../src/broker/adapters/etoro/broker.ts';
+import { ETORO_VENUE, etoroKey } from '../src/broker/adapters/etoro/venue.ts';
+import { createTransport } from '../src/broker/adapters/etoro/transport.ts';
 import { createJevClient, createJevScreener } from '../src/jev/client.ts';
 import { openJevStore } from '../src/jev/store.ts';
 import { createDashboardServer } from '../src/loop/dashboard.ts';
@@ -66,11 +67,17 @@ if (values.fixtures) {
   const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
   customClock = { now: () => fixedNowMs, sleep: async () => {} };
   let nextOrderId = 90001;
+  // Fixture files hold eToro's numeric instrument ids, as eToro answers them; the stand-in names
+  // each instrument by its etoro: key, as the eToro adapter does.
+  const keyOf = (item: Record<string, any>) => item.instrument ?? (typeof item.instrumentId === 'number' ? etoroKey(item.instrumentId) : null);
   broker = {
-    async portfolio() { return fx.portfolio; },
+    ...ETORO_VENUE,
+    async portfolio() {
+      return { ...fx.portfolio, positions: (fx.portfolio?.positions ?? []).map((p: Record<string, any>) => ({ ...p, instrument: keyOf(p) })) };
+    },
     async eligibility(symbols: readonly string[]) {
-      return symbols.map(symbol => fx.eligibility?.[symbol] ?? {
-        symbol, instrumentId: null, canOpen: false, canClose: false, allowOpenPosition: false,
+      return symbols.map(symbol => fx.eligibility?.[symbol] ? { ...fx.eligibility[symbol], instrument: keyOf(fx.eligibility[symbol]) } : {
+        symbol, instrument: null, canOpen: false, canClose: false, allowOpenPosition: false,
         allowEntryOrders: false, fractionalUnits: false, maxUnits: null, minimumCents: null,
         allowedOrderQuantityType: null, unitsQuantityType: null,
       });

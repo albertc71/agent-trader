@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { londonDate } from '../risk/store.ts';
 import type { CloseMarket, HeldPosition, NewsItem, RiskEngine } from '../risk/engine.ts';
-import type { EtoroBroker } from '../broker/etoro.ts';
+import type { BrokerAdapter } from '../broker/adapter.ts';
 import type { Journal } from '../orders/journal.ts';
 import type { ChartScreenResult, NewsScreenResult } from './client.ts';
 import { evaluateNewsPolicy } from './policy.ts';
@@ -280,7 +280,7 @@ export async function placeEarlyExitThroughRiskEngine(params: {
   action: NewsPolicyAction;
   riskEngine: Pick<RiskEngine, 'placeClose'>;
   journal: Pick<Journal, 'submitClose'>;
-  broker: Pick<EtoroBroker, 'close'>;
+  broker: Pick<BrokerAdapter, 'close'>;
   position: HeldPosition | null;
   market: CloseMarket | null;
 }): Promise<EarlyExitResult> {

@@ -5,9 +5,10 @@
 // on 5 Dec 2026, or eToro's reference examples where no live answer was recorded.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createEtoroBroker } from './etoro.ts';
-import { NotSentError } from './transport.ts';
+import { createEtoroBroker } from './broker.ts';
+import { NotSentError } from '../../errors.ts';
 import type { SendInput } from './transport.ts';
+import type { InstrumentKey, OpenOrder } from '../../adapter.ts';
 
 const READ = { app: 'example-public-key', user: 'example-demo-read-key' };
 const WRITE = { app: 'example-public-key', user: 'example-demo-write-key' };
@@ -31,11 +32,12 @@ const liveAapl = { instrumentId: 1001, symbol: 'AAPL', minPositionExposure: 10, 
 const liveFilledBuy = { orderId: 13902598, status: { id: 3, name: 'Filled', errorCode: 0 }, action: 'open', transaction: 'buy', type: 'limitIOC',
   asset: { symbol: 'AAPL', instrumentId: 1001, currency: 'usd', side: 'long', settlementType: 'REAL', leverage: 1 },
   positionExecutions: [{ positionId: 3384520391, state: 'open', remainingUnits: 0.25, openingData: { orderId: 13902598, units: 0.25 } }] };
-const AAPL_ORDER = { orderId: 13902598, instrumentId: 1001, symbol: 'AAPL' };
+const AAPL_OPEN: OpenOrder = { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 };
+const AAPL_ORDER = { orderId: 13902598, instrument: 'etoro:1001' as const, symbol: 'AAPL' };
 
 test('Spec opens: a buy is sent as a limitIOC buy at leverage 1, real settlement, USD, with stop and target, on the Write key', async () => {
   const { broker, calls } = brokerAnswering(() => ({ token: '7f1da128-f516-4710-8474-915566c4b22e', orderId: 13902598, referenceId: REQUEST_ID }));
-  assert.deepEqual(await broker.open({ symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 }, REQUEST_ID),
+  assert.deepEqual(await broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 }, REQUEST_ID),
     { orderId: 13902598 });
   assert.equal(calls[0].path, '/api/v2/trading/execution/demo/orders');
   assert.equal(calls[0].requestId, REQUEST_ID);
@@ -46,8 +48,8 @@ test('Spec opens: a buy is sent as a limitIOC buy at leverage 1, real settlement
 
 test('Spec opens: a buy without a stop below and a target above its limit is refused before sending', async () => {
   const { broker, calls } = brokerAnswering(() => ({ orderId: 1 }));
-  await assert.rejects(broker.open({ symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 281, takeProfitRate: 248.04 }, REQUEST_ID), NotSentError);
-  await assert.rejects(broker.open({ symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 0 }, REQUEST_ID), NotSentError);
+  await assert.rejects(broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 281, takeProfitRate: 248.04 }, REQUEST_ID), NotSentError);
+  await assert.rejects(broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 0 }, REQUEST_ID), NotSentError);
   assert.equal(calls.length, 0);
 });
 
@@ -60,10 +62,10 @@ test('Spec status ids: open lookup states by status id', async () => {
   const cases: [number, string][] = [[1, 'pending'], [2, 'pending'], [6, 'pending'], [11, 'pending'], [5, 'partial'], [4, 'rejected'], [7, 'cancelled'], [8, 'cancelled'], [99, 'unknown']];
   for (const [id, state] of cases) {
     const { broker } = brokerAnswering(() => ({ orderId: 13902598, status: { id }, positionExecutions: [] }));
-    // A pending lookup keeps its status id, so status 11 (waiting for the market) can mark the exchange closed.
+    // Only status 11 (waiting for the market) says the exchange is closed, so only it marks a pending lookup.
     const answer = await broker.lookupOpen(AAPL_ORDER);
     assert.equal(answer.state, state, `status ${id}`);
-    if (state === 'pending') assert.deepEqual(answer, { state, statusId: id }, `status ${id}`);
+    if (state === 'pending') assert.deepEqual(answer, { state, waitingForMarket: id === 11 }, `status ${id}`);
   }
   for (const id of [9, 10]) {
     const { broker } = brokerAnswering(() => ({ ...liveFilledBuy, status: { id } }));
@@ -87,7 +89,7 @@ test('Practice-desk lesson: a closed execution wins over its remaining units', a
 test('Spec lookups: an answer for another order or instrument is unknown', async () => {
   const { broker } = brokerAnswering(() => liveFilledBuy);
   assert.equal((await broker.lookupOpen({ ...AAPL_ORDER, orderId: 13902599 })).state, 'unknown');
-  assert.equal((await broker.lookupOpen({ ...AAPL_ORDER, instrumentId: 1002 })).state, 'unknown');
+  assert.equal((await broker.lookupOpen({ ...AAPL_ORDER, instrument: 'etoro:1002' })).state, 'unknown');
 });
 
 test('Spec lookups: an open is looked up by its order number', async () => {
@@ -118,7 +120,7 @@ test('Practice-desk lesson: a filled close is confirmed only once its position h
 
 test('Spec closes: a close is sent on the v1 Demo route with its instrument and returns the close order number', async () => {
   const { broker, calls } = brokerAnswering(() => ({ token: '7f1da128-f516-4710-8474-915566c4b22e', orderForClose: { orderID: 13904638, statusID: 1 } }));
-  assert.deepEqual(await broker.close(3384520391, 1001, REQUEST_ID), { orderId: 13904638 });
+  assert.deepEqual(await broker.close(3384520391, 'etoro:1001', REQUEST_ID), { orderId: 13904638 });
   assert.equal(calls[0].path, '/api/v1/trading/execution/demo/market-close-orders/positions/3384520391');
   assert.deepEqual(calls[0].body, { InstrumentID: 1001 });
   assert.deepEqual(calls[0].credentials, WRITE);
@@ -141,7 +143,7 @@ test('Practice-desk lesson: the portfolio reads positionID or positionId and sub
   const portfolio = await broker.portfolio();
   assert.equal(portfolio.cashCents, 9993014 - 7010 - 1001);
   assert.deepEqual(portfolio.positions.map(position => position.positionId), [3384520391, 3384520392]);
-  assert.equal(portfolio.positions[0].instrumentId, 1001);
+  assert.equal(portfolio.positions[0].instrument, 'etoro:1001');
 });
 
 test('Practice-desk lesson: eligibility accepts both the documented and the live spellings', async () => {
@@ -150,12 +152,12 @@ test('Practice-desk lesson: eligibility accepts both the documented and the live
   const { broker, calls } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [liveAapl, documented] }));
   const [aapl, msft, vod] = await broker.eligibility(['AAPL', 'MSFT', 'VOD.L']);
   assert.deepEqual(calls[0].body, { symbols: ['AAPL', 'MSFT', 'VOD.L'], currency: 'USD' });
-  assert.deepEqual(aapl, { symbol: 'AAPL', instrumentId: 1001, canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true,
+  assert.deepEqual(aapl, { symbol: 'AAPL', instrument: 'etoro:1001', canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true,
     fractionalUnits: true, maxUnits: 5841, minimumCents: 1000, allowedOrderQuantityType: 'all', unitsQuantityType: 'fractional' });
   assert.equal(msft.canOpen, true);
   assert.equal(msft.fractionalUnits, true);
   assert.equal(vod.canOpen, false);
-  assert.equal(vod.instrumentId, null);
+  assert.equal(vod.instrument, null);
 });
 
 test('Spec eligibility: a stock that takes no limit orders cannot be opened and says why', async () => {
@@ -231,7 +233,35 @@ test('Spec orders: an open and a close hand their last check to the transport wi
   const { broker, calls } = brokerAnswering(input => input.method === 'POST' && input.path.endsWith('/orders') ? { orderId: 13902598 }
     : { token: '7f1da128-f516-4710-8474-915566c4b22e', orderForClose: { orderID: 13904638, statusID: 1 } });
   const guard = () => {};
-  await broker.open({ symbol: 'AAPL', instrumentId: 1001, units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 }, REQUEST_ID, guard);
-  await broker.close(3384520391, 1001, REQUEST_ID, guard);
+  await broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 }, REQUEST_ID, guard);
+  await broker.close(3384520391, 'etoro:1001', REQUEST_ID, guard);
   assert.deepEqual(calls.map(call => call.beforeWrite), [guard, guard]);
+});
+
+// Instruments of other venues, and eToro spellings that name no eToro instrument, in the shapes
+// those venues use.
+const NOT_ETORO: InstrumentKey[] = ['alpaca:AAPL', 'alpaca:1001', 'ibkr:265598', 'etoro-x:1001', 'etoro:AAPL', 'etoro:01001', 'etoro:1001.5'];
+
+test('Formal verification (bounded, 7 keys x open, close and open lookup): the eToro adapter sends nothing and reads no key for an instrument of another venue', async () => {
+  for (const key of NOT_ETORO) {
+    const keysRead: string[] = [];
+    const calls: SendInput[] = [];
+    const broker = createEtoroBroker({
+      vault: { read: async () => { keysRead.push('read'); return READ; }, write: async () => { keysRead.push('write'); return WRITE; } },
+      send: async input => { calls.push(input); return {}; },
+    });
+    await assert.rejects(broker.open({ ...AAPL_OPEN, instrument: key }, REQUEST_ID), NotSentError, `open ${key}`);
+    await assert.rejects(broker.close(3384520391, key, REQUEST_ID), NotSentError, `close ${key}`);
+    assert.deepEqual(await broker.lookupOpen({ ...AAPL_ORDER, instrument: key }), { state: 'unknown' }, `lookup ${key}`);
+    assert.deepEqual(calls, [], key);
+    assert.deepEqual(keysRead, [], key);
+  }
+});
+
+test('Spec keys: the eToro adapter names its instruments etoro: and its own ids, and reads back only those', async () => {
+  const { broker } = brokerAnswering(() => ({}));
+  assert.equal(broker.venue, 'etoro');
+  assert.equal(broker.key(1001), 'etoro:1001');
+  assert.equal(broker.native('etoro:1001'), 1001);
+  for (const key of [...NOT_ETORO, null]) assert.equal(broker.native(key), null, String(key));
 });

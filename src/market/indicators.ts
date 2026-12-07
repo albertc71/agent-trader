@@ -1,4 +1,4 @@
-import type { Candle } from '../broker/etoro.ts';
+import type { Candle } from '../broker/adapter.ts';
 import type { Market } from '../watchlist.ts';
 import type { Observation, StoredCandle } from './store.ts';
 
