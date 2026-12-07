@@ -387,6 +387,15 @@ test("desktop window drives every screen and control through its own engine", { 
   // Near the 760 px minimum the sidebar becomes its icon rail.
   await page.setViewportSize({ width: 760, height: 560 });
   await page.locator("[data-collapsible=icon]").waitFor();
+  // The rail narrows over a short transition and ends at the 48 px icon width.
+  await page.waitForFunction(() => document.querySelector("[data-slot=sidebar-gap]")?.getBoundingClientRect().width === 48);
+  // In a short window the screen scrolls rather than squeezing its cards, and each role's name keeps
+  // clear of its provider.
+  const layout = await page.evaluate(() => ({
+    clipped: [...document.querySelectorAll("[data-slot=card]")].filter((card) => card.scrollHeight > card.clientHeight + 1).length,
+    overlaps: [...document.querySelectorAll("[data-role]")].filter((row) => row.children[0].scrollWidth > row.children[0].clientWidth || row.children[0].getBoundingClientRect().right > row.children[1].getBoundingClientRect().left).map((row) => row.getAttribute("data-role")),
+  }));
+  assert.deepEqual(layout, { clipped: 0, overlaps: [] });
   await shot(page, "narrow");
 
   // Closing the window stops the engine and lets data\engine.lock go.

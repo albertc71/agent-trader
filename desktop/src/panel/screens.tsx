@@ -18,7 +18,7 @@ import { usePanel } from "./panel-state"
 import { Cap, DataTable, Metric, Mono, Section } from "./parts"
 
 function Screen({ id, children }: { id: string; children: React.ReactNode }) {
-  return <div id={`screen-${id}`} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px]">{children}</div>
+  return <div id={`screen-${id}`} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px] *:shrink-0">{children}</div>
 }
 
 const grid = "grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-3"
@@ -227,8 +227,8 @@ function Models({ t }: { t: TraderState }) {
       <Section title="Role routes" description="config/llm.json, used in providers mode. Risk limits and the AI spend cap are not editable here." testId="routes">
         <div className="flex flex-col gap-2">
           {Object.entries(roles).map(([role, r]) => (
-            <div key={role} data-role={role} className="grid grid-cols-[140px_minmax(0,170px)_minmax(0,1fr)_minmax(0,110px)] items-center gap-2 max-[1000px]:grid-cols-[110px_minmax(0,140px)_minmax(0,1fr)_minmax(0,100px)]">
-              <Mono>{role}</Mono>
+            <div key={role} data-role={role} className="grid grid-cols-[150px_minmax(0,170px)_minmax(0,1fr)_minmax(0,110px)] items-center gap-2 max-[1000px]:grid-cols-[150px_minmax(0,130px)_minmax(0,1fr)_minmax(0,90px)]">
+              <span title={role} className="truncate font-mono text-xs">{role}</span>
               <NativeSelect size="sm" aria-label={`${role} provider`} className="w-full" value={r.provider} onChange={(event) => edit(role, { provider: event.target.value })}>
                 {routes.providers.map((p) => <NativeSelectOption key={p} value={p}>{p}</NativeSelectOption>)}
               </NativeSelect>
