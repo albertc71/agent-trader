@@ -164,11 +164,12 @@ const ACCEPTED_EFFORTS: Record<'openai' | 'xai' | 'google' | Exclude<Subscriptio
     'grok-4.6': REASONING,
     'grok-4.5': ['low', 'medium', 'high'],
   },
-  // Antigravity also offers Claude models; this route takes Gemini models only.
+  // Antigravity also offers Claude models; this route takes Gemini models only. agy acp sets
+  // thinking apart from the model and offers Low, Medium and High there.
   'antigravity-cli': {
-    'gemini-4-neon': REASONING,
+    'gemini-4-neon': ['low', 'medium', 'high'],
     'gemini-4-carbon': ['low', 'medium', 'high'],
-    'gemini-4-hydrogen': REASONING,
+    'gemini-4-hydrogen': ['low', 'medium', 'high'],
   },
 };
 

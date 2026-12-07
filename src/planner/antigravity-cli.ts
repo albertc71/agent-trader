@@ -9,8 +9,8 @@
 // person's own would otherwise reach the call, and the call's conversation would stay in their
 // history. That home holds the call's settings: plan mode, review before any write, command, web
 // or MCP tool, and deny rules for each. Every permission question agy still asks is answered no,
-// an answer is refused if agy reports a tool that edits, deletes, moves, runs a command or fetches
-// as run, and it is refused if any workspace file changed. The sign-in is kept by agy in the
+// an answer is refused if agy reports any tool other than a read, a search or thinking as run, and
+// it is refused if any workspace file changed. The sign-in is kept by agy in the
 // system's credential store, not in the home folder. Gemini models only. Never reads, copies or
 // stores an Antigravity credential.
 import { createHash } from 'node:crypto';
@@ -90,12 +90,12 @@ export function permissionAnswer(params: unknown): PermissionAnswer {
   return no && typeof no.optionId === 'string' ? { outcome: { outcome: 'selected', optionId: no.optionId } } : { outcome: { outcome: 'cancelled' } };
 }
 
-// The protocol's tool kinds that change files or reach outside the workspace. Reads, searches and
-// thinking are what a read-only subagent does with its two files.
-export const FORBIDDEN_TOOL_KINDS: ReadonlySet<string> = new Set(['edit', 'delete', 'move', 'execute', 'fetch']);
+// The protocol's tool kinds a read-only subagent may run on its two files. Every other kind, and a
+// tool with no kind, which the protocol counts as other, is refused.
+export const ALLOWED_TOOL_KINDS: ReadonlySet<string> = new Set(['read', 'search', 'think']);
 
-// The kind of the first forbidden tool agy reports as completed in a turn's updates, or null. A
-// call names its kind when it starts; a later update for it may carry only its status.
+// The kind of the first tool outside ALLOWED_TOOL_KINDS that agy reports as completed in a turn's
+// updates, or null. A call names its kind when it starts; a later update may carry only its status.
 export function forbiddenRun(updates: readonly unknown[]): string | null {
   const kinds = new Map<string, string>();
   for (const value of updates) {
@@ -103,8 +103,8 @@ export function forbiddenRun(updates: readonly unknown[]): string | null {
     if (!update || (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update')) continue;
     const id = typeof update.toolCallId === 'string' ? update.toolCallId : '';
     if (typeof update.kind === 'string') kinds.set(id, update.kind);
-    const kind = kinds.get(id);
-    if (update.status === 'completed' && kind && FORBIDDEN_TOOL_KINDS.has(kind)) return kind;
+    const kind = kinds.get(id) ?? 'other';
+    if (update.status === 'completed' && !ALLOWED_TOOL_KINDS.has(kind)) return kind;
   }
   return null;
 }
@@ -154,8 +154,9 @@ function offeredModels(answer: unknown): { configId?: string; current?: string; 
   };
 }
 
-// agy names thinking levels in words (Low, Medium, High, Extra); the planner's efforts map onto them.
-const EFFORT_WORDS: Record<CliSendSpec['effort'], readonly string[]> = { low: ['low'], medium: ['medium'], high: ['high'], xhigh: ['xhigh', 'extra', 'extrahigh'] };
+// agy acp names its thinking levels in words: Low, Medium and High. It offers no level above High,
+// so xhigh matches none, and models.ts refuses it when the config loads.
+const EFFORT_WORDS: Record<CliSendSpec['effort'], readonly string[]> = { low: ['low'], medium: ['medium'], high: ['high'], xhigh: [] };
 const bare = (text: string) => text.toLowerCase().replace(/[^a-z]/g, '');
 
 function thinkingValue(selector: Select, effort: CliSendSpec['effort']): string | undefined {
@@ -276,7 +277,6 @@ async function runTurn(program: CliProgram, spec: CliSendSpec, workDir: string, 
       if (models.configId) {
         latest = await ask('session/set_config_option', { sessionId, configId: models.configId, value: spec.model });
         currentModel = modelSelector(latest)?.current ?? currentModel;
-        if (!thinkingSelector(latest)) latest = opened;
       } else {
         // session/set_model answers nothing; its success is the switch.
         await ask('session/set_model', { sessionId, modelId: spec.model });
@@ -285,10 +285,13 @@ async function runTurn(program: CliProgram, spec: CliSendSpec, workDir: string, 
     }
     if (currentModel !== spec.model) throw new AntigravityCliError(`Antigravity did not confirm the switch to ${spec.model}`);
 
-    const thinking = thinkingSelector(latest);
+    const thinking = thinkingSelector(latest) ?? thinkingSelector(opened);
     const level = thinking && thinkingValue(thinking, spec.effort);
     if (!thinking || !level) throw new AntigravityCliError(`Antigravity does not offer ${spec.effort} thinking for ${spec.model}`);
-    if (thinking.current !== level) await ask('session/set_config_option', { sessionId, configId: thinking.id, value: level });
+    // A model switch can reset the level, and its answer may not show it, so the level is always set
+    // and then read back from the answer, as the model is.
+    const set = await ask('session/set_config_option', { sessionId, configId: thinking.id, value: level });
+    if (thinkingSelector(set)?.current !== level) throw new AntigravityCliError(`Antigravity did not confirm ${spec.effort} thinking for ${spec.model}`);
 
     const mode = planMode(opened);
     if (mode && !mode.current) await ask('session/set_mode', { sessionId, modeId: mode.id });

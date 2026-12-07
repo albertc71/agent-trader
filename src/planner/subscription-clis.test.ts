@@ -437,8 +437,8 @@ test('Spec grok-cli refusals: no sign-in file, a Grok MCP server of its own, a u
 // agy acp speaks the Agent Client Protocol: JSON-RPC 2.0, one message per line. The stand-in's
 // session offers its model and thinking choices as configOptions selectors, the shape existing
 // ACP clients of agy read from agy 1.5.x; the model ids are the Gemini models agy models listed
-// on 7 Dec 2026, and the thinking levels are the ones Antigravity's ACP guide names. Its modes
-// carry the CLI's agentMode values. Usage is what agy 1.5.25 reported for a turn on 7 Dec 2026.
+// on 7 Dec 2026, and the thinking levels are the Low, Medium and High that agy acp offers beside the
+// model, as existing ACP clients of agy record them. Its modes carry the CLI's agentMode values. Usage is what agy 1.5.25 reported for a turn on 7 Dec 2026.
 const AGY_USAGE = { inputTokens: 28662, outputTokens: 590, thoughtTokens: 474, cachedReadTokens: 22824, totalTokens: 29252 };
 
 // agy 1.5.25's own words when it refused an argument on 7 Dec 2026, shortened: the refused flag,
@@ -468,6 +468,9 @@ interface AgyOptions {
   signedOut?: boolean;
   modes?: boolean;
   exitAtStart?: { stderr: string; code: number };
+  // ignored: a thinking change answers with the old level. stale: the session opens at Low, and a
+  // model switch resets it to Medium and answers with the model choice alone.
+  thinking?: 'ignored' | 'stale';
 }
 
 const AGY_ANSWER_STEPS: AgyStep[] = [
@@ -504,9 +507,10 @@ function agyStandIn(dir: string, options: AgyOptions = {}) {
     const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
     const steps = ${JSON.stringify(options.steps ?? AGY_ANSWER_STEPS)};
     const models = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'];
-    const levels = ['Low', 'Medium', 'High', 'Extra', 'Max'];
+    const levels = ['Low', 'Medium', 'High'];
+    const thinking = ${JSON.stringify(options.thinking ?? null)};
     let model = 'gemini-4-hydrogen';
-    let level = 'Medium';
+    let level = thinking === 'stale' ? 'Low' : 'Medium';
     const configOptions = () => [
       { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model, options: models.map(id => ({ value: id, name: id })) },
       { id: 'thinking', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: level, options: levels.map(name => ({ value: name, name })) },
@@ -566,8 +570,14 @@ function agyStandIn(dir: string, options: AgyOptions = {}) {
           send({ id: message.id, result: { sessionId, configOptions: configOptions(), ...(${options.modes === true} ? { modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }] } } : {}) } });
           break;
         case 'session/set_config_option':
+          if (message.params.configId === 'model' && thinking === 'stale') {
+            model = message.params.value;
+            level = 'Medium';
+            send({ id: message.id, result: { configOptions: configOptions().slice(0, 1) } });
+            break;
+          }
           if (message.params.configId === 'model') model = message.params.value;
-          if (message.params.configId === 'thinking') level = message.params.value;
+          if (message.params.configId === 'thinking' && thinking !== 'ignored') level = message.params.value;
           send({ id: message.id, result: { configOptions: configOptions() } });
           break;
         case 'session/set_mode': send({ id: message.id, result: {} }); break;
@@ -592,7 +602,7 @@ type AgySeen = {
   received: { method?: string; params?: Record<string, unknown>; permissionAnswer?: unknown }[];
 };
 
-test('Spec antigravity-cli route: agy acp reads the role and request as files in plan mode, in a fresh home folder of its own whose settings deny writes, commands, the web and MCP tools, with no Google key, and every permission question answered no', async () => {
+test('Spec antigravity-cli route: agy acp reads the role and request as files in plan mode, in a fresh home folder of its own whose settings deny writes, commands, the web and MCP tools, with no Google key, every permission question answered no, and the thinking level set and read back even when a model switch hides it', async () => {
   await withTempDir(async (dir) => {
     const steps: AgyStep[] = [{ permission: 'Read https://www.reuters.com/markets' }, ...AGY_ANSWER_STEPS];
     const agy = agyStandIn(dir, { steps, modes: true });
@@ -629,10 +639,16 @@ test('Spec antigravity-cli route: agy acp reads the role and request as files in
     assert.ok(promptText.includes(JSON.stringify(SCHEMA)), 'the prompt carries the output schema');
     assert.deepEqual(seen.received.filter(entry => entry.permissionAnswer).map(entry => entry.permissionAnswer), [{ outcome: { outcome: 'selected', optionId: 'no' } }]);
     assert.equal(sent('session/close').length, 1);
+
+    // A model switch that resets the level without showing it: the route still sets Low.
+    const stale = agyStandIn(dir, { thinking: 'stale' });
+    assert.deepEqual(JSON.parse((await sendWithAntigravityCli(stale.program, spec('gemini-4-neon'))).text), ANSWER);
+    const staleConfigs = (stale.seen() as AgySeen).received.filter(entry => entry.method === 'session/set_config_option').map(entry => [entry.params?.configId, entry.params?.value]);
+    assert.deepEqual(staleConfigs, [['model', 'gemini-4-neon'], ['thinking', 'Low']]);
   });
 });
 
-test('Spec antigravity-cli refusals: a changed workspace, a forbidden tool run, a signed-out agy, a spent plan, an argument refusal, an unoffered model, a reply with no JSON, a timeout and a non-Gemini model stop the route, and status reads installed without running agy', async () => {
+test('Spec antigravity-cli refusals: a changed workspace, a forbidden tool run, a signed-out agy, a spent plan, an argument refusal, an unoffered model, an unconfirmed thinking level, a reply with no JSON, a timeout and a non-Gemini model stop the route, and status reads installed without running agy', async () => {
   await withTempDir(async (dir) => {
     const answerWith = (extra: AgyStep[]) => agyStandIn(dir, { steps: [...extra, ...AGY_ANSWER_STEPS] }).program;
     await assert.rejects(sendWithAntigravityCli(answerWith([{ write: 'PLAN.md' }]), spec('gemini-4-neon')), /changed its workspace/);
@@ -655,6 +671,10 @@ test('Spec antigravity-cli refusals: a changed workspace, a forbidden tool run, 
     const unoffered = agyStandIn(dir);
     await assert.rejects(sendWithAntigravityCli(unoffered.program, spec('gemini-3.8-flash')), /does not offer gemini-3\.8-flash on this sign-in/);
     assert.equal((unoffered.seen() as AgySeen).received.some(entry => entry.method === 'session/prompt'), false, 'no prompt is sent');
+
+    const unconfirmed = agyStandIn(dir, { thinking: 'ignored' });
+    await assert.rejects(sendWithAntigravityCli(unconfirmed.program, spec('gemini-4-neon')), /did not confirm low thinking for gemini-4-neon/);
+    assert.equal((unconfirmed.seen() as AgySeen).received.some(entry => entry.method === 'session/prompt'), false, 'no prompt is sent');
 
     await assert.rejects(sendWithAntigravityCli(agyStandIn(dir, { steps: [{ say: 'I could not read the files.' }, { stop: 'end_turn' }, { usage: AGY_USAGE }] }).program, spec('gemini-4-neon')), /without a JSON object/);
 
@@ -697,22 +717,24 @@ test('Formal verification (bounded, every ordered choice of the four permission 
   }
 });
 
-test('Formal verification (bounded, every ACP tool kind at every status, named when the call starts or only then, 80 turns): an Antigravity answer is refused exactly when a tool that edits, deletes, moves, runs a command or fetches is reported completed', () => {
-  // The protocol's tool kinds and call statuses; the rule names the five kinds that change files or reach outside.
-  const kinds = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other'];
-  const forbidden = new Set(['edit', 'delete', 'move', 'execute', 'fetch']);
+test('Formal verification (bounded, every ACP tool kind and a call with no kind, at every status, named when the call starts or only then, 88 turns): an Antigravity answer is refused exactly when agy reports as completed a tool other than a read, a search or thinking', () => {
+  // The protocol's tool kinds and call statuses, and a call that names no kind, which the protocol
+  // counts as other. A read-only subagent keeps only reads, searches and thinking for its two files.
+  const kinds = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other', undefined];
+  const kept = new Set(['read', 'search', 'think']);
   const statuses = ['pending', 'in_progress', 'completed', 'failed'];
   let cases = 0;
   for (const kind of kinds) {
     for (const status of statuses) {
-      const inOne = [{ sessionUpdate: 'tool_call', toolCallId: 'call-0', kind, status }];
-      const later = [{ sessionUpdate: 'tool_call', toolCallId: 'call-0', kind, status: 'pending' }, { sessionUpdate: 'tool_call_update', toolCallId: 'call-0', status }];
+      const named = kind === undefined ? {} : { kind };
+      const inOne = [{ sessionUpdate: 'tool_call', toolCallId: 'call-0', ...named, status }];
+      const later = [{ sessionUpdate: 'tool_call', toolCallId: 'call-0', ...named, status: 'pending' }, { sessionUpdate: 'tool_call_update', toolCallId: 'call-0', status }];
       for (const updates of [inOne, later]) {
         cases++;
-        const expected = forbidden.has(kind) && status === 'completed' ? kind : null;
-        assert.equal(forbiddenRun(updates), expected, `${kind} ${status} in ${updates.length} updates`);
+        const expected = status === 'completed' && !kept.has(kind ?? 'other') ? kind ?? 'other' : null;
+        assert.equal(forbiddenRun(updates), expected, `${kind ?? 'no kind'} ${status} in ${updates.length} updates`);
       }
     }
   }
-  assert.equal(cases, 80);
+  assert.equal(cases, 88);
 });
