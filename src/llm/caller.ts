@@ -48,7 +48,8 @@ export interface LlmCallerOptions {
   signal?: AbortSignal;
   claudeProgram?: ClaudeProgram | null;
   sendCli?: (program: ClaudeProgram, spec: ClaudeCliSendSpec) => Promise<ClaudeCliResult>;
-  // The installed Codex, Grok and Antigravity CLIs, checked ready by the caller's maker.
+  // The installed Codex, Grok and Antigravity CLIs the caller's maker found; it checks the Codex
+  // and Grok sign-ins first, while Antigravity's shows only when a call runs.
   cliPrograms?: Partial<Record<PlanCli, CliProgram | null>>;
   sendPlanCli?: SendPlanCli;
   sendApi?: typeof sendWithClaudeApi;
