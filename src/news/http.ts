@@ -16,21 +16,37 @@ export class FeedStatusError extends Error {
 }
 
 export type GetJson = (url: URL, headers: Record<string, string>) => Promise<unknown>;
+export type GetText = (url: URL, headers: Record<string, string>) => Promise<string>;
 
-export function createJsonGetter({ hosts, request = https.request, deadlineMs = NEWS_DEADLINE_MS }: { hosts: readonly string[]; request?: typeof https.request; deadlineMs?: number }): GetJson {
+interface GetterOptions { hosts: readonly string[]; request?: typeof https.request; deadlineMs?: number }
+
+export function createJsonGetter(options: GetterOptions): GetJson {
+  const get = createGetter(options, 'application/json');
+  return async (url, headers) => {
+    const text = await get(url, headers);
+    try { return JSON.parse(text); } catch { throw new Error('answer is not JSON'); }
+  };
+}
+
+// For documents that are not JSON, such as an SEC filing's XML.
+export function createTextGetter(options: GetterOptions): GetText {
+  return createGetter(options, 'application/xml, text/xml, text/plain');
+}
+
+function createGetter({ hosts, request = https.request, deadlineMs = NEWS_DEADLINE_MS }: GetterOptions, accept: string): GetText {
   return (url, headers) => new Promise((resolve, reject) => {
     if (url.protocol !== 'https:' || !hosts.includes(url.hostname)) { reject(new Error(`Host not allowed: ${url.hostname}`)); return; }
     let settled = false;
     let req: ReturnType<typeof https.request> | undefined;
-    const finish = (error: Error | null, value?: unknown) => {
+    const finish = (error: Error | null, value?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (error) { req?.destroy(); reject(error); } else resolve(value);
+      if (error) { req?.destroy(); reject(error); } else resolve(value!);
     };
     const timer = setTimeout(() => finish(new Error('no answer within the deadline')), deadlineMs);
     try {
-      req = request(url, { method: 'GET', headers: { accept: 'application/json', ...headers } }, res => {
+      req = request(url, { method: 'GET', headers: { accept, ...headers } }, res => {
         const chunks: Buffer[] = [];
         let size = 0;
         res.on('data', (chunk: Buffer) => {
@@ -43,7 +59,7 @@ export function createJsonGetter({ hosts, request = https.request, deadlineMs = 
           const text = Buffer.concat(chunks).toString('utf8');
           const status = res.statusCode ?? 0;
           if (status < 200 || status >= 300) { finish(new FeedStatusError(status, text.slice(0, 200))); return; }
-          try { finish(null, JSON.parse(text)); } catch { finish(new Error('answer is not JSON')); }
+          finish(null, text);
         });
       });
       req.on('error', () => finish(new Error('connection failed')));

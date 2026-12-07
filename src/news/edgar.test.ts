@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createEdgar, parseSubmissions, SEC_USER_AGENT } from './edgar.ts';
+import { createEdgar, form4XmlUrl, parseSubmissions, SEC_USER_AGENT, SecContactMissingError } from './edgar.ts';
 import { manualClock } from '../broker/test-request.ts';
 
 const apple = JSON.parse(readFileSync(new URL('../fixtures/edgar-aapl-submissions.json', import.meta.url), 'utf8'));
@@ -66,4 +66,39 @@ test('Formal SEC limit: no rolling second ever holds more than 10 request starts
   }
   await spread(0, TOTAL, []);
   assert.equal(cases, 1820);
+});
+
+// Intent: the approved Phase 3 scope - Form 4 XML comes from www.sec.gov/Archives, which refuses the
+// generic User-Agent, so it is fetched only with the person's stored contact and only from the
+// filing's own folder. The GameStop filing is real (src/fixtures/form4/README.md).
+const gmeXml = readFileSync(new URL('../fixtures/form4/0000921895-26-002531.xml', import.meta.url), 'utf8');
+const GME_FILING = {
+  accession: '0000921895-26-002531', cik: 1326380, symbol: 'GME', form: '4', filedOn: '2026-09-11', acceptedAt: null, description: 'FORM 4',
+  url: 'https://www.sec.gov/Archives/edgar/data/1326380/000092189526002531/xslF345X05/form4.xml',
+};
+
+test('Spec Form 4 fetch: the raw XML sits beside the rendered view in the filing folder', () => {
+  const [appleForm4] = parseSubmissions(apple, AAPL, '2026-12-03');
+  assert.equal(form4XmlUrl(appleForm4).href, 'https://www.sec.gov/Archives/edgar/data/320193/000114036126046868/form4.xml');
+  assert.throws(() => form4XmlUrl({ ...appleForm4, url: 'https://www.sec.gov/Archives/edgar/data/320193/000000000026000001/form4.xml' }), /own EDGAR folder/);
+  assert.throws(() => form4XmlUrl({ ...appleForm4, url: 'https://example.com/Archives/edgar/data/320193/000114036126046868/form4.xml' }), /own EDGAR folder/);
+});
+
+test('Spec Form 4 fetch: without a stored contact nothing is requested', async () => {
+  let calls = 0;
+  const edgar = createEdgar({ getJson: async () => apple, getText: async () => { calls++; return gmeXml; } });
+  await assert.rejects(edgar.form4(GME_FILING), SecContactMissingError);
+  assert.equal(calls, 0);
+});
+
+test('Spec Form 4 fetch: the request carries the contact, and a filing naming another issuer is refused', async () => {
+  const sent: { url: URL; headers: Record<string, string> }[] = [];
+  const getText = async (url: URL, headers: Record<string, string>) => { sent.push({ url, headers }); return gmeXml; };
+  const edgar = createEdgar({ getJson: async () => apple, getText, contactUserAgent: 'Sample Company admin@sample.example' });
+  const filing = await edgar.form4(GME_FILING);
+  assert.equal(filing.issuer.symbol, 'GME');
+  assert.deepEqual(sent, [{ url: new URL('https://www.sec.gov/Archives/edgar/data/1326380/000092189526002531/form4.xml'), headers: { 'user-agent': 'Sample Company admin@sample.example' } }]);
+  const wrongFolder = { ...GME_FILING, cik: 320193, url: 'https://www.sec.gov/Archives/edgar/data/320193/000092189526002531/form4.xml' };
+  await assert.rejects(edgar.form4(wrongFolder), /names another issuer/);
+  await assert.rejects(edgar.form4({ ...GME_FILING, form: '8-K' }), /not a Form 4/);
 });
