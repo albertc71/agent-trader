@@ -1,7 +1,7 @@
 // Intent: planner roles can run on the person's own ChatGPT, grok.com and Antigravity plans through
-// the installed CLIs, the way claude-cli runs on a Claude plan ("can we use it from my AI
-// subscription instead"), with tools disabled and no web search, never on an API key, and with
-// Antigravity working only as a read-only subagent ("I want it to be safe from banning").
+// the installed CLIs, the way claude-cli runs on a Claude plan, instead of on API keys, with tools
+// disabled and no web search, and each CLI used only as its vendor's terms allow, so Antigravity
+// works as a read-only subagent rather than as a bare model.
 // Each stand-in below is a script that answers as the real program does; its replies are copied
 // from Codex 0.174.0, Grok 1.0.104 and agy 1.5.25 output read on 7 Dec 2026.
 import test from 'node:test';
