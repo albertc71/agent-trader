@@ -85,7 +85,8 @@ test('an engine that is killed leaves the data folder free for the next one', as
   const dir = scratch(t);
   const holder = spawn(process.execPath, ['--input-type=module', '-e', `
     import { acquireEngineLock } from ${JSON.stringify(new URL('./runtime.ts', import.meta.url).href)};
-    acquireEngineLock(${JSON.stringify(dir)});
+    // Kept reachable: a collected DatabaseSync closes its file and lets the lock go while the holder lives.
+    globalThis.engineLock = acquireEngineLock(${JSON.stringify(dir)});
     console.log('held');
     setInterval(() => {}, 1000);
   `], { stdio: ['ignore', 'pipe', 'inherit'] });
