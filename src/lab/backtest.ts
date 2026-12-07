@@ -185,13 +185,13 @@ function barsThrough(bars: readonly DailyBar[], to: string): DailyBar[] {
   return bars.slice(0, end);
 }
 
-export function backtest(securities: readonly Security[], spec: BacktestSpec, signalCache?: Map<string, Signals>): PortfolioResult {
+export function backtest(securities: readonly Security[], spec: BacktestSpec): PortfolioResult {
   const byDate = new Map<string, { sum: number; count: number }>();
   const trades: Trade[] = [];
   for (const security of securities) {
     if (security.lastDate < spec.from || security.firstDate > spec.to) continue;
     const bars = barsThrough(security.bars, spec.to);
-    const sig = signalCache?.get(security.symbol) ?? signals(spec.kind, spec.params, bars);
+    const sig = signals(spec.kind, spec.params, bars);
     const sleeve = simulate(security.symbol, bars, sig, {
       from: spec.from, to: spec.to, legs: spec.legsFor(security.market),
       delisted: security.delisted && security.lastDate <= spec.to,
