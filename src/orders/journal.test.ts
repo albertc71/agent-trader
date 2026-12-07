@@ -796,9 +796,46 @@ test('Spec venue closes: a failed history read, or a row naming another stock un
   journal.close();
 });
 
-// Rule: a position the app bought gets at most one close record; a close record from eToro's
-// history only when eToro closed it with no close the app sent that may have executed; and such a
-// position gets exactly that one once the history lists it. Checked over every order of
+// Intent (the review of this change, where the captain chose to record eToro's close whenever the
+// app's own close left no record): a close the app sent whose answer was lost before an order
+// number does not hide the close eToro made at the position's stop.
+test("Spec venue closes: eToro's stop close is recorded from its history though a close the app sent lost its answer before an order number", async t => {
+  const journal = openJournal(join(tempDir(t), 'orders.sqlite'));
+  const { state, lookups } = venue();
+  await placeBuy(journal);
+  await journal.reconcile(lookups);
+  state.closed = true;
+  const close = await journal.submitClose({ close: async () => { throw new BrokerUnconfirmedError('connection reset'); } }, RECORDED_POSITION_ID, 'etoro:1001');
+  assert.deepEqual([close.state, close.orderId], ['unknown', null]);
+  state.history = [historyRow(231.73, '2026-12-04T14:31:05.112Z')];
+  await journal.reconcile(lookups);
+  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.exitReason, fill.price, fill.realizedPnlCents]), [[null, 'venue-stop-loss', 231.73, -173]]);
+  assert.deepEqual(journal.awaitingCloseRecord(), []);
+  journal.close();
+});
+
+// Intent: one close record a position. The reconciler runs on its own timer beside the loop's
+// sends, so a round can run while the app's close is being sent; the close's own fill stays the one
+// record though eToro's history already lists the close during that round.
+test("Spec venue closes: a round while the app's close is being sent records nothing from the history, and the close's own fill is the one record", async t => {
+  const journal = openJournal(join(tempDir(t), 'orders.sqlite'));
+  const { state, lookups } = venue();
+  await placeBuy(journal);
+  await journal.reconcile(lookups);
+  const close = await journal.submitClose({ close: async () => {
+    state.closed = true;
+    state.history = [historyRow(235.69, '2026-12-04T02:21:02.947Z')];
+    await journal.reconcile(lookups);
+    return { orderId: RECORDED_CLOSE_ORDER_ID };
+  } }, RECORDED_POSITION_ID, 'etoro:1001');
+  await journal.reconcile(lookups);
+  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.price, fill.realizedPnlCents]), [[close.id, 235.69, -21]]);
+  journal.close();
+});
+
+// Rule: a position the app bought gets at most one close record, and once it has closed and
+// eToro's history lists it, exactly one: the app's own close fill when it has one, otherwise
+// eToro's history row, its exit reason read from the close rate. Checked over every order of
 // VENUE_DEPTH events after a filled buy, then the history listing it and a round: eToro closing it
 // at its stop, the history listing a close, the app sending a close that eToro fills, refuses, or
 // answers with no answer whether or not it acted, reconcile rounds and restarts.
@@ -809,12 +846,14 @@ const VENUE_DEPTH = 4;
 async function runVenueSequence(path: string, sequence: VenueStep[]) {
   const label = sequence.join(' > ');
   const { state, lookups } = venue();
-  // Model, kept apart from the journal: who closed the position, and whether a close the app sent
-  // may have executed as far as eToro's answers show.
+  // Model, kept apart from the journal: who closed the position, and whether the app's own close
+  // came back with an order number that eToro filled.
   let closedBy: 'venue' | 'app' | null = null;
   let appFilled = false;
-  let appMayHaveClosed = false;
-  let historyRecorded = false;
+  // eToro's history row for each closer, as the history-lists event writes it: closed at the stop,
+  // or at 235.69 by the app, under the stop's 231.73 and the target's 245.53.
+  // 0.25 x (231.73 - 236.44) = -US$1.1775 and 0.25 x (235.69 - 236.44) = -US$0.2075.
+  const expectedFromHistory = { venue: ['venue-stop-loss', 231.73, -173], app: ['venue-other', 235.69, -21] };
   let journal = openJournal(path);
   const journals = [journal];
   await placeBuy(journal);
@@ -830,7 +869,6 @@ async function runVenueSequence(path: string, sequence: VenueStep[]) {
         const held = closedBy === null;
         // eToro refuses to close a position it no longer holds; a lost answer says nothing either way.
         if (outcome === 'refused' || (outcome === 'filled' && !held)) throw new BrokerStatusError(400, null, 'rejected');
-        appMayHaveClosed = true;
         if (held && (outcome === 'filled' || outcome === 'lost-acted')) { closedBy = 'app'; state.closed = true; appFilled = outcome === 'filled'; }
         if (outcome === 'filled') return { orderId: RECORDED_CLOSE_ORDER_ID };
         throw new BrokerUnconfirmedError('connection reset');
@@ -843,25 +881,23 @@ async function runVenueSequence(path: string, sequence: VenueStep[]) {
     }
     const closes = closesOf(journal);
     assert.ok(closes.length <= 1, `two close records in ${label}`);
-    const fromHistory = closes.filter(fill => fill.intentId === null);
-    if (fromHistory.length > 0) {
-      assert.equal(closedBy, 'venue', `a close from the history for a position the app closed in ${label}`);
-      assert.deepEqual([fromHistory[0].exitReason, fromHistory[0].price, fromHistory[0].realizedPnlCents], ['venue-stop-loss', 231.73, -173], label);
-      if (!historyRecorded) assert.equal(appMayHaveClosed, false, `a close from the history recorded after the app sent a close that may have executed in ${label}`);
-      historyRecorded = true;
+    for (const fill of closes) {
+      if (fill.intentId !== null) { assert.ok(appFilled, `an app close record with no fill from eToro in ${label}`); continue; }
+      assert.ok(closedBy !== null && !appFilled, `a close from the history for a position open or closed by the app's filled close in ${label}`);
+      assert.deepEqual([fill.exitReason, fill.price, fill.realizedPnlCents], expectedFromHistory[closedBy], label);
     }
   };
   for (const event of sequence) await step(event);
   await step('history-lists');
   await step('round');
   const closes = closesOf(journal);
-  if (closedBy === 'venue' && !appMayHaveClosed) assert.deepEqual(closes.map(fill => fill.intentId), [null], `eToro's close not recorded in ${label}`);
+  if (closedBy === null) assert.deepEqual(closes, [], label);
   else if (appFilled) assert.ok(closes.length === 1 && closes[0].intentId !== null, `the app's own close not recorded alone in ${label}`);
-  else if (closedBy === null) assert.deepEqual(closes, [], label);
+  else assert.deepEqual(closes.map(fill => [fill.intentId, fill.exitReason, fill.price, fill.realizedPnlCents]), [[null, ...expectedFromHistory[closedBy]]], `eToro's close not recorded in ${label}`);
   for (const item of journals) item.close();
 }
 
-test(`Formal verification (bounded, every order of ${VENUE_DEPTH} events over ${VENUE_STEPS.length}, then the history listing and a round): one close record a position, and from eToro's history only when no close the app sent may have executed`, { timeout: 900_000 }, async t => {
+test(`Formal verification (bounded, every order of ${VENUE_DEPTH} events over ${VENUE_STEPS.length}, then the history listing and a round): a position gets at most one close record, and once it has closed and eToro's history lists it, exactly one`, { timeout: 900_000 }, async t => {
   const dir = tempDir(t);
   let run = 0;
   const walk = async (prefix: VenueStep[]): Promise<void> => {

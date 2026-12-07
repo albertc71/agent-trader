@@ -46,9 +46,10 @@ export interface Intent {
 
 export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio' | 'closedPositions'>;
 
-// The states of a close the app sent that show no order was made, so the position cannot have
-// been closed by it.
-const CLOSE_NEVER_EXECUTED = ['refused', 'rejected', 'cancelled'];
+// The states of a close the app sent, with an order number, that a lookup can still settle: such a
+// close may still bring its own fill. An unknown close without an order number and a terminal-partial
+// close are never looked up again (stuckReason), so they are not among them.
+const CLOSE_SETTLES_BY_LOOKUP = UNRESOLVED.filter(state => state !== 'saved' && state !== 'terminal-partial');
 
 // eToro's closed-trade history reaches back less than a year.
 const HISTORY_DAYS = 364;
@@ -374,17 +375,21 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       plannerConfigSha256: row.planner_config_sha256 ?? null }));
   }
 
-  // A filled buy whose position the venue reports closed, with no close recorded and no close the
-  // app sent for it that may have executed. Such a position was closed by the venue itself, at its
-  // stop loss or take profit or in the venue's own app, and waits for the venue's history to list it.
+  // A filled buy whose position the venue reports closed and that has no close record: no close
+  // fill, no venue close, and no close the app is still sending (saved) or a lookup can still settle.
+  // Such a position was closed by the venue itself, at its stop loss or take profit or in the venue's
+  // own app, or by a close the app sent whose answer was lost or whose lookup carried no fill; it
+  // waits for the venue's history to list it, and its exit reason is then read from the close rate.
+  // A close mid-send blocks it so that its own fill, should it come, is the only record.
   const AWAITING = `SELECT o.* FROM intents o WHERE o.kind = 'open' AND o.state = 'filled-closed' AND o.position_id IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM venue_closes v WHERE v.position_id = o.position_id)
+    AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id)
     AND NOT EXISTS (SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id
-      AND c.state NOT IN (${CLOSE_NEVER_EXECUTED.map(() => '?').join(',')}))`;
+      AND (c.state = 'saved' OR (c.order_id IS NOT NULL AND c.state IN (${CLOSE_SETTLES_BY_LOOKUP.map(() => '?').join(',')}))))`;
   const awaitingAll = db.prepare(`${AWAITING} ORDER BY o.created_at, o.id`);
   const awaitingOne = db.prepare(`${AWAITING} AND o.position_id = ? LIMIT 1`);
   function awaitingCloseRecord(): Intent[] {
-    return (awaitingAll.all(...CLOSE_NEVER_EXECUTED) as Record<string, any>[]).map(toIntent);
+    return (awaitingAll.all(...CLOSE_SETTLES_BY_LOOKUP) as Record<string, any>[]).map(toIntent);
   }
 
   const insertVenueClose = db.prepare(`INSERT INTO venue_closes (position_id, open_intent_id, instrument, units, close_rate, closed_at, exit,
@@ -394,7 +399,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   function recordVenueClose(closed: ClosedPosition) {
     db.exec('BEGIN IMMEDIATE');
     try {
-      const row = awaitingOne.get(...CLOSE_NEVER_EXECUTED, closed.positionId) as Record<string, any> | undefined;
+      const row = awaitingOne.get(...CLOSE_SETTLES_BY_LOOKUP, closed.positionId) as Record<string, any> | undefined;
       // A position number whose buy named another instrument is not this buy's position.
       if (row && intentInstrument(toIntent(row).payload) === closed.instrument) {
         insertVenueClose.run(closed.positionId, row.id, closed.instrument, closed.units, closed.closeRate, closed.closedAt, closed.exit,
