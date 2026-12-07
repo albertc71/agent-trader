@@ -1,57 +1,21 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { createSpendCap } from '../risk/spend.ts';
+import { costMicros, registeredRates, worstCaseCallMicros } from '../llm/models.ts';
+import type { ModelRates } from '../llm/models.ts';
 
 export type SpendCap = ReturnType<typeof createSpendCap>;
 
 export class SpendCapError extends Error {}
 export class ClaudeApiError extends Error {}
 
-export interface ModelRates {
-  inputPerMillionUsd: number;
-  outputPerMillionUsd: number;
-  cacheWritePerMillionUsd: number;
-  cacheReadPerMillionUsd: number;
-  longPromptThreshold?: number;
-  longInputPerMillionUsd?: number;
-  longOutputPerMillionUsd?: number;
-  longCacheWritePerMillionUsd?: number;
-  longCacheReadPerMillionUsd?: number;
-}
-
-// Anthropic's published 5.5 model rates in USD per 1M tokens; unpriced models are refused.
-const MODEL_RATES: Record<string, ModelRates> = {
-  'claude-haiku-5-5': {
-    inputPerMillionUsd: 0.10,
-    outputPerMillionUsd: 0.50,
-    cacheWritePerMillionUsd: 0.125,
-    cacheReadPerMillionUsd: 0.01,
-    longPromptThreshold: 100_000,
-    longInputPerMillionUsd: 0.50,
-    longOutputPerMillionUsd: 2.50,
-    longCacheWritePerMillionUsd: 0.625,
-    longCacheReadPerMillionUsd: 0.05,
-  },
-  'claude-sonnet-5-5': {
-    inputPerMillionUsd: 2.00,
-    outputPerMillionUsd: 10.00,
-    cacheWritePerMillionUsd: 2.50,
-    cacheReadPerMillionUsd: 0.20,
-  },
-  'claude-opus-5-5': {
-    inputPerMillionUsd: 4.00,
-    outputPerMillionUsd: 20.00,
-    cacheWritePerMillionUsd: 5.00,
-    cacheReadPerMillionUsd: 0.40,
-  },
-};
+export type { ModelRates };
 
 export function ratesForModel(model: string): ModelRates {
-  const rates = Object.hasOwn(MODEL_RATES, model) ? MODEL_RATES[model] : undefined;
+  const rates = registeredRates('anthropic-api', model);
   if (!rates) throw new ClaudeApiError(`Unpriced Anthropic model: ${model}`);
   return rates;
 }
 
-// Micro-dollars = tokens * ratePerMillionUsd (since 1 USD = 1_000_000 micro-dollars).
 export function costMicrosForUsage(
   model: string,
   usage: {
@@ -61,28 +25,11 @@ export function costMicrosForUsage(
     cacheReadInputTokens?: number;
   },
 ): number {
-  const rates = ratesForModel(model);
-  const cacheWrite = usage.cacheCreationInputTokens ?? 0;
-  const cacheRead = usage.cacheReadInputTokens ?? 0;
-  const promptTokens = usage.inputTokens + cacheWrite + cacheRead;
-  const useLong = rates.longPromptThreshold !== undefined && promptTokens > rates.longPromptThreshold;
-  const inRate = useLong ? (rates.longInputPerMillionUsd ?? rates.inputPerMillionUsd) : rates.inputPerMillionUsd;
-  const outRate = useLong ? (rates.longOutputPerMillionUsd ?? rates.outputPerMillionUsd) : rates.outputPerMillionUsd;
-  const cwRate = useLong ? (rates.longCacheWritePerMillionUsd ?? rates.cacheWritePerMillionUsd) : rates.cacheWritePerMillionUsd;
-  const crRate = useLong ? (rates.longCacheReadPerMillionUsd ?? rates.cacheReadPerMillionUsd) : rates.cacheReadPerMillionUsd;
-  const total =
-    usage.inputTokens * inRate +
-    usage.outputTokens * outRate +
-    cacheWrite * cwRate +
-    cacheRead * crRate;
-  return Math.ceil(total);
+  return costMicros(ratesForModel(model), usage);
 }
 
-// Conservative upper bound on a single call's cost in micro-dollars: UTF-8 byte length is an upper
-// bound on input token count, and max_tokens bounds the output tokens the API can bill.
-export function worstCaseMicros(model: string, system: string, request: string, maxOutputTokens: number): number {
-  const maxInputTokens = Buffer.byteLength(system, 'utf8') + Buffer.byteLength(request, 'utf8') + 256;
-  return Math.max(1, costMicrosForUsage(model, { inputTokens: maxInputTokens, outputTokens: maxOutputTokens }));
+export function worstCaseMicros(model: string, system: string, request: string, maxOutputTokens: number, outputSchema?: Record<string, unknown>): number {
+  return worstCaseCallMicros(ratesForModel(model), { system, request, outputSchema }, maxOutputTokens);
 }
 
 export interface MessagesClient {
@@ -122,7 +69,8 @@ export interface ClaudeApiSendSpec {
   maxOutputTokens: number;
   purpose: string;
   outputSchema?: Record<string, unknown>;
-  effort?: 'low' | 'medium' | 'high';
+  // Omitted means low, this planner's long-standing setting; 'none' sends no effort at all.
+  effort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
   timeoutMs?: number;
   signal?: AbortSignal;
   createClient?: (apiKey: string) => MessagesClient;
@@ -145,7 +93,7 @@ export async function sendWithClaudeApi(spec: ClaudeApiSendSpec): Promise<Claude
     throw new ClaudeApiError('Anthropic API key is missing');
   }
   spec.signal?.throwIfAborted();
-  const maxMicros = worstCaseMicros(spec.model, spec.system, spec.request, spec.maxOutputTokens);
+  const maxMicros = worstCaseMicros(spec.model, spec.system, spec.request, spec.maxOutputTokens, spec.outputSchema);
   const reservation = spec.spendCap.reservePlanningCall(maxMicros, spec.purpose);
   if (!reservation.allowed || reservation.reservationId === null) {
     throw new SpendCapError(reservation.reason ?? 'AI daily spend cap reached');
@@ -164,7 +112,7 @@ export async function sendWithClaudeApi(spec: ClaudeApiSendSpec): Promise<Claude
         system: spec.system,
         messages: [{ role: 'user', content: spec.request }],
         output_config: {
-          effort: spec.effort ?? 'low',
+          ...(spec.effort === 'none' ? {} : { effort: spec.effort ?? 'low' }),
           ...(spec.outputSchema ? { format: { type: 'json_schema', schema: spec.outputSchema } } : {}),
         },
       },

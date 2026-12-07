@@ -1,8 +1,8 @@
 // The slow planning lane from the command line: check Claude CLI readiness, run a session plan
-// (default claude-cli, or --mode claude-api / --mode jev-only), inspect today's plans, or check
+// (default claude-cli, or --mode claude-api / --mode providers / --mode jev-only), inspect today's plans, or check
 // scheduled markets. Never places any order.
 //   npm run plan -- status
-//   npm run plan -- run --market us [--mode claude-cli|claude-api|jev-only] [--trigger manual|scheduled|jev-escalation]
+//   npm run plan -- run --market us [--mode claude-cli|claude-api|providers|jev-only] [--trigger manual|scheduled|jev-escalation]
 //   npm run plan -- show [--market uk|us]
 //   npm run plan -- schedule
 import { mkdirSync } from 'node:fs';
@@ -21,6 +21,8 @@ import type { PlannerMode } from '../src/planner/config.ts';
 import { claudeState, installedClaude } from '../src/planner/claude-cli.ts';
 import { openPlannerStore } from '../src/planner/store.ts';
 import { runSessionPlan } from '../src/planner/agents.ts';
+import { DEFAULT_LLM_CONFIG_PATH, loadLlmConfig } from '../src/llm/config.ts';
+import { credentialKeyReader } from '../src/llm/keys.ts';
 import { admitEscalation, dueScheduledMarkets } from '../src/planner/scheduler.ts';
 import type { PlanTrigger } from '../src/planner/schema.ts';
 
@@ -30,6 +32,7 @@ const { values, positionals } = parseArgs({
     data: { type: 'string', default: 'data' },
     config: { type: 'string', default: DEFAULT_PLANNER_CONFIG_PATH },
     'risk-config': { type: 'string', default: DEFAULT_CONFIG_PATH },
+    'llm-config': { type: 'string', default: DEFAULT_LLM_CONFIG_PATH },
     'market-db': { type: 'string' },
     market: { type: 'string', default: 'us' },
     mode: { type: 'string' },
@@ -78,6 +81,16 @@ try {
     console.log(`Claude CLI: ${cli.state} (${cli.account ?? 'none'}) - ${cli.note}`);
     console.log(`Jev escalations today (${today}): ${plannerStore.escalationsOn(today)} of ${riskConfig.maxEscalationsPerDay}`);
     console.log(`Due scheduled markets now: ${dueScheduledMarkets(plannerStore, config, now()).join(', ') || 'none'}`);
+    try {
+      const llm = loadLlmConfig(values['llm-config']);
+      console.log(`LLM routes (config/llm.json, Fable ${llm.allowFableModels ? 'allowed' : 'excluded'}):`);
+      for (const route of Object.values(llm.roles)) {
+        console.log(`  ${route.role}: ${route.provider}${route.endpoint ? ` ${route.endpoint}` : ''} ${route.model}, effort ${route.effort}, up to ${route.maxOutputTokens} output tokens, ${route.family} family`);
+      }
+    } catch (error) {
+      console.error(`LLM config refused: ${(error as Error).message}`);
+      process.exitCode = 2;
+    }
   } else if (command === 'schedule') {
     const due = dueScheduledMarkets(plannerStore, config, now());
     console.log(JSON.stringify({ at: now().toISOString(), day: londonDate(now()), due }, null, 2));
@@ -111,8 +124,11 @@ try {
         if (stocks.length === 0) throw new RangeError(`No watched stocks matched market=${market}${values.symbol ? ` symbol=${values.symbol}` : ''}`);
         const snapshots = stocks.map(s => buildSnapshot(marketStore, s, now()));
         const apiKey = config.mode === 'claude-api' ? readAnthropicKey(Entry, process.env) : null;
+        const llmConfig = config.mode === 'providers' ? loadLlmConfig(values['llm-config']) : undefined;
         const plan = await runSessionPlan({
           config,
+          llmConfig,
+          readLlmKey: credentialKeyReader(Entry),
           store: plannerStore,
           market,
           trigger,

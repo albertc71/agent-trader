@@ -16,6 +16,8 @@ import { ClaudeApiError, sendWithClaudeApi, SpendCapError, worstCaseMicros } fro
 import { buildJevFallbackPlan } from './jev-fallback.ts';
 import { buildAnalystContext, runSessionPlan, runTradingAgentsPipeline, sessionPlanJsonSchema } from './agents.ts';
 import { admitEscalation, dueScheduledMarkets } from './scheduler.ts';
+import { parseLlmConfig } from '../llm/config.ts';
+import type { FetchLike } from '../llm/http.ts';
 
 function withTempDir<T>(fn: (dir: string) => Promise<T> | T): Promise<T> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agt-planner-test-'));
@@ -612,4 +614,53 @@ test('Spec Anthropic key copy: handles empty, whitespace, trailing newline, and 
   const fail = copyAnthropicKey(FailingEntry, 'sk-ant-secret-456');
   assert.equal(fail.code, 4);
   assert.ok(!fail.message.includes('sk-ant-secret-456'));
+});
+
+test('Spec providers mode: the planner runs analysts on OpenAI, researchers on xAI and the portfolio manager on Gemini, and falls back to Jev when a key is missing', async () => {
+  const llmConfig = parseLlmConfig({
+    allowFableModels: false,
+    baseUrls: { openai: 'http://127.0.0.1:7101/v1', xai: 'http://127.0.0.1:7102/v1', google: 'http://127.0.0.1:7103/v1beta' },
+    roles: {
+      analyst: { provider: 'openai', model: 'gpt-6-luna', effort: 'none', maxOutputTokens: 4096 },
+      researcher: { provider: 'xai', model: 'grok-4.3', effort: 'low', maxOutputTokens: 4096 },
+      manager: { provider: 'google', model: 'gemini-4-neon', effort: 'medium', maxOutputTokens: 8192 },
+    },
+  });
+  const report = JSON.stringify({ summary: 'ok', keyPoints: ['p'] });
+  const plan = JSON.stringify({
+    marketView: 'Constructive.',
+    noTradeReasons: [],
+    stocks: { AAPL: { rating: 'Buy', conviction: 0.6, thesis: 'Breakout.', entryCondition: 'breakout_above_prior_high', invalidation: 'Below 197.', positionSharePct: 3 } },
+  });
+  const hosts: string[] = [];
+  const fetch: FetchLike = async (url) => {
+    hosts.push(new URL(url).port);
+    const responses = { status: 'completed', model: 'm', output: [{ type: 'message', content: [{ type: 'output_text', text: report }] }], usage: { input_tokens: 100, output_tokens: 20 } };
+    const gemini = { candidates: [{ content: { parts: [{ text: plan }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 80 }, modelVersion: 'gemini-4-neon' };
+    return { status: 200, body: new Response(JSON.stringify(url.includes('7103') ? gemini : responses)).body };
+  };
+  await withTempDir(async (dir) => {
+    const riskStore = openRiskStore(path.join(dir, 'risk.sqlite'));
+    try {
+      const spendCap = createSpendCap({ config: loadRiskConfig(), store: riskStore, now: () => new Date('2026-12-07T14:05:00.000Z') });
+      const cfg = { ...loadPlannerConfig(), mode: 'providers' as const, fallbackToJev: true };
+      const keys: Record<string, string> = { openai: 'sk-o', xai: 'xai-k', google: 'g-k' };
+      const base = { config: cfg, market: 'us' as const, trigger: 'manual' as const, snapshots: [makeSnapshot('AAPL', 'US')], now: () => new Date('2026-12-07T14:05:00.000Z'), spendCap, llmConfig, fetch };
+
+      const ok = await runSessionPlan({ ...base, readLlmKey: route => keys[route.provider] ?? null });
+      assert.equal(ok.mode, 'providers');
+      assert.equal(ok.stocks.AAPL.rating, 'Buy');
+      // 3 analysts (OpenAI), bull, bear and research manager (xAI), then the portfolio manager (Gemini).
+      assert.deepEqual(hosts, ['7101', '7101', '7101', '7102', '7102', '7102', '7103']);
+      assert.equal(ok.usage.calls, 7);
+      assert.equal(ok.usage.costMicros, spendCap.spentToday());
+
+      const missing = await runSessionPlan({ ...base, readLlmKey: route => (route.provider === 'google' ? null : keys[route.provider]) });
+      assert.equal(missing.mode, 'jev-only');
+      assert.equal(missing.fallbackFrom, 'providers');
+      assert.match(missing.marketView, /providers unavailable/);
+    } finally {
+      riskStore.close();
+    }
+  });
 });

@@ -118,3 +118,44 @@ export const copyTypesafeKey = (Entry: EntryConstructor, raw: string | undefined
   copyKey(Entry, raw, 'TYPESAFE_API_KEY', TYPESAFE_ENTRY, 'TypeSafe');
 export const copyAnthropicKey = (Entry: EntryConstructor, raw: string | undefined) =>
   copyKey(Entry, raw, 'ANTHROPIC_API_KEY', ANTHROPIC_ENTRY, 'Anthropic API');
+
+// Keys for the provider-agnostic LLM layer. Unlike the entries above, these are read from Credential
+// Manager only: an environment variable is copied in once by npm run keys:store-llm and never read
+// at run time, so no key lives in a shell profile or a dotenv file.
+export const LLM_KEY_ENTRIES = Object.freeze({
+  'anthropic-api': ANTHROPIC_ENTRY,
+  openai: 'openai-api-key',
+  xai: 'xai-api-key',
+  google: 'google-api-key',
+});
+export type KeyedProvider = keyof typeof LLM_KEY_ENTRIES;
+
+export const LLM_KEY_ENV = Object.freeze({
+  'anthropic-api': 'ANTHROPIC_API_KEY',
+  openai: 'OPENAI_API_KEY',
+  xai: 'XAI_API_KEY',
+  google: 'GEMINI_API_KEY',
+});
+export const COMPATIBLE_KEY_ENV = 'LLM_API_KEY';
+
+const ENDPOINT_NAME = /^[a-z][a-z0-9-]{0,39}$/;
+
+export function llmKeyEntry(provider: KeyedProvider | 'openai-compatible', endpoint?: string): string {
+  if (provider === 'openai-compatible') {
+    if (!endpoint || !ENDPOINT_NAME.test(endpoint)) throw new Error('An OpenAI-compatible key needs its endpoint name');
+    return `openai-compatible-${endpoint}-api-key`;
+  }
+  if (!Object.hasOwn(LLM_KEY_ENTRIES, provider)) throw new Error(`No key entry for provider ${provider}`);
+  return LLM_KEY_ENTRIES[provider];
+}
+
+export function readLlmKey(Entry: EntryConstructor, provider: KeyedProvider | 'openai-compatible', endpoint?: string): string | null {
+  const stored = new Entry(SERVICE, llmKeyEntry(provider, endpoint)).getPassword();
+  return usable(stored) ? stored : null;
+}
+
+export function copyLlmKey(Entry: EntryConstructor, raw: string | undefined, provider: KeyedProvider | 'openai-compatible', endpoint?: string): CopyResult {
+  const envName = provider === 'openai-compatible' ? COMPATIBLE_KEY_ENV : LLM_KEY_ENV[provider];
+  const label = provider === 'openai-compatible' ? `OpenAI-compatible ${endpoint}` : provider;
+  return copyKey(Entry, raw, envName, llmKeyEntry(provider, endpoint), label);
+}

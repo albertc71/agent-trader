@@ -1,6 +1,6 @@
 import { RATINGS } from '../risk/config.ts';
 import type { Rating } from '../risk/config.ts';
-import type { PlannerMode } from './config.ts';
+import type { LlmPlannerMode, PlannerMode } from './config.ts';
 
 // Fixed menu of entry conditions a session plan may permit. The fast lane (Jev + code) checks
 // whether the live chart matches the permitted entry condition.
@@ -42,7 +42,7 @@ export interface SessionPlan {
   generatedAt: string;
   trigger: PlanTrigger;
   mode: PlannerMode;
-  fallbackFrom?: 'claude-cli' | 'claude-api';
+  fallbackFrom?: LlmPlannerMode;
   marketView: string;
   noTradeReasons: string[];
   stocks: Record<string, PlannedStock>;
@@ -84,7 +84,7 @@ export interface PlanEnvelope {
   generatedAt: string;
   trigger: PlanTrigger;
   mode: PlannerMode;
-  fallbackFrom?: 'claude-cli' | 'claude-api';
+  fallbackFrom?: LlmPlannerMode;
   symbols: string[];
   usage: PlanUsage;
 }

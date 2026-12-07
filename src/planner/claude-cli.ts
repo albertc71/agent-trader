@@ -23,6 +23,8 @@ export interface ClaudeCliSendSpec {
   model: string;
   maxOutputBytes: number;
   outputSchema?: Record<string, unknown>;
+  // Omitted or 'none' leaves the effort to Claude Code's own default.
+  effort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -100,7 +102,7 @@ export function installedClaude(env: NodeJS.ProcessEnv = process.env, configDir?
   return { command: ['claude'], env: { ...kept, CLAUDE_CONFIG_DIR: configDir } };
 }
 
-export function claudeArgs(system: string, model: string, outputSchema?: Record<string, unknown>): string[] {
+export function claudeArgs(system: string, model: string, outputSchema?: Record<string, unknown>, effort?: ClaudeCliSendSpec['effort']): string[] {
   const args = [
     '-p',
     '--output-format', 'json',
@@ -112,6 +114,7 @@ export function claudeArgs(system: string, model: string, outputSchema?: Record<
     '--system-prompt', system,
   ];
   if (outputSchema) args.push('--json-schema', JSON.stringify(outputSchema));
+  if (effort && effort !== 'none') args.push('--effort', effort);
   return args;
 }
 
@@ -345,7 +348,7 @@ export async function sendWithClaudeCli(program: ClaudeProgram, spec: ClaudeCliS
   const limits = spec.signal ? AbortSignal.any([spec.signal, timeout.signal]) : timeout.signal;
   const stdoutLimit = spec.maxOutputBytes * 6 + 256 * 1024;
   try {
-    const run = await inScratch(cwd => runProgram(program, claudeArgs(spec.system, spec.model, spec.outputSchema), {
+    const run = await inScratch(cwd => runProgram(program, claudeArgs(spec.system, spec.model, spec.outputSchema, spec.effort), {
       cwd,
       stdin: spec.request,
       signal: limits,

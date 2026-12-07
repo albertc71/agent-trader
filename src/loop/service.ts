@@ -16,6 +16,7 @@ import type { Finnhub } from '../news/finnhub.ts';
 import { RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
 import type { Intent, Journal, Lookups } from '../orders/journal.ts';
 import { runSessionPlan } from '../planner/agents.ts';
+import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
 import type { PlanTrigger, SessionPlan } from '../planner/schema.ts';
 import { admitEscalation, dueScheduledMarkets } from '../planner/scheduler.ts';
@@ -45,6 +46,9 @@ export interface TradingServiceOptions {
   edgar: Edgar | null;
   jevScreener: JevScreener | null;
   anthropicApiKey?: string | null;
+  // providers planner mode: config/llm.json and the Credential Manager reader for its keys.
+  llmConfig?: LlmConfig;
+  readLlmKey?: (route: Route) => string | null;
   stocks?: readonly WatchedStock[];
   haltFile: string;
   clock?: Clock;
@@ -136,6 +140,8 @@ export function createTradingService(options: TradingServiceOptions) {
     edgar,
     jevScreener,
     anthropicApiKey = null,
+    llmConfig,
+    readLlmKey,
     stocks = WATCHLIST,
     haltFile,
     clock = systemClock,
@@ -385,6 +391,8 @@ export function createTradingService(options: TradingServiceOptions) {
         snapshots,
         store: plannerStore,
         apiKey: anthropicApiKey,
+        llmConfig,
+        readLlmKey,
         spendCap,
         now: nowDate,
       });

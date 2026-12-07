@@ -2,6 +2,7 @@ import type { Snapshot } from '../market/snapshot.ts';
 import { emptyUsage, MAX_POSITION_SHARE_PCT, parseSessionPlan } from './schema.ts';
 import type { EntryCondition, PlanTrigger, SessionPlan } from './schema.ts';
 import type { Rating } from '../risk/config.ts';
+import type { LlmPlannerMode } from './config.ts';
 
 export interface JevSignal {
   symbol: string;
@@ -32,7 +33,7 @@ export function buildJevFallbackPlan(input: {
   market: 'uk' | 'us';
   generatedAt: string;
   trigger: PlanTrigger;
-  fallbackFrom?: 'claude-cli' | 'claude-api';
+  fallbackFrom?: LlmPlannerMode;
   snapshots: Snapshot[];
   jevSignals?: Record<string, JevSignal>;
   allowBuys?: boolean;

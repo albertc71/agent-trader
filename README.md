@@ -105,6 +105,7 @@ The slow planning lane (`src/planner/`) runs TradingAgents v0.7.1 roles to produ
 - **Modes** (`config/planner.json`):
   - `claude-cli` (default): runs the installed Claude Code CLI (`claude -p` with tools off, `--setting-sources ""`, `--strict-mcp-config`, `--no-session-persistence`, no API-key or cloud-provider env vars) on the `claude.ai` first-party subscription.
   - `claude-api`: runs via `@anthropic-ai/sdk` with structured outputs (`output_config.format` and `output_config.effort`) using `ANTHROPIC_API_KEY` or Credential Manager entry `anthropic-api-key` (`npm run keys:store-claude`), reserving worst-case micro-dollars and settling actual token usage against `aiDailySpendCapUsd` (US$3/day) in `data/risk.sqlite`.
+  - `providers`: routes each role (`analyst`, `researcher`, `manager`) to the provider, model and effort named in `config/llm.json` (see LLM providers below), so one session can mix Claude, ChatGPT, Grok, Gemini and OpenAI-compatible models.
   - `jev-only`: deterministic/Jev-only fallback from code-computed indicators, buckets, and Jev screening signals. Also used automatically when `fallbackToJev` is true and the primary mode is unavailable or capped. No command supplies plan-time Jev signals yet, so with `jevFallbackCanPermitBuys` set to `false` (default) `jev-only` and fallback plans hold every stock; set `"jevFallbackCanPermitBuys": true` in `config/planner.json` or pass `--allow-jev-buys` / `--no-allow-jev-buys` to `npm run plan -- run` to let chart setups rate `Overweight` while order-time Jev `entry_match` and the 8 risk gates still check every buy.
 - **Roles & inputs**: per stock, 3 analysts (`claude-haiku-5-5` / `haiku`: technical, news, fundamentals) -> bull/bear researchers and research manager (`claude-sonnet-5-5` / `sonnet`) -> one portfolio manager per session (`claude-opus-5-5` / `opus`). Analysts receive only code-computed numbers, buckets, and dated news/filings, never open-web URLs or tools.
 - **Schedule & escalations**: `npm run plan -- schedule` reports which weekday sessions (`07:30` UK and `14:00` US `Europe/London` time) are currently due; `npm start` runs due sessions automatically on that schedule. Jev escalations are capped atomically at `maxEscalationsPerDay` in `config/risk.json` (default 4 per London day).
@@ -115,6 +116,29 @@ npm run plan -- schedule
 npm run plan -- run --market us --mode claude-cli
 npm run plan -- show --market us
 ```
+
+`cliModels` and `apiModels` refuse any Fable model, and `cliModels` refuses the `best` and `default` aliases, which Claude Code can resolve to Fable.
+
+### LLM providers
+
+`src/llm/` is the provider-agnostic layer every agent call can go through. `config/llm.json` gives each role a route: `provider`, `model`, `effort` and `maxOutputTokens`. `npm run plan -- status` prints the routes, or why the file was refused.
+
+| Provider | Models it can name | How it is called | Credential Manager entry |
+| --- | --- | --- | --- |
+| `claude-cli` | `haiku`, `sonnet`, `opus` or a full id | the installed `claude -p`, tools off, on the person's own Claude plan (no charge per call) | none |
+| `anthropic-api` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` | Messages API, `output_config.format` and `output_config.effort` | `anthropic-api-key` |
+| `openai` | `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra` | Responses API, `text.format` JSON schema (strict), `reasoning.effort`, `max_output_tokens`, `store: false` | `openai-api-key` |
+| `xai` | `grok-4.7`, `grok-4.3` | Responses API at `api.x.ai`, as for `openai` | `xai-api-key` |
+| `google` | `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.8-flash` | Gemini API `generateContent`, `responseJsonSchema`, `thinkingConfig.thinkingLevel`, `maxOutputTokens` (thinking included) | `google-api-key` |
+| `openai-compatible` | any model priced under its endpoint | Chat Completions at the endpoint's `baseUrl`, `response_format` JSON schema, `max_tokens` | `openai-compatible-<endpoint>-api-key`, when `needsKey` |
+
+- **Spend**: every paid route reserves its worst-case cost on the same US$3/day cap as the Claude API before any request leaves the computer (prompt bytes, output schema bytes and `maxOutputTokens` at the model's price) and then settles the charge from the usage the vendor reports. An answer without usage is charged its whole reservation; a 4xx refusal other than 408 or 429 releases it; any other failure keeps it. Prices live in `src/llm/models.ts`, as each vendor published them on 7 Dec 2026, including the long-prompt rates of OpenAI (above 272K prompt tokens), xAI (from 200K) and Claude Haiku (above 100K). A model with no price is refused. An `openai-compatible` endpoint declares its own prices per model under `endpoints.<name>.prices` (0 for a model on this computer).
+- **Effort**: `none` (no effort setting sent), `low`, `medium`, `high` or `xhigh`. `max` is refused. `claude-cli` passes it as `--effort`.
+- **Fable**: any model whose name contains `fable`, and the `claude-cli` aliases `best` and `default`, are refused unless `allowFableModels` is `true`; an answer whose reported model is a Fable model is refused too, unless opted in. Paid Fable models have no price, so they stay refused even then.
+- **No tools**: requests ask only for JSON matching the call's schema and never carry tools.
+- **Author and Validator**: the roles `strategyAuthor` and `adversarialValidator` must use different provider families (`anthropic` for both Claude providers, `openai`, `xai`, `google`, or an endpoint's own `family`), so the Validator does not share the Author's blind spots. The shipped file pairs a Gemini author with a Claude validator for the research work still to be built.
+- **Addresses**: `baseUrls` may move `openai`, `xai` or `google` to another address, and each endpoint has its own `baseUrl`; a key is only ever sent over https, or plain http to `127.0.0.1` or `localhost`.
+- **Keys**: `npm run keys:store-llm -- <provider>` copies `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` into Credential Manager, and `npm run keys:store-llm -- openai-compatible <endpoint>` copies `LLM_API_KEY`; each prints the entry name only. Routes read their keys from Credential Manager alone, never from the environment or a file.
 
 ## Trading loop and dashboard
 

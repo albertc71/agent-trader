@@ -1,10 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { assertModelAllowed } from '../llm/models.ts';
 
 export const DEFAULT_PLANNER_CONFIG_PATH = fileURLToPath(new URL('../../config/planner.json', import.meta.url));
 
-export const PLANNER_MODES = ['claude-cli', 'claude-api', 'jev-only'] as const;
+// providers routes each role by config/llm.json to any provider; claude-cli and claude-api keep
+// every role on one Claude route.
+export const PLANNER_MODES = ['claude-cli', 'claude-api', 'providers', 'jev-only'] as const;
 export type PlannerMode = typeof PLANNER_MODES[number];
+export type LlmPlannerMode = Exclude<PlannerMode, 'jev-only'>;
 
 export interface RoleModels {
   analyst: string;
@@ -45,7 +49,7 @@ function asObject(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function parseModels(value: unknown, label: string): RoleModels {
+function parseModels(value: unknown, label: string, provider: 'claude-cli' | 'anthropic-api'): RoleModels {
   const obj = asObject(value, label);
   const roles = ['analyst', 'researcher', 'manager'] as const;
   for (const key of Object.keys(obj)) {
@@ -57,6 +61,7 @@ function parseModels(value: unknown, label: string): RoleModels {
     if (typeof model !== 'string' || !MODEL_NAME.test(model)) {
       throw new RangeError(`${label}.${role} must be a valid Claude model name or alias`);
     }
+    assertModelAllowed(provider, model, false);
     out[role] = model;
   }
   return out;
@@ -132,8 +137,8 @@ export function parsePlannerConfig(value: unknown): PlannerConfig {
     mode: obj.mode as PlannerMode,
     fallbackToJev: obj.fallbackToJev,
     jevFallbackCanPermitBuys: obj.jevFallbackCanPermitBuys,
-    cliModels: parseModels(obj.cliModels, 'cliModels'),
-    apiModels: parseModels(obj.apiModels, 'apiModels'),
+    cliModels: parseModels(obj.cliModels, 'cliModels', 'claude-cli'),
+    apiModels: parseModels(obj.apiModels, 'apiModels', 'anthropic-api'),
     maxOutputTokens: parseTokens(obj.maxOutputTokens),
     schedule: parseSchedule(obj.schedule),
     timeoutMs: obj.timeoutMs,

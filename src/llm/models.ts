@@ -1,0 +1,145 @@
+// Providers, provider families, the model guards and the strict price registry shared by every
+// LLM caller. A paid model with no price here (or, for an OpenAI-compatible endpoint, in its own
+// config entry) is refused before any call, so the daily spend cap never meets an unpriced charge.
+
+export const PROVIDERS = ['anthropic-api', 'claude-cli', 'openai', 'xai', 'google', 'openai-compatible'] as const;
+export type Provider = typeof PROVIDERS[number];
+
+// Two routes in the same family share a vendor's training and blind spots, so a Strategy Author
+// and its Adversarial Validator must come from different families.
+export const BUILT_IN_FAMILY: Record<Exclude<Provider, 'openai-compatible'>, string> = {
+  'anthropic-api': 'anthropic',
+  'claude-cli': 'anthropic',
+  openai: 'openai',
+  xai: 'xai',
+  google: 'google',
+};
+
+// 'none' sends no effort setting, for models that take none. 'max' is refused everywhere: its cost
+// curve is the steepest and it is never needed for planning.
+export const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
+export type Effort = typeof EFFORTS[number];
+
+export class ModelPolicyError extends Error {}
+
+const FABLE = /fable/i;
+// claude -p resolves these aliases to whatever model is newest or default, which can be Fable.
+const OPEN_CLAUDE_ALIASES = new Set(['best', 'default']);
+
+export function isFableModel(model: string): boolean {
+  return FABLE.test(model);
+}
+
+export function assertModelAllowed(provider: Provider, model: string, allowFable: boolean): void {
+  if (!allowFable && isFableModel(model)) {
+    throw new ModelPolicyError(`Fable models are excluded (${provider} ${model}); set allowFableModels to use one deliberately`);
+  }
+  if (!allowFable && provider === 'claude-cli' && OPEN_CLAUDE_ALIASES.has(model.toLowerCase())) {
+    throw new ModelPolicyError(`claude-cli model alias ${model} can resolve to a Fable model; name haiku, sonnet, opus or a full model id`);
+  }
+}
+
+export function parseEffort(value: unknown, label: string): Effort {
+  if (typeof value === 'string' && value.toLowerCase() === 'max') {
+    throw new ModelPolicyError(`${label} effort max is not allowed; use low, medium, high or xhigh`);
+  }
+  if (typeof value !== 'string' || !(EFFORTS as readonly string[]).includes(value)) {
+    throw new RangeError(`${label} effort must be one of ${EFFORTS.join(', ')}`);
+  }
+  return value as Effort;
+}
+
+export interface ModelRates {
+  inputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+  cacheWritePerMillionUsd: number;
+  cacheReadPerMillionUsd: number;
+  // Every token of a request whose prompt has at least this many tokens is billed at the long rates.
+  longFromPromptTokens?: number;
+  longInputPerMillionUsd?: number;
+  longOutputPerMillionUsd?: number;
+  longCacheWritePerMillionUsd?: number;
+  longCacheReadPerMillionUsd?: number;
+}
+
+const rates = (input: number, output: number, cacheRead: number, cacheWrite = input): ModelRates => ({
+  inputPerMillionUsd: input,
+  outputPerMillionUsd: output,
+  cacheWritePerMillionUsd: cacheWrite,
+  cacheReadPerMillionUsd: cacheRead,
+});
+
+const withLong = (base: ModelRates, from: number, input: number, output: number, cacheRead: number, cacheWrite = input): ModelRates => ({
+  ...base,
+  longFromPromptTokens: from,
+  longInputPerMillionUsd: input,
+  longOutputPerMillionUsd: output,
+  longCacheWritePerMillionUsd: cacheWrite,
+  longCacheReadPerMillionUsd: cacheRead,
+});
+
+// USD per 1M tokens as each vendor published them, read 7 Dec 2026: Anthropic's 5.5 rates, the
+// OpenAI standard tier (long rates above 272K prompt tokens), xAI (long rates from 200K prompt
+// tokens) and the Gemini API paid tier. Gemini 3.8 Flash is priced at its 1 Jan 2027 rate, the
+// higher of its two published rates. Vendors bill reasoning and thinking tokens as output.
+// Fable models carry no price, so even with allowFableModels a paid Fable call is refused.
+const REGISTRY: Record<Exclude<Provider, 'openai-compatible' | 'claude-cli'>, Record<string, ModelRates>> = {
+  'anthropic-api': {
+    'claude-haiku-5-5': withLong(rates(0.10, 0.50, 0.01, 0.125), 100_001, 0.50, 2.50, 0.05, 0.625),
+    'claude-sonnet-5-5': rates(2.00, 10.00, 0.20, 2.50),
+    'claude-opus-5-5': rates(4.00, 20.00, 0.40, 5.00),
+  },
+  openai: {
+    'gpt-6-luna': withLong(rates(0.10, 0.50, 0.01), 272_001, 0.20, 0.75, 0.02),
+    'gpt-6.1-terra': withLong(rates(1.00, 5.00, 0.05), 272_001, 2.00, 7.50, 0.10),
+    'gpt-6.2-sol': withLong(rates(2.00, 10.00, 0.10), 272_001, 4.00, 15.00, 0.20),
+    'gpt-6.2-astra': withLong(rates(8.00, 40.00, 0.40), 272_001, 16.00, 60.00, 0.80),
+  },
+  xai: {
+    'grok-4.7': withLong(rates(2.00, 6.00, 0.50), 200_000, 4.00, 12.00, 1.00),
+    'grok-4.3': withLong(rates(1.25, 2.50, 0.20), 200_000, 2.50, 5.00, 0.40),
+  },
+  google: {
+    'gemini-4-neon': rates(3.00, 15.00, 0.15),
+    'gemini-4-carbon': rates(4.00, 20.00, 0.20),
+    'gemini-4-hydrogen': rates(1.50, 7.50, 0.075),
+    'gemini-3.8-flash': rates(1.50, 7.50, 0.15),
+  },
+};
+
+export function registeredRates(provider: Provider, model: string): ModelRates | null {
+  if (provider === 'openai-compatible' || provider === 'claude-cli') return null;
+  const table = REGISTRY[provider];
+  return Object.hasOwn(table, model) ? table[model] : null;
+}
+
+export interface Usage {
+  // Uncached prompt tokens.
+  inputTokens: number;
+  // Every generated token, reasoning and thinking included.
+  outputTokens: number;
+  cacheCreationInputTokens?: number;
+  cacheReadInputTokens?: number;
+}
+
+// Micro-dollars = tokens * USD per 1M tokens, since 1 USD is 1,000,000 micro-dollars.
+export function costMicros(model: ModelRates, usage: Usage): number {
+  const cacheWrite = usage.cacheCreationInputTokens ?? 0;
+  const cacheRead = usage.cacheReadInputTokens ?? 0;
+  const promptTokens = usage.inputTokens + cacheWrite + cacheRead;
+  const long = model.longFromPromptTokens !== undefined && promptTokens >= model.longFromPromptTokens;
+  const inRate = long ? (model.longInputPerMillionUsd ?? model.inputPerMillionUsd) : model.inputPerMillionUsd;
+  const outRate = long ? (model.longOutputPerMillionUsd ?? model.outputPerMillionUsd) : model.outputPerMillionUsd;
+  const cwRate = long ? (model.longCacheWritePerMillionUsd ?? model.cacheWritePerMillionUsd) : model.cacheWritePerMillionUsd;
+  const crRate = long ? (model.longCacheReadPerMillionUsd ?? model.cacheReadPerMillionUsd) : model.cacheReadPerMillionUsd;
+  return Math.ceil(usage.inputTokens * inRate + usage.outputTokens * outRate + cacheWrite * cwRate + cacheRead * crRate);
+}
+
+// The most one call can be billed: UTF-8 bytes bound the prompt's token count from above (every
+// token is at least one byte) and the call's own output limit bounds what it may generate. The
+// output schema is sent with the prompt, so its bytes count too.
+export function worstCaseCallMicros(model: ModelRates, prompt: { system: string; request: string; outputSchema?: Record<string, unknown> }, maxOutputTokens: number): number {
+  const schemaBytes = prompt.outputSchema ? Buffer.byteLength(JSON.stringify(prompt.outputSchema), 'utf8') : 0;
+  const maxInputTokens = Buffer.byteLength(prompt.system, 'utf8') + Buffer.byteLength(prompt.request, 'utf8') + schemaBytes + 256;
+  return Math.max(1, costMicros(model, { inputTokens: maxInputTokens, outputTokens: maxOutputTokens }));
+}

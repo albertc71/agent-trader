@@ -22,6 +22,8 @@ import { openPlannerStore } from '../src/planner/store.ts';
 import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../src/risk/config.ts';
 import { openRiskStore } from '../src/risk/store.ts';
 import { createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../src/secrets.ts';
+import { loadLlmConfig } from '../src/llm/config.ts';
+import { credentialKeyReader } from '../src/llm/keys.ts';
 
 const { values } = parseArgs({
   options: {
@@ -52,6 +54,8 @@ mkdirSync(dataDir, { recursive: true });
 
 const riskConfig = loadRiskConfig(values['risk-config']);
 const plannerConfig = loadPlannerConfig(values['planner-config']);
+// A refused config/llm.json stops the start rather than planning on routes nobody checked.
+const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig() : undefined;
 
 let broker: ReturnType<typeof createEtoroBroker>;
 let finnhub: ReturnType<typeof createFinnhub> | null = null;
@@ -159,6 +163,8 @@ const service = createTradingService({
   edgar,
   jevScreener,
   anthropicApiKey,
+  llmConfig,
+  readLlmKey: values.fixtures ? undefined : credentialKeyReader(Entry),
   haltFile: join(dataDir, 'HALT'),
   maxOrderCents,
   clock: customClock,

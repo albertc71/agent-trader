@@ -1,7 +1,12 @@
 import { londonDate } from '../risk/store.ts';
 import type { Snapshot, TaggedItem } from '../market/snapshot.ts';
 import { RATINGS } from '../risk/config.ts';
-import type { PlannerConfig, PlannerMode } from './config.ts';
+import type { LlmPlannerMode, PlannerConfig, PlannerMode } from './config.ts';
+import { loadLlmConfig, requireRoutes } from '../llm/config.ts';
+import type { LlmConfig, Route } from '../llm/config.ts';
+import { createLlmCaller } from '../llm/caller.ts';
+import type { FetchLike } from '../llm/http.ts';
+import { isFableModel, ModelPolicyError } from '../llm/models.ts';
 import { claudeState, installedClaude, sendWithClaudeCli } from './claude-cli.ts';
 import type { ClaudeCliSendSpec, ClaudeProgram } from './claude-cli.ts';
 import { sendWithClaudeApi } from './claude-api.ts';
@@ -242,6 +247,91 @@ export interface RunSessionPlanOptions {
   apiKey?: string | null;
   spendCap?: SpendCap;
   sendApi?: typeof sendWithClaudeApi;
+  // providers mode: the routes of config/llm.json (read from disk when omitted), the Credential
+  // Manager reader for their keys, and the HTTP transport.
+  llmConfig?: LlmConfig;
+  readLlmKey?: (route: Route) => string | null;
+  fetch?: FetchLike;
+}
+
+const PLANNER_ROLES = ['analyst', 'researcher', 'manager'] as const;
+
+async function readyClaude(options: RunSessionPlanOptions): Promise<ClaudeProgram> {
+  const program = options.claudeProgram === undefined ? installedClaude() : options.claudeProgram;
+  const state = await (options.checkCliState ?? claudeState)(program, options.signal);
+  if (state.state !== 'ready') throw new Error(state.note);
+  return program!;
+}
+
+async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'us'): Promise<AgentCaller> {
+  const llm = options.llmConfig ?? loadLlmConfig();
+  const routes = requireRoutes(llm, PLANNER_ROLES);
+  if (!options.readLlmKey && Object.values(routes).some(route => route.needsKey)) {
+    throw new Error('No Credential Manager reader was given for provider keys');
+  }
+  const usesCli = Object.values(routes).some(route => route.provider === 'claude-cli');
+  const claudeProgram = usesCli ? await readyClaude(options) : null;
+  return createLlmCaller({
+    routes,
+    allowFableModels: llm.allowFableModels,
+    spendCap: options.spendCap,
+    readKey: options.readLlmKey ?? (() => null),
+    purposePrefix: `planner:${market}`,
+    timeoutMs: options.config.timeoutMs,
+    maxOutputBytes: options.config.maxOutputBytes,
+    signal: options.signal,
+    claudeProgram,
+    sendCli: options.sendCli,
+    sendApi: options.sendApi,
+    fetch: options.fetch,
+  });
+}
+
+async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, market: 'uk' | 'us'): Promise<AgentCaller> {
+  const { config } = options;
+  if (mode === 'providers') return providersCaller(options, market);
+  if (mode === 'claude-cli') {
+    const program = await readyClaude(options);
+    const sendCli = options.sendCli ?? sendWithClaudeCli;
+    return {
+      async call(spec) {
+        const res = await sendCli(program, {
+          system: spec.system,
+          request: spec.request,
+          model: config.cliModels[spec.role],
+          outputSchema: spec.outputSchema,
+          maxOutputBytes: config.maxOutputBytes,
+          timeoutMs: config.timeoutMs,
+          signal: options.signal,
+        });
+        if (isFableModel(res.model)) throw new ModelPolicyError(`Claude Code answered with Fable model ${res.model}, which is excluded`);
+        return { text: res.text, usage: { ...res.usage, costMicros: 0 } };
+      },
+    };
+  }
+  if (!options.apiKey) throw new Error('Anthropic API key is not configured');
+  if (!options.spendCap) throw new Error('SpendCap is required for claude-api mode');
+  const apiKey = options.apiKey;
+  const spendCap = options.spendCap;
+  const sendApi = options.sendApi ?? sendWithClaudeApi;
+  return {
+    async call(spec) {
+      const apiSpec: ClaudeApiSendSpec = {
+        apiKey,
+        spendCap,
+        model: config.apiModels[spec.role],
+        system: spec.system,
+        request: spec.request,
+        maxOutputTokens: config.maxOutputTokens[spec.role],
+        purpose: `planner:${market}:${spec.name}`,
+        outputSchema: spec.outputSchema,
+        timeoutMs: config.timeoutMs,
+        signal: options.signal,
+      };
+      const res = await sendApi(apiSpec);
+      return { text: res.text, usage: res.usage };
+    },
+  };
 }
 
 export async function runSessionPlan(options: RunSessionPlanOptions): Promise<SessionPlan> {
@@ -260,89 +350,10 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
     return saveAndReturn(buildJevFallbackPlan({ date, market, generatedAt, trigger, snapshots, jevSignals, allowBuys: config.jevFallbackCanPermitBuys }));
   }
 
-  if (config.mode === 'claude-cli') {
-    const program = options.claudeProgram === undefined ? installedClaude() : options.claudeProgram;
-    const checkState = options.checkCliState ?? claudeState;
-    const sendCli = options.sendCli ?? sendWithClaudeCli;
-    try {
-      const state = await checkState(program, options.signal);
-      if (state.state !== 'ready') throw new Error(state.note);
-      const caller: AgentCaller = {
-        async call(spec) {
-          const res = await sendCli(program!, {
-            system: spec.system,
-            request: spec.request,
-            model: config.cliModels[spec.role],
-            outputSchema: spec.outputSchema,
-            maxOutputBytes: config.maxOutputBytes,
-            timeoutMs: config.timeoutMs,
-            signal: options.signal,
-          });
-          return { text: res.text, usage: { ...res.usage, costMicros: 0 } };
-        },
-      };
-      const plan = await runTradingAgentsPipeline({
-        caller,
-        date,
-        market,
-        generatedAt,
-        trigger,
-        mode: 'claude-cli',
-        snapshots,
-        jevSignals,
-      });
-      return saveAndReturn(plan);
-    } catch (error) {
-      if (options.signal?.aborted || !config.fallbackToJev) throw error;
-      return saveAndReturn(buildJevFallbackPlan({
-        date,
-        market,
-        generatedAt,
-        trigger,
-        fallbackFrom: 'claude-cli',
-        snapshots,
-        jevSignals,
-        allowBuys: config.jevFallbackCanPermitBuys,
-        reason: `claude-cli fallback: ${(error as Error).message}`,
-      }));
-    }
-  }
-
-  // config.mode === 'claude-api'
-  const sendApi = options.sendApi ?? sendWithClaudeApi;
+  const mode = config.mode;
   try {
-    if (!options.apiKey) throw new Error('Anthropic API key is not configured');
-    if (!options.spendCap) throw new Error('SpendCap is required for claude-api mode');
-    const apiKey = options.apiKey;
-    const spendCap = options.spendCap;
-    const caller: AgentCaller = {
-      async call(spec) {
-        const apiSpec: ClaudeApiSendSpec = {
-          apiKey,
-          spendCap,
-          model: config.apiModels[spec.role],
-          system: spec.system,
-          request: spec.request,
-          maxOutputTokens: config.maxOutputTokens[spec.role],
-          purpose: `planner:${market}:${spec.name}`,
-          outputSchema: spec.outputSchema,
-          timeoutMs: config.timeoutMs,
-          signal: options.signal,
-        };
-        const res = await sendApi(apiSpec);
-        return { text: res.text, usage: res.usage };
-      },
-    };
-    const plan = await runTradingAgentsPipeline({
-      caller,
-      date,
-      market,
-      generatedAt,
-      trigger,
-      mode: 'claude-api',
-      snapshots,
-      jevSignals,
-    });
+    const caller = await modeCaller(options, mode, market);
+    const plan = await runTradingAgentsPipeline({ caller, date, market, generatedAt, trigger, mode, snapshots, jevSignals });
     return saveAndReturn(plan);
   } catch (error) {
     if (options.signal?.aborted || !config.fallbackToJev) throw error;
@@ -351,11 +362,11 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
       market,
       generatedAt,
       trigger,
-      fallbackFrom: 'claude-api',
+      fallbackFrom: mode,
       snapshots,
       jevSignals,
       allowBuys: config.jevFallbackCanPermitBuys,
-      reason: `claude-api fallback: ${(error as Error).message}`,
+      reason: `${mode} fallback: ${(error as Error).message}`,
     }));
   }
 }
