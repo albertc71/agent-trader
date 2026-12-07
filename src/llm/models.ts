@@ -15,7 +15,10 @@ export const BUILT_IN_FAMILY: Record<Exclude<Provider, 'openai-compatible'>, str
   google: 'google',
 };
 
-// 'none' turns reasoning off where the model allows it, and otherwise sends no effort setting. 'max' is refused everywhere: its cost
+// 'none' turns reasoning off on the OpenAI and xAI models that allow it. On Claude routes and
+// compatible endpoints it sends no effort setting, so the model runs at its own default effort
+// (medium on Opus 5.5 and Haiku 5.5, high on Sonnet 5.5, Claude Code's own default for claude -p),
+// not with reasoning off. 'max' is refused everywhere: its cost
 // curve is the steepest and it is never needed for planning.
 export const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
 export type Effort = typeof EFFORTS[number];
