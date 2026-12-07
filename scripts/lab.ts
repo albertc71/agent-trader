@@ -85,7 +85,7 @@ switch (command) {
     const delisted = manifest.securities.filter(security => security.delisted).length;
     console.log(`Imported ${manifest.securities.length} stocks (${delisted} delisted), ${manifest.securities.reduce((sum, s) => sum + s.bars, 0)} bars, ${manifest.firstDate ?? '-'} to ${manifest.lastDate ?? '-'}`);
     console.log(`Dataset digest ${manifest.digest}`);
-    if (!manifest.survivorshipFree) console.log('WARNING: the universe lists no delisted stock, so backtests on it see only survivors');
+    if (!manifest.survivorshipFree) console.log('WARNING: no delisted stock was accepted, so backtests on this dataset see only survivors');
     for (const item of manifest.quarantined) console.log(`QUARANTINED ${item.file}: ${item.reasons.slice(0, 5).join('; ')}${item.reasons.length > 5 ? `; and ${item.reasons.length - 5} more` : ''}`);
     break;
   }
