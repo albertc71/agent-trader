@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
-import type { BrokerAdapter, Fill, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
+import type { BrokerAdapter, ClosedPosition, Fill, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
 
 // Every order intent is written to SQLite before it is sent, and what is sent is the saved copy, so
 // a caller changing its own object later cannot send something other than what was saved. An
@@ -44,7 +44,15 @@ export interface Intent {
   updatedAt: string;
 }
 
-export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio'>;
+export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio' | 'closedPositions'>;
+
+// The states of a close the app sent that show no order was made, so the position cannot have
+// been closed by it.
+const CLOSE_NEVER_EXECUTED = ['refused', 'rejected', 'cancelled'];
+
+// eToro's closed-trade history reaches back less than a year.
+const HISTORY_DAYS = 364;
+const DAY_MS = 86_400_000;
 
 // Files written before instrument keys existed came from the eToro-only build: their open subjects
 // read instrument:1001 and their payloads carry eToro's numeric instrumentId.
@@ -116,6 +124,21 @@ CREATE TABLE IF NOT EXISTS operator_actions (
   reason TEXT NOT NULL,
   from_state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS venue_closes (
+  position_id INTEGER PRIMARY KEY,
+  open_intent_id TEXT NOT NULL REFERENCES intents(id),
+  instrument TEXT NOT NULL,
+  units REAL NOT NULL,
+  close_rate REAL NOT NULL,
+  closed_at TEXT NOT NULL,
+  exit TEXT NOT NULL CHECK (exit IN ('stop-loss', 'take-profit', 'other')),
+  stop_loss_rate REAL,
+  take_profit_rate REAL,
+  net_profit_usd REAL NOT NULL,
+  fees_usd REAL NOT NULL,
+  realized_pnl_cents INTEGER NOT NULL,
+  recorded_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS attributions (
   intent_id TEXT PRIMARY KEY REFERENCES intents(id),
   strategy_id TEXT,
@@ -142,16 +165,20 @@ export interface Attribution {
   plannerConfigSha256?: string | null;
 }
 
+// A close the venue made itself, at a position's stop loss or take profit or in the venue's own app,
+// has no intent, order number or conversion rate: intentId, orderId and conversionRate are null, its
+// exitReason is venue-stop-loss, venue-take-profit or venue-other, its realized P&L is the venue's
+// own net profit, and its strategy, plan and code and config are its buy's.
 export interface FillRow {
-  intentId: string;
+  intentId: string | null;
   kind: 'open' | 'close';
   symbol: string | null;
-  orderId: number;
+  orderId: number | null;
   positionId: number;
   instrument: InstrumentKey;
   price: number;
   units: number;
-  conversionRate: number;
+  conversionRate: number | null;
   feesUsd: number;
   executedAt: string;
   slippageBps: number | null;
@@ -326,18 +353,62 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   function fills(limit = 50): FillRow[] {
-    const rows = db.prepare(`SELECT f.*, a.strategy_id, a.plan_seq, a.entry_condition, a.conviction, a.exit_reason, a.git_head,
-        a.risk_config_sha256, a.planner_config_sha256,
-        COALESCE(json_extract(i.payload, '$.symbol'), (SELECT json_extract(oi.payload, '$.symbol') FROM intents oi
-          WHERE oi.kind = 'open' AND oi.position_id = f.position_id LIMIT 1)) AS symbol
-      FROM fills f JOIN intents i ON i.id = f.intent_id LEFT JOIN attributions a ON a.intent_id = f.intent_id
-      ORDER BY f.executed_at DESC, f.intent_id DESC LIMIT ?`).all(limit) as Record<string, any>[];
-    return rows.map(row => ({ intentId: row.intent_id, kind: row.kind, symbol: row.symbol ?? null, orderId: row.order_id, positionId: row.position_id,
-      instrument: row.instrument, price: row.price, units: row.units, conversionRate: row.conversion_rate, feesUsd: row.fees_usd,
+    const rows = db.prepare(`SELECT * FROM (
+        SELECT f.intent_id, f.kind, f.order_id, f.position_id, f.instrument, f.price, f.units, f.conversion_rate, f.fees_usd, f.executed_at,
+          f.slippage_bps, f.realized_pnl_cents, a.strategy_id, a.plan_seq, a.entry_condition, a.conviction, a.exit_reason, a.git_head,
+          a.risk_config_sha256, a.planner_config_sha256,
+          COALESCE(json_extract(i.payload, '$.symbol'), (SELECT json_extract(oi.payload, '$.symbol') FROM intents oi
+            WHERE oi.kind = 'open' AND oi.position_id = f.position_id LIMIT 1)) AS symbol
+        FROM fills f JOIN intents i ON i.id = f.intent_id LEFT JOIN attributions a ON a.intent_id = f.intent_id
+        UNION ALL
+        SELECT NULL, 'close', NULL, v.position_id, v.instrument, v.close_rate, v.units, NULL, v.fees_usd, v.closed_at,
+          NULL, v.realized_pnl_cents, a.strategy_id, a.plan_seq, NULL, NULL, 'venue-' || v.exit, a.git_head,
+          a.risk_config_sha256, a.planner_config_sha256, json_extract(o.payload, '$.symbol')
+        FROM venue_closes v JOIN intents o ON o.id = v.open_intent_id LEFT JOIN attributions a ON a.intent_id = v.open_intent_id)
+      ORDER BY executed_at DESC, COALESCE(intent_id, 'venue:' || position_id) DESC LIMIT ?`).all(limit) as Record<string, any>[];
+    return rows.map(row => ({ intentId: row.intent_id ?? null, kind: row.kind, symbol: row.symbol ?? null, orderId: row.order_id ?? null, positionId: row.position_id,
+      instrument: row.instrument, price: row.price, units: row.units, conversionRate: row.conversion_rate ?? null, feesUsd: row.fees_usd,
       executedAt: row.executed_at, slippageBps: row.slippage_bps ?? null, realizedPnlCents: row.realized_pnl_cents ?? null,
       strategyId: row.strategy_id ?? null, planSeq: row.plan_seq ?? null, entryCondition: row.entry_condition ?? null, conviction: row.conviction ?? null,
       exitReason: row.exit_reason ?? null, gitHead: row.git_head ?? null, riskConfigSha256: row.risk_config_sha256 ?? null,
       plannerConfigSha256: row.planner_config_sha256 ?? null }));
+  }
+
+  // A filled buy whose position the venue reports closed, with no close recorded and no close the
+  // app sent for it that may have executed. Such a position was closed by the venue itself, at its
+  // stop loss or take profit or in the venue's own app, and waits for the venue's history to list it.
+  const AWAITING = `SELECT o.* FROM intents o WHERE o.kind = 'open' AND o.state = 'filled-closed' AND o.position_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM venue_closes v WHERE v.position_id = o.position_id)
+    AND NOT EXISTS (SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id
+      AND c.state NOT IN (${CLOSE_NEVER_EXECUTED.map(() => '?').join(',')}))`;
+  const awaitingAll = db.prepare(`${AWAITING} ORDER BY o.created_at, o.id`);
+  const awaitingOne = db.prepare(`${AWAITING} AND o.position_id = ? LIMIT 1`);
+  function awaitingCloseRecord(): Intent[] {
+    return (awaitingAll.all(...CLOSE_NEVER_EXECUTED) as Record<string, any>[]).map(toIntent);
+  }
+
+  const insertVenueClose = db.prepare(`INSERT INTO venue_closes (position_id, open_intent_id, instrument, units, close_rate, closed_at, exit,
+    stop_loss_rate, take_profit_rate, net_profit_usd, fees_usd, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  // The check that the position still waits and the write share one transaction, so a close the
+  // app sends for it meanwhile, or another run recording it, leaves it unrecorded here.
+  function recordVenueClose(closed: ClosedPosition) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = awaitingOne.get(...CLOSE_NEVER_EXECUTED, closed.positionId) as Record<string, any> | undefined;
+      // A position number whose buy named another instrument is not this buy's position.
+      if (row && intentInstrument(toIntent(row).payload) === closed.instrument) {
+        insertVenueClose.run(closed.positionId, row.id, closed.instrument, closed.units, closed.closeRate, closed.closedAt, closed.exit,
+          closed.stopLossRate, closed.takeProfitRate, closed.netProfitUsd, closed.feesUsd, Math.round(closed.netProfitUsd * 100), stamp());
+      }
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+
+  // The history is read from the day before the earliest waiting buy was saved, so a time zone the
+  // venue dates its history in cannot leave its close out, and never further back than it keeps.
+  function historySince(awaiting: Intent[]): string {
+    const earliest = Math.min(...awaiting.map(intent => Date.parse(intent.createdAt))) - DAY_MS;
+    return new Date(Math.max(earliest, now().getTime() - HISTORY_DAYS * DAY_MS)).toISOString().slice(0, 10);
   }
 
   function get(id: string): Intent | null {
@@ -452,6 +523,17 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         }
       } catch { /* it stays filled, and stays counted, until a later round */ }
     }
+    // The venue's history is read only while a position it closed lacks its close record, and is
+    // matched by position number. A position the history does not list yet waits for a later round.
+    const awaiting = awaitingCloseRecord();
+    if (awaiting.length > 0) {
+      try {
+        const waiting = new Set(awaiting.map(intent => intent.positionId));
+        for (const closed of await broker.closedPositions(historySince(awaiting))) {
+          if (waiting.has(closed.positionId)) recordVenueClose(closed);
+        }
+      } catch { /* the positions keep waiting, and orders list names them, until a later round reads the history */ }
+    }
     return unresolved();
   }
 
@@ -467,7 +549,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return (db.prepare('SELECT * FROM intents ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?').all(limit) as Record<string, any>[]).map(toIntent);
   }
 
-  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills, operatorResolve, operatorActions, events, close: () => db.close() };
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills,
+    awaitingCloseRecord, operatorResolve, operatorActions, events, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

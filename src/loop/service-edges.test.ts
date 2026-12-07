@@ -51,6 +51,7 @@ function vodBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: nu
       return { orderId: 9901 + state.closeCalls };
     },
     async lookupClose() { return { state: 'pending' }; },
+    async closedPositions() { return []; },
     async cancel(_orderId, _requestId, guard) {
       guard?.();
       state.cancelCalls = (state.cancelCalls ?? 0) + 1;
@@ -220,7 +221,8 @@ test('Spec flatten: a halt file freezes flatten; without it the resting buy is c
     async ({ service, journal, riskStore, loopStore, haltFile }) => {
       // A Vodafone buy eToro holds as WaitingForMarket (status 11).
       const resting = await journal.submitOpen({ open: async () => ({ orderId: 55501 }) }, { symbol: 'VOD.L', instrument: etoroKey(7078), units: 10, limitRate: 68.2, stopLossRate: 66.84, takeProfitRate: 70.93 });
-      await journal.reconcile({ lookupOpen: async () => ({ state: 'pending', waitingForMarket: true }), lookupClose: async () => ({ state: 'pending' }), portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }) });
+      await journal.reconcile({ lookupOpen: async () => ({ state: 'pending', waitingForMarket: true }), lookupClose: async () => ({ state: 'pending' }),
+        portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [] });
       assert.equal(journal.get(resting.id)!.state, 'pending');
 
       service.setFlatten(true, 'the dashboard');

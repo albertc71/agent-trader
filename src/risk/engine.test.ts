@@ -317,7 +317,7 @@ function recordingBroker() {
 // eToro's lookup for a limit buy it cancelled with nothing filled: the journal settles the buy, so
 // it holds no stock, cash or position slot afterwards, while it still counts toward the day's orders.
 const CANCELLED_UNFILLED: Lookups = { lookupOpen: async () => ({ state: 'cancelled', executed: false }), lookupClose: async () => ({ state: 'pending' }),
-  portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }) };
+  portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [] };
 
 async function sendUnfilledBuys(engine: RiskEngine, journal: Journal, broker: ReturnType<typeof recordingBroker>, count: number, input = inputs) {
   for (let i = 0; i < count; i++) {
@@ -1451,7 +1451,7 @@ test('Spec size caps: a holding in the same stock as an unsettled order does not
 });
 
 const FILLED_LOOKUPS: Lookups = { lookupOpen: async ({ orderId }) => ({ state: 'filled', orderId, positionId: 3384520392 }), lookupClose: async () => ({ state: 'pending' }),
-  portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }) };
+  portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [] };
 
 test('Spec unsettled orders: a filled buy keeps its stock and cash while portfolios read after the fill do not list it, until eToro says its position closed', async t => {
   const clock = { now: NOW };

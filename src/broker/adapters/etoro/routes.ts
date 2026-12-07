@@ -28,6 +28,7 @@ const ID_LIST = /^[1-9]\d{0,18}(?:,[1-9]\d{0,18}){0,99}$/;
 const SYMBOL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$/;
 const FIELDS = /^[A-Za-z][A-Za-z0-9]*(?:,[A-Za-z][A-Za-z0-9]*){0,29}$/;
 const SMALL_COUNT = /^[1-9]\d{0,2}$/;
+const DATE = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
 
 type QueryRule = { required: Record<string, RegExp>; optional: Record<string, RegExp> };
 const NO_QUERY: QueryRule = { required: {}, optional: {} };
@@ -50,6 +51,10 @@ const rules: readonly Rule[] = Object.freeze([
   { method: 'POST', path: new RegExp(`^/api/v1/trading/execution/demo/market-close-orders/positions/${ID}$`), budget: 'trading', query: NO_QUERY },
   { method: 'GET', path: new RegExp(`^/api/v1/trading/info/demo/close-orders/${ID}$`), budget: 'data', query: NO_QUERY },
   { method: 'PATCH', path: new RegExp(`^/api/v2/trading/demo/positions/${ID}$`), budget: 'data', query: NO_QUERY },
+  // The Demo account's closed trades from minDate to now. eToro's reference also names the Real
+  // account's history at /api/v1/trading/info/trade/history, which stays refused.
+  { method: 'GET', path: /^\/api\/v1\/trading\/info\/trade\/demo\/history$/, budget: 'data',
+    query: { required: { minDate: DATE }, optional: { page: SMALL_COUNT, pageSize: SMALL_COUNT } } },
   { method: 'GET', path: /^\/api\/v1\/market-data\/search$/, budget: 'data',
     query: { required: { fields: FIELDS }, optional: { internalSymbolFull: SYMBOL, pageSize: SMALL_COUNT, pageNumber: SMALL_COUNT } } },
   { method: 'GET', path: /^\/api\/v1\/market-data\/instruments$/, budget: 'data', query: { required: { instrumentIds: ID_LIST }, optional: {} } },
@@ -96,6 +101,11 @@ export const routes = Object.freeze({
   close: (positionId: number): Request => ({ method: 'POST', path: `/api/v1/trading/execution/demo/market-close-orders/positions/${positiveId(positionId)}` }),
   closeLookup: (orderId: number): Request => ({ method: 'GET', path: `/api/v1/trading/info/demo/close-orders/${positiveId(orderId)}` }),
   editPosition: (positionId: number): Request => ({ method: 'PATCH', path: `/api/v2/trading/demo/positions/${positiveId(positionId)}` }),
+  tradeHistory: (minDate: string, page: number, pageSize: number): Request => {
+    if (typeof minDate !== 'string' || !DATE.test(minDate) || !Number.isSafeInteger(page) || page < 1 || page > 999 ||
+        !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 999) throw new TypeError('Invalid history request');
+    return { method: 'GET', path: '/api/v1/trading/info/trade/demo/history', query: { minDate, page: String(page), pageSize: String(pageSize) } };
+  },
   search: (symbol: string, fields: readonly string[]): Request => {
     if (typeof symbol !== 'string' || !SYMBOL.test(symbol)) throw new TypeError('Invalid symbol');
     return { method: 'GET', path: '/api/v1/market-data/search', query: { fields: fields.join(','), internalSymbolFull: symbol } };

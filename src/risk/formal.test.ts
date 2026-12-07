@@ -434,6 +434,7 @@ for (const [name, steps] of RESEND_REPLAYS) {
       lookupOpen: async ({ orderId }) => result === 'filled' ? { state: 'filled', orderId, positionId: 3384520392 } : { state: 'pending', waitingForMarket: false },
       lookupClose: async () => result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
       portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+      closedPositions: async () => [],
     };
     let journal: Journal = openJournal(path, () => NOW);
     const journals = [journal];

@@ -108,6 +108,27 @@ export type CloseState =
   | { state: 'rejected' | 'cancelled'; executed: false }
   | { state: 'filled'; positionId: number; remainingUnits: 0 | 1; fill?: Fill };
 
+// Why a position the venue reports closed was closed: at or past its stop loss, at or past its take
+// profit, or neither, as when a person closes it in the venue's own app.
+export type VenueExit = 'stop-loss' | 'take-profit' | 'other';
+
+// A long position as the venue's own history of closed trades reports it: when and at what rate it
+// closed, the stop and target it carried then, and the venue's net result in US dollars after its fees.
+// The venue's history lists every closed position, those closed by this app's own orders included.
+export interface ClosedPosition {
+  positionId: number;
+  instrument: InstrumentKey;
+  units: number;
+  openRate: number;
+  closeRate: number;
+  closedAt: string;
+  stopLossRate: number | null;
+  takeProfitRate: number | null;
+  exit: VenueExit;
+  netProfitUsd: number;
+  feesUsd: number;
+}
+
 // Market data stays in the venue's own instrument ids (Native); the loop turns them into instrument
 // keys with the adapter's key(). The market store keeps ids as whole numbers in one file for every
 // venue and the loop takes BrokerAdapter<number>, so a venue whose ids are not numbers cannot run
@@ -224,6 +245,9 @@ export interface BrokerAdapter<Native = number> {
   lookupOpen(expected: { orderId: number; instrument: InstrumentKey; symbol?: string }): Promise<OpenState>;
   close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }>;
   lookupClose(orderId: number): Promise<CloseState>;
+  // Every position the venue reports closed from the start of since, a UTC calendar date such as
+  // 2026-12-04, to now.
+  closedPositions(since: string): Promise<ClosedPosition[]>;
   cancel(orderId: number, requestId: string, beforeWrite?: () => void): Promise<{ accepted: true }>;
   editStops(positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }, requestId: string): Promise<{ accepted: true }>;
   search(symbol: string): Promise<Instrument<Native>[]>;

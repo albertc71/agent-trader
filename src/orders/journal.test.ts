@@ -8,8 +8,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from './journal.ts';
-import type { Lookups } from './journal.ts';
-import { createEtoroBroker, parseCloseLookup, parseOpenLookup } from '../broker/adapters/etoro/broker.ts';
+import type { Journal, Lookups } from './journal.ts';
+import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
+import { documentedHistoryTrade } from '../broker/adapters/etoro/documented-history.ts';
 import { RECORDED_CLOSE_ORDER_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
 import type { InstrumentKey, OpenOrder, OpenState } from '../broker/adapter.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
@@ -82,6 +83,7 @@ test('Spec fills: a buy and its close looked up from the recorded Demo answers k
     lookupOpen: async expected => parseOpenLookup(recordedOpenLookup, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }),
     lookupClose: async orderId => parseCloseLookup(recordedCloseLookup, orderId),
     portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: [] }),
+    closedPositions: async () => [],
   };
   const buy = await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
     { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
@@ -127,6 +129,7 @@ test('Spec fills: a close of a buy that kept no fill still names its stock and h
     lookupOpen: async expected => parseOpenLookup(openNoFill, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }),
     lookupClose: async orderId => parseCloseLookup(recordedCloseLookup, orderId),
     portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: [] }),
+    closedPositions: async () => [],
   };
   await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
     { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
@@ -206,6 +209,7 @@ function closeBroker() {
     lookupOpen: async (): Promise<OpenState> => ({ state: 'unknown' }),
     lookupClose: async () => (answers.shift() ?? { state: 'pending' }) as Awaited<ReturnType<Lookups['lookupClose']>>,
     portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+    closedPositions: async () => [],
   };
 }
 
@@ -412,6 +416,7 @@ test('Spec journal: cancel and stop edits are settled by lookup, not by their ac
     lookupOpen: async (): Promise<OpenState> => status === 6 ? { state: 'pending', waitingForMarket: false } : { state: 'cancelled', executed: false },
     lookupClose: async () => ({ state: 'unknown' as const }),
     portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [{ positionId: 3384520391, instrument: 'etoro:1001' as const, units: 0.25, openRate: 238.4, stopLossRate, takeProfitRate: 248.04 }] }),
+    closedPositions: async () => [],
   };
   const cancel = await journal.submitCancel(broker, { orderId: 13902598, instrument: 'etoro:1001', symbol: 'AAPL' });
   const edit = await journal.submitEdit(broker, 3384520391, { stopLossRate: 233.73 });
@@ -430,7 +435,8 @@ test('Spec journal: reconciliation runs every minute', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   let rounds = 0;
-  const reconciler = startReconciler(journal, { lookupOpen: async () => ({ state: 'pending', waitingForMarket: false }), lookupClose: async () => ({ state: 'pending' }), portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }) },
+  const reconciler = startReconciler(journal, { lookupOpen: async () => ({ state: 'pending', waitingForMarket: false }), lookupClose: async () => ({ state: 'pending' }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [] },
     RECONCILE_INTERVAL_MS, () => { rounds++; });
   assert.equal(RECONCILE_INTERVAL_MS, 60_000);
   t.mock.timers.tick(59_999);
@@ -478,6 +484,7 @@ async function runSequence(path: string, kind: Kind, sequence: Step[]) {
       return { state: 'pending' };
     },
     portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+    closedPositions: async () => [],
   };
   // Model of the rule, kept apart from the journal: each sent intent that may have made an order,
   // and whether a lookup by order number can still settle it. The subject is busy while any is open.
@@ -575,6 +582,7 @@ for (const [name, steps] of REPLAYS) {
       lookupClose: async () => result === 'filled' ? { state: 'filled', positionId: 3384520391, remainingUnits: 0 }
         : result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
       portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+      closedPositions: async () => [],
     };
     let journal = openJournal(path);
     const journals = [journal];
@@ -661,10 +669,205 @@ test('Spec journal upgrade: a pre-key open gets its etoro: subject and is looked
     lookupOpen: async expected => { asked.push(expected); return { state: 'filled', orderId: expected.orderId, positionId: 3384520391 }; },
     lookupClose: async () => ({ state: 'unknown' }),
     portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+    closedPositions: async () => [],
   });
   // A filled open is looked up again in the same round to see whether its position has closed.
   assert.ok(asked.length > 0);
   for (const expected of asked) assert.deepEqual(expected, { orderId: 13902598, instrument: 'etoro:1001', symbol: 'AAPL' });
   assert.equal(journal.get('pre-key-1001-accepted')?.state, 'filled');
   journal.close();
+});
+
+// Intent: record the closes eToro makes itself, at a position's attached stop loss or take profit,
+// in the order journal with the close rate, time, exit reason and realized US dollar P&L, so
+// telemetry and the real-money gate do not miss them. The buy is the recorded 4 Dec 2026 AAPL buy;
+// eToro's history rows are in its documented shape (documented-history.ts).
+const VENUE_BUY: OpenOrder = { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 };
+const HELD = { positionId: RECORDED_POSITION_ID, instrument: 'etoro:1001' as const, units: 0.25, openRate: 236.44, stopLossRate: 231.73, takeProfitRate: 245.53 };
+const historyRow = (closeRate: number, closeTimestamp: string) =>
+  documentedHistoryTrade({ positionId: RECORDED_POSITION_ID, closeRate, closeTimestamp, stopLossRate: 231.73, takeProfitRate: 245.53 });
+const placeBuy = (journal: Journal) => journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) }, VENUE_BUY);
+const closesOf = (journal: Journal) => journal.fills().filter(fill => fill.kind === 'close');
+
+// eToro as the journal reads it for the recorded buy: held until closed, then gone from the
+// portfolio with the buy's own lookup answering closed, and in the history once history is set.
+function venue() {
+  const state = { closed: false, history: [] as unknown[], historyReads: [] as string[], historyFails: false };
+  const openLookup = () => {
+    const answer = structuredClone(recordedOpenLookup);
+    answer.positionExecutions[0].state = state.closed ? 'closed' : 'open';
+    return answer;
+  };
+  const lookups: Lookups = {
+    lookupOpen: async expected => parseOpenLookup(openLookup(), { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }),
+    lookupClose: async orderId => parseCloseLookup(recordedCloseLookup, orderId),
+    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: state.closed ? [] : [HELD] }),
+    closedPositions: async since => {
+      state.historyReads.push(since);
+      if (state.historyFails) throw new Error('ECONNRESET');
+      return parseTradeHistory(state.history).trades;
+    },
+  };
+  return { state, lookups };
+}
+
+for (const exit of [
+  // 0.25 x (231.73 - 236.44) = -US$1.1775, which rounds to -173 cents.
+  { closeRate: 231.73, at: '2026-12-04T14:31:05.112Z', reason: 'venue-stop-loss', cents: -173 },
+  // 0.25 x (245.53 - 236.44) = US$2.2725, which rounds to 347 cents.
+  { closeRate: 245.53, at: '2026-12-04T15:02:41.530Z', reason: 'venue-take-profit', cents: 347 },
+]) {
+  test(`Spec venue closes: a ${exit.reason} close is recorded once, with eToro's rate, time and net profit, after its history lists it and across restarts`, async t => {
+    const dir = tempDir(t);
+    const path = join(dir, 'orders.sqlite');
+    const clock = () => new Date('2026-12-04T02:05:00.000Z');
+    const { state, lookups } = venue();
+    let journal = openJournal(path, clock);
+    const buy = await placeBuy(journal);
+    journal.recordAttribution(buy.id, { strategyId: 'plan:claude-api', planSeq: 3, entryCondition: 'breakout_above_prior_high', conviction: 0.8,
+      gitHead: '5719688d1f6bb3d0e1b5c0f8f1e0c2a4b6d8e0f2', riskConfigSha256: 'a'.repeat(64) });
+    await journal.reconcile(lookups);
+    assert.equal(journal.get(buy.id)!.state, 'filled');
+    assert.deepEqual(state.historyReads, [], 'no history read while nothing has closed');
+
+    // eToro closes the position before its history lists the close.
+    state.closed = true;
+    await journal.reconcile(lookups);
+    assert.equal(journal.get(buy.id)!.state, 'filled-closed');
+    assert.deepEqual(closesOf(journal), []);
+    assert.deepEqual(journal.awaitingCloseRecord().map(intent => intent.id), [buy.id]);
+    assert.deepEqual(state.historyReads, ['2026-12-03'], 'read from the day before the buy was saved');
+    const listed = spawnSync(process.execPath, ['scripts/orders.ts', 'list', '--data', dir], { encoding: 'utf8' });
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.match(listed.stdout, new RegExp(`position ${RECORDED_POSITION_ID} closed at eToro, close record not yet read from its trade history \\(buy ${buy.id}, order ${RECORDED_OPEN_ORDER.orderId}\\)`));
+    journal.close();
+
+    state.history = [historyRow(exit.closeRate, exit.at)];
+    journal = openJournal(path, clock);
+    await journal.reconcile(lookups);
+    journal.close();
+    journal = openJournal(path, clock);
+    await journal.reconcile(lookups);
+    assert.deepEqual(closesOf(journal), [{ intentId: null, kind: 'close', symbol: 'AAPL', orderId: null, positionId: RECORDED_POSITION_ID, instrument: 'etoro:1001',
+      price: exit.closeRate, units: 0.25, conversionRate: null, feesUsd: 0, executedAt: exit.at, slippageBps: null, realizedPnlCents: exit.cents,
+      strategyId: 'plan:claude-api', planSeq: 3, entryCondition: null, conviction: null, exitReason: exit.reason,
+      gitHead: '5719688d1f6bb3d0e1b5c0f8f1e0c2a4b6d8e0f2', riskConfigSha256: 'a'.repeat(64), plannerConfigSha256: null }]);
+    assert.deepEqual(journal.awaitingCloseRecord(), []);
+    assert.equal(state.historyReads.length, 2, 'no history read once the close is recorded');
+    journal.close();
+  });
+}
+
+test("Spec venue closes: a position the app closed itself keeps only its own close, though eToro's history lists it too", async t => {
+  const journal = openJournal(join(tempDir(t), 'orders.sqlite'));
+  const { state, lookups } = venue();
+  const buy = await placeBuy(journal);
+  await journal.reconcile(lookups);
+  const close = await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
+  journal.recordAttribution(close.id, { exitReason: 'news-early-exit' });
+  state.closed = true;
+  state.history = [historyRow(235.69, '2026-12-04T02:21:02.947Z')];
+  await journal.reconcile(lookups);
+  await journal.reconcile(lookups);
+  assert.equal(journal.get(buy.id)!.state, 'filled-closed');
+  // 0.25 x (235.69 - 236.44) = -US$0.2075, the app's own close fill.
+  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.price, fill.realizedPnlCents, fill.exitReason]), [[close.id, 235.69, -21, 'news-early-exit']]);
+  assert.deepEqual(state.historyReads, []);
+  journal.close();
+});
+
+test('Spec venue closes: a failed history read, or a row naming another stock under the position number, records nothing and the position keeps waiting', async t => {
+  const journal = openJournal(join(tempDir(t), 'orders.sqlite'));
+  const { state, lookups } = venue();
+  const buy = await placeBuy(journal);
+  await journal.reconcile(lookups);
+  state.closed = true;
+  state.historyFails = true;
+  state.history = [historyRow(231.73, '2026-12-04T14:31:05.112Z')];
+  await journal.reconcile(lookups);
+  assert.deepEqual([closesOf(journal).length, journal.awaitingCloseRecord().map(intent => intent.id)], [0, [buy.id]]);
+  state.historyFails = false;
+  state.history = [{ ...historyRow(231.73, '2026-12-04T14:31:05.112Z'), instrumentId: 1004 }];
+  await journal.reconcile(lookups);
+  assert.deepEqual([closesOf(journal).length, journal.awaitingCloseRecord().map(intent => intent.id)], [0, [buy.id]]);
+  state.history = [historyRow(231.73, '2026-12-04T14:31:05.112Z')];
+  await journal.reconcile(lookups);
+  assert.deepEqual(closesOf(journal).map(fill => [fill.exitReason, fill.realizedPnlCents]), [['venue-stop-loss', -173]]);
+  journal.close();
+});
+
+// Rule: a position the app bought gets at most one close record; a close record from eToro's
+// history only when eToro closed it with no close the app sent that may have executed; and such a
+// position gets exactly that one once the history lists it. Checked over every order of
+// VENUE_DEPTH events after a filled buy, then the history listing it and a round: eToro closing it
+// at its stop, the history listing a close, the app sending a close that eToro fills, refuses, or
+// answers with no answer whether or not it acted, reconcile rounds and restarts.
+type VenueStep = 'venue-closes' | 'history-lists' | 'app-close:filled' | 'app-close:refused' | 'app-close:lost-acted' | 'app-close:lost' | 'round' | 'restart';
+const VENUE_STEPS: VenueStep[] = ['venue-closes', 'history-lists', 'app-close:filled', 'app-close:refused', 'app-close:lost-acted', 'app-close:lost', 'round', 'restart'];
+const VENUE_DEPTH = 4;
+
+async function runVenueSequence(path: string, sequence: VenueStep[]) {
+  const label = sequence.join(' > ');
+  const { state, lookups } = venue();
+  // Model, kept apart from the journal: who closed the position, and whether a close the app sent
+  // may have executed as far as eToro's answers show.
+  let closedBy: 'venue' | 'app' | null = null;
+  let appFilled = false;
+  let appMayHaveClosed = false;
+  let historyRecorded = false;
+  let journal = openJournal(path);
+  const journals = [journal];
+  await placeBuy(journal);
+  await journal.reconcile(lookups);
+  const step = async (event: VenueStep) => {
+    if (event === 'venue-closes') {
+      if (closedBy === null) { closedBy = 'venue'; state.closed = true; }
+    } else if (event === 'history-lists') {
+      if (closedBy !== null) state.history = [closedBy === 'venue' ? historyRow(231.73, '2026-12-04T14:31:05.112Z') : historyRow(235.69, '2026-12-04T02:21:02.947Z')];
+    } else if (event.startsWith('app-close:')) {
+      const outcome = event.slice('app-close:'.length);
+      await journal.submitClose({ close: async () => {
+        const held = closedBy === null;
+        // eToro refuses to close a position it no longer holds; a lost answer says nothing either way.
+        if (outcome === 'refused' || (outcome === 'filled' && !held)) throw new BrokerStatusError(400, null, 'rejected');
+        appMayHaveClosed = true;
+        if (held && (outcome === 'filled' || outcome === 'lost-acted')) { closedBy = 'app'; state.closed = true; appFilled = outcome === 'filled'; }
+        if (outcome === 'filled') return { orderId: RECORDED_CLOSE_ORDER_ID };
+        throw new BrokerUnconfirmedError('connection reset');
+      } }, RECORDED_POSITION_ID, 'etoro:1001').catch(() => undefined);
+    } else if (event === 'restart') {
+      journal = openJournal(path);
+      journals.push(journal);
+    } else {
+      await journal.reconcile(lookups);
+    }
+    const closes = closesOf(journal);
+    assert.ok(closes.length <= 1, `two close records in ${label}`);
+    const fromHistory = closes.filter(fill => fill.intentId === null);
+    if (fromHistory.length > 0) {
+      assert.equal(closedBy, 'venue', `a close from the history for a position the app closed in ${label}`);
+      assert.deepEqual([fromHistory[0].exitReason, fromHistory[0].price, fromHistory[0].realizedPnlCents], ['venue-stop-loss', 231.73, -173], label);
+      if (!historyRecorded) assert.equal(appMayHaveClosed, false, `a close from the history recorded after the app sent a close that may have executed in ${label}`);
+      historyRecorded = true;
+    }
+  };
+  for (const event of sequence) await step(event);
+  await step('history-lists');
+  await step('round');
+  const closes = closesOf(journal);
+  if (closedBy === 'venue' && !appMayHaveClosed) assert.deepEqual(closes.map(fill => fill.intentId), [null], `eToro's close not recorded in ${label}`);
+  else if (appFilled) assert.ok(closes.length === 1 && closes[0].intentId !== null, `the app's own close not recorded alone in ${label}`);
+  else if (closedBy === null) assert.deepEqual(closes, [], label);
+  for (const item of journals) item.close();
+}
+
+test(`Formal verification (bounded, every order of ${VENUE_DEPTH} events over ${VENUE_STEPS.length}, then the history listing and a round): one close record a position, and from eToro's history only when no close the app sent may have executed`, { timeout: 900_000 }, async t => {
+  const dir = tempDir(t);
+  let run = 0;
+  const walk = async (prefix: VenueStep[]): Promise<void> => {
+    if (prefix.length === VENUE_DEPTH) { await runVenueSequence(join(dir, `venue-${run++}.sqlite`), prefix); return; }
+    for (const event of VENUE_STEPS) await walk([...prefix, event]);
+  };
+  await walk([]);
+  assert.equal(run, VENUE_STEPS.length ** VENUE_DEPTH);
 });

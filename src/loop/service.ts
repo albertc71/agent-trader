@@ -195,6 +195,7 @@ export function createTradingService(options: TradingServiceOptions) {
   const reconcilingBroker: Lookups = {
     portfolio: () => broker.portfolio(),
     lookupClose: orderId => broker.lookupClose(orderId),
+    closedPositions: since => broker.closedPositions(since),
     lookupOpen: async expected => {
       const state = await broker.lookupOpen(expected);
       const id = broker.native(expected.instrument);

@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Entry } from '@napi-rs/keyring';
-import { createEtoroBroker, parseCloseLookup, parseOpenLookup } from '../broker/adapters/etoro/broker.ts';
+import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { ETORO_VENUE, etoroInstrumentId, etoroKey } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import type { BrokerAdapter } from '../broker/adapter.ts';
@@ -286,6 +286,8 @@ function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore
       }
       return { state: 'filled' as const, positionId: orderId, remainingUnits: 0 as const };
     },
+    // A recorded closed-trade history answer, read through the same parser as a live one.
+    async closedPositions() { return parseTradeHistory(fx.tradeHistory ?? []).trades; },
     async cancel(_orderId, _reqId, guard) { guard?.(); return { accepted: true as const }; },
     async editStops() { return { accepted: true as const }; },
     async search(symbol: string) { return fx.search?.[symbol] ?? []; },

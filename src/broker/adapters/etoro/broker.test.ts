@@ -5,7 +5,8 @@
 // on 5 Dec 2026, or eToro's reference examples where no live answer was recorded.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createEtoroBroker, parseCloseLookup, parseOpenLookup } from './broker.ts';
+import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from './broker.ts';
+import { documentedHistoryTrade } from './documented-history.ts';
 import { recordedCloseLookup, recordedOpenLookup } from './recorded-lookups.ts';
 import { NotSentError } from '../../errors.ts';
 import type { SendInput } from './transport.ts';
@@ -284,4 +285,60 @@ test('Spec keys: the eToro adapter names its instruments etoro: and its own ids,
   assert.equal(broker.key(1001), 'etoro:1001');
   assert.equal(broker.native('etoro:1001'), 1001);
   for (const key of [...NOT_ETORO, null]) assert.equal(broker.native(key), null, String(key));
+});
+
+// Intent: record the closes eToro makes itself at a position's stop loss or take profit, with the
+// close rate, time, exit reason and realized US dollar P&L. eToro's history names no reason, so a
+// long trade closed at or under its stop is a stop-loss exit, at or over its target a take-profit
+// exit, and anywhere between another close.
+test('Spec venue closes: a closed trade is read with its close rate, time, net profit and the exit its close rate shows', () => {
+  const stops = { stopLossRate: 231.73, takeProfitRate: 245.53 };
+  const { trades, rows } = parseTradeHistory([
+    documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.73, closeTimestamp: '2026-12-04T14:31:05.112Z', ...stops }),
+    documentedHistoryTrade({ positionId: 3653860079, closeRate: 229.95, closeTimestamp: '2026-12-04T14:31:05.112Z', ...stops }),
+    documentedHistoryTrade({ positionId: 3653860080, closeRate: 245.53, closeTimestamp: '2026-12-04T15:02:41.530Z', ...stops }),
+    documentedHistoryTrade({ positionId: 3653860081, closeRate: 247.1, closeTimestamp: '2026-12-04T15:02:41.530Z', ...stops }),
+    documentedHistoryTrade({ positionId: 3653860082, closeRate: 235.69, closeTimestamp: '2026-12-04T02:21:02.947Z', ...stops }),
+  ]);
+  assert.equal(rows, 5);
+  // At the stop, gapped under it, at the target, over it, and between the two.
+  assert.deepEqual(trades.map(trade => [trade.positionId, trade.exit]), [[3653860078, 'stop-loss'], [3653860079, 'stop-loss'],
+    [3653860080, 'take-profit'], [3653860081, 'take-profit'], [3653860082, 'other']]);
+  // 0.25 x (231.73 - 236.44) = -US$1.1775.
+  assert.deepEqual(trades[0], { positionId: 3653860078, instrument: 'etoro:1001', units: 0.25, openRate: 236.44, closeRate: 231.73,
+    closedAt: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53, exit: 'stop-loss', netProfitUsd: -1.1775, feesUsd: 0 });
+});
+
+test('Spec venue closes: a trade without a stop or a target is another close at any rate', () => {
+  const { trades } = parseTradeHistory([{ ...documentedHistoryTrade({ positionId: 3653860078, closeRate: 300, closeTimestamp: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53 }),
+    stopLossRate: 0, takeProfitRate: null }]);
+  assert.deepEqual(trades.map(trade => [trade.exit, trade.stopLossRate, trade.takeProfitRate]), [['other', null, null]]);
+});
+
+// Intent: only long, unleveraged trades are this app's, the only kind its buys open.
+test('Spec venue closes: a short, leveraged or unreadable trade is left out but still counted as a row', () => {
+  const trade = documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.73, closeTimestamp: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53 });
+  const { trades, rows } = parseTradeHistory([{ ...trade, isBuy: false }, { ...trade, leverage: 2 }, { ...trade, closeRate: null },
+    { ...trade, closeTimestamp: 'not a time' }, { ...trade, netProfit: '1.2' }, null, trade]);
+  assert.equal(rows, 7);
+  assert.deepEqual(trades.map(item => item.positionId), [3653860078]);
+  assert.throws(() => parseTradeHistory({ trades: [trade] }), /Incomplete trade history/);
+});
+
+// Intent: the history read stays inside eToro's shared 60-a-minute budget: pages of 100, read on
+// only while a page comes back full, and at most 10 pages a read.
+test('Spec venue closes: the Demo history is read on the Read key from minDate, a page of 100 at a time, until a page is not full', async () => {
+  const page = (first: number, count: number) => Array.from({ length: count }, (_, index) =>
+    documentedHistoryTrade({ positionId: first + index, closeRate: 235.69, closeTimestamp: '2026-12-04T02:21:02.947Z', stopLossRate: 231.73, takeProfitRate: 245.53 }));
+  const { broker, calls } = brokerAnswering(input => input.query!.page === '1' ? page(3653860000, 100) : page(3653870000, 37));
+  const trades = await broker.closedPositions('2026-12-03');
+  assert.equal(trades.length, 137);
+  assert.deepEqual(calls.map(call => [call.method, call.path, call.query]), [
+    ['GET', '/api/v1/trading/info/trade/demo/history', { minDate: '2026-12-03', page: '1', pageSize: '100' }],
+    ['GET', '/api/v1/trading/info/trade/demo/history', { minDate: '2026-12-03', page: '2', pageSize: '100' }]]);
+  for (const call of calls) assert.deepEqual(call.credentials, READ);
+
+  const { broker: long, calls: longCalls } = brokerAnswering(input => page(3653860000 + 100 * Number(input.query!.page), 100));
+  assert.equal((await long.closedPositions('2026-12-03')).length, 1000);
+  assert.equal(longCalls.length, 10);
 });

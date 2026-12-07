@@ -8,9 +8,9 @@ import type { Request } from './routes.ts';
 
 test('Spec allow-list: each route builder produces an allowed request in its budget', () => {
   const built = [routes.portfolio(), routes.eligibility(), routes.open(), routes.openLookup(13902598), routes.cancel(13902598),
-    routes.close(3384520391), routes.closeLookup(13904638), routes.editPosition(3384520391), routes.search('VOD.L', ['instrumentId', 'internalSymbolFull']),
-    routes.instruments([1001, 2045]), routes.rates([1001]), routes.candles(1001, 'OneDay', 5)];
-  assert.deepEqual(built.map(budgetFor), ['data', 'trading', 'trading', 'data', 'trading', 'trading', 'data', 'data', 'data', 'data', 'data', 'data']);
+    routes.close(3384520391), routes.closeLookup(13904638), routes.editPosition(3384520391), routes.tradeHistory('2026-12-03', 1, 100),
+    routes.search('VOD.L', ['instrumentId', 'internalSymbolFull']), routes.instruments([1001, 2045]), routes.rates([1001]), routes.candles(1001, 'OneDay', 5)];
+  assert.deepEqual(built.map(budgetFor), ['data', 'trading', 'trading', 'data', 'trading', 'trading', 'data', 'data', 'data', 'data', 'data', 'data', 'data']);
 });
 
 // Seeded generator: mulberry32.
@@ -34,6 +34,9 @@ const ALLOWED: { request: Request; budget: 'trading' | 'data' }[] = [
   { request: { method: 'GET', path: '/api/v1/trading/info/demo/close-orders/13904638' }, budget: 'data' },
   { request: { method: 'DELETE', path: '/api/v2/trading/execution/demo/orders/13902598' }, budget: 'trading' },
   { request: { method: 'PATCH', path: '/api/v2/trading/demo/positions/3384520391' }, budget: 'data' },
+  // The Demo account's closed-trade history, read to record the closes eToro makes itself at a
+  // position's stop loss or take profit. Its Real twin, /api/v1/trading/info/trade/history, stays refused.
+  { request: { method: 'GET', path: '/api/v1/trading/info/trade/demo/history', query: { minDate: '2026-12-03', page: '1', pageSize: '100' } }, budget: 'data' },
   { request: { method: 'GET', path: '/api/v1/market-data/search', query: { fields: 'instrumentId,internalSymbolFull', internalSymbolFull: 'VOD.L' } }, budget: 'data' },
   { request: { method: 'GET', path: '/api/v1/market-data/instruments', query: { instrumentIds: '1001,2045' } }, budget: 'data' },
   { request: { method: 'GET', path: '/api/v1/market-data/instruments/rates', query: { instrumentIds: '1001' } }, budget: 'data' },
@@ -52,6 +55,8 @@ const KEEPS: ((request: Request, pick: () => number) => Request)[] = [
     `/history/candles/${pick() < 0.5 ? 'asc' : 'desc'}/${INTERVALS[Math.floor(pick() * INTERVALS.length)]}/${1 + Math.floor(pick() * 1000)}`) }),
   (request, pick) => ({ ...request, path: request.path.replace(/\/(?:positions|orders|close-orders|instruments)\/\d+/, match => match.replace(/\d+$/, String(1 + Math.floor(pick() * 1e12)))) }),
   (request, pick) => request.query?.orderId ? { ...request, query: { orderId: String(1 + Math.floor(pick() * 1e12)) } } : request,
+  (request, pick) => request.query?.minDate ? { ...request, query: { minDate: new Date(Date.UTC(2025, 0, 1) + Math.floor(pick() * 730) * 86_400_000).toISOString().slice(0, 10),
+    page: String(1 + Math.floor(pick() * 999)), pageSize: String(1 + Math.floor(pick() * 999)) } } : request,
 ];
 
 // Changes that leave no route the spec lists, whatever route they start from; each returns null
@@ -68,6 +73,8 @@ const BREAKS: ((request: Request, pick: () => number) => Request | null)[] = [
   (request, pick) => ID_IN_PATH.test(request.path) ? { ...request, path: request.path.replace(ID_IN_PATH, `/${['0', '-5', '1.5', 'abc'][Math.floor(pick() * 4)]}`) } : null,
   request => request.query && Object.keys(request.query).some(key => key !== 'internalSymbolFull')
     ? { ...request, query: Object.fromEntries(Object.entries(request.query).filter(([key]) => key === 'internalSymbolFull')) } : null,
+  (request, pick) => request.query?.minDate ? { ...request, query: { ...request.query,
+    ...[{ minDate: '2026-13-01' }, { minDate: '2026-12-3' }, { minDate: '2026/12/03' }, { minDate: '2026-12-03T00:00:00Z' }, { page: '0' }, { pageSize: '1000' }][Math.floor(pick() * 6)] } } : null,
 ];
 
 test('Formal verification (property, seed 20261205, 5000 cases): only spec routes are allowed', () => {

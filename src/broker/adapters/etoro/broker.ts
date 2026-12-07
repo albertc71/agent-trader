@@ -4,7 +4,7 @@
 import { routes } from './routes.ts';
 import type { Credentials, Send } from './transport.ts';
 import { ETORO_VENUE, etoroInstrumentId, etoroKey } from './venue.ts';
-import type { BrokerAdapter, CandleInterval, CandleReply, CloseState, Eligibility, Fill, HeldOrder, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate } from '../../adapter.ts';
+import type { BrokerAdapter, CandleInterval, CandleReply, ClosedPosition, CloseState, Eligibility, Fill, HeldOrder, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate, VenueExit } from '../../adapter.ts';
 import { BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
 import { decimalCents } from '../../../money.ts';
 
@@ -169,6 +169,44 @@ export function parseCloseLookup(answer: unknown, orderId: number): CloseState {
     fill: { price: execution.rate, units: execution.units, at: execution.occurred, conversionRate: execution.conversionRate, feesUsd: 0 } };
 }
 
+// eToro's closed-trade history, each trade as its reference documents it: positionId, instrumentId,
+// isBuy, leverage, units, openRate, closeRate, closeTimestamp, stopLossRate, takeProfitRate,
+// netProfit and fees. Only real, unleveraged long trades are read, the only kind this adapter opens;
+// a trade missing any of these is left out. rows counts every trade in the answer, read or not.
+export function parseTradeHistory(answer: unknown): { trades: ClosedPosition[]; rows: number } {
+  if (!Array.isArray(answer)) throw new TypeError('Incomplete trade history');
+  const trades: ClosedPosition[] = [];
+  for (const item of answer) {
+    const trade = record(item);
+    if (!trade) continue;
+    const positionId = holdingId(trade);
+    const instrumentId = instrumentOf(trade);
+    if (!positiveInt(positionId) || !positiveInt(instrumentId) || trade.isBuy !== true || trade.leverage !== 1 ||
+        !positiveNumber(trade.units) || !positiveNumber(trade.openRate) || !positiveNumber(trade.closeRate) || !time(trade.closeTimestamp) ||
+        typeof trade.netProfit !== 'number' || !Number.isFinite(trade.netProfit)) continue;
+    const stopLossRate = positiveNumber(trade.stopLossRate) ? trade.stopLossRate : null;
+    const takeProfitRate = positiveNumber(trade.takeProfitRate) ? trade.takeProfitRate : null;
+    trades.push({ positionId, instrument: etoroKey(instrumentId), units: trade.units, openRate: trade.openRate, closeRate: trade.closeRate,
+      closedAt: trade.closeTimestamp, stopLossRate, takeProfitRate, exit: venueExit(trade.closeRate, stopLossRate, takeProfitRate),
+      netProfitUsd: trade.netProfit, feesUsd: charge(trade.fees) });
+  }
+  return { trades, rows: answer.length };
+}
+
+// eToro's history names no reason for a close. A stop loss sells at its rate or worse and a take
+// profit at its rate or better, so a long trade closed at or under its stop was stopped out, at or
+// over its target took profit, and anywhere between was closed some other way.
+export function venueExit(closeRate: number, stopLossRate: number | null, takeProfitRate: number | null): VenueExit {
+  if (stopLossRate !== null && closeRate <= stopLossRate) return 'stop-loss';
+  if (takeProfitRate !== null && closeRate >= takeProfitRate) return 'take-profit';
+  return 'other';
+}
+
+// History is read 100 trades a page, at most 10 pages a read; a position on a later page is found
+// by a later read with a later minDate.
+export const HISTORY_PAGE_SIZE = 100;
+export const HISTORY_MAX_PAGES = 10;
+
 export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault }): BrokerAdapter<number> {
   // Orders use only the Demo Write pair. A failure to read it happens before anything is sent.
   async function writeCredentials(): Promise<Credentials> {
@@ -237,6 +275,17 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     return { ...parsed, remainingUnits: remains ? 1 : 0 };
   }
 
+  async function closedPositions(since: string): Promise<ClosedPosition[]> {
+    const credentials = await vault.read();
+    const trades: ClosedPosition[] = [];
+    for (let page = 1; page <= HISTORY_MAX_PAGES; page++) {
+      const read = parseTradeHistory(await send({ ...routes.tradeHistory(since, page, HISTORY_PAGE_SIZE), credentials }));
+      trades.push(...read.trades);
+      if (read.rows < HISTORY_PAGE_SIZE) break;
+    }
+    return trades;
+  }
+
   // eToro's 200 confirms the cancel was accepted, not that the order was cancelled; the order's own
   // lookup settles that.
   async function cancel(orderId: number, requestId: string, beforeWrite?: () => void): Promise<{ accepted: true }> {
@@ -296,5 +345,5 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
   }
 
   return Object.freeze({ ...ETORO_VENUE,
-    portfolio, eligibility, open, lookupOpen, close, lookupClose, cancel, editStops, search, instruments, rates, candles });
+    portfolio, eligibility, open, lookupOpen, close, lookupClose, closedPositions, cancel, editStops, search, instruments, rates, candles });
 }

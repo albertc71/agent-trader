@@ -107,6 +107,9 @@ async function recordedJourney(identity: VenueIdentity) {
     async lookupClose() {
       return { state: 'filled', positionId: 88001, remainingUnits: 0 };
     },
+    async closedPositions() {
+      return [];
+    },
     async cancel() {
       return { accepted: true };
     },
@@ -535,6 +538,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
       return { orderId: 9901 };
     },
     async lookupClose() { return { state: 'filled', positionId: 9001, remainingUnits: 0 }; },
+    async closedPositions() { return []; },
     async cancel() { return { accepted: true }; },
     async editStops() { return { accepted: true }; },
     async search() {
