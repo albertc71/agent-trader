@@ -6,8 +6,6 @@ export {
   CandlestickChartIcon,
   ClipboardListIcon,
   CommandIcon,
-  CpuIcon,
-  GaugeIcon,
   LayoutDashboardIcon,
   OctagonXIcon,
   PlayIcon,
@@ -17,5 +15,4 @@ export {
   SearchIcon,
   ShieldIcon,
   TrendingDownIcon,
-  TriangleAlertIcon,
 } from "lucide-react"
