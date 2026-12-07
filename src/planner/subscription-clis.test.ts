@@ -13,6 +13,7 @@ import { CODEX_DISABLED_FEATURES, codexState, installedCodex, sendWithCodexCli }
 import { GROK_BUILT_IN_TOOLS, grokState, sendWithGrokCli } from './grok-cli.ts';
 import { antigravityState, sendWithAntigravityCli } from './antigravity-cli.ts';
 import type { CliProgram, CliSendSpec } from './cli-process.ts';
+import { oneAtATime } from './subscription-clis.ts';
 
 const SCHEMA = {
   type: 'object',
@@ -197,6 +198,66 @@ test('Spec codex-cli on Windows: the npm shim is found on PATH and its JavaScrip
     assert.deepEqual(installedCodex(env)?.command, [process.execPath, entry]);
     assert.equal(installedCodex({ Path: path.join(dir, 'empty') }), null);
   });
+});
+
+// Bounded: three calls to one CLI, the first with no signal as the planner sends them today and
+// the other two cancellable. Every order of their starts, of finishing each running call and of
+// cancelling each cancellable call is run on the real queue; what is still running at the end
+// is then finished. The bound is 5,946 orders: call 1 contributes S or S F, and calls 2 and 3 each
+// S, S F, S C, S F C or S C F, interleaved in every way.
+test('Formal verification (bounded, every order of start, finish and cancel for 3 calls to one CLI, 5,946 orders): at most one call runs at a time, and every call that is not cancelled runs once', async () => {
+  type Step = { kind: 'start' | 'finish' | 'cancel'; call: number };
+  const cancellable = [false, true, true];
+  const orders: Step[][] = [];
+  const explore = (order: Step[]) => {
+    const started = (call: number) => order.some(step => step.kind === 'start' && step.call === call);
+    const did = (kind: Step['kind'], call: number) => order.some(step => step.kind === kind && step.call === call);
+    if ([0, 1, 2].every(started)) orders.push(order);
+    for (const call of [0, 1, 2]) {
+      if (!started(call)) explore([...order, { kind: 'start', call }]);
+      if (started(call) && !did('finish', call)) explore([...order, { kind: 'finish', call }]);
+      if (started(call) && cancellable[call] && !did('cancel', call)) explore([...order, { kind: 'cancel', call }]);
+    }
+  };
+  explore([]);
+  assert.equal(orders.length, 5946);
+
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  for (const order of orders) {
+    const label = order.map(step => `${step.kind} ${step.call + 1}`).join(', ');
+    let active = 0;
+    let overlapped = false;
+    const runs = [0, 0, 0];
+    const finish: (() => void)[] = [];
+    const done = [0, 1, 2].map(() => new Promise<void>(resolve => { finish.push(resolve); }));
+    const controllers = cancellable.map(can => (can ? new AbortController() : undefined));
+    const outcomes: (string | undefined)[] = [undefined, undefined, undefined];
+    for (const step of order) {
+      if (step.kind === 'start') {
+        const call = step.call;
+        oneAtATime('grok-cli', controllers[call]?.signal, async () => {
+          if (active > 0) overlapped = true;
+          active += 1;
+          runs[call] += 1;
+          await done[call];
+          active -= 1;
+        }).then(() => { outcomes[call] = 'ran'; }, () => { outcomes[call] = 'cancelled'; });
+      }
+      if (step.kind === 'finish') finish[step.call]();
+      if (step.kind === 'cancel') controllers[step.call]!.abort(new Error('cancelled'));
+      await settle();
+    }
+    for (const resolve of finish) resolve();
+    await settle();
+    assert.equal(overlapped, false, `two calls ran at once in ${label}`);
+    for (const call of [0, 1, 2]) {
+      const cancelled = order.some(step => step.kind === 'cancel' && step.call === call);
+      assert.ok(outcomes[call] !== undefined, `call ${call + 1} never settled in ${label}`);
+      if (!cancelled) assert.equal(outcomes[call], 'ran', `call ${call + 1} did not run in ${label}`);
+      assert.ok(runs[call] <= 1, `call ${call + 1} ran twice in ${label}`);
+      assert.equal(runs[call], outcomes[call] === 'ran' ? 1 : 0, `call ${call + 1} ran ${runs[call]} times but ended ${outcomes[call]} in ${label}`);
+    }
+  }
 });
 
 // The lines of `grok --help` (Grok 1.0.104) that name the flags the route uses.

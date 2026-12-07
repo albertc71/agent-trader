@@ -30,6 +30,9 @@ export const sendPlanCli: SendPlanCli = (provider, program, spec) => PLAN_CLIS[p
 
 // Each CLI runs one call at a time across this process: the planner asks for several agents at
 // once, and a plan's CLI holds one sign-in whose usage limits and saved state assume one user.
+// Each call's place in line is the tail it leaves behind, settled only after every call before
+// it; a tail is never removed, since a call that gives up its place still holds the line behind
+// the calls ahead of it.
 const running = new Map<PlanCli, Promise<void>>();
 
 export async function oneAtATime<T>(provider: PlanCli, signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
@@ -57,6 +60,5 @@ export async function oneAtATime<T>(provider: PlanCli, signal: AbortSignal | und
     return await work();
   } finally {
     release();
-    if (running.get(provider) === tail) running.delete(provider);
   }
 }
