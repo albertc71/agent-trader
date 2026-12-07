@@ -2,16 +2,16 @@
 // 1,2,6,11; filled 3; partial 5; rejected 4; cancelled 7,8; terminal 9,10), closed-state-wins and both
 // positionID spellings; opens are limitIOC buys, leverage 1, settlementType real, orderCurrency usd,
 // with stopLossRate and takeProfitRate. Fixtures are eToro's live Demo answers recorded by practice-desk
-// on 5 Dec 2026 and from the closed-trade history on 7 Dec 2026, or eToro's reference examples where
-// no live answer was recorded.
+// on 5 Dec 2026, and from a BARC.L buy's lookups and the closed-trade history on 7 Dec 2026, or eToro's
+// reference examples where no live answer was recorded.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from './broker.ts';
 import { documentedHistoryTrade } from './documented-history.ts';
-import { recordedCloseLookup, recordedHistoryTrade, recordedOpenLookup } from './recorded-lookups.ts';
+import { recordedCloseLookup, recordedHistoryTrade, recordedLondonClosedLookup, recordedLondonOpenLookup, recordedOpenLookup } from './recorded-lookups.ts';
 import { NotSentError } from '../../errors.ts';
 import type { SendInput } from './transport.ts';
-import type { InstrumentKey, OpenOrder } from '../../adapter.ts';
+import type { InstrumentKey, OpenOrder, OpenState } from '../../adapter.ts';
 
 const READ = { app: 'example-public-key', user: 'example-demo-read-key' };
 const WRITE = { app: 'example-public-key', user: 'example-demo-write-key' };
@@ -56,7 +56,7 @@ test('Spec opens: a buy without a stop below and a target above its limit is ref
   assert.equal(calls.length, 0);
 });
 
-test('Practice-desk lesson: a filled buy is confirmed whether its settlement and currency are upper or lower case', async () => {
+test('Practice-desk lesson: a filled buy is confirmed whether its settlement is upper or lower case', async () => {
   const { broker } = brokerAnswering(() => liveFilledBuy);
   assert.deepEqual(await broker.lookupOpen(AAPL_ORDER), { state: 'filled', orderId: 13902598, positionId: 3384520391 });
 });
@@ -138,6 +138,48 @@ test('Spec fills: an open lookup without a readable average price still settles 
   assert.equal(avgPrice, 236.44);
   assert.deepEqual(parseOpenLookup({ ...recordedOpen, positionExecutions: [{ ...execution, openingData: opening }] }, { orderId: 398209780, instrumentId: 1001 }),
     { state: 'filled-closed', positionId: 3653860078 });
+});
+
+// Intent: a filled London buy's open lookup, which eToro quotes in GBX, settles as a US buy does
+// (the follow-up from the live Demo proof of 7 Dec 2026), while an answer that is not the app's buy -
+// another order, instrument, symbol, action, side, settlement, leverage or a second execution, as
+// the approved adapter spec reads them - still settles nothing.
+const LONDON_FILL = { price: 287.4, units: 2.3, at: '2026-12-07T14:38:48Z', conversionRate: 0.012989, feesUsd: 0 };
+const LIVE_LOOKUPS: [string, Record<string, any>, { orderId: number; instrumentId: number; symbol: string }, OpenState][] = [
+  ['AAPL closed', recordedOpenLookup, { orderId: 398209780, instrumentId: 1001, symbol: 'AAPL' },
+    { state: 'filled-closed', positionId: 3653860078, fill: { price: 236.44, units: 0.25, at: '2026-12-04T02:05:06.983Z', conversionRate: 1, feesUsd: 0 } }],
+  ['BARC.L open', recordedLondonOpenLookup, { orderId: 398864599, instrumentId: 2013, symbol: 'BARC.L' },
+    { state: 'filled', orderId: 398864599, positionId: 3654565959, fill: LONDON_FILL }],
+  ['BARC.L closed', recordedLondonClosedLookup, { orderId: 398864599, instrumentId: 2013, symbol: 'BARC.L' },
+    { state: 'filled-closed', positionId: 3654565959, fill: LONDON_FILL }],
+];
+const QUOTE_CURRENCIES = ['USD', 'usd', 'GBX', 'gbx', 'GBp', 'GBP', 'EUR', '', null, undefined];
+const NOT_THE_BUY: [string, (answer: Record<string, any>) => void][] = [
+  ['another order', answer => { answer.orderId += 1; }],
+  ['another instrument', answer => { answer.asset.instrumentId += 1; }],
+  ['another symbol', answer => { answer.asset.symbol = 'VOD.L'; }],
+  ['a close', answer => { answer.action = 'close'; }],
+  ['a sell', answer => { answer.transaction = 'sell'; }],
+  ['a short', answer => { answer.asset.side = 'short'; }],
+  ['a CFD', answer => { answer.asset.settlementType = 'CFD'; }],
+  ['leverage 2', answer => { answer.asset.leverage = 2; }],
+  ['two executions', answer => { answer.positionExecutions.push(structuredClone(answer.positionExecutions[0])); }],
+];
+
+test('Formal verification (bounded, 3 live lookups x 10 quote currencies x 10 identity cases): the quote currency never changes what a lookup settles, and an answer that is not the buy settles nothing', () => {
+  let cases = 0;
+  for (const [name, live, expected, reading] of LIVE_LOOKUPS) {
+    for (const currency of QUOTE_CURRENCIES) {
+      for (const [mismatch, change] of [['the buy', () => {}], ...NOT_THE_BUY] as [string, (answer: Record<string, any>) => void][]) {
+        const answer = structuredClone(live);
+        if (currency === undefined) delete answer.asset.currency; else answer.asset.currency = currency;
+        change(answer);
+        assert.deepEqual(parseOpenLookup(answer, expected), mismatch === 'the buy' ? reading : { state: 'unknown' }, `${name}, currency ${currency}, ${mismatch}`);
+        cases++;
+      }
+    }
+  }
+  assert.equal(cases, 300);
 });
 
 test('Spec closes: a close is sent on the v1 Demo route with its instrument and returns the close order number', async () => {

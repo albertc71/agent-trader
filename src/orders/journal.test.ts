@@ -11,7 +11,8 @@ import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from 
 import type { Journal, Lookups } from './journal.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { documentedHistoryTrade } from '../broker/adapters/etoro/documented-history.ts';
-import { RECORDED_CLOSE_ORDER_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
+import { RECORDED_CLOSE_ORDER_ID, RECORDED_LONDON_ORDER, RECORDED_LONDON_POSITION_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup,
+  recordedLondonClosedLookup, recordedLondonHistoryTrade, recordedLondonOpenLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
 import type { InstrumentKey, OpenOrder, OpenState } from '../broker/adapter.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import { BrokerStatusError, BrokerUnconfirmedError } from '../broker/errors.ts';
@@ -139,6 +140,46 @@ test('Spec fills: a close of a buy that kept no fill still names its stock and h
 
   const rows = journal.fills();
   assert.deepEqual(rows.map(row => [row.kind, row.symbol, row.price, row.realizedPnlCents]), [['close', 'AAPL', 235.69, null]]);
+  journal.close();
+});
+
+// Intent: a filled London buy's open lookup, which eToro quotes in GBX, settles in the order journal
+// as filled with its position and fill, as a US buy does, so its stock is no longer locked and the
+// close eToro later makes is recorded (the follow-up from the live Demo proof of 7 Dec 2026).
+test("Spec fills: a London buy settles from eToro's live lookups with its fill in pence, and eToro's close of it is then recorded", async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const { orderId, instrumentId, symbol, ...sent } = RECORDED_LONDON_ORDER;
+  let lookup: Record<string, any> = recordedLondonOpenLookup;
+  let positions = [{ positionId: RECORDED_LONDON_POSITION_ID, instrument: 'etoro:2013' as InstrumentKey, units: 2.3, openRate: 287.4, stopLossRate: 286.25, takeProfitRate: 288.95 }];
+  let history: unknown[] = [];
+  const lookups: Lookups = {
+    lookupOpen: async expected => parseOpenLookup(lookup, { ...expected, instrumentId }),
+    lookupClose: async () => ({ state: 'unknown' }),
+    portfolio: async () => ({ cashCents: 9_998_767, heldOrders: [], positions }),
+    closedPositions: async () => parseTradeHistory(history).trades,
+  };
+  const buy = await journal.submitOpen({ open: async () => ({ orderId }) }, { symbol, instrument: 'etoro:2013', ...sent });
+
+  assert.deepEqual(await journal.reconcile(lookups), []);
+  assert.equal(journal.get(buy.id)!.state, 'filled');
+  assert.equal(journal.get(buy.id)!.positionId, 3654565959);
+  const [openFill] = journal.fills();
+  // (287.40 - 288.20) / 288.20 = -0.19584%, so -27.76 bps: the buy filled under its limit, both in pence.
+  assert.deepEqual(openFill, { ...openFill, intentId: buy.id, kind: 'open', symbol: 'BARC.L', instrument: 'etoro:2013', orderId: 398864599, positionId: 3654565959,
+    price: 287.4, units: 2.3, conversionRate: 0.012989, feesUsd: 0, executedAt: '2026-12-07T14:38:48Z', slippageBps: -27.76, realizedPnlCents: null });
+
+  // eToro closed the position at its target: the lookup reads closed, the portfolio no longer lists
+  // it and the closed-trade history does.
+  lookup = recordedLondonClosedLookup;
+  positions = [];
+  history = [recordedLondonHistoryTrade];
+  await journal.reconcile(lookups);
+  assert.equal(journal.get(buy.id)!.state, 'filled-closed');
+  const [closeFill] = journal.fills();
+  assert.deepEqual(closeFill, { ...closeFill, intentId: null, kind: 'close', symbol: 'BARC.L', positionId: 3654565959, price: 288.97, units: 2.3,
+    executedAt: '2026-12-07T14:46:04.673Z', exitReason: 'venue-take-profit', realizedPnlCents: 5 });
+  assert.equal(journal.fills().length, 2);
+  assert.deepEqual(journal.awaitingCloseRecord(), []);
   journal.close();
 });
 

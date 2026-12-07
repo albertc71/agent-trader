@@ -133,9 +133,12 @@ export function parseOpenLookup(answer: unknown, expected: { orderId: number; in
   if ((id === REJECTED || CANCELLED.includes(id)) && Array.isArray(executions) && executions.length === 0) return { state: id === REJECTED ? 'rejected' : 'cancelled', executed: false };
   if (id === PARTIAL) return { state: 'partial' };
   const asset = record(response.asset);
+  // asset.currency is the stock's quote currency, not the order's, so it is not checked: the live
+  // Demo lookup of a London buy on 7 Dec 2026 named GBX (pence), and a fill keeps its price in that
+  // unit with eToro's rate to dollars, as Fill says.
   if (![FILLED, ...TERMINAL].includes(id) || response.action !== 'open' || response.transaction !== 'buy' || !asset ||
       asset.instrumentId !== expected.instrumentId || (expected.symbol !== undefined && lower(asset.symbol) !== expected.symbol.toLowerCase()) ||
-      lower(asset.currency) !== 'usd' || asset.side !== 'long' || lower(asset.settlementType) !== 'real' || asset.leverage !== 1 ||
+      asset.side !== 'long' || lower(asset.settlementType) !== 'real' || asset.leverage !== 1 ||
       !Array.isArray(executions) || executions.length !== 1) return { state: 'unknown' };
   const execution = record(executions[0]);
   const positionId = execution && holdingId(execution);
