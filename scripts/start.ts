@@ -200,6 +200,7 @@ const service = createTradingService({
 const dashboard = createDashboardServer(service);
 const address = await dashboard.listen(port);
 console.log(`agent-trader dashboard listening on ${address.url}`);
+console.log(`Kill switch off code for this run: ${dashboard.offCode}`);
 
 let stopping = false;
 async function shutdown(signal: string) {

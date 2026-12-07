@@ -353,6 +353,28 @@ async function recordedJourney(identity: VenueIdentity) {
     const killState = await killRes.json() as any;
     assert.equal(killState.killSwitch.on, true);
 
+    // Intent (Phase 0: harden the dashboard's kill-switch OFF): the page's CSRF token alone cannot
+    // turn trading back on; the console-printed off code can, and each refusal is logged.
+    const switchOff = (extra: Record<string, unknown>) => fetch(`${addr.url}/api/kill-switch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': dashboard.csrfToken },
+      body: JSON.stringify({ on: false, reason: 'e2e-test', ...extra }),
+    });
+    assert.equal((await switchOff({})).status, 403);
+    assert.equal((await switchOff({ offCode: `${dashboard.offCode}x` })).status, 403);
+    assert.equal(service.getState().killSwitch.on, true);
+    assert.deepEqual(loopStore.events(5).filter(e => e.kind === 'dashboard-refused').map(e => e.detail), ['wrong off code', 'no off code given']);
+    const offRes = await switchOff({ offCode: dashboard.offCode });
+    assert.equal(offRes.status, 200);
+    assert.equal(((await offRes.json()) as any).killSwitch.on, false);
+    const onAgain = await fetch(`${addr.url}/api/kill-switch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': dashboard.csrfToken },
+      body: JSON.stringify({ on: true, reason: 'e2e-test' }),
+    });
+    assert.equal(onAgain.status, 200);
+    assert.equal(service.getState().killSwitch.on, true);
+
     await service.flush();
     await service.stop();
     await dashboard.close();

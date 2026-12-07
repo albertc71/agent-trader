@@ -910,6 +910,10 @@ export function createTradingService(options: TradingServiceOptions) {
     loopStore.logEvent(nowIso(), 'kill-switch', null, `Kill switch turned ${on ? 'ON' : 'OFF'}`, reason);
   }
 
+  function noteDashboardRefusal(action: string, detail: string) {
+    loopStore.logEvent(nowIso(), 'dashboard-refused', null, `Dashboard refused ${action}`, detail);
+  }
+
   function getState(): DashboardState {
     const now = nowDate();
     const today = londonDate(now);
@@ -975,6 +979,7 @@ export function createTradingService(options: TradingServiceOptions) {
     tick,
     reconcile: runReconcile,
     setKillSwitch,
+    noteDashboardRefusal,
     getState,
     riskEngine,
   };

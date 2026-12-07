@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { DashboardState } from './service.ts';
@@ -7,6 +7,8 @@ export interface DashboardController {
   getState(): DashboardState;
   setKillSwitch(on: boolean, reason?: string): void;
   tick(): Promise<void>;
+  // Keeps a refused dashboard write, such as a wrong off code, where the operator will see it.
+  noteDashboardRefusal?(action: string, detail: string): void;
 }
 
 const DASHBOARD_HTML = `<!DOCTYPE html>
@@ -294,11 +296,18 @@ async function refresh() {
 
 document.getElementById('kill-btn').addEventListener('click', async (e) => {
   const on = e.currentTarget.dataset.nextOn === 'true';
-  await fetch('/api/kill-switch', {
+  const body = { on, reason: 'dashboard' };
+  if (!on) {
+    const offCode = window.prompt('Enter the off code printed in the console when agent-trader started');
+    if (offCode === null) return;
+    body.offCode = offCode.trim();
+  }
+  const res = await fetch('/api/kill-switch', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF_TOKEN },
-    body: JSON.stringify({ on, reason: 'dashboard' }),
+    body: JSON.stringify(body),
   });
+  if (!res.ok) window.alert((await res.json()).error);
   await refresh();
 });
 
@@ -331,8 +340,15 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
   res.end(JSON.stringify(data));
 }
 
-export function createDashboardServer(controller: DashboardController) {
+// The CSRF token is in the page, so any script that can read the page can send it. Turning the kill
+// switch off also needs the off code, which only the console that started the app shows; turning it
+// on needs no code, so stopping trading is never harder than resuming it.
+export function createDashboardServer(controller: DashboardController, options: { offCode?: string } = {}) {
   const csrfToken = randomBytes(24).toString('hex');
+  const offCode = options.offCode ?? randomBytes(5).toString('hex');
+  const digest = (text: string) => createHash('sha256').update(text).digest();
+  const offCodeDigest = digest(offCode);
+  const offCodeMatches = (given: unknown) => typeof given === 'string' && timingSafeEqual(digest(given), offCodeDigest);
   const htmlWithToken = DASHBOARD_HTML.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
   let boundPort: number | null = null;
 
@@ -377,6 +393,11 @@ export function createDashboardServer(controller: DashboardController) {
           sendJson(res, 400, { error: 'Expected boolean "on"' });
           return;
         }
+        if (!body.on && !offCodeMatches(body.offCode)) {
+          controller.noteDashboardRefusal?.('kill-switch-off', body.offCode === undefined ? 'no off code given' : 'wrong off code');
+          sendJson(res, 403, { error: 'Turning the kill switch off needs the off code printed in the console when agent-trader started' });
+          return;
+        }
         const reason = typeof body.reason === 'string' ? body.reason : 'dashboard';
         controller.setKillSwitch(body.on, reason);
         sendJson(res, 200, controller.getState());
@@ -413,5 +434,5 @@ export function createDashboardServer(controller: DashboardController) {
     });
   }
 
-  return { server, csrfToken, listen, close };
+  return { server, csrfToken, offCode, listen, close };
 }
