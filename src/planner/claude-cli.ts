@@ -1,15 +1,11 @@
 // The Claude subscription route: runs the installed claude CLI once per agent call with tools off,
 // no setting sources, no tool servers, no saved session, and no auto memory, isolating it from any
 // API-key or cloud-provider environment. Never reads, copies, or stores a Claude credential; auth status is asked of claude.
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { answeringModel, asRecord, count, inScratch, missingFlags, runProgram, StartFailure, word } from './cli-process.ts';
+import type { CliProgram, CliResult, Finished } from './cli-process.ts';
 
-export interface ClaudeProgram {
-  command: string[];
-  env: NodeJS.ProcessEnv;
-}
+export type ClaudeProgram = CliProgram;
+export type ClaudeCliResult = CliResult;
 
 export interface ClaudeCliState {
   state: 'ready' | 'off';
@@ -27,17 +23,6 @@ export interface ClaudeCliSendSpec {
   effort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
   timeoutMs?: number;
   signal?: AbortSignal;
-}
-
-export interface ClaudeCliResult {
-  model: string;
-  text: string;
-  usage: {
-    inputTokens: number;
-    outputTokens: number;
-    cacheCreationInputTokens: number;
-    cacheReadInputTokens: number;
-  };
 }
 
 export class ClaudeCliError extends Error {}
@@ -59,6 +44,7 @@ const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/;
 
 const SIGN_IN = 'open Claude Code and sign in there with your Claude account (/login), then try again';
 const NOT_FOUND = 'Claude Code was not found on this computer; install it, or switch planner mode';
+const SCRATCH = 'agent-trader-claude-';
 
 // Only the variables a Windows, macOS or Linux process needs to start, find its own sign-in and reach
 // the network are passed on. Anything else - API keys, cloud-provider switches, OAuth tokens, an
@@ -106,113 +92,8 @@ export function claudeArgs(system: string, model: string, outputSchema?: Record<
   return args;
 }
 
-async function inScratch<T>(work: (cwd: string) => Promise<T>): Promise<T> {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-trader-claude-'));
-  try {
-    return await work(scratch);
-  } finally {
-    try {
-      fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    } catch {
-      // Best-effort cleanup if Windows AV briefly holds the folder.
-    }
-  }
-}
-
-interface Finished {
-  code: number | null;
-  stdout: string;
-  tooLong: boolean;
-}
-
-class StartFailure extends Error {
-  code: string;
-  notFound: boolean;
-  constructor(code: string, notFound: boolean) {
-    super(`Claude Code did not start (${code})`);
-    this.code = code;
-    this.notFound = notFound;
-  }
-}
-
-function collect(stream: NodeJS.ReadableStream, limit: number, onLimit: () => void) {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  const state = { tooLong: false, text: () => Buffer.concat(chunks).toString('utf8') };
-  stream.on('data', (chunk: Buffer) => {
-    bytes += chunk.length;
-    if (bytes > limit) {
-      if (!state.tooLong) onLimit();
-      state.tooLong = true;
-      return;
-    }
-    chunks.push(chunk);
-  });
-  return state;
-}
-
-function killTree(pid: number) {
-  if (process.platform === 'win32') {
-    try {
-      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    } catch {
-      // Ignore if already exited.
-    }
-    return;
-  }
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch {
-    // Ignore if already exited.
-  }
-}
-
-function runProgram(program: ClaudeProgram, args: string[], options: { cwd: string; stdin: string; signal: AbortSignal; stdoutLimit: number }): Promise<Finished> {
-  if (options.signal.aborted) {
-    return Promise.reject(options.signal.reason instanceof Error ? options.signal.reason : new ClaudeCliError('Claude call cancelled'));
-  }
-  return new Promise<Finished>((resolve, reject) => {
-    const child = spawn(program.command[0], [...program.command.slice(1), ...args], {
-      cwd: options.cwd,
-      env: claudeEnv(program.env),
-      stdio: ['pipe', 'pipe', 'ignore'],
-      detached: process.platform !== 'win32',
-      windowsHide: true,
-    });
-    let settled = false;
-    const stop = () => {
-      if (child.pid) killTree(child.pid);
-    };
-    const output = collect(child.stdout, options.stdoutLimit, stop);
-    const settle = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      options.signal.removeEventListener('abort', stop);
-      fn();
-    };
-    options.signal.addEventListener('abort', stop, { once: true });
-    child.on('error', (error: NodeJS.ErrnoException) => {
-      if (!child.pid) {
-        settle(() => reject(
-          options.signal.aborted
-            ? (options.signal.reason instanceof Error ? options.signal.reason : new ClaudeCliError('Claude call cancelled'))
-            : new StartFailure(error.code ?? 'error', error.code === 'ENOENT'),
-        ));
-      }
-    });
-    child.on('close', (code) => settle(() => {
-      if (options.signal.aborted) {
-        return reject(options.signal.reason instanceof Error ? options.signal.reason : new ClaudeCliError('Claude call cancelled'));
-      }
-      resolve({ code, stdout: output.text(), tooLong: output.tooLong });
-    }));
-    child.stdin.on('error', () => undefined);
-    child.stdin.end(options.stdin, 'utf8');
-  });
-}
-
-function word(value: unknown): string | undefined {
-  return typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : undefined;
+function run(program: ClaudeProgram, args: string[], options: { cwd: string; stdin: string; signal: AbortSignal; stdoutLimit: number }): Promise<Finished> {
+  return runProgram(program, args, { ...options, env: claudeEnv(program.env), cancelled: () => new ClaudeCliError('Claude call cancelled') });
 }
 
 export async function claudeState(program: ClaudeProgram | null | undefined, signal?: AbortSignal): Promise<ClaudeCliState> {
@@ -223,16 +104,15 @@ export async function claudeState(program: ClaudeProgram | null | undefined, sig
   const timer = setTimeout(() => timeout.abort(new ClaudeCliError(`Claude Code did not answer within ${CHECK_TIMEOUT_MS / 1000} seconds`)), CHECK_TIMEOUT_MS);
   const limits = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
   try {
-    return await inScratch(async (cwd) => {
-      const help = await runProgram(program, ['--help'], { cwd, stdin: '', signal: limits, stdoutLimit: CHECK_OUTPUT_BYTES });
+    return await inScratch(SCRATCH, async (cwd) => {
+      const help = await run(program, ['--help'], { cwd, stdin: '', signal: limits, stdoutLimit: CHECK_OUTPUT_BYTES });
       if (help.code !== 0) return off(`Claude Code did not start (exit code ${help.code})`);
-      const missing = SEND_FLAGS.filter(flag => !new RegExp(`^ +(?:-[A-Za-z], |--[A-Za-z-]+, )*${flag}(?=[ ,=<\\[]|$)`, 'm').test(help.stdout));
+      const missing = missingFlags(help.stdout, SEND_FLAGS);
       if (missing.length > 0) return off(`this Claude Code has no ${missing.join(', ')}, which tools-off planning needs; update Claude Code`);
-      const status = await runProgram(program, ['--setting-sources', '', '--strict-mcp-config', 'auth', 'status', '--json'], { cwd, stdin: '', signal: limits, stdoutLimit: CHECK_OUTPUT_BYTES });
+      const status = await run(program, ['--setting-sources', '', '--strict-mcp-config', 'auth', 'status', '--json'], { cwd, stdin: '', signal: limits, stdoutLimit: CHECK_OUTPUT_BYTES });
       let parsed: Record<string, unknown> | null = null;
       try {
-        const value = JSON.parse(status.stdout);
-        if (value && typeof value === 'object' && !Array.isArray(value)) parsed = value;
+        parsed = asRecord(JSON.parse(status.stdout));
       } catch {
         parsed = null;
       }
@@ -262,32 +142,12 @@ export async function claudeState(program: ClaudeProgram | null | undefined, sig
   }
 }
 
-function answeringModel(modelUsage: unknown): string | null {
-  if (!modelUsage || typeof modelUsage !== 'object') return null;
-  let best: string | null = null;
-  let most = -1;
-  for (const [name, usage] of Object.entries(modelUsage as Record<string, unknown>)) {
-    const output = usage && typeof usage === 'object' ? (usage as Record<string, unknown>).outputTokens : undefined;
-    const count = typeof output === 'number' ? output : 0;
-    if (count > most) {
-      best = name;
-      most = count;
-    }
-  }
-  return best;
-}
-
-function readNum(usage: Record<string, unknown> | null, key: string): number {
-  const value = usage?.[key];
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-}
-
 function readResult(run: Finished, spec: ClaudeCliSendSpec): ClaudeCliResult {
   if (run.tooLong) throw new ClaudeCliError(`the reply is over ${spec.maxOutputBytes} bytes`);
   let result: Record<string, unknown> | null = null;
   try {
-    const value = JSON.parse(run.stdout.trim());
-    if (value && typeof value === 'object' && !Array.isArray(value) && value.type === 'result') result = value;
+    const value = asRecord(JSON.parse(run.stdout.trim()));
+    if (value?.type === 'result') result = value;
   } catch {
     result = null;
   }
@@ -314,15 +174,15 @@ function readResult(run: Finished, spec: ClaudeCliSendSpec): ClaudeCliResult {
   if (Buffer.byteLength(text, 'utf8') > spec.maxOutputBytes) {
     throw new ClaudeCliError(`the reply is over ${spec.maxOutputBytes} bytes`);
   }
-  const rawUsage = result.usage && typeof result.usage === 'object' ? result.usage as Record<string, unknown> : null;
+  const rawUsage = asRecord(result.usage);
   return {
     model: answeringModel(result.modelUsage) ?? spec.model,
     text,
     usage: {
-      inputTokens: readNum(rawUsage, 'input_tokens'),
-      outputTokens: readNum(rawUsage, 'output_tokens'),
-      cacheCreationInputTokens: readNum(rawUsage, 'cache_creation_input_tokens'),
-      cacheReadInputTokens: readNum(rawUsage, 'cache_read_input_tokens'),
+      inputTokens: count(rawUsage, 'input_tokens'),
+      outputTokens: count(rawUsage, 'output_tokens'),
+      cacheCreationInputTokens: count(rawUsage, 'cache_creation_input_tokens'),
+      cacheReadInputTokens: count(rawUsage, 'cache_read_input_tokens'),
     },
   };
 }
@@ -336,13 +196,13 @@ export async function sendWithClaudeCli(program: ClaudeProgram, spec: ClaudeCliS
   const limits = spec.signal ? AbortSignal.any([spec.signal, timeout.signal]) : timeout.signal;
   const stdoutLimit = spec.maxOutputBytes * 6 + 256 * 1024;
   try {
-    const run = await inScratch(cwd => runProgram(program, claudeArgs(spec.system, spec.model, spec.outputSchema, spec.effort), {
+    const finished = await inScratch(SCRATCH, cwd => run(program, claudeArgs(spec.system, spec.model, spec.outputSchema, spec.effort), {
       cwd,
       stdin: spec.request,
       signal: limits,
       stdoutLimit,
     }));
-    return readResult(run, spec);
+    return readResult(finished, spec);
   } catch (error) {
     if (error instanceof StartFailure) {
       throw new ClaudeCliError(error.notFound ? NOT_FOUND : `Claude Code did not start (${error.code})`);
