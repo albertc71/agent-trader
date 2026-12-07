@@ -66,6 +66,17 @@ test('Spec lab validation: a 60-day fixture reports all ten checks with values a
   assert.deepEqual(validate(securities, template, ETORO_COSTS, options, { count: 12, dailySharpes: [0.05, -0.02, 0.01] }).gates, result.gates);
 });
 
+test('Spec lab validation: a run below 2x costs fails the costs gate even when it made money', () => {
+  // The shipped gap-hold template grows on these bars at 1x the assumed costs, so only the stress rule fails it.
+  const gapHold = parseTemplate(JSON.parse(readFileSync(new URL('../../templates/gap-hold.json', import.meta.url), 'utf8')));
+  const costs = (stress: number) => validate(securities, gapHold, ETORO_COSTS, { ...options, stress }, { count: 0, dailySharpes: [] }).gates.find(gate => gate.id === 'costs')!;
+  const once = costs(1);
+  assert.ok((once.value as number) > 0, `grew ${once.value}`);
+  assert.equal(once.pass, false);
+  assert.match(once.detail!, /run at x1; the gate needs at least x2/);
+  assert.equal(costs(2).detail, undefined);
+});
+
 test('Spec lab validation: an unmeasured eToro spread stops the run instead of costing nothing', () => {
   assert.throws(() => validate(securities, template, ETORO_COSTS, { ...options, assumedCosts: {} }, { count: 0, dailySharpes: [] }), UnknownCostError);
 });

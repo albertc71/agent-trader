@@ -1,8 +1,9 @@
 // registry/approved.json: the strategies an operator approved, each tied to the journal record whose
 // gates it passed. The whole list is signed with the operator's Ed25519 key, kept in Windows
-// Credential Manager beside this app's other keys and never in the repository, so a file a research
-// session writes, or any change to an approved entry, the list's order or its length, is refused when
-// the registry is read.
+// Credential Manager beside this app's other keys and never in the repository. The signature shows
+// only that whoever holds that key signed this exact list: any later change to an entry, the order
+// or the length is refused when the registry is read. The trading loop does not read the registry
+// yet, so an approval does not let or stop a strategy trading.
 
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -95,8 +96,18 @@ export interface ApproveRequest {
   now: Date;
 }
 
+export const MIN_DATA_YEARS = 10;
+
+// Calendar years from the first bar's date to the last, as fractional 365.25-day years.
+function yearsBetween(first: unknown, last: unknown): number {
+  if (typeof first !== 'string' || typeof last !== 'string') return NaN;
+  return (Date.parse(`${last}T00:00:00Z`) - Date.parse(`${first}T00:00:00Z`)) / (365.25 * 86_400_000);
+}
+
 // Adds the trial's strategy to the registry and signs the whole list again. Refuses a trial that did
-// not pass every gate, a journal that does not read back as written, and a strategy already approved.
+// not pass every gate, ran on survivors-only data or on under ten years of bars, a journal that does
+// not read back as written, and a strategy already approved. The data checks stand apart from the
+// gates because a gate run on a short or survivors-only dataset can still pass.
 export function approve(request: ApproveRequest, keys: OperatorKeys): ApprovedEntry {
   if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(request.operator)) throw new Error('Name the operator approving, in letters, digits, spaces, dots, hyphens or underscores');
   const records = readJournal(request.journalDir);
@@ -104,6 +115,9 @@ export function approve(request: ApproveRequest, keys: OperatorKeys): ApprovedEn
   if (!stored) throw new Error(`The journal has no trial ${request.seq}`);
   const record = stored.record as Record<string, any>;
   if (record.verdict !== 'PASS') throw new Error(`Trial ${request.seq} did not pass every gate (failed: ${(record.failed ?? []).join(', ') || 'unknown'}); only a trial that passed can be approved`);
+  if (record.data?.survivorshipFree !== true) throw new Error(`Trial ${request.seq} ran on data with no delisted stock, which sees only survivors; only a survivorship-free dataset can be approved`);
+  const years = yearsBetween(record.data?.firstDate, record.data?.lastDate);
+  if (!(years >= MIN_DATA_YEARS)) throw new Error(`Trial ${request.seq} ran on ${Number.isFinite(years) ? `${years.toFixed(1)} years` : 'an unknown span'} of data; approval needs at least ${MIN_DATA_YEARS} years`);
   const publicKeyPem = keys.publicKeyPem();
   const entries = loadRegistry(request.registryPath, publicKeyPem);
   const strategyId = `${record.template.id}@${request.seq}`;

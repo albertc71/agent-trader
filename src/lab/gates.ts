@@ -15,7 +15,7 @@ import type { CostLegs, PortfolioResult } from './backtest.ts';
 import { generator, permuteBars } from './permute.ts';
 import { annualSharpe, dailySharpe, deflatedSharpe, minBacktestYears, sampleVariance, tStatistic, TRADING_DAYS } from './stats.ts';
 import { combinations, neighbours, signals } from './templates.ts';
-import type { Params, Signals, Template } from './templates.ts';
+import type { Params, Template } from './templates.ts';
 
 export const GATE_RULES = Object.freeze({
   minTrades: 100,
@@ -33,6 +33,8 @@ export const GATE_RULES = Object.freeze({
   // two years or more.
   walkForwardP: (outOfSampleYears: number) => (outOfSampleYears >= 2 ? 0.01 : 0.05),
   lookAheadCuts: 32,
+  // The costs gate holds a strategy to at least twice the venue's spread, conversion and commission.
+  minStress: 2,
 });
 
 export interface ValidationOptions {
@@ -95,10 +97,6 @@ function slice(result: PortfolioResult, from: string, to: string): number[] {
   return result.returns.filter((_, i) => result.dates[i] >= from && result.dates[i] <= to);
 }
 
-function cacheFor(securities: readonly Security[], template: Template, combo: Params): Map<string, Signals> {
-  return new Map(securities.map(security => [security.symbol, signals(template.kind, combo, security.bars)]));
-}
-
 function legsBuilder(costs: VenueCostModel, options: ValidationOptions, stress: number) {
   const memo = new Map<string, CostLegs>();
   return (market: string) => {
@@ -125,7 +123,7 @@ export function walkForward(dates: readonly string[], streams: readonly number[]
 
 // Every combination run over the same dates, as return streams aligned to `dates`.
 function streamsFor(securities: readonly Security[], template: Template, combos: readonly Params[], from: string, to: string, legsFor: (market: string) => CostLegs): { dates: string[]; streams: number[][]; runs: PortfolioResult[] } {
-  const runs = combos.map(combo => backtest(securities, { kind: template.kind, params: combo, from, to, legsFor }, cacheFor(securities, template, combo)));
+  const runs = combos.map(combo => backtest(securities, { kind: template.kind, params: combo, from, to, legsFor }));
   const dates = runs[0]?.dates ?? [];
   const streams = runs.map(run => {
     const at = new Map(run.dates.map((date, i) => [date, run.returns[i]]));
@@ -163,7 +161,7 @@ export function validate(securities: readonly Security[], template: Template, co
   const holdoutStart = Math.floor(allDates.length * (1 - GATE_RULES.holdoutShare));
   const inSampleEnd = allDates[holdoutStart - 1];
 
-  const inSample = combos.map(combo => backtest(securities, { kind: template.kind, params: combo, from: first, to: inSampleEnd, legsFor: legs }, cacheFor(securities, template, combo)));
+  const inSample = combos.map(combo => backtest(securities, { kind: template.kind, params: combo, from: first, to: inSampleEnd, legsFor: legs }));
   const inSampleSharpes = inSample.map(run => sharpeOr(run.returns));
   let bestIndex = 0;
   inSampleSharpes.forEach((sharpe, g) => { if (sharpe > inSampleSharpes[bestIndex]) bestIndex = g; });
@@ -183,7 +181,8 @@ export function validate(securities: readonly Security[], template: Template, co
   gates.push({ id: 'sample-size', name: 'Sample size', value: chosenRun.trades.length, rule: `at least ${GATE_RULES.minTrades} round trips`, pass: chosenRun.trades.length >= GATE_RULES.minTrades });
 
   const stressedGrowth = growth(returns);
-  gates.push({ id: 'costs', name: `Costs x${options.stress}`, value: Math.expm1(stressedGrowth), rule: `still profitable with spread, conversion and commission x${options.stress}`, pass: stressedGrowth > 0 });
+  gates.push({ id: 'costs', name: `Costs x${options.stress}`, value: Math.expm1(stressedGrowth), rule: `still profitable with spread, conversion and commission x${options.stress}`, pass: options.stress >= GATE_RULES.minStress && stressedGrowth > 0,
+    detail: options.stress >= GATE_RULES.minStress ? undefined : `run at x${options.stress}; the gate needs at least x${GATE_RULES.minStress}` });
 
   const holdout = slice(chosenRun, allDates[holdoutStart], lastDate);
   const holdoutSharpe = annualSharpe(holdout);

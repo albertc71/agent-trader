@@ -1,5 +1,5 @@
 // Intent: the brief's operator-signed registry/approved.json. Only a journal trial that passed every
-// gate can be approved; the whole list is signed with the operator's Ed25519 key; any change to a
+// gate, on survivorship-free data spanning 10 years or more (the brief's data rule), can be approved; the whole list is signed with the operator's Ed25519 key; any change to a
 // signed entry, its order or its length after signing makes the registry unreadable; a strategy is
 // approved once; and a stored operator key is never replaced. Keys are real Ed25519 pairs made by
 // node:crypto for each test; the journal is written by the real journal module.
@@ -21,9 +21,11 @@ const keysOf = (): OperatorKeys & { publicPem: string } => {
   return { privateKeyPem: () => privatePem, publicKeyPem: () => publicPem, publicPem };
 };
 
-const trial = (id: string, verdict: 'PASS' | 'REJECT') => () => ({
+// The data block as the lab CLI journals it, for a dataset of 2 January 2014 to 3 December 2026.
+const TEN_YEARS = { digest: 'a'.repeat(64), firstDate: '2014-01-02', lastDate: '2026-12-03', stocks: 40, delisted: 6, survivorshipFree: true };
+const trial = (id: string, verdict: 'PASS' | 'REJECT', data: Record<string, unknown> = TEN_YEARS) => () => ({
   combinations: 2, verdict, combination_daily_sharpes: [0.08, 0.05],
-  template: { id, kind: 'breakout' }, chosen: { lookback: 20, stopAtr: 2 }, data: { digest: 'a'.repeat(64) }, costs: { stress: 2, venue: 'etoro' },
+  template: { id, kind: 'breakout' }, chosen: { lookback: 20, stopAtr: 2 }, data, costs: { stress: 2, venue: 'etoro' },
   failed: verdict === 'PASS' ? [] : ['sample-size', 'significance'],
 });
 
@@ -46,6 +48,15 @@ test('Spec lab registry: a passed trial is approved and signed, and reads back',
 
 test('Spec lab registry: a trial that failed a gate is refused and nothing is written', () => lab(({ journal, registry }) => {
   assert.throws(() => approve({ registryPath: registry, journalDir: journal, seq: 2, operator: 'Operator One', now: NOW }, keysOf()), /did not pass every gate \(failed: sample-size, significance\)/);
+  assert.equal(existsSync(registry), false);
+}));
+
+test('Spec lab registry: a passed trial on survivors-only data, or on under 10 years, is refused and nothing is written', () => lab(({ journal, registry }) => {
+  appendTrial(journal, trial('breakout-d', 'PASS', { ...TEN_YEARS, delisted: 0, survivorshipFree: false }));
+  // 3 December 2017 to 3 December 2026 is 9 years.
+  appendTrial(journal, trial('breakout-e', 'PASS', { ...TEN_YEARS, firstDate: '2017-12-03' }));
+  assert.throws(() => approve({ registryPath: registry, journalDir: journal, seq: 4, operator: 'Operator One', now: NOW }, keysOf()), /no delisted stock, which sees only survivors/);
+  assert.throws(() => approve({ registryPath: registry, journalDir: journal, seq: 5, operator: 'Operator One', now: NOW }, keysOf()), /ran on 9\.0 years of data; approval needs at least 10 years/);
   assert.equal(existsSync(registry), false);
 }));
 
