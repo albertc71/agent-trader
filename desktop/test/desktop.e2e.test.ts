@@ -3,6 +3,8 @@
 // scratch data folder. Nothing here reads a key or sends an order anywhere.
 // Set AGENT_TRADER_DESKTOP_SHOTS to a folder to keep a picture of each screen, and AGENT_TRADER_DESKTOP_EXE
 // to an installed or unpacked agent-trader.exe to run every journey against it instead of the built dist folder.
+// AGENT_TRADER_DESKTOP_SHOT_SCALE (such as 2) and AGENT_TRADER_DESKTOP_SHOT_THEME (light or dark) fix the
+// pictures' pixel scale and theme whatever this computer's display settings are; desktop/intro uses them.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -16,13 +18,16 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repo = path.resolve(desktop, "..");
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
 const packaged = process.env.AGENT_TRADER_DESKTOP_EXE;
+const shotScale = Number(process.env.AGENT_TRADER_DESKTOP_SHOT_SCALE ?? 0);
+const shotTheme = process.env.AGENT_TRADER_DESKTOP_SHOT_THEME as "light" | "dark" | undefined;
+const scaled = new WeakMap<Page, CDPSession>();
 const NOTICE = "TradingView Lightweight Charts™ Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/";
 
 // Five-minute bars ending at the recorded moment, as eToro's candles answer them, newest first.
@@ -164,11 +169,28 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   // The debugger can answer before the window has created or loaded its page.
   page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
+  if (shotScale > 0) {
+    // Width and height 0 keep the window's own size, so the narrow-window step still narrows the layout.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 0, height: 0, deviceScaleFactor: shotScale, mobile: false });
+    // The override belongs to this session, so the pictures are taken through it too.
+    scaled.set(page, cdp);
+  }
+  if (shotTheme) await page.emulateMedia({ colorScheme: shotTheme });
   return { page, process: child, exited };
 }
 
 async function shot(page: Page, name: string): Promise<void> {
-  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`) });
+  if (!shots) return;
+  if (shotScale > 0) {
+    // Playwright sizes a screenshot by the scale it set itself, so on this connected window it draws at 1x
+    // whatever the override says; Chromium's own capture keeps the override's scale.
+    // Under the override the last click's hover lands at half its coordinates and lights another sidebar
+    // item, so the pointer is parked in the top corner, which has no hover style.
+    await page.mouse.move(0, 0);
+    const { data } = (await scaled.get(page)!.send("Page.captureScreenshot", { format: "png" })) as { data: string };
+    fs.writeFileSync(path.join(shots, `${name}.png`), Buffer.from(data, "base64"));
+  } else await page.screenshot({ path: path.join(shots, `${name}.png`) });
 }
 
 // While a request runs the panel disables Run tick; it is enabled again once the answer arrives.
