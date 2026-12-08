@@ -166,9 +166,9 @@ async function stills(browser: Browser): Promise<void> {
   console.log(`Wrote the pictures in ${media}`);
 }
 
-// A scene's line in the fewest pieces of at most 64 characters, as even in length as they can be, each cut
-// after punctuation where that keeps them even. One piece costs more than any unevenness or mid-phrase cut,
-// so the count comes first; a line cut at a single comma can otherwise leave a few words on screen alone.
+// A scene's line in pieces of at most 64 characters, cut after punctuation wherever it can be. A mid-phrase
+// cut costs more than one extra piece, so the fewest pieces wins only among splits with equally few
+// mid-phrase cuts, and evenness only after that; a greedy fill can otherwise leave a few words on screen alone.
 function pieces(text: string): string[] {
   const words = text.split(" ");
   const best: { cost: number; from: number }[] = [{ cost: 0, from: 0 }];
@@ -178,7 +178,7 @@ function pieces(text: string): string[] {
       const piece = words.slice(start, end).join(" ");
       if (piece.length > 64 && end - start > 1) break;
       const midPhrase = end < words.length && !/[.,:]$/.test(piece);
-      const cost = best[start].cost + 10_000 + (64 - piece.length) ** 2 + (midPhrase ? 800 : 0);
+      const cost = best[start].cost + 10_000 + (64 - piece.length) ** 2 + (midPhrase ? 20_000 : 0);
       if (cost < best[end].cost) best[end] = { cost, from: start };
     }
   }
