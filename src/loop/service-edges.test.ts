@@ -28,7 +28,7 @@ import { createTradingService } from './service.ts';
 import type { TradingServiceOptions } from './service.ts';
 import { openLoopStore } from './store.ts';
 
-const VOD_POSITION = { positionId: 9001, instrument: etoroKey(7078), units: 100, openRate: 106, stopLossRate: 100, takeProfitRate: 115 };
+const VOD_POSITION = { positionId: 9001, instrument: etoroKey(7078), units: 100, openRate: 68, stopLossRate: 64, takeProfitRate: 74 };
 
 function vodBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: number; refuseNextClose: boolean; cancelCalls?: number }): BrokerAdapter {
   return {
@@ -62,7 +62,7 @@ function vodBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: nu
     },
     async editStops() { return { accepted: true }; },
     async search() {
-      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isCurrentlyTradable: state.exchangeOpen, currentRate: 106 }];
+      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isCurrentlyTradable: state.exchangeOpen, currentRate: 68 }];
     },
     async instruments() { return [{ instrumentId: 7078, symbol: 'VOD.L' }]; },
     async rates() { return [{ instrumentId: 7078, ask: 68.2, bid: 68.0, lastExecution: 68.1, date: new Date(state.nowMs - 5_000).toISOString() }]; },
