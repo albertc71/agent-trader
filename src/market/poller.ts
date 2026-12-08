@@ -27,6 +27,13 @@ export const INTERVALS = Object.freeze({
 });
 export type Job = keyof typeof INTERVALS;
 
+// A job counts as due this long before its time. The timer that starts the trading loop's 30-second
+// ticks runs on Node's monotonic clock, while due times are read from the wall clock; the two disagree
+// by a millisecond of rounding and by any slewing of the system clock, so a tick 30 s after the last
+// quote read can read 29,999 ms. It stays well under the 1 s between runUntil's checks, so quotes there
+// keep their 30-second rhythm.
+const DUE_SLACK_MS = 250;
+
 export const MAX_CANDLES = 1000;
 const BAR_MS: Record<'FiveMinutes' | 'OneDay', number> = { FiveMinutes: 5 * 60_000, OneDay: 24 * 60 * 60_000 };
 const NEWS_LOOKBACK_MS = 24 * 60 * 60_000;
@@ -227,11 +234,14 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   // other lanes wait for it only while no id is known.
   let sessionsRun: Promise<void> = Promise.resolve();
 
-  async function runLane(lane: readonly Job[], ran: Job[]) {
+  // A job's next run is timed from the moment its round started, not from when its lane reached it, so
+  // the trading loop's tick 30 s after a round that read quotes reads them again: on a fresh start the
+  // quote lane first waits for the sessions round, and an earlier lane's synchronous start runs before a
+  // later lane's check. Once a lane waited past a job's interval, that job runs again in the next round.
+  async function runLane(lane: readonly Job[], ran: Job[], roundAt: number) {
     for (const job of lane) {
-      const now = clock.now();
-      if ((nextRun.get(job) ?? 0) > now) continue;
-      nextRun.set(job, now + INTERVALS[job]);
+      if ((nextRun.get(job) ?? 0) - DUE_SLACK_MS > clock.now()) continue;
+      nextRun.set(job, roundAt + INTERVALS[job]);
       const run = (async () => { await jobs[job](); })();
       if (job === 'sessions') sessionsRun = run.catch(() => {});
       try { await run; } catch (error) { store.log('poller', job, false, reason(error), stamp()); }
@@ -241,9 +251,10 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
 
   const running = new Map<readonly Job[], Promise<void>>();
   function startLanes(ran: Job[]): Promise<unknown> {
+    const roundAt = clock.now();
     for (const lane of LANES) {
       if (running.has(lane)) continue;
-      const run = lane === SESSION_LANE ? runLane(lane, ran) : (async () => { if (resolved().length === 0) await sessionsRun; await runLane(lane, ran); })();
+      const run = lane === SESSION_LANE ? runLane(lane, ran, roundAt) : (async () => { if (resolved().length === 0) await sessionsRun; await runLane(lane, ran, roundAt); })();
       running.set(lane, run.finally(() => running.delete(lane)));
     }
     return Promise.all(running.values());

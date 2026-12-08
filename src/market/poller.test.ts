@@ -607,3 +607,75 @@ test('Formal replay: snapshots rebuild the same whatever any writer stores in th
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// Intent: every trading-loop tick that falls 30 s after the round that last read quotes reads them
+// again, so each tick decides on a quote its own poll just read.
+// Rule: a poll round that starts 30 s after the round that last read quotes reads quotes again, however
+// long the open-flag searches, their synchronous start or the quote answer held up that earlier round,
+// and even when the wall clock shows a little under 30 s between them, down to 29.75 s; a round that
+// starts sooner reads none, so quotes stay about 30 s apart.
+// Formal verification (bounded check, every case of the lists below, 240 cases of up to three rounds): a
+// fresh or warm start; each search answering after 0 ms, 250 ms or 9 s, after 0 or 5 ms of synchronous
+// start; the quote answer after 0 ms or 4 s; the second round 29.749 s, 29.75 s, 29.999 s, 30 s or 5 min
+// after the first, when the open-flag searches run again; the third 29.749 s or 30 s after the second.
+test('Formal quote timing: a round 30 s after the round that last read quotes reads them again, whatever held up that round', async () => {
+  const QUOTE_ROUND_MS = 29_750;
+  const SECOND = [29_749, 29_750, 29_999, 30_000, 300_000];
+  const THIRD = [29_749, 30_000];
+  let cases = 0;
+  let rounds = 0;
+  let quoting = 0;
+  let quiet = 0;
+  for (const fresh of [true, false]) for (const searchMs of [0, 250, 9_000]) for (const syncMs of [0, 5]) for (const ratesMs of [0, 4_000]) {
+    for (const second of SECOND) for (const third of THIRD) {
+      cases++;
+      const clock = manualClock(Date.parse('2026-12-04T15:00:00Z'));
+      const store = openMarketStore(':memory:');
+      try {
+        if (!fresh) {
+          store.putInstrument('AAPL', 1001, 'Apple', '2026-12-04T14:00:00.000Z');
+          store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-04T14:00:00.000Z');
+          noteSearchFlag(store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-04T14:59:00.000Z');
+        }
+        let quoteReads = 0;
+        const broker: MarketBroker = {
+          // The synchronous start runs before the search's promise is handed back, as a request's does.
+          search: symbol => {
+            clock.advance(syncMs);
+            return (async () => {
+              await null;
+              clock.advance(searchMs);
+              return [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: symbol === 'AAPL', currentRate: null }];
+            })();
+          },
+          rates: async ids => {
+            quoteReads++;
+            await null;
+            clock.advance(ratesMs);
+            return ids.map(id => ({ ...RATES[id as 1001 | 7078], date: new Date(clock.now()).toISOString() }));
+          },
+          candles: async () => reply([]),
+        };
+        const poller = createPoller({ broker, store, stocks: STOCKS, finnhub: null, edgar: null, clock });
+        const start = clock.now();
+        let lastQuoteRound: number | null = null;
+        for (const [index, at] of [start, start + second, start + second + third].entries()) {
+          // Each round starts after the one before finished, as a tick does.
+          assert.ok(clock.now() <= at, 'the round before was still running');
+          clock.advance(at - clock.now());
+          const before = quoteReads;
+          await poller.runDue();
+          const read = quoteReads > before;
+          const expected = lastQuoteRound === null || at - lastQuoteRound >= QUOTE_ROUND_MS;
+          assert.equal(read, expected, `${fresh ? 'fresh' : 'warm'} start; searches answer ${searchMs} ms after ${syncMs} ms of synchronous start; quotes answer after ${ratesMs} ms; round ${index + 1} at +${(at - start) / 1000} s`);
+          rounds++;
+          if (read) { quoting++; lastQuoteRound = at; } else quiet++;
+        }
+      } finally { store.close(); }
+    }
+  }
+  // Every round of every case ran. Of the 10 pairs of later spacings, a second round 29.749 s after the
+  // first reads nothing (2 pairs), and a third round 29.749 s after a second that read quotes reads nothing
+  // (4 pairs): 24 rounds read quotes and 6 do not, for each of the 24 other combinations.
+  assert.deepEqual({ cases, rounds, quoting, quiet }, { cases: 240, rounds: 720, quoting: 576, quiet: 144 });
+});
