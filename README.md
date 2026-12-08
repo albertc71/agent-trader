@@ -4,7 +4,7 @@
 
 agent-trader is an open-source, multi-agent trader for eToro's Demo account, with a Windows desktop app. Before London and New York open, AI analysts write the day's plan. During the session a buy goes out only when the plan allows it, a chart condition holds in code and the Jev fast screen agrees, and then only after eight risk gates. Every order is saved to a journal before it is sent, sent at most once and checked against eToro every minute.
 
-[![Watch the 68-second intro video](docs/media/poster.png)](https://github.com/albertc71/agent-trader/releases/tag/v0.1.0)
+https://github.com/user-attachments/assets/c5d37253-f041-4afb-96ed-e48ba0e8bc19
 
 | Overview | Plans |
 | --- | --- |
