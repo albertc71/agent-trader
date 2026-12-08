@@ -1,6 +1,6 @@
 // Intent: the approved market data part - store everything in SQLite for replay, so a snapshot of what
-// the trader knew at a moment can be rebuilt later from the file alone. Prices follow AAPL's eToro Demo
-// daily bars read on 5 Dec 2026 (around 345 to 352, daily ranges of 4 to 8, volumes of 4 to 50 million).
+// the trader knew at a moment can be rebuilt later from the file alone. Prices sit at the level of the
+// generated AAPL bars in the fixture (around 220 to 250, daily ranges of 4 to 8, volumes of 4 to 50 million).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -42,7 +42,7 @@ test('Formal replay: a snapshot rebuilt at its moment equals the one built then,
     try {
       const start = Date.parse('2026-12-03T14:00:00Z');
       const history: Candle[] = [];
-      let close = between(330, 360);
+      let close = between(220, 250);
       for (let d = 80; d >= 1; d--) {
         const open = cents(close + between(-3, 3));
         const high = cents(Math.max(open, close) + between(0, 5));
@@ -57,7 +57,7 @@ test('Formal replay: a snapshot rebuilt at its moment equals the one built then,
       for (let r = 0; r < count; r++) {
         if (r === resolveAt) { reads.push((s, at) => s.putInstrument('AAPL', ID, 'Apple', at)); continue; }
         const kind = pick(['flag', 'rate', 'rate', 'daily', 'five', 'news', 'filing'] as const);
-        const price = cents(between(340, 356));
+        const price = cents(between(228, 244));
         if (kind === 'flag') { const open = pick([true, false, null]); reads.push((s, at) => noteSearchFlag(s, { instrumentId: ID, isCurrentlyTradable: open }, at)); }
         if (kind === 'rate') reads.push((s, at) => s.putRates([{ instrumentId: ID, ask: cents(price + 0.01), bid: price, lastExecution: random() < 0.8 ? price : null, date: at }], at));
         if (kind === 'daily') {
@@ -93,9 +93,8 @@ test('Formal replay: a snapshot rebuilt at its moment equals the one built then,
   }
 });
 
-// The fixture holds eToro Demo's AAPL and VOD.L bars read on 5 Dec 2026, cut at noon New York and
-// noon London on Friday 4 Dec; the quote, news item and filing are shaped as eToro, Finnhub and the
-// SEC return them.
+// The fixture holds the generated AAPL and VOD.L bars, cut at noon New York and noon London on Friday
+// 4 Dec; the quote, news item and filing are shaped as eToro, Finnhub and the SEC return them.
 const bars = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
 
 test('Spec snapshot: the price is the last trade, else the bid-ask midpoint, and news and filings carry their age in minutes', () => {
@@ -115,8 +114,8 @@ test('Spec snapshot: the price is the last trade, else the bid-ask midpoint, and
     assert.equal(noon.indicators!.price, 239.2);
     assert.equal(noon.session, 'open');
     assert.equal(noon.buckets!.quote, 'quote fresh');
-    // 239.20 sits 3.25 under Thursday's 239.86 high, more than a quarter of the 7.95 ATR.
-    assert.equal(noon.buckets!.priorHigh, 'below prior-day high');
+    // 239.20 sits 1.40 over Thursday's 237.80 high.
+    assert.equal(noon.buckets!.priorHigh, 'above prior-day high');
     assert.deepEqual(noon.news, [{ headline: 'Apple supplier raises forecast', publisher: 'Reuters', url: 'https://www.reuters.com/technology/apple-supplier/', ageMinutes: 12, age: 'breaking, under 15 minutes old' }]);
     assert.deepEqual(noon.filings, [{ headline: '8-K: Current report', publisher: 'SEC EDGAR', url: 'https://www.sec.gov/Archives/edgar/data/320193/000032019326000101/aapl-8k.htm', ageMinutes: 1170, age: 'earlier today or overnight' }]);
 
@@ -152,14 +151,14 @@ test('Spec snapshot: a quote stamped well after it was read has a broken time an
     store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T16:00:00.000Z');
     store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T17:00:05.000Z');
     store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute, '2026-12-04T17:00:05.000Z');
-    store.putRates([{ instrumentId: ID, ask: 242.01, bid: 241.99, lastExecution: 352, date: '2026-12-04T17:05:00.000Z' }], '2026-12-04T17:00:10.000Z');
+    store.putRates([{ instrumentId: ID, ask: 242.01, bid: 241.99, lastExecution: 242, date: '2026-12-04T17:05:00.000Z' }], '2026-12-04T17:00:10.000Z');
     const future = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:30.000Z'));
     assert.equal(future.buckets!.quote, 'no quote');
-    assert.equal(future.indicators!.price, 239.40);
+    assert.equal(future.indicators!.price, 239.4);
     // Within a minute of the read, eToro's clock running ahead stands for the read itself, 20 s old.
-    store.putRates([{ instrumentId: ID, ask: 242.01, bid: 241.99, lastExecution: 352, date: '2026-12-04T17:00:50.000Z' }], '2026-12-04T17:00:20.000Z');
+    store.putRates([{ instrumentId: ID, ask: 242.01, bid: 241.99, lastExecution: 242, date: '2026-12-04T17:00:50.000Z' }], '2026-12-04T17:00:20.000Z');
     const ahead = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:40.000Z'));
-    assert.deepEqual([ahead.indicators!.price, ahead.buckets!.quote], [352, 'quote fresh']);
+    assert.deepEqual([ahead.indicators!.price, ahead.buckets!.quote], [242, 'quote fresh']);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -171,16 +170,16 @@ test('Spec snapshot: quotes are chosen by the moment they stand for, and one who
     store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T17:00:05.000Z');
     store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute, '2026-12-04T17:00:05.000Z');
     // Read at 17:00:00 with eToro's clock 45 s ahead: it stands for 17:00:00.
-    store.putRates([{ instrumentId: ID, ask: 240.01, bid: 239.99, lastExecution: 350, date: '2026-12-04T17:00:45.000Z' }], '2026-12-04T17:00:00.000Z');
+    store.putRates([{ instrumentId: ID, ask: 240.01, bid: 239.99, lastExecution: 240, date: '2026-12-04T17:00:45.000Z' }], '2026-12-04T17:00:00.000Z');
     // Read at 17:00:30 and quoted at 17:00:25: the newer of the two.
-    store.putRates([{ instrumentId: ID, ask: 241.01, bid: 240.99, lastExecution: 351, date: '2026-12-04T17:00:25.000Z' }], '2026-12-04T17:00:30.000Z');
+    store.putRates([{ instrumentId: ID, ask: 241.01, bid: 240.99, lastExecution: 241, date: '2026-12-04T17:00:25.000Z' }], '2026-12-04T17:00:30.000Z');
     // Read last, with a time that cannot be read.
-    store.putRates([{ instrumentId: ID, ask: 289.01, bid: 288.99, lastExecution: 399, date: 'not a time' }], '2026-12-04T17:00:40.000Z');
+    store.putRates([{ instrumentId: ID, ask: 289.01, bid: 288.99, lastExecution: 289, date: 'not a time' }], '2026-12-04T17:00:40.000Z');
     const snapshot = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:50.000Z'));
-    assert.deepEqual([snapshot.indicators!.price, snapshot.buckets!.quote], [351, 'quote fresh']);
+    assert.deepEqual([snapshot.indicators!.price, snapshot.buckets!.quote], [241, 'quote fresh']);
     // 61 s after 17:00:25 the chosen quote is stale; the 17:00:45 stamp would still have read fresh.
     const later = buildSnapshot(store, AAPL, new Date('2026-12-04T17:01:26.000Z'));
-    assert.deepEqual([later.indicators!.price, later.buckets!.quote], [351, 'quote stale']);
+    assert.deepEqual([later.indicators!.price, later.buckets!.quote], [241, 'quote stale']);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -194,33 +193,33 @@ test('Spec snapshot: a quote time eToro sends as a number or an object is a brok
     store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T16:00:00.000Z');
     store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T17:00:05.000Z');
     store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute, '2026-12-04T17:00:05.000Z');
-    store.putRates([{ instrumentId: ID, ask: 241.01, bid: 240.99, lastExecution: 351, date: '2026-12-04T17:00:25.000Z' }], '2026-12-04T17:00:30.000Z');
+    store.putRates([{ instrumentId: ID, ask: 241.01, bid: 240.99, lastExecution: 241, date: '2026-12-04T17:00:25.000Z' }], '2026-12-04T17:00:30.000Z');
     // 17:00:39 as epoch milliseconds, then as an object: neither is the text time eToro documents.
     for (const [date, at] of [[1796403639000, '2026-12-04T17:00:40.000Z'], [{ seconds: 1796403639 }, '2026-12-04T17:00:41.000Z']] as const) {
-      answer = [{ instrumentID: ID, ask: 289.01, bid: 288.99, lastExecution: 399, date },
+      answer = [{ instrumentID: ID, ask: 289.01, bid: 288.99, lastExecution: 289, date },
         { instrumentID: MSFT, ask: 480.02, bid: 479.98, lastExecution: 480, date: '2026-12-04T17:00:39Z' }];
       const rates = await broker.rates([ID, MSFT]);
-      assert.deepEqual(rates.map(rate => [rate.instrumentId, rate.lastExecution, rate.date]), [[ID, 399, ''], [MSFT, 480, '2026-12-04T17:00:39Z']]);
+      assert.deepEqual(rates.map(rate => [rate.instrumentId, rate.lastExecution, rate.date]), [[ID, 289, ''], [MSFT, 480, '2026-12-04T17:00:39Z']]);
       store.putRates(rates, at);
     }
     const snapshot = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:50.000Z'));
-    assert.deepEqual([snapshot.indicators!.price, snapshot.buckets!.quote], [351, 'quote fresh']);
+    assert.deepEqual([snapshot.indicators!.price, snapshot.buckets!.quote], [241, 'quote fresh']);
     assert.deepEqual([store.latestRate(MSFT, '2026-12-04T17:00:50.000Z')?.lastExecution, store.latestRate(MSFT, '2026-12-04T17:00:50.000Z')?.quotedAt], [480, '2026-12-04T17:00:39.000Z']);
     // A quote with no time stands for the moment it was read.
-    answer = [{ instrumentID: ID, ask: 242.01, bid: 241.99, lastExecution: 352 }];
+    answer = [{ instrumentID: ID, ask: 242.01, bid: 241.99, lastExecution: 242 }];
     const untimed = await broker.rates([ID]);
     assert.equal(untimed[0].date, null);
     store.putRates(untimed, '2026-12-04T17:00:45.000Z');
     const after = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:50.000Z'));
-    assert.deepEqual([after.indicators!.price, after.buckets!.quote], [352, 'quote fresh']);
+    assert.deepEqual([after.indicators!.price, after.buckets!.quote], [242, 'quote fresh']);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-// AAPL opened at 237.13 on 4 Dec, 0.41 ATR above its real prior close of 236.40, short of a gap. With the
-// 3 Dec close moved down to 234.00 the open is a gap up, and every 4 Dec bar stays above it (the lowest,
-// 236.62, is the 10:50 New York bar). With that bar missing, a quote at 233.90 in its slot decides the
-// gap bucket: a trade there shows the gap filled, a bid-ask midpoint shows nothing traded.
-// The fixture is a file the version before rule versions wrote with its own code: AAPL's real bars for
+// AAPL opens at 237.13 on 4 Dec in the generated bars, 0.12 ATR above its prior close of 236.40, short of a
+// gap. With the 3 Dec close moved down to 234.00 the open is a gap up, and every 4 Dec bar stays above it
+// (the lowest, 236.62, is the 09:30 New York bar). With the 10:50 New York bar missing, a quote at 233.90
+// in its slot decides the gap bucket: a trade there shows the gap filled, a bid-ask midpoint shows nothing traded.
+// The fixture is a file the version before rule versions wrote with its own code: AAPL's generated bars for
 // 4 Dec and a newest quote at 17:00:08 with no trade, its bid-ask midpoint 236.20 below every bar's low.
 // That version counted the midpoint in the session low; today's rules count only trades (236.62).
 test('Spec replay: a snapshot built under earlier calculation rules is kept as saved and reported apart from one that no longer rebuilds the same', () => {
@@ -234,7 +233,7 @@ test('Spec replay: a snapshot built under earlier calculation rules is kept as s
     try {
       const at = '2026-12-04T17:00:10.000Z';
       const [legacy] = store.snapshots('AAPL');
-      assert.deepEqual([legacy.rules, (legacy.data as any).indicators.sessionLow], [0, 346]);
+      assert.deepEqual([legacy.rules, (legacy.data as any).indicators.sessionLow], [0, 236.2]);
       assert.equal(replayOutcome(store, AAPL, legacy), 'earlier rules');
       store.putSnapshot('AAPL', at, SNAPSHOT_RULES, () => buildSnapshot(store, AAPL, new Date(at)));
       const [kept, current] = store.snapshots('AAPL');
@@ -247,7 +246,7 @@ test('Spec replay: a snapshot built under earlier calculation rules is kept as s
 });
 
 // The fixture is a file the version before finished bars were preferred wrote with its own code: AAPL's
-// 4 Dec bars to the 09:40 New York bar, read finished at 14:45:02, then a forming 09:40 version with a
+// generated 4 Dec bars to the 09:40 New York bar, read finished at 14:45:02, then a forming 09:40 version with a
 // close 0.50 lower, asked at 14:44:58 and saved at 14:45:03, and a snapshot at 14:45:04 that took it.
 test('Spec replay: a snapshot that took a forming bar saved after the finished one is reported as built under earlier rules, and kept as saved', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
@@ -281,13 +280,13 @@ test('Spec snapshot: only a traded price back through the prior close fills the 
     const store = openMarketStore(join(dir, 'market.sqlite'));
     try {
       store.putInstrument('AAPL', ID, 'Apple', '2026-12-04T14:00:00.000Z');
-      store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily.map(bar => bar.fromDate.startsWith('2026-12-03') ? { ...bar, close: 345 } : bar), '2026-12-04T17:00:05.000Z');
+      store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily.map(bar => bar.fromDate.startsWith('2026-12-03') ? { ...bar, close: 234 } : bar), '2026-12-04T17:00:05.000Z');
       store.putCandles(ID, 'FiveMinutes', bars.cases.AAPL.fiveMinute.filter(bar => Date.parse(bar.fromDate) !== Date.parse('2026-12-04T15:50:00Z')), '2026-12-04T17:00:05.000Z');
       store.putRates([{ instrumentId: ID, ask: 233.95, bid: 233.85, lastExecution, date: '2026-12-04T15:52:00.000Z' }], '2026-12-04T15:52:01.000Z');
-      store.putRates([{ instrumentId: ID, ask: 238.01, bid: 237.99, lastExecution: 348, date: '2026-12-04T17:00:10.000Z' }], '2026-12-04T17:00:10.000Z');
+      store.putRates([{ instrumentId: ID, ask: 238.01, bid: 237.99, lastExecution: 238, date: '2026-12-04T17:00:10.000Z' }], '2026-12-04T17:00:10.000Z');
       const snapshot = buildSnapshot(store, AAPL, new Date('2026-12-04T17:00:20.000Z'));
       assert.equal(snapshot.buckets!.gap, expected, String(lastExecution));
-      assert.equal(snapshot.indicators!.price, 348);
+      assert.equal(snapshot.indicators!.price, 238);
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   }
 });
@@ -360,8 +359,8 @@ test('Spec snapshot: a forming bar read again unchanged after a newer quote is k
 });
 
 // Intent: the chosen warm-up rule - Jev gets a volume label once 20 earlier sessions are stored,
-// however many incomplete sessions sit between them and today. AAPL's 3 Dec bars, eToro's whole UTC
-// day of near round-the-clock trading, stand in for each earlier November weekday (New York on
+// however many incomplete sessions sit between them and today. AAPL's 3 Dec bars, a whole UTC day of
+// near round-the-clock trading as eToro's US bars run, stand in for each earlier November weekday (New York on
 // UTC-5, as in December); the newest four copies miss their 10:00 New York bar.
 test('Spec snapshot: the 5-minute history is read further back until 20 complete earlier sessions are found', () => {
   const template = bars.cases.AAPL.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-03'));
