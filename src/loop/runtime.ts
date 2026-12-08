@@ -16,7 +16,7 @@ import { openJevStore } from '../jev/store.ts';
 import { createTradingService } from './service.ts';
 import { openLoopStore } from './store.ts';
 import { openMarketStore } from '../market/store.ts';
-import { createEdgar, SEC_HOST } from '../news/edgar.ts';
+import { createEdgar, createSubmissionsGetter } from '../news/edgar.ts';
 import type { Edgar } from '../news/edgar.ts';
 import { createFinnhub, FINNHUB_HOST } from '../news/finnhub.ts';
 import type { Finnhub } from '../news/finnhub.ts';
@@ -150,7 +150,7 @@ export async function createRuntime(options: RuntimeOptions) {
         log('Finnhub key could not be read; US news polling is skipped.');
       }
 
-      edgar = createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST] }) });
+      edgar = createEdgar({ getJson: createSubmissionsGetter() });
 
       try {
         const typesafeKey = readTypesafeKey(Entry, process.env);

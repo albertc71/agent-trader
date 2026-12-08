@@ -1,5 +1,7 @@
 import { createBudget, systemClock } from '../broker/budget.ts';
 import type { Clock } from '../broker/budget.ts';
+import type https from 'node:https';
+import { createJsonGetter } from './http.ts';
 import type { GetJson, GetText } from './http.ts';
 import type { FilingInput } from '../market/store.ts';
 import { parseEightKs } from './eightk.ts';
@@ -17,7 +19,13 @@ export const SEC_USER_AGENT = 'agent-trader/0.1 (personal research tool)';
 
 // A submissions answer lists a company's last thousand or so filings; JPMorgan's (CIK 19617), full of
 // structured-note prospectuses, measured 4.43 MB on 7 Dec 2026, past the feeds' 4 MB default.
-export const SEC_SUBMISSIONS_MAX_BYTES = 16 * 1_048_576;
+const SEC_SUBMISSIONS_MAX_BYTES = 16 * 1_048_576;
+
+// Every reader of submissions answers builds its getter here, so none falls back to the feeds' 4 MB
+// default and loses a heavy filer's filing list.
+export function createSubmissionsGetter(request?: typeof https.request): GetJson {
+  return createJsonGetter({ hosts: [SEC_HOST], maxBytes: SEC_SUBMISSIONS_MAX_BYTES, request });
+}
 
 const record = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === 'string') ? value as string[] : null;
