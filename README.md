@@ -1,8 +1,46 @@
 # agent-trader
 
+![agent-trader, a multi-agent trader for eToro's Demo account](docs/media/banner.png)
+
+agent-trader is an open-source, multi-agent trader for eToro's Demo account, with a Windows desktop app. Before London and New York open, AI analysts write the day's plan. During the session a buy goes out only when the plan allows it, a chart condition holds in code and the Jev fast screen agrees, and then only after eight risk gates. Every order is saved to a journal before it is sent, sent at most once and checked against eToro every minute.
+
+[![Watch the 68-second intro video](docs/media/poster.png)](https://github.com/albertc71/agent-trader/releases/tag/v0.1.0)
+
+| Overview | Plans |
+| --- | --- |
+| ![Overview screen: equity, cash, day P&L, AI spend and open positions](docs/media/screen-overview.png) | ![Plans screen: the day's UK and US plans with each stock's rating, conviction and invalidation](docs/media/screen-plans.png) |
+| **Signals** | **Risk** |
+| ![Signals screen: a five-minute candle chart with fills and Jev chart screens](docs/media/screen-signals.png) | ![Risk screen: limits, loss state, kill switch and risk gates](docs/media/screen-risk.png) |
+
+The pictures show the desktop app on recorded eToro answers, not a live account.
+
+## Quick start
+
+Requirements: Windows, Node 22.18 or newer.
+
+```
+git clone https://github.com/albertc71/agent-trader.git
+cd agent-trader
+npm install
+npm --prefix desktop install
+npm test                  # unit tests and the formal checks; no keys needed
+npm run keys:store        # your eToro Demo keys, see Keys below
+npm run desktop           # the desktop app
+```
+
+`npm start` runs the same trading loop with a local dashboard instead of the app. The planner and Jev need their own keys or subscription sign-ins; see Planner and Jev fast lane below.
+
+## Safety
+
+- **Demo routes only.** The eToro adapter may call only the Demo account's routes listed in `src/broker/adapters/etoro/routes.ts`. The transport refuses every other route, every Real-money route included, before anything reaches the network.
+- **Keys stay on your computer**, in Windows Credential Manager, and are read from there alone.
+- **Not financial advice.** This is experimental software, provided as is under the MIT licence, with no warranty. Nothing it shows or does is a recommendation to buy or sell anything.
+
+## What is in the repository
+
 A multi-agent trader for eToro. It includes its eToro Demo broker adapter (the routes it may call, the transport, the broker that reads eToro's answers, a SQLite order journal and the key store), its risk engine (the gates every order passes, the kill switch and the AI spend cap), its market data and news feeds, its Jev fast-lane screening module, its slow planning lane, the trading loop with its `127.0.0.1` dashboard, the research lab that tests a strategy against its gates and keeps a signed list of the ones an operator approved with their promotion ladder (the trading loop reads neither yet), the weekly research plane that proposes strategies from SEC filings with several AI models, and the Ops monitor that can switch HALT or FLATTEN on when the loop keeps failing.
 
-Requirements: Windows, Node 22.18 or newer. TypeScript runs through Node's type stripping, so there is no build step.
+TypeScript runs through Node's type stripping, so there is no build step.
 
 ```
 npm install
@@ -181,6 +219,17 @@ npm run plan -- show --market us
 - **Models**: edits the planner mode in `config/planner.json` and each role's provider, model and effort in `config/llm.json`. A save is checked by the same loaders `npm start` uses and written only when both files pass; it applies after **Restart engine**. Risk limits and the AI spend cap are not editable in the app.
 - **Isolation**: the window loads only its own files, opens no links and sends nothing outside, and only its own page reaches the engine. Closing the window stops the loop, lets every order, reconcile and planner call already running finish, and releases `engine.lock`; nothing keeps trading in the background.
 - **Tests**: `npm --prefix desktop run check` type-checks the app; `npm --prefix desktop run test:e2e` drives the built window on recorded answers in a scratch data folder. With `AGENT_TRADER_DESKTOP_EXE` set to an installed or unpacked `agent-trader.exe`, the same journeys run against that app, and two more check its fuses and its own config and data folder.
+
+### Intro video and pictures
+
+`desktop/intro` makes the README's pictures and the release's intro video from the current app, so they can be made again after the app changes. It needs Microsoft Edge, ImageMagick (`magick`) and ffmpeg built with libass on the `PATH`.
+
+```
+node desktop/intro/capture-screens.ts   # the desktop journey on recorded answers, saving each screen at 2x in the dark theme
+node desktop/intro/render.ts            # docs/media pictures, and desktop/intro/out/agent-trader-intro.mp4 with .srt and .vtt captions
+```
+
+`node desktop/intro/render.ts stills` or `video` makes only one of them. The narration clips in `desktop/intro/narration` were spoken by Google's Gemini speech model; `narration.json` holds each line and where its scene starts, and the video cuts at those times. The video is attached to the release, not kept in the repository.
 
 ### Windows installer
 

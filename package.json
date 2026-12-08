@@ -2,6 +2,7 @@
   "name": "agent-trader",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Multi-agent trader for eToro, starting with its Demo broker adapter",
   "type": "module",
   "engines": {
