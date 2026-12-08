@@ -13,7 +13,7 @@ test('Plan money: dollars become exact cents, cut off or rounded up', () => {
 });
 
 test('Plan money: a limit buy is sized from decimal text within the unit maximum', () => {
-  assert.deepEqual(limitSize('0.25', '238.53', 5841), { units: 0.25, limitRate: 238.53, notionalCeilingCents: 7014, notionalFloorCents: 7013 });
+  assert.deepEqual(limitSize('0.25', '238.53', 5841), { units: 0.25, limitRate: 238.53, notionalCeilingCents: 5964, notionalFloorCents: 5963 });
   assert.deepEqual(limitSize('3', '68.1', 100000), { units: 3, limitRate: 68.1, notionalCeilingCents: 20430, notionalFloorCents: 20430 });
   assert.throws(() => limitSize('5842', '238.53', 5841), RangeError);
   assert.throws(() => limitSize('0.1234567', '238.53', 5841), TypeError);

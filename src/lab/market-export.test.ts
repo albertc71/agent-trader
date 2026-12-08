@@ -3,7 +3,7 @@
 // the export day, and the folder it writes imports as a dataset that says it is not survivorship-free,
 // since the watchlist holds only today's stocks. The store is the real market store in a temporary
 // folder, holding the generated finished AAPL daily bars, 11 Sep to 3 Dec 2026, and a forming 4 Dec bar
-// built from that day's recorded five-minute bars, as the poller stores it while the session runs.
+// built from that day's generated five-minute bars, as the poller stores it while the session runs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -40,7 +40,7 @@ test('Spec lab market export: the session forming on the export day is left out,
     assert.deepEqual(manifest.quarantined, []);
     assert.deepEqual(manifest.securities.map(s => [s.symbol, s.market, s.firstDate, s.lastDate, s.delisted]), [['AAPL', 'us', '2026-09-11', '2026-12-03', false]]);
     assert.equal(manifest.survivorshipFree, false);
-    assert.equal(loadDataset(folder).securities[0].bars.at(-1)!.close, 219.85);
+    assert.equal(loadDataset(folder).securities[0].bars.at(-1)!.close, 236.4);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

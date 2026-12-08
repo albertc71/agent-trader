@@ -1,10 +1,10 @@
 // Intent: the approved adapter spec - keep practice-desk's spelling tolerance, status ids (pending
 // 1,2,6,11; filled 3; partial 5; rejected 4; cancelled 7,8; terminal 9,10), closed-state-wins and both
 // positionID spellings; opens are limitIOC buys, leverage 1, settlementType real, orderCurrency usd,
-// with stopLossRate and takeProfitRate. Fixtures are eToro's live Demo answers recorded by practice-desk
-// on 5 Dec 2026, and from a BARC.L buy's lookups and the closed-trade history on 7 Dec 2026, or eToro's
-// reference examples where no live answer was recorded. The 4 and 7 Dec lookups in recorded-lookups.ts
-// keep eToro's shapes and ids with made-up prices.
+// with stopLossRate and takeProfitRate. Fixtures keep the shapes and ids of eToro's live Demo answers
+// recorded by practice-desk on 5 Dec 2026 and of a BARC.L buy's lookups and the closed-trade history on
+// 7 Dec 2026, or follow eToro's reference examples where no live answer was recorded; every price,
+// rate and amount in them is made up.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from './broker.ts';
@@ -52,7 +52,7 @@ test('Spec opens: a buy is sent as a limitIOC buy at leverage 1, real settlement
 
 test('Spec opens: a buy without a stop below and a target above its limit is refused before sending', async () => {
   const { broker, calls } = brokerAnswering(() => ({ orderId: 1 }));
-  await assert.rejects(broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 281, takeProfitRate: 248.04 }, REQUEST_ID), NotSentError);
+  await assert.rejects(broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 239, takeProfitRate: 248.04 }, REQUEST_ID), NotSentError);
   await assert.rejects(broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 0 }, REQUEST_ID), NotSentError);
   assert.equal(calls.length, 0);
 });
@@ -126,17 +126,17 @@ const recordedOpen = recordedOpenLookup;
 const recordedClose = recordedCloseLookup;
 
 // Intent: the Phase 0 telemetry goal - keep the fill eToro reports instead of discarding it.
-test('Spec fills: the recorded Demo lookups give the open fill at US$219.89 and the close fill at US$219.18', () => {
+test('Spec fills: the recorded Demo lookups give the open fill at US$236.44 and the close fill at US$235.69', () => {
   assert.deepEqual(parseOpenLookup(recordedOpen, { orderId: 398209780, instrumentId: 1001, symbol: 'AAPL' }), { state: 'filled-closed', positionId: 3653860078,
-    fill: { price: 219.89, units: 0.25, at: '2026-12-04T02:05:06.983Z', conversionRate: 1, feesUsd: 0 } });
+    fill: { price: 236.44, units: 0.25, at: '2026-12-04T02:05:06.983Z', conversionRate: 1, feesUsd: 0 } });
   assert.deepEqual(parseCloseLookup(recordedClose, 398282540), { state: 'filled', positionId: 3653860078, remainingUnits: 0,
-    fill: { price: 219.18, units: 0.25, at: '2026-12-04T02:21:02.947Z', conversionRate: 1, feesUsd: 0 } });
+    fill: { price: 235.69, units: 0.25, at: '2026-12-04T02:21:02.947Z', conversionRate: 1, feesUsd: 0 } });
 });
 
 test('Spec fills: an open lookup without a readable average price still settles its state, with no fill', () => {
   const execution = recordedOpen.positionExecutions[0];
   const { avgPrice, ...opening } = execution.openingData;
-  assert.equal(avgPrice, 219.89);
+  assert.equal(avgPrice, 236.44);
   assert.deepEqual(parseOpenLookup({ ...recordedOpen, positionExecutions: [{ ...execution, openingData: opening }] }, { orderId: 398209780, instrumentId: 1001 }),
     { state: 'filled-closed', positionId: 3653860078 });
 });
@@ -145,10 +145,10 @@ test('Spec fills: an open lookup without a readable average price still settles 
 // (the follow-up from the live Demo proof of 7 Dec 2026), while an answer that is not the app's buy -
 // another order, instrument, symbol, action, side, settlement, leverage or a second execution, as
 // the approved adapter spec reads them - still settles nothing.
-const LONDON_FILL = { price: 196.15, units: 2.3, at: '2026-12-07T14:38:48Z', conversionRate: 0.0127, feesUsd: 0 };
+const LONDON_FILL = { price: 287.4, units: 2.3, at: '2026-12-07T14:38:48Z', conversionRate: 0.0127, feesUsd: 0 };
 const LIVE_LOOKUPS: [string, Record<string, any>, { orderId: number; instrumentId: number; symbol: string }, OpenState][] = [
   ['AAPL closed', recordedOpenLookup, { orderId: 398209780, instrumentId: 1001, symbol: 'AAPL' },
-    { state: 'filled-closed', positionId: 3653860078, fill: { price: 219.89, units: 0.25, at: '2026-12-04T02:05:06.983Z', conversionRate: 1, feesUsd: 0 } }],
+    { state: 'filled-closed', positionId: 3653860078, fill: { price: 236.44, units: 0.25, at: '2026-12-04T02:05:06.983Z', conversionRate: 1, feesUsd: 0 } }],
   ['BARC.L open', recordedLondonOpenLookup, { orderId: 398864599, instrumentId: 2013, symbol: 'BARC.L' },
     { state: 'filled', orderId: 398864599, positionId: 3654565959, fill: LONDON_FILL }],
   ['BARC.L closed', recordedLondonClosedLookup, { orderId: 398864599, instrumentId: 2013, symbol: 'BARC.L' },
@@ -336,33 +336,33 @@ test('Spec keys: the eToro adapter names its instruments etoro: and its own ids,
 // long trade closed at or under its stop is a stop-loss exit, at or over its target a take-profit
 // exit, and anywhere between another close.
 test('Spec venue closes: a closed trade is read with its close rate, time, net profit and the exit its close rate shows', () => {
-  const stops = { stopLossRate: 231.72, takeProfitRate: 245.52 };
+  const stops = { stopLossRate: 231.73, takeProfitRate: 245.53 };
   const { trades, rows } = parseTradeHistory([
-    documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.72, closeTimestamp: '2026-12-04T14:31:05.112Z', ...stops }),
+    documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.73, closeTimestamp: '2026-12-04T14:31:05.112Z', ...stops }),
     documentedHistoryTrade({ positionId: 3653860079, closeRate: 229.95, closeTimestamp: '2026-12-04T14:31:05.112Z', ...stops }),
-    documentedHistoryTrade({ positionId: 3653860080, closeRate: 245.52, closeTimestamp: '2026-12-04T15:02:41.530Z', ...stops }),
+    documentedHistoryTrade({ positionId: 3653860080, closeRate: 245.53, closeTimestamp: '2026-12-04T15:02:41.530Z', ...stops }),
     documentedHistoryTrade({ positionId: 3653860081, closeRate: 247.1, closeTimestamp: '2026-12-04T15:02:41.530Z', ...stops }),
-    documentedHistoryTrade({ positionId: 3653860082, closeRate: 219.18, closeTimestamp: '2026-12-04T02:21:02.947Z', ...stops }),
+    documentedHistoryTrade({ positionId: 3653860082, closeRate: 235.69, closeTimestamp: '2026-12-04T02:21:02.947Z', ...stops }),
   ]);
   assert.equal(rows, 5);
   // At the stop, gapped under it, at the target, over it, and between the two.
   assert.deepEqual(trades.map(trade => [trade.positionId, trade.exit]), [[3653860078, 'stop-loss'], [3653860079, 'stop-loss'],
     [3653860080, 'take-profit'], [3653860081, 'take-profit'], [3653860082, 'other']]);
-  // 0.25 x (231.72 - 219.89) = -US$1.18.
-  assert.deepEqual(trades[0], { positionId: 3653860078, instrument: 'etoro:1001', units: 0.25, closeRate: 231.72,
-    closedAt: '2026-12-04T14:31:05.112Z', stopLossRate: 231.72, takeProfitRate: 245.52, exit: 'stop-loss', netProfitUsd: -1.18, feesUsd: 0 });
+  // 0.25 x (231.73 - 236.44) = -US$1.1775.
+  assert.deepEqual(trades[0], { positionId: 3653860078, instrument: 'etoro:1001', units: 0.25, closeRate: 231.73,
+    closedAt: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53, exit: 'stop-loss', netProfitUsd: -1.1775, feesUsd: 0 });
 });
 
 // Intent (review finding): eToro's live history writes a trade's stop as 0.0001 and its target as 0
 // where it holds neither; the trade reads with no stop and no target, as another close.
 test("Spec venue closes: eToro's live row with its placeholders for no stop and no target reads with neither, as another close", () => {
   assert.deepEqual(parseTradeHistory([recordedHistoryTrade]), { rows: 1, trades: [{ positionId: 3653860078, instrument: 'etoro:1001', units: 0.25,
-    closeRate: 219.18, closedAt: '2026-12-04T02:21:02.947Z', stopLossRate: null, takeProfitRate: null, exit: 'other', netProfitUsd: -0.19, feesUsd: 0 }] });
+    closeRate: 235.69, closedAt: '2026-12-04T02:21:02.947Z', stopLossRate: null, takeProfitRate: null, exit: 'other', netProfitUsd: -0.19, feesUsd: 0 }] });
 });
 
 // Intent: only long, unleveraged trades are this app's, the only kind its buys open.
 test('Spec venue closes: a short, leveraged or unreadable trade is left out but still counted as a row', () => {
-  const trade = documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.72, closeTimestamp: '2026-12-04T14:31:05.112Z', stopLossRate: 231.72, takeProfitRate: 245.52 });
+  const trade = documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.73, closeTimestamp: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53 });
   const { trades, rows } = parseTradeHistory([{ ...trade, isBuy: false }, { ...trade, leverage: 2 }, { ...trade, closeRate: null },
     { ...trade, closeTimestamp: 'not a time' }, { ...trade, netProfit: '1.2' }, null, trade]);
   assert.equal(rows, 7);
@@ -373,16 +373,16 @@ test('Spec venue closes: a short, leveraged or unreadable trade is left out but 
 // Intent (review finding): a trade is read on the fields the journal records, so a row without its
 // open rate, which nothing records, is still read rather than leaving its position waiting.
 test('Spec venue closes: a trade without its open rate is still read', () => {
-  const trade = documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.72, closeTimestamp: '2026-12-04T14:31:05.112Z', stopLossRate: 231.72, takeProfitRate: 245.52 });
+  const trade = documentedHistoryTrade({ positionId: 3653860078, closeRate: 231.73, closeTimestamp: '2026-12-04T14:31:05.112Z', stopLossRate: 231.73, takeProfitRate: 245.53 });
   assert.deepEqual(parseTradeHistory([{ ...trade, openRate: undefined }]).trades.map(item => [item.positionId, item.exit, item.netProfitUsd]),
-    [[3653860078, 'stop-loss', -1.18]]);
+    [[3653860078, 'stop-loss', -1.1775]]);
 });
 
 // Intent: the history read stays inside eToro's shared 60-a-minute budget: pages of 100, read on
 // only while a page comes back full, and at most 10 pages a read.
 test('Spec venue closes: the Demo history is read on the Read key from minDate, a page of 100 at a time, until a page is not full', async () => {
   const page = (first: number, count: number) => Array.from({ length: count }, (_, index) =>
-    documentedHistoryTrade({ positionId: first + index, closeRate: 219.18, closeTimestamp: '2026-12-04T02:21:02.947Z', stopLossRate: 231.72, takeProfitRate: 245.52 }));
+    documentedHistoryTrade({ positionId: first + index, closeRate: 235.69, closeTimestamp: '2026-12-04T02:21:02.947Z', stopLossRate: 231.73, takeProfitRate: 245.53 }));
   const { broker, calls } = brokerAnswering(input => input.query!.page === '1' ? page(3653860000, 100) : page(3653870000, 37));
   const trades = await broker.closedPositions('2026-12-03');
   assert.equal(trades.length, 137);

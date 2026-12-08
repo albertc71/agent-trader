@@ -1,8 +1,8 @@
 // Intent: the approved market data part - rates every 30 s while a stock's exchange is open, 5-minute
 // and daily candles up to 1,000 bars a call, symbol-to-instrument ids cached, trading hours from each
 // exchange's regular hours, eToro's tradable flag and order status 11, UK stocks on chart and plan only
-// (no news or filings calls), every read stored in SQLite for replay. Bars and quotes are eToro Demo's
-// answers for AAPL (1001) and VOD.L (7078) read on 4 and 5 Dec 2026.
+// (no news or filings calls), every read stored in SQLite for replay. Answers keep the shapes of eToro Demo's
+// answers for AAPL (1001) and VOD.L (7078); their bars and quotes are generated or made up.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
