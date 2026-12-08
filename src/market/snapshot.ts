@@ -31,7 +31,8 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 //    14 true ranges; every bucket measured in ATRs moves with it.
 // 5: the session is open only inside the exchange's regular weekday hours, decided there by eToro's
 //    isCurrentlyTradable instead of isOpen and isExchangeOpen.
-export const SNAPSHOT_RULES = 5;
+// 6: a US session is closed on New York's holidays and from 13:00 New York on its early closes.
+export const SNAPSHOT_RULES = 6;
 
 export interface TaggedItem {
   headline: string;

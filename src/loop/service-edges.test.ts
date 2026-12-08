@@ -382,6 +382,26 @@ test('Spec tick moment: a breakout first seen by a tick\'s own poll is bought in
     });
 });
 
+// Intent: on New York exchange holidays and early-close days no US buy goes out outside that day's actual
+// trading hours. eToro calls AAPL tradable throughout, as its live search did after New York's close on
+// 7 Dec 2026; NYSE closes at 13:00 on Thursday 24 Dec 2026 and all day on Friday 25 Dec.
+test('Spec trading hours: a breakout is bought at 12:45 New York on the 24 Dec early close, but not at 13:15 nor on 25 Dec', async () => {
+  const bought = async (at: string) => {
+    const clock = { nowMs: Date.parse(at) };
+    const orders: { limitRate: number }[] = [];
+    const broker = timedBroker({ clock, delay: () => 250, ask: () => 205.4, isOpen: () => true, priorHigh: () => 202, orders });
+    await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null, extra: { jevScreener: chartJev() } },
+      async ({ service, plannerStore }) => {
+        plannerStore.savePlan({ ...AAPL_BREAKOUT_PLAN, date: at.slice(0, 10) });
+        await service.tick();
+      });
+    return orders.map(order => order.limitRate);
+  };
+  assert.deepEqual(await bought('2026-12-24T17:45:00.000Z'), [205.4]);
+  assert.deepEqual(await bought('2026-12-24T18:15:00.000Z'), []);
+  assert.deepEqual(await bought('2026-12-25T16:00:00.000Z'), []);
+});
+
 // Rule: whatever time each answer of a tick's poll takes, the moment that tick decides at reads every
 // instrument, quote, bar and open flag its own poll stored.
 test('Formal tick moment: a tick decides at a moment that reads every row its own poll stored, across answer delays, stocks and tick spacings', async () => {

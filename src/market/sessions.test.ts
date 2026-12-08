@@ -46,6 +46,24 @@ test('Spec trading hours: outside its regular weekday hours a stock reads closed
   assert.deepEqual(sessionEvidence(store, 'UK', 7078, '2026-12-12T12:00:00.000Z'), { state: 'closed', flag: null });
 }));
 
+// Intent: on New York exchange holidays and early-close days a US stock reads closed outside that day's
+// actual trading hours. eToro's live search still called US stocks tradable after New York's close on
+// 7 Dec 2026, so the flag here is true throughout; NYSE closes at 13:00 on Thursday 24 Dec 2026 and all
+// day on Friday 25 Dec and Thanksgiving, Thursday 26 Nov 2026, when London trades as usual.
+test('Spec trading hours: a US stock reads closed on a New York holiday and from 13:00 on an early close while eToro still says tradable', () => withStore(store => {
+  const at = (market: 'US' | 'UK', id: number, time: string) => {
+    noteSearchFlag(store, { instrumentId: id, isCurrentlyTradable: true }, new Date(Date.parse(time) - 60_000).toISOString());
+    return sessionState(store, market, id, time);
+  };
+  // 24 Dec: 09:30, 12:59:59, 13:00 and 15:59:59 in New York.
+  assert.deepEqual(['2026-12-24T14:30:00.000Z', '2026-12-24T17:59:59.000Z', '2026-12-24T18:00:00.000Z', '2026-12-24T20:59:59.000Z'].map(time => at('US', 1001, time)),
+    ['open', 'open', 'closed', 'closed']);
+  assert.equal(at('US', 1001, '2026-12-25T16:00:00.000Z'), 'closed');
+  assert.deepEqual(sessionEvidence(store, 'US', 1001, '2026-12-25T16:00:00.000Z'), { state: 'closed', flag: null });
+  // Thanksgiving, 10:00 in New York and 15:00 in London.
+  assert.deepEqual([at('US', 1001, '2026-11-26T15:00:00.000Z'), at('UK', 7078, '2026-11-26T15:00:00.000Z')], ['closed', 'open']);
+}));
+
 test('Spec trading hours: regular hours follow each exchange\'s own clock changes', () => {
   // Monday 15 Mar 2027: New York is on summer time and London is not yet, so New York opens 13:30 London.
   assert.deepEqual(['2027-03-15T13:29:59Z', '2027-03-15T13:30:00Z', '2027-03-15T19:59:59Z', '2027-03-15T20:00:00Z'].map(time => inRegularHours('US', time)),
