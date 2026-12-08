@@ -362,11 +362,13 @@ export function openMarketStore(path: string) {
         db.prepare('INSERT INTO session_flags (instrument_id, open, source, at, ord) VALUES (?, ?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, iso(at), nextOrd());
       });
     },
-    // The flag written last that said open or closed; a search answering neither is kept but skipped here.
-    sessionFlag(instrumentId: number, asOf: string, only: { source?: string; open?: boolean } = {}): SessionFlag | null {
+    // The flag written last that said open or closed, from one of the given sources when they are
+    // named; a search answering neither is kept but skipped here.
+    sessionFlag(instrumentId: number, asOf: string, only: { source?: readonly string[]; open?: boolean } = {}): SessionFlag | null {
       asOf = iso(asOf);
-      const row = db.prepare(`SELECT seq, open, source, at FROM session_flags WHERE instrument_id = ? AND at <= ? AND ord <= ? AND open IS NOT NULL${only.source === undefined ? '' : ' AND source = ?'}${only.open === undefined ? '' : ' AND open = ?'} ORDER BY ord DESC, seq DESC LIMIT 1`)
-        .get(instrumentId, asOf, through, ...(only.source === undefined ? [] : [only.source]), ...(only.open === undefined ? [] : [only.open ? 1 : 0])) as Record<string, any> | undefined;
+      const sources = only.source ?? [];
+      const row = db.prepare(`SELECT seq, open, source, at FROM session_flags WHERE instrument_id = ? AND at <= ? AND ord <= ? AND open IS NOT NULL${only.source === undefined ? '' : ` AND source IN (${sources.map(() => '?').join(', ')})`}${only.open === undefined ? '' : ' AND open = ?'} ORDER BY ord DESC, seq DESC LIMIT 1`)
+        .get(instrumentId, asOf, through, ...sources, ...(only.open === undefined ? [] : [only.open ? 1 : 0])) as Record<string, any> | undefined;
       return row ? { seq: row.seq, open: row.open === null ? null : row.open === 1, source: row.source, at: row.at } : null;
     },
 

@@ -30,7 +30,7 @@ import { londonDate } from '../risk/store.ts';
 import type { RiskStore } from '../risk/store.ts';
 import { NO_PROVENANCE } from '../provenance.ts';
 import type { Provenance } from '../provenance.ts';
-import { hasNewsFeed, WATCHLIST } from '../watchlist.ts';
+import { hasNewsFeed, marketOfSymbol, WATCHLIST } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import type { LoopStore } from './store.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
@@ -689,7 +689,7 @@ export function createTradingService(options: TradingServiceOptions) {
           for (const pos of positions) {
             const nativeId = broker.native(pos.instrument);
             if (!pos.instrument || nativeId === null) continue;
-            const open = sessionState(marketStore, nativeId, at) === 'open';
+            const open = sessionState(marketStore, marketOfSymbol(pos.symbol), nativeId, at) === 'open';
             const elig = eligibilityBySymbol.get(pos.symbol);
             try {
               const placed = await riskEngine.placeClose(journal, broker, pos, {
@@ -729,7 +729,7 @@ export function createTradingService(options: TradingServiceOptions) {
             try {
               const placed = await riskEngine.placeClose(journal, broker, pos, {
                 instrument: pos.instrument,
-                exchangeOpen: sessionState(marketStore, nativeId, at) === 'open',
+                exchangeOpen: sessionState(marketStore, marketOfSymbol(pos.symbol), nativeId, at) === 'open',
                 currentlyTradable: elig?.canClose ?? true,
               }, 'flatten');
               if (placed.intent) {
@@ -831,7 +831,7 @@ export function createTradingService(options: TradingServiceOptions) {
             const stockInputs: StockInputs = {
               symbol: stock.symbol,
               instrument,
-              exchangeOpen: sessionState(marketStore, instrumentId, at) === 'open',
+              exchangeOpen: sessionState(marketStore, stock.market, instrumentId, at) === 'open',
               currentlyTradable: elig?.canOpen ?? false,
               quote: storedRate ? { instrument: broker.key(storedRate.instrumentId), ask: storedRate.ask, bid: storedRate.bid, at: storedRate.quotedAt } : null,
               usdPerQuoteUnit: usdPerQuoteUnitFor(stock, gbpUsd),

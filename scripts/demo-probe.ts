@@ -46,7 +46,7 @@ if (eligibility) {
 
 for (const symbol of MARKET_DATA) {
   const found = await step(`search ${symbol}`, () => broker.search(symbol));
-  if (found) console.log(`search ${symbol}: ${found.map(item => `${item.instrumentId} ${item.symbol} "${item.displayName}" open=${item.isOpen} rate=${item.currentRate}`).join('; ') || 'no exact match'}`);
+  if (found) console.log(`search ${symbol}: ${found.map(item => `${item.instrumentId} ${item.symbol} "${item.displayName}" tradable=${item.isCurrentlyTradable} rate=${item.currentRate}`).join('; ') || 'no exact match'}`);
   const eligibilityId = broker.native(eligibility?.find(item => item.symbol === symbol)?.instrument ?? null);
   const id = found?.[0]?.instrumentId ?? eligibilityId;
   let meta = null, rate = null, daily = null;

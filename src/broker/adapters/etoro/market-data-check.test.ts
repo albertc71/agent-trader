@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { marketDataGaps } from './market-data-check.ts';
 
 // Shapes from eToro's search, instrument display data, rates and candles references.
-const vod = { instrumentId: 2045, symbol: 'VOD.L', displayName: 'Vodafone Group', exchangeId: 7, isOpen: true, isExchangeOpen: true, currentRate: 67.75 };
+const vod = { instrumentId: 2045, symbol: 'VOD.L', displayName: 'Vodafone Group', exchangeId: 7, isCurrentlyTradable: true, currentRate: 67.75 };
 const complete = {
   search: [vod],
   eligibilityId: 2045,

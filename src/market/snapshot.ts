@@ -29,7 +29,9 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // 3: a daily history whose newest finished bar is more than 6 days old gives no prior-day values.
 // 4: the ATR is Wilder's (TA-Lib's), smoothed over the whole daily history, not the mean of the last
 //    14 true ranges; every bucket measured in ATRs moves with it.
-export const SNAPSHOT_RULES = 4;
+// 5: the session is open only inside the exchange's regular weekday hours, decided there by eToro's
+//    isCurrentlyTradable instead of isOpen and isExchangeOpen.
+export const SNAPSHOT_RULES = 5;
 
 export interface TaggedItem {
   headline: string;
@@ -83,7 +85,7 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   const rate = store.latestRate(instrumentId, at);
   const quote = rate ? observe(rate) : null;
   const observations = store.observations(instrumentId, at, SESSION_QUOTES_MS);
-  const session = sessionState(store, instrumentId, at);
+  const session = sessionState(store, stock.market, instrumentId, at);
   const daily = store.candles(instrumentId, 'OneDay', at, 300);
   let asked = FIVE_MINUTE_HISTORY;
   let fiveMinute = store.candles(instrumentId, 'FiveMinutes', at, asked);

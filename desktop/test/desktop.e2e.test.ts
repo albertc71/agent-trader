@@ -58,10 +58,10 @@ function eligible(symbol: string, instrumentId: number) {
   };
 }
 
-// Recorded eToro, news, Jev and planner answers at 14:15 London time on a trading day, inside the US
-// plan's window: an MSFT position Flatten can close, and an AAPL buy plan the first tick can act on.
+// Recorded eToro, news, Jev and planner answers at 14:45 London time on a trading day, inside New York's
+// regular hours: an MSFT position Flatten can close, and an AAPL buy plan the first tick can act on.
 function recordedRun(root: string) {
-  const now = "2026-12-07T14:15:00.000Z";
+  const now = "2026-12-07T14:45:00.000Z";
   const nowMs = Date.parse(now);
   const daily = (instrumentId: number, close: number) => [
     { instrumentId, fromDate: "2026-12-07T00:00:00.000Z", open: close - 2, high: close + 1, low: close - 3, close, volume: 100_000 },
@@ -72,12 +72,12 @@ function recordedRun(root: string) {
     portfolio: { cashCents: 1_000_000, heldOrders: [], positions: [{ positionId: 3384520392, instrumentId: 1002, units: 2, openRate: 410, stopLossRate: 389.5, takeProfitRate: 451, currentPrice: 415 }] },
     eligibility: { AAPL: eligible("AAPL", 1001), MSFT: eligible("MSFT", 1002) },
     search: {
-      AAPL: [{ instrumentId: 1001, symbol: "AAPL", displayName: "Apple Inc", exchangeId: 4, isOpen: true, isExchangeOpen: true, currentRate: 205 }],
-      MSFT: [{ instrumentId: 1002, symbol: "MSFT", displayName: "Microsoft Corp", exchangeId: 4, isOpen: true, isExchangeOpen: true, currentRate: 415 }],
+      AAPL: [{ instrumentId: 1001, symbol: "AAPL", displayName: "Apple Inc", exchangeId: 4, isCurrentlyTradable: true, currentRate: 205 }],
+      MSFT: [{ instrumentId: 1002, symbol: "MSFT", displayName: "Microsoft Corp", exchangeId: 4, isCurrentlyTradable: true, currentRate: 415 }],
     },
     rates: {
-      "1001": { instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: "2026-12-07T14:14:55.000Z" },
-      "1002": { instrumentId: 1002, ask: 415, bid: 414.8, lastExecution: 415, date: "2026-12-07T14:14:55.000Z" },
+      "1001": { instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: "2026-12-07T14:44:55.000Z" },
+      "1002": { instrumentId: 1002, ask: 415, bid: 414.8, lastExecution: 415, date: "2026-12-07T14:44:55.000Z" },
     },
     candles: {
       "1001": { OneDay: daily(1001, 205), FiveMinutes: bars(1001, nowMs, 20, 205) },
@@ -118,7 +118,11 @@ function recordedRun(root: string) {
   };
   const config = path.join(root, "config");
   fs.mkdirSync(config, { recursive: true });
-  for (const file of ["risk.json", "planner.json", "llm.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
+  for (const file of ["risk.json", "llm.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
+  // The recorded clock stands still at 14:45, after the US plan's 14:00-14:30 window, so the scratch
+  // planner config widens that window to an hour for the first tick to write the plan.
+  const planner = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
+  fs.writeFileSync(path.join(config, "planner.json"), JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }, null, 2));
   const fixturesPath = path.join(root, "fixtures.json");
   fs.writeFileSync(fixturesPath, JSON.stringify(fixtures));
   return {

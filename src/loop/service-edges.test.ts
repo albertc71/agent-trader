@@ -62,7 +62,7 @@ function vodBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: nu
     },
     async editStops() { return { accepted: true }; },
     async search() {
-      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isOpen: state.exchangeOpen, isExchangeOpen: state.exchangeOpen, currentRate: 106 }];
+      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isCurrentlyTradable: state.exchangeOpen, currentRate: 106 }];
     },
     async instruments() { return [{ instrumentId: 7078, symbol: 'VOD.L' }]; },
     async rates() { return [{ instrumentId: 7078, ask: 68.2, bid: 68.0, lastExecution: 68.1, date: new Date(state.nowMs - 5_000).toISOString() }]; },
@@ -194,7 +194,7 @@ test('Spec escalation: a second escalating item while the US re-plan it started 
   const broker: BrokerAdapter = {
     ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
     async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
-    async search() { return [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isOpen: false, isExchangeOpen: false, currentRate: 205 }]; },
+    async search() { return [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isCurrentlyTradable: false, currentRate: 205 }]; },
     async instruments() { return [{ instrumentId: 1001, symbol: 'AAPL' }]; },
     async rates() { return [{ instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: new Date(nowMs - 5_000).toISOString() }]; },
   };
@@ -306,7 +306,7 @@ function timedBroker(market: {
       const item = LISTED[symbol];
       if (!item) return [];
       const open = market.isOpen(item.instrumentId);
-      return [{ ...item, symbol, isOpen: open, isExchangeOpen: open, currentRate: market.ask(item.instrumentId) }];
+      return [{ ...item, symbol, isCurrentlyTradable: open, currentRate: market.ask(item.instrumentId) }];
     },
     async instruments(ids) {
       answerLater();

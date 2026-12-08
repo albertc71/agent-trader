@@ -23,3 +23,7 @@ export const WATCHLIST: readonly WatchedStock[] = Object.freeze([
 ]);
 
 export const hasNewsFeed = (stock: WatchedStock) => stock.market === 'US';
+
+// A held position names only its symbol: a `.L` symbol trades in London and any other is taken as US,
+// as the risk engine's plan check does.
+export const marketOfSymbol = (symbol: string): Market => symbol.toUpperCase().endsWith('.L') ? 'UK' : 'US';
