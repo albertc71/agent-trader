@@ -13,5 +13,5 @@
     "baseUrl": ".",
     "paths": { "@/*": ["./src/ui/*"] }
   },
-  "include": ["src", "test"]
+  "include": ["src", "test", "intro"]
 }

@@ -1,0 +1,62 @@
+{
+  "voice": "Google Gemini speech (gemini-3.8-flash-tts), voice Charon, calm product walkthrough",
+  "gapSec": 0.25,
+  "scenes": [
+    {
+      "id": "01-title",
+      "label": "Title",
+      "file": "01-title.flac",
+      "startSec": 0,
+      "durationSec": 6.08,
+      "text": "This is agent-trader, an open-source, multi-agent trader for eToro's Demo account."
+    },
+    {
+      "id": "02-overview",
+      "label": "Overview",
+      "file": "02-overview.flac",
+      "startSec": 6.33,
+      "durationSec": 11.52,
+      "text": "The desktop app shows the whole engine at a glance: equity, cash, today's profit and loss, AI spend against its daily cap, and every open position."
+    },
+    {
+      "id": "03-plans",
+      "label": "Plans",
+      "file": "03-plans.flac",
+      "startSec": 18.1,
+      "durationSec": 11.14,
+      "text": "Before London and New York open, an AI analyst, researcher and manager write the day's plan: what to buy, how sure they are, and what would prove them wrong."
+    },
+    {
+      "id": "04-signals",
+      "label": "Signals",
+      "file": "04-signals.flac",
+      "startSec": 29.49,
+      "durationSec": 9.55,
+      "text": "A buy needs three yeses: the plan allows it, the chart condition holds in code, and Jev's fast screen agrees the moment matches."
+    },
+    {
+      "id": "05-risk",
+      "label": "Risk",
+      "file": "05-risk.flac",
+      "startSec": 39.29,
+      "durationSec": 9.15,
+      "text": "Then every order passes eight risk gates, with loss pauses, a drawdown halt, and a kill switch you press in one click."
+    },
+    {
+      "id": "06-orders",
+      "label": "Orders",
+      "file": "06-orders.flac",
+      "startSec": 48.69,
+      "durationSec": 9.29,
+      "text": "Each order is written to a journal before it is sent, sent at most once, and checked against eToro every minute by its order number."
+    },
+    {
+      "id": "07-closing",
+      "label": "Closing",
+      "file": "07-closing.flac",
+      "startSec": 58.23,
+      "durationSec": 10.23,
+      "text": "agent-trader only calls eToro's Demo routes, so no real money moves. Find it on GitHub at albertc71 slash agent-trader."
+    }
+  ]
+}
