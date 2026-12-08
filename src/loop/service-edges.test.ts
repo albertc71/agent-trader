@@ -306,7 +306,7 @@ function timedBroker(market: {
       const item = LISTED[symbol];
       if (!item) return [];
       const open = market.isOpen(item.instrumentId);
-      return [{ ...item, symbol, isOpen: open, isExchangeOpen: open, currentRate: market.ask(item.instrumentId) }];
+      return [{ ...item, symbol, isCurrentlyTradable: open, currentRate: market.ask(item.instrumentId) }];
     },
     async instruments(ids) {
       answerLater();
