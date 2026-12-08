@@ -1,0 +1,1 @@
+{ "threshold": 3, "windowMinutes": 10, "maxLoopErrors": 5, "actions": { "market-data": "halt", "loop-errors": "flatten", "stuck-orders": "halt", "unreadable": "halt" } }

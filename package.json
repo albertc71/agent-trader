@@ -14,17 +14,21 @@
     "desktop": "npm --prefix desktop run desktop --",
     "keys:store": "node scripts/store-keys.ts",
     "probe:demo": "node scripts/demo-probe.ts",
+    "probe:universe": "node scripts/universe-probe.ts",
     "risk": "node scripts/risk.ts",
     "orders": "node scripts/orders.ts",
     "keys:store-finnhub": "node scripts/store-finnhub-key.ts",
     "keys:store-claude": "node scripts/store-claude-key.ts",
     "keys:store-typesafe": "node scripts/store-typesafe-key.ts",
     "keys:store-llm": "node scripts/store-llm-key.ts",
+    "keys:store-sec-contact": "node scripts/store-sec-contact.ts",
     "market:poll": "node scripts/market-poll.ts",
     "market:snapshot": "node scripts/market-snapshot.ts",
     "jev:calibrate": "node scripts/jev-calibrate.ts",
     "plan": "node scripts/plan.ts",
-    "lab": "node scripts/lab.ts"
+    "lab": "node scripts/lab.ts",
+    "research": "node scripts/research.ts",
+    "ops": "node scripts/ops.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",

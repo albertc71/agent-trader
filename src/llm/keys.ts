@@ -1,5 +1,5 @@
-import { readLlmKey } from '../secrets.ts';
-import type { EntryConstructor } from '../secrets.ts';
+import { readLlmKey } from '../keystore.ts';
+import type { EntryConstructor } from '../keystore.ts';
 import type { Route } from './config.ts';
 import { isSubscriptionCli } from './models.ts';
 

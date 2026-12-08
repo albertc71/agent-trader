@@ -8,8 +8,8 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { SERVICE } from '../secrets.ts';
-import type { EntryConstructor } from '../secrets.ts';
+import { SERVICE } from '../keystore.ts';
+import type { EntryConstructor } from '../keystore.ts';
 import { readJournal } from './journal.ts';
 
 export const SIGNING_ENTRY = 'lab-operator-signing-key';
