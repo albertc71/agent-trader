@@ -166,25 +166,24 @@ async function stills(browser: Browser): Promise<void> {
   console.log(`Wrote the pictures in ${media}`);
 }
 
-// A scene's line in pieces of at most 64 characters, split after punctuation where it can be.
+// A scene's line in the fewest pieces of at most 64 characters, as even in length as they can be, each cut
+// after punctuation where that keeps them even. One piece costs more than any unevenness or mid-phrase cut,
+// so the count comes first; a line cut at a single comma can otherwise leave a few words on screen alone.
 function pieces(text: string): string[] {
   const words = text.split(" ");
-  const parts: string[] = [];
-  let current = "";
-  for (const word of words) {
-    const next = current ? `${current} ${word}` : word;
-    if (next.length > 64 && current) {
-      const cut = Math.max(current.lastIndexOf(". "), current.lastIndexOf(", "), current.lastIndexOf(": "));
-      if (cut > 20) {
-        parts.push(current.slice(0, cut + 1));
-        current = `${current.slice(cut + 2)} ${word}`;
-      } else {
-        parts.push(current);
-        current = word;
-      }
-    } else current = next;
+  const best: { cost: number; from: number }[] = [{ cost: 0, from: 0 }];
+  for (let end = 1; end <= words.length; end++) {
+    best[end] = { cost: Infinity, from: end - 1 };
+    for (let start = end - 1; start >= 0; start--) {
+      const piece = words.slice(start, end).join(" ");
+      if (piece.length > 64 && end - start > 1) break;
+      const midPhrase = end < words.length && !/[.,:]$/.test(piece);
+      const cost = best[start].cost + 10_000 + (64 - piece.length) ** 2 + (midPhrase ? 800 : 0);
+      if (cost < best[end].cost) best[end] = { cost, from: start };
+    }
   }
-  if (current) parts.push(current);
+  const parts: string[] = [];
+  for (let end = words.length; end > 0; end = best[end].from) parts.unshift(words.slice(best[end].from, end).join(" "));
   return parts;
 }
 

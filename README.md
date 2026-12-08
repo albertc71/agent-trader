@@ -8,9 +8,9 @@ agent-trader is an open-source, multi-agent trader for eToro's Demo account, wit
 
 | Overview | Plans |
 | --- | --- |
-| ![Overview screen: equity, cash, day P&L, AI spend and open positions](docs/media/screen-overview.png) | ![Plans screen: the day's UK and US plans with each stock's rating, conviction and invalidation](docs/media/screen-plans.png) |
+| ![Overview screen: equity, cash, day P&L, AI spend and open positions](docs/media/screen-overview.png) | ![Plans screen: the day's US plan, Apple rated Buy at 0.80 conviction with its entry setup, share and thesis](docs/media/screen-plans.png) |
 | **Signals** | **Risk** |
-| ![Signals screen: a five-minute candle chart with fills and Jev chart screens](docs/media/screen-signals.png) | ![Risk screen: limits, loss state, kill switch and risk gates](docs/media/screen-risk.png) |
+| ![Signals screen: Apple's five-minute candle chart with a Jev chart screen marked on it](docs/media/screen-signals.png) | ![Risk screen: limits, loss state, kill switch and risk gates](docs/media/screen-risk.png) |
 
 The pictures show the desktop app on recorded eToro answers, not a live account.
 
@@ -33,7 +33,7 @@ npm run desktop           # the desktop app
 ## Safety
 
 - **Demo routes only.** The eToro adapter may call only the Demo account's routes listed in `src/broker/adapters/etoro/routes.ts`. The transport refuses every other route, every Real-money route included, before anything reaches the network.
-- **Keys stay on your computer**, in Windows Credential Manager, and are read from there alone.
+- **Keys stay on your computer.** The eToro keys are read from Windows Credential Manager alone. The Finnhub, TypeSafe and Anthropic keys come from Credential Manager too, unless `FINNHUB_API_KEY`, `TYPESAFE_API_KEY` or `ANTHROPIC_API_KEY` is set for a run.
 - **Not financial advice.** This is experimental software, provided as is under the MIT licence, with no warranty. Nothing it shows or does is a recommendation to buy or sell anything.
 
 ## What is in the repository
