@@ -12,7 +12,7 @@ const intro = path.dirname(fileURLToPath(import.meta.url));
 const desktop = path.resolve(intro, "..");
 const screens = path.join(intro, "out", "screens");
 // The screens render.ts draws from; the journey saves more, which stay unused.
-const NEEDED = ["overview", "plans", "orders", "signals", "risk", "halt"];
+const NEEDED = ["overview", "plans", "orders", "signals-fill", "risk", "halt"];
 
 function run(args: string[], env: NodeJS.ProcessEnv = process.env): void {
   const result = spawnSync(process.execPath, args, { cwd: desktop, env, stdio: "inherit" });

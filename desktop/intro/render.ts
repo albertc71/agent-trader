@@ -36,7 +36,7 @@ const screen = (name: string) => pathToFileURL(path.join(screens, `${name}.png`)
 const SCREENS: Record<string, { label: string; headline: string }> = {
   overview: { label: "Overview", headline: "The whole engine at a glance" },
   plans: { label: "Plans", headline: "A plan written before each market opens" },
-  signals: { label: "Signals", headline: "Three yeses before any buy" },
+  "signals-fill": { label: "Signals", headline: "Three yeses before any buy" },
   risk: { label: "Risk", headline: "Eight risk gates on every order" },
   halt: { label: "HALT", headline: "A kill switch you press in one click" },
   orders: { label: "Orders", headline: "Journaled, sent once, checked every minute" },
@@ -47,7 +47,7 @@ const STORYBOARD: Record<string, Array<{ frame: string; at: number }>> = {
   "01-title": [{ frame: "title", at: 0 }],
   "02-overview": [{ frame: "overview", at: 0 }],
   "03-plans": [{ frame: "plans", at: 0 }],
-  "04-signals": [{ frame: "signals", at: 0 }],
+  "04-signals": [{ frame: "signals-fill", at: 0 }],
   // The kill switch is the line's last words, so HALT shows for its second half.
   "05-risk": [{ frame: "risk", at: 0 }, { frame: "halt", at: 0.55 }],
   "06-orders": [{ frame: "orders", at: 0 }],
@@ -162,7 +162,8 @@ async function stills(browser: Browser): Promise<void> {
   shrink(await draw(browser, "banner", cardFrame(1600, 800), 1600, 800), path.join(media, "banner.png"), 1600, 800);
   shrink(await draw(browser, "social-preview", cardFrame(1280, 640), 1280, 640), path.join(media, "social-preview.png"), 1280, 640);
   shrink(await draw(browser, "poster", titleFrame(true), 1920, 1080), path.join(media, "poster.png"), 1920, 1080);
-  for (const name of ["overview", "plans", "signals", "risk"]) shrink(path.join(screens, `${name}.png`), path.join(media, `screen-${name}.png`), 1600);
+  const gallery = { overview: "overview", plans: "plans", signals: "signals-fill", risk: "risk" };
+  for (const [name, shot] of Object.entries(gallery)) shrink(path.join(screens, `${shot}.png`), path.join(media, `screen-${name}.png`), 1600);
   console.log(`Wrote the pictures in ${media}`);
 }
 

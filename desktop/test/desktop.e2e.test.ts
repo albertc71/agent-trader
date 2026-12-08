@@ -30,13 +30,25 @@ const shotTheme = process.env.AGENT_TRADER_DESKTOP_SHOT_THEME as "light" | "dark
 const scaled = new WeakMap<Page, CDPSession>();
 const NOTICE = "TradingView Lightweight Charts™ Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/";
 
-// Five-minute bars ending at the recorded moment, as eToro's candles answer them, newest first.
+// Each five-minute close's distance below the recorded price, oldest first: a climb with pullbacks into
+// that price, so the chart pictures read as a market. The newest close is the recorded price itself.
+const CLIMB = [2.6, 2.35, 2.5, 2.1, 1.85, 2, 1.7, 1.45, 1.6, 1.2, 1.3, 0.95, 1.05, 0.7, 0.8, 0.45, 0.55, 0.25, 0.1, 0];
+
+// Five-minute bars ending at the recorded moment, as eToro's candles answer them, newest first. Each
+// opens at the close before it.
 function bars(instrumentId: number, nowMs: number, count: number, close: number) {
-  return Array.from({ length: count }, (_, i) => ({
-    instrumentId,
-    fromDate: new Date(nowMs - (i + 1) * 5 * 60_000).toISOString(),
-    open: close - 1, high: close + 1, low: close - 2, close, volume: 10_000,
-  }));
+  const cent = (value: number) => Math.round(value * 100) / 100;
+  const closes = CLIMB.slice(-count).map((below) => cent(close - below));
+  return closes.map((barClose, oldest) => {
+    const open = oldest === 0 ? cent(barClose - 0.2) : closes[oldest - 1];
+    const wick = 0.12 + (oldest % 3) * 0.08;
+    return {
+      instrumentId,
+      fromDate: new Date(nowMs - (count - oldest) * 5 * 60_000).toISOString(),
+      open, high: cent(Math.max(open, barClose) + wick), low: cent(Math.min(open, barClose) - wick), close: barClose,
+      volume: 8_000 + (oldest % 4) * 1_500,
+    };
+  }).reverse();
 }
 
 function eligible(symbol: string, instrumentId: number) {
@@ -405,6 +417,18 @@ test("desktop window drives every screen and control through its own engine", { 
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
   assert.deepEqual((await state(page)).orders.fills.map((fill: any) => [fill.kind, fill.gitHead]).sort(), [["close", head], ["open", head]]);
   if (shots) await page.locator("[data-testid=chart-section]").screenshot({ path: path.join(shots, "chart-msft.png") });
+  if (shots) {
+    // The whole Signals screen with AAPL's buy on its chart, once trading is resumed so no HALT banner
+    // covers it. Nothing after this reads whether HALT is on.
+    await page.click("#resume");
+    await page.fill("#resume-word", "RESUME");
+    await page.click("#resume-confirm");
+    await page.locator("#resume-dialog").waitFor({ state: "detached" });
+    await idle(page);
+    await page.selectOption("#chart-symbol", "AAPL");
+    await page.waitForFunction(() => /^20 five-minute bars · 1 fill · /.test(document.querySelector("#chart-counts")?.textContent ?? ""), undefined, { timeout: 15_000 });
+    await shot(page, "signals-fill");
+  }
   await screen(page, "Models");
 
   // A route npm start would refuse is refused here too, and nothing is written.

@@ -10,7 +10,7 @@ agent-trader is an open-source, multi-agent trader for eToro's Demo account, wit
 | --- | --- |
 | ![Overview screen: equity, cash, day P&L, AI spend and open positions](docs/media/screen-overview.png) | ![Plans screen: the day's US plan, Apple rated Buy at 0.80 conviction with its entry setup, share and thesis](docs/media/screen-plans.png) |
 | **Signals** | **Risk** |
-| ![Signals screen: Apple's five-minute candle chart with a Jev chart screen marked on it](docs/media/screen-signals.png) | ![Risk screen: limits, loss state, kill switch and risk gates](docs/media/screen-risk.png) |
+| ![Signals screen: Apple's five-minute candles climbing to 205, with a Jev chart screen and the buy fill at 205.02 marked](docs/media/screen-signals.png) | ![Risk screen: limits, loss state, kill switch and risk gates](docs/media/screen-risk.png) |
 
 The pictures show the desktop app on recorded eToro answers, not a live account.
 
