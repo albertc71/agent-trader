@@ -96,7 +96,7 @@ test('Formal replay: a snapshot rebuilt at its moment equals the one built then,
 // The fixture holds eToro Demo's AAPL and VOD.L bars read on 5 Dec 2026, cut at noon New York and
 // noon London on Friday 4 Dec; the quote, news item and filing are shaped as eToro, Finnhub and the
 // SEC return them.
-const bars = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
+const bars = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
 
 test('Spec snapshot: the price is the last trade, else the bid-ask midpoint, and news and filings carry their age in minutes', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));

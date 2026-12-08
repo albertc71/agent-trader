@@ -2,7 +2,7 @@
 // Exporting the market store writes only finished daily sessions, never the session still forming on
 // the export day, and the folder it writes imports as a dataset that says it is not survivorship-free,
 // since the watchlist holds only today's stocks. The store is the real market store in a temporary
-// folder, holding eToro Demo's finished AAPL daily bars, 11 Sep to 3 Dec 2026, and a forming 4 Dec bar
+// folder, holding the generated finished AAPL daily bars, 11 Sep to 3 Dec 2026, and a forming 4 Dec bar
 // built from that day's recorded five-minute bars, as the poller stores it while the session runs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +14,7 @@ import { importDataset, loadDataset } from './data.ts';
 import { openMarketStore } from '../market/store.ts';
 import type { Candle } from '../broker/adapter.ts';
 
-const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as
+const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as
   { cases: Record<'AAPL', { now: string; daily: Candle[]; fiveMinute: Candle[] }> };
 const { now, daily, fiveMinute } = raw.cases.AAPL;
 const today = now.slice(0, 10);
@@ -40,7 +40,7 @@ test('Spec lab market export: the session forming on the export day is left out,
     assert.deepEqual(manifest.quarantined, []);
     assert.deepEqual(manifest.securities.map(s => [s.symbol, s.market, s.firstDate, s.lastDate, s.delisted]), [['AAPL', 'us', '2026-09-11', '2026-12-03', false]]);
     assert.equal(manifest.survivorshipFree, false);
-    assert.equal(loadDataset(folder).securities[0].bars.at(-1)!.close, 236.40);
+    assert.equal(loadDataset(folder).securities[0].bars.at(-1)!.close, 219.85);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

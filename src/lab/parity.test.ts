@@ -2,7 +2,7 @@
 // bars the market saw and set beside the order journal's fills attributed to it: each live trade is
 // paired with the backtest's trade in the same stock on the same entry date, with the price
 // differences in basis points; a trade only one side took is named; a strategy with no live fills
-// reports none rather than a match. Bars are eToro Demo's finished AAPL days, 11 Sep to 3 Dec 2026.
+// reports none rather than a match. Bars are the generated finished AAPL days, 11 Sep to 3 Dec 2026.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -14,7 +14,7 @@ import type { DailyBar } from './data.ts';
 import type { Candle } from '../broker/adapter.ts';
 import type { FillRow } from '../orders/journal.ts';
 
-const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as { cases: Record<'AAPL', { now: string; daily: Candle[] }> };
+const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: Record<'AAPL', { now: string; daily: Candle[] }> };
 const bars: DailyBar[] = raw.cases.AAPL.daily.filter(candle => candle.fromDate.slice(0, 10) < raw.cases.AAPL.now.slice(0, 10))
   .sort((a, b) => a.fromDate.localeCompare(b.fromDate))
   .map(candle => ({ date: candle.fromDate.slice(0, 10), open: candle.open, high: candle.high, low: candle.low, close: candle.close, volume: candle.volume ?? 0 }));

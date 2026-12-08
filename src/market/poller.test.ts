@@ -377,7 +377,7 @@ test('Spec polling: with ids kept, snapshots come every 5 minutes and unknown st
 
 // AAPL's eToro Demo 5-minute bars: 4 Dec 2026 as read, and 20 earlier November weekdays copied from its
 // complete 3 Dec session, so a snapshot has the 20 earlier sessions the volume figure needs.
-const FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
+const FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
 const NOVEMBER_WEEKDAYS = [3, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 30];
 
 test('Spec polling: each scheduled snapshot follows the 5-minute reads of its round, so with 20 earlier sessions stored the volume figure is known every round', async () => {

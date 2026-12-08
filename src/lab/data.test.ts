@@ -2,7 +2,7 @@
 // delisted ones included, for the dates it traded; a file with a jump beyond 10 standard deviations
 // on a day with no split or dividend, a gap longer than a session break, a negative volume or dates
 // that do not move forward is quarantined and named, and never reaches a backtest; a file changed
-// after import stops the load. The fixture is eToro Demo's finished AAPL and VOD.L daily bars,
+// after import stops the load. The fixture is the generated finished AAPL and VOD.L daily bars,
 // 11 Sep to 3 Dec 2026, written in the lab's CSV layout.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { importDataset, loadDataset } from './data.ts';
 import type { Candle } from '../broker/adapter.ts';
 
-const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as
+const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as
   { cases: Record<'AAPL' | 'VOD.L', { now: string; daily: Candle[] }> };
 const rowsOf = (symbol: 'AAPL' | 'VOD.L') => raw.cases[symbol].daily.filter(bar => bar.fromDate.slice(0, 10) < raw.cases[symbol].now.slice(0, 10))
   .sort((a, b) => a.fromDate.localeCompare(b.fromDate))
@@ -32,7 +32,7 @@ function dataset(edit: (lines: Record<string, string[]>) => void = () => {}, ext
   return folder;
 }
 
-// AAPL's close on 23 Oct, the 31st bar, written ten times too high: 3,716.50 after 22 Oct's 271.31.
+// AAPL's close on 23 Oct, the 31st bar, written ten times too high: 2,716.50 after 22 Oct's 271.31.
 const BAD_PRINT = (lines: Record<string, string[]>) => {
   const cells = lines.AAPL[30].split(',');
   lines.AAPL[30] = [cells[0], cells[1], String(Number(cells[4]) * 10), cells[3], String(Number(cells[4]) * 10), cells[5]].join(',');
@@ -47,7 +47,7 @@ test('Spec lab data: a clean dataset keeps every stock, delisted ones for the da
       [['AAPL', 60, '2026-12-03', false], ['VOD.L', 60, '2026-12-03', false], ['VOD', 31, '2026-10-23', true]]);
     assert.equal(manifest.survivorshipFree, true);
     const loaded = loadDataset(folder);
-    assert.equal(loaded.securities.find(s => s.symbol === 'VOD')!.bars.at(-1)!.close, 69.40);
+    assert.equal(loaded.securities.find(s => s.symbol === 'VOD')!.bars.at(-1)!.close, 69.4);
   } finally { rmSync(folder, { recursive: true, force: true }); }
 });
 
@@ -57,7 +57,7 @@ test('Spec lab data: a tenfold close with no split or dividend is quarantined an
     const manifest = importDataset(folder);
     assert.equal(manifest.quarantined.length, 1);
     assert.equal(manifest.quarantined[0].file, 'bars/AAPL.csv');
-    assert.match(manifest.quarantined[0].reasons.join('\n'), /^2026-10-23 moved 898\.85%, beyond 10 standard deviations/);
+    assert.match(manifest.quarantined[0].reasons.join('\n'), /^2026-10-23 moved 901\.25%, beyond 10 standard deviations/);
     assert.deepEqual(loadDataset(folder).securities.map(s => s.symbol), ['VOD.L', 'VOD']);
   } finally { rmSync(folder, { recursive: true, force: true }); }
 });
@@ -97,7 +97,7 @@ test('Spec lab data: a bars file changed after import stops the load', () => {
   const folder = dataset();
   try {
     importDataset(folder);
-    appendFileSync(join(folder, 'bars', 'VOD.csv'), '2026-10-26,118,119,117,69.5,1000\n');
+    appendFileSync(join(folder, 'bars', 'VOD.csv'), '2026-10-26,69,70,68,69.5,1000\n');
     assert.throws(() => loadDataset(folder), /bars\/VOD\.csv changed after the import/);
   } finally { rmSync(folder, { recursive: true, force: true }); }
 });
