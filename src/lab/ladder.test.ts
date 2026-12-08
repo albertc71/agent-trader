@@ -1,6 +1,6 @@
 // Intent: the approved Phase 3 scope - per-strategy 30 to 60 trading day paper parity tracking and a
 // weekly drift auto-demotion, bridging the Demo week and the human-gated Real promotion. The trading
-// days are eToro Demo's AAPL daily bars (src/fixtures/etoro-candles.json); the operator keys are
+// days are the generated AAPL daily bars (src/fixtures/generated-candles.json); the operator keys are
 // scratch Ed25519 pairs standing in for the Credential Manager entries.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +23,7 @@ const scratchKeys = (): OperatorKeys => {
 const OPERATOR = scratchKeys();
 const STRANGER = scratchKeys();
 
-const candles = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as { cases: { AAPL: { daily: { fromDate: string }[] } } };
+const candles = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: { AAPL: { daily: { fromDate: string }[] } } };
 const TRADING_DAYS = candles.cases.AAPL.daily.map(b => b.fromDate.slice(0, 10)).sort();
 const REGISTRY = [{ strategyId: 'pullback@3', approvedAt: '2026-09-09T18:00:00.000Z', operator: 'operator', journal: { seq: 3, sha256: 'a'.repeat(64) },
   template: { id: 'pullback', kind: 'pullback' }, chosen: { emaPeriod: 20, stopAtr: 1.5, targetAtr: 3 }, dataDigest: 'b'.repeat(64), costs: { venue: 'etoro' } }] as ApprovedEntry[];

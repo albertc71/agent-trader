@@ -1,6 +1,6 @@
 // Intent: the brief's declarative strategy templates and the no-look-ahead gate. A template is JSON
 // naming a kind, its settings and a grid; a bad one is refused with every problem named. Every kind's
-// signal at a bar is the same whether or not later bars exist. The fixture is eToro Demo's finished
+// signal at a bar is the same whether or not later bars exist. The fixture is the generated finished
 // AAPL and VOD.L daily bars, 11 Sep to 3 Dec 2026.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,7 +11,7 @@ import { lookAheadFailures } from './gates.ts';
 import type { Candle } from '../broker/adapter.ts';
 import type { DailyBar } from './data.ts';
 
-const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as
+const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as
   { cases: Record<'AAPL' | 'VOD.L', { now: string; daily: Candle[] }> };
 const barsOf = (symbol: 'AAPL' | 'VOD.L'): DailyBar[] => raw.cases[symbol].daily.filter(bar => bar.fromDate.slice(0, 10) < raw.cases[symbol].now.slice(0, 10))
   .sort((a, b) => a.fromDate.localeCompare(b.fromDate))
@@ -47,7 +47,7 @@ test('Spec lab templates: a regime without hysteresis and a grid over 64 combina
   assert.throws(() => parseTemplate({ id: 'big', kind: 'breakout', description: 'Too wide', params: SETTINGS.breakout, grid: { lookback: [2, 3, 4, 5, 6], stopAtr: [1, 2, 3, 4], targetAtr: [1, 2, 3, 4] } }), /80 combinations, more than 64/);
 });
 
-test('Formal lab look-ahead: every kind\'s signals at every bar of the real fixture are unchanged when the later bars are removed (bounded check)', () => {
+test('Formal lab look-ahead: every kind\'s signals at every bar of the fixture are unchanged when the later bars are removed (bounded check)', () => {
   for (const kind of TEMPLATE_KINDS) {
     let entries = 0;
     for (const symbol of ['AAPL', 'VOD.L'] as const) {
@@ -63,7 +63,7 @@ test('Formal lab look-ahead: every kind\'s signals at every bar of the real fixt
   }
 });
 
-test('Spec lab look-ahead gate: the gate finds no change on the real fixture', () => {
+test('Spec lab look-ahead gate: the gate finds no change on the fixture', () => {
   const securities = (['AAPL', 'VOD.L'] as const).map(symbol => {
     const bars = barsOf(symbol);
     return { symbol, market: symbol === 'AAPL' ? 'us' : 'uk', firstDate: bars[0].date, lastDate: bars.at(-1)!.date, delisted: false, bars };

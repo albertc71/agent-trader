@@ -100,17 +100,17 @@ test('Spec fills: a buy and its close looked up from the recorded Demo answers k
   assert.equal(journal.get(close.id)!.state, 'closed');
 
   const [closeFill, openFill] = journal.fills();
-  // (236.44 - 360) / 360 = -3.4939%, so -349.39 bps: the buy filled under its limit.
+  // (236.44 - 245) / 245 = -3.4939%, so -349.39 bps: the buy filled under its limit.
   assert.deepEqual(openFill, { ...openFill, kind: 'open', symbol: 'AAPL', instrument: 'etoro:1001', price: 236.44, units: 0.25,
     executedAt: '2026-12-04T02:05:06.983Z', slippageBps: -349.39, realizedPnlCents: null, strategyId: 'plan:claude-api', planSeq: 3,
     entryCondition: 'breakout_above_prior_high', conviction: 0.8, gitHead: '5719688d1f6bb3d0e1b5c0f8f1e0c2a4b6d8e0f2', riskConfigSha256: 'a'.repeat(64) });
-  // 0.25 x (235.69 - 236.44) = -US$0.2075, which rounds to -21 cents.
+  // 0.25 x (235.69 - 236.44) = -US$0.1875, which rounds to -19 cents.
   assert.equal(closeFill.kind, 'close');
   assert.equal(closeFill.symbol, 'AAPL');
   assert.equal(closeFill.instrument, 'etoro:1001');
   assert.equal(closeFill.price, 235.69);
   assert.equal(closeFill.executedAt, '2026-12-04T02:21:02.947Z');
-  assert.equal(closeFill.realizedPnlCents, -21);
+  assert.equal(closeFill.realizedPnlCents, -19);
   assert.equal(closeFill.exitReason, 'news-early-exit');
   assert.equal(closeFill.slippageBps, null);
 
@@ -165,9 +165,9 @@ test("Spec fills: a London buy settles from eToro's live lookups with its fill i
   assert.equal(journal.get(buy.id)!.state, 'filled');
   assert.equal(journal.get(buy.id)!.positionId, 3654565959);
   const [openFill] = journal.fills();
-  // (287.40 - 288.20) / 288.20 = -0.19584%, so -27.76 bps: the buy filled under its limit, both in pence.
+  // (287.40 - 288.20) / 288.20 = -0.27759%, so -27.76 bps: the buy filled under its limit, both in pence.
   assert.deepEqual(openFill, { ...openFill, intentId: buy.id, kind: 'open', symbol: 'BARC.L', instrument: 'etoro:2013', orderId: 398864599, positionId: 3654565959,
-    price: 287.4, units: 2.3, conversionRate: 0.012989, feesUsd: 0, executedAt: '2026-12-07T14:38:48Z', slippageBps: -27.76, realizedPnlCents: null });
+    price: 287.4, units: 2.3, conversionRate: 0.0127, feesUsd: 0, executedAt: '2026-12-07T14:38:48Z', slippageBps: -27.76, realizedPnlCents: null });
 
   // eToro closed the position at its target: the lookup reads closed, the portfolio no longer lists
   // it and the closed-trade history does.
@@ -765,7 +765,7 @@ test('Spec journal upgrade: a pre-key open gets its etoro: subject and is looked
 
 // Intent: record the closes eToro makes itself, at a position's attached stop loss or take profit,
 // in the order journal with the close rate, time, exit reason and realized US dollar P&L, so
-// telemetry and the real-money gate do not miss them. The buy is the recorded 4 Dec 2026 AAPL buy;
+// telemetry and the real-money gate do not miss them. The buy is the 4 Dec 2026 AAPL buy of recorded-lookups.ts, with made-up prices;
 // eToro's history rows are in its documented shape (documented-history.ts).
 const VENUE_BUY: OpenOrder = { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 };
 const HELD = { positionId: RECORDED_POSITION_ID, instrument: 'etoro:1001' as const, units: 0.25, openRate: 236.44, stopLossRate: 231.73, takeProfitRate: 245.53 };
@@ -797,10 +797,10 @@ function venue() {
 }
 
 for (const exit of [
-  // 0.25 x (231.73 - 236.44) = -US$1.1775, which rounds to -173 cents.
-  { closeRate: 231.73, at: '2026-12-04T14:31:05.112Z', reason: 'venue-stop-loss', cents: -173 },
-  // 0.25 x (245.53 - 236.44) = US$2.2725, which rounds to 347 cents.
-  { closeRate: 245.53, at: '2026-12-04T15:02:41.530Z', reason: 'venue-take-profit', cents: 347 },
+  // 0.25 x (231.73 - 236.44) = -US$1.1775, which rounds to -118 cents.
+  { closeRate: 231.73, at: '2026-12-04T14:31:05.112Z', reason: 'venue-stop-loss', cents: -118 },
+  // 0.25 x (245.53 - 236.44) = US$2.2725, which rounds to 227 cents.
+  { closeRate: 245.53, at: '2026-12-04T15:02:41.530Z', reason: 'venue-take-profit', cents: 227 },
 ]) {
   test(`Spec venue closes: a ${exit.reason} close is recorded once, with eToro's rate, time and net profit, after its history lists it and across restarts`, async t => {
     const dir = tempDir(t);
@@ -855,8 +855,8 @@ test("Spec venue closes: a position the app closed itself keeps only its own clo
   await journal.reconcile(lookups);
   await journal.reconcile(lookups);
   assert.equal(journal.get(buy.id)!.state, 'filled-closed');
-  // 0.25 x (235.69 - 236.44) = -US$0.2075, the app's own close fill.
-  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.price, fill.realizedPnlCents, fill.exitReason]), [[close.id, 235.69, -21, 'news-early-exit']]);
+  // 0.25 x (235.69 - 236.44) = -US$0.1875, the app's own close fill.
+  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.price, fill.realizedPnlCents, fill.exitReason]), [[close.id, 235.69, -19, 'news-early-exit']]);
   assert.deepEqual(state.historyReads, []);
   journal.close();
 });
@@ -877,7 +877,7 @@ test('Spec venue closes: a failed history read, or a row naming another stock un
   assert.deepEqual([closesOf(journal).length, journal.awaitingCloseRecord().map(intent => intent.id)], [0, [buy.id]]);
   state.history = [historyRow(231.73, '2026-12-04T14:31:05.112Z')];
   await journal.reconcile(lookups);
-  assert.deepEqual(closesOf(journal).map(fill => [fill.exitReason, fill.realizedPnlCents]), [['venue-stop-loss', -173]]);
+  assert.deepEqual(closesOf(journal).map(fill => [fill.exitReason, fill.realizedPnlCents]), [['venue-stop-loss', -118]]);
   journal.close();
 });
 
@@ -894,7 +894,7 @@ test("Spec venue closes: eToro's stop close is recorded from its history though 
   assert.deepEqual([close.state, close.orderId], ['unknown', null]);
   state.history = [historyRow(231.73, '2026-12-04T14:31:05.112Z')];
   await journal.reconcile(lookups);
-  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.exitReason, fill.price, fill.realizedPnlCents]), [[null, 'venue-stop-loss', 231.73, -173]]);
+  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.exitReason, fill.price, fill.realizedPnlCents]), [[null, 'venue-stop-loss', 231.73, -118]]);
   assert.deepEqual(journal.awaitingCloseRecord(), []);
   journal.close();
 });
@@ -914,7 +914,7 @@ test("Spec venue closes: a round while the app's close is being sent records not
     return { orderId: RECORDED_CLOSE_ORDER_ID };
   } }, RECORDED_POSITION_ID, 'etoro:1001');
   await journal.reconcile(lookups);
-  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.price, fill.realizedPnlCents]), [[close.id, 235.69, -21]]);
+  assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.price, fill.realizedPnlCents]), [[close.id, 235.69, -19]]);
   journal.close();
 });
 
@@ -937,8 +937,8 @@ async function runVenueSequence(path: string, sequence: VenueStep[]) {
   let appFilled = false;
   // eToro's history row for each closer, as the history-lists event writes it: closed at the stop,
   // or at 235.69 by the app, under the stop's 231.73 and the target's 245.53.
-  // 0.25 x (231.73 - 236.44) = -US$1.1775 and 0.25 x (235.69 - 236.44) = -US$0.2075.
-  const expectedFromHistory = { venue: ['venue-stop-loss', 231.73, -173], app: ['venue-other', 235.69, -21] };
+  // 0.25 x (231.73 - 236.44) = -US$1.1775 and 0.25 x (235.69 - 236.44) = -US$0.1875.
+  const expectedFromHistory = { venue: ['venue-stop-loss', 231.73, -118], app: ['venue-other', 235.69, -19] };
   let journal = openJournal(path);
   const journals = [journal];
   await placeBuy(journal);

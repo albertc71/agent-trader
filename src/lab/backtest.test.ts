@@ -103,13 +103,13 @@ test('Spec lab exits: costs come off the trade and its daily returns, and add up
   assert.ok(Math.abs(daily[0] - -0.0112) < 1e-12 && daily[1] === 0 && Math.abs(daily[2] - (98 / 100 - 1 - 0.0064)) < 1e-12);
 });
 
-// Real bars: eToro Demo's finished AAPL days, 11 Sep to 3 Dec 2026.
-const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as { cases: Record<'AAPL', { now: string; daily: Candle[] }> };
+// Generated bars: the fixture's finished AAPL days, 11 Sep to 3 Dec 2026.
+const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: Record<'AAPL', { now: string; daily: Candle[] }> };
 const aapl: DailyBar[] = raw.cases.AAPL.daily.filter(candle => candle.fromDate.slice(0, 10) < raw.cases.AAPL.now.slice(0, 10))
   .sort((a, b) => a.fromDate.localeCompare(b.fromDate))
   .map(candle => ({ date: candle.fromDate.slice(0, 10), open: candle.open, high: candle.high, low: candle.low, close: candle.close, volume: candle.volume ?? 0 }));
 
-test('Spec lab backtest: on real AAPL bars every breakout entry fills at the open of the bar after its signal', () => {
+test('Spec lab backtest: on the generated AAPL bars every breakout entry fills at the open of the bar after its signal', () => {
   const security = { symbol: 'AAPL', market: 'us', firstDate: aapl[0].date, lastDate: aapl[aapl.length - 1].date, delisted: false, bars: aapl };
   const params = { atrPeriod: 14, stopAtr: 2, targetAtr: 3, maxHoldBars: 10, cooldownLosses: 0, cooldownBars: 0, lookback: 10, trendPeriod: 0 };
   const result = backtest([security], { kind: 'breakout', params, from: aapl[15].date, to: aapl[aapl.length - 1].date, legsFor: () => FREE });

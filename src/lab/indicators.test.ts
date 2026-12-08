@@ -1,6 +1,6 @@
 // Intent: the lab's ATR, RSI, EMA, ADX and Bollinger bands match TA-Lib's definitions (the approved
 // indicator pick), so a strategy is tested on the numbers TA-Lib users and the live snapshot see. The
-// fixture is eToro Demo's 60 finished AAPL daily bars, 11 Sep to 3 Dec 2026. Expected values were
+// fixture is the 60 generated finished AAPL daily bars, 11 Sep to 3 Dec 2026. Expected values were
 // worked out by a separate Python transcription of TA-Lib's C sources (ta_ATR, ta_RSI, ta_EMA, ta_ADX,
 // ta_BBANDS with population STDDEV), not by this code.
 import test from 'node:test';
@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { atr, bollinger, directional, ema, latestAtr, rsi } from './indicators.ts';
 import type { Candle } from '../broker/adapter.ts';
 
-const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as
+const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as
   { cases: Record<'AAPL', { now: string; daily: Candle[] }> };
 const { now, daily } = raw.cases.AAPL;
 const bars = daily.filter(bar => bar.fromDate.slice(0, 10) < now.slice(0, 10)).sort((a, b) => a.fromDate.localeCompare(b.fromDate));
@@ -71,5 +71,5 @@ test('Spec lab indicators: too few bars leave every value unknown', () => {
 });
 
 test('Spec lab indicators: RSI is unknown, not 0, when price never moved', () => {
-  assert.deepEqual(rsi(new Array(16).fill(239.40), 14).slice(14), [null, null]);
+  assert.deepEqual(rsi(new Array(16).fill(239.4), 14).slice(14), [null, null]);
 });

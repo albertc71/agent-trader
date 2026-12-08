@@ -11,8 +11,8 @@ const complete = {
   search: [vod],
   eligibilityId: 2045,
   instruments: [{ instrumentId: 2045, symbol: 'VOD.L', displayName: 'Vodafone Group', exchangeId: 7, instrumentTypeId: 5, priceSource: 'LSE' }],
-  rates: [{ instrumentId: 2045, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z' }],
-  candles: { bars: [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }], rejected: 0 },
+  rates: [{ instrumentId: 2045, ask: 67.8, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z' }],
+  candles: { bars: [{ fromDate: '2026-12-04T00:00:00Z', open: 68.8, high: 68.85, low: 67.55, close: 67.75, volume: 10652773 }], rejected: 0 },
 };
 
 test('Spec probe: matching search, metadata, quote and candles make a complete read', () => {

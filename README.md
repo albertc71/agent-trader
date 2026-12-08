@@ -48,6 +48,8 @@ npm test          # unit tests and the formal checks
 npm run check     # TypeScript type check
 ```
 
+The tests' price bars in `src/fixtures/generated-candles.json` are made up, not market data: `node scripts/make-candle-fixture.ts` writes them again from a fixed seed (`--seed` and `--out` choose others), so the file only changes when the generator does.
+
 ## Keys
 
 The adapter reads eToro keys from Windows Credential Manager under the service `agent-trader`. Each eToro key has a public key, sent as `x-api-key`, and a private key, sent as `x-user-key`. The Demo Read pair is stored as `etoro-demo-read-api-key` and `etoro-demo-read-user-key`; the Demo Write pair as `etoro-demo-write-api-key` and `etoro-demo-write-user-key`. Every read uses the Read pair and every order uses the Write pair. A Write private key equal to the Read private key is refused.

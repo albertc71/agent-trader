@@ -1,5 +1,5 @@
-// Shared inputs for the risk engine's tests: a US$100,000 eToro Demo account, AAPL as eToro quoted
-// it on Demo, and a plan for the US session of Friday 4 December 2026.
+// Shared inputs for the risk engine's tests: a US$100,000 eToro Demo account, a made-up AAPL
+// quote, and a plan for the US session of Friday 4 December 2026.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

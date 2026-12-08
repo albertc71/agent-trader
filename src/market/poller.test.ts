@@ -1,8 +1,8 @@
 // Intent: the approved market data part - rates every 30 s while a stock's exchange is open, 5-minute
 // and daily candles up to 1,000 bars a call, symbol-to-instrument ids cached, trading hours from each
 // exchange's regular hours, eToro's tradable flag and order status 11, UK stocks on chart and plan only
-// (no news or filings calls), every read stored in SQLite for replay. Bars and quotes are eToro Demo's
-// answers for AAPL (1001) and VOD.L (7078) read on 4 and 5 Dec 2026.
+// (no news or filings calls), every read stored in SQLite for replay. Answers keep the shapes of eToro Demo's
+// answers for AAPL (1001) and VOD.L (7078); their bars and quotes are generated or made up.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -28,18 +28,18 @@ const IDS: Record<string, number> = { AAPL: 1001, 'VOD.L': 7078 };
 const DAILY: Record<number, Candle[]> = {
   1001: [
     { fromDate: '2026-12-04T00:00:00Z', open: 236.52, high: 240.15, low: 236.16, close: 239.02, volume: 52310000 },
-    { fromDate: '2026-12-03T00:00:00Z', open: 233.24, high: 237.80, low: 231.93, close: 236.40, volume: 52310000 },
-    { fromDate: '2026-12-02T00:00:00Z', open: 230.99, high: 234.99, low: 230.31, close: 232.80, volume: 55519843 },
+    { fromDate: '2026-12-03T00:00:00Z', open: 233.24, high: 237.8, low: 231.93, close: 236.4, volume: 61050191 },
+    { fromDate: '2026-12-02T00:00:00Z', open: 230.99, high: 234.99, low: 230.31, close: 232.8, volume: 55519843 },
   ],
   7078: [
-    { fromDate: '2026-12-04T00:00:00Z', open: 68.80, high: 68.85, low: 67.55, close: 67.75, volume: 10652773 },
-    { fromDate: '2026-12-03T00:00:00Z', open: 69.65, high: 69.65, low: 68.65, close: 68.95, volume: 16757848 },
+    { fromDate: '2026-12-04T00:00:00Z', open: 68.8, high: 68.85, low: 67.55, close: 67.75, volume: 10652773 },
+    { fromDate: '2026-12-03T00:00:00Z', open: 69.65, high: 70.1, low: 68.65, close: 68.95, volume: 16757848 },
   ],
 };
 // A candles answer holding these bars, after dropping the given number whose date could not be read.
 const reply = (bars: Candle[], rejected = 0) => ({ bars, rejected });
 const RATES = { 1001: { instrumentId: 1001, ask: 239.03, bid: 239.02, lastExecution: 239.025, date: '2026-12-04T20:59:54.2487422Z' },
-  7078: { instrumentId: 7078, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-04T16:29:01.3069247Z' } };
+  7078: { instrumentId: 7078, ask: 67.8, bid: 67.75, lastExecution: 67.75, date: '2026-12-04T16:29:01.3069247Z' } };
 
 function setup(start = '2026-12-04T15:00:00Z', open: Record<string, boolean | null> = { AAPL: true, 'VOD.L': false }, fiveMinuteBars = false) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-poller-'));
@@ -253,8 +253,8 @@ test('Spec polling: an answer missing part of what was asked is logged as failed
         ? [{ instrumentId: 1001, symbol, displayName: 'Apple', exchangeId: null, isCurrentlyTradable: true, currentRate: null }]
         : [7078, 7079].map(instrumentId => ({ instrumentId, symbol, displayName: null, exchangeId: null, isCurrentlyTradable: true, currentRate: null })),
       rates: async () => [RATES[1001]],
-      // eToro's VOD.L 11:55 bar, with one more bar in the answer whose date could not be read.
-      candles: async id => id === 7078 ? reply([{ fromDate: '2026-12-04T11:55:00Z', open: 67.80, high: 67.80, low: 67.7, close: 67.80, volume: 139202 }], 1) : reply([]),
+      // The fixture's VOD.L 11:55 bar, with one more bar in the answer whose date could not be read.
+      candles: async id => id === 7078 ? reply([{ fromDate: '2026-12-04T11:55:00Z', open: 67.8, high: 67.85, low: 67.7, close: 67.75, volume: 139202 }], 1) : reply([]),
     };
     env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-04T14:00:00.000Z');
     const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
@@ -400,9 +400,9 @@ test('Spec polling: with ids kept, snapshots come every 5 minutes and unknown st
   } finally { env.cleanup(); }
 });
 
-// AAPL's eToro Demo 5-minute bars: 4 Dec 2026 as read, and 20 earlier November weekdays copied from its
+// The generated AAPL 5-minute bars: 4 Dec 2026 to noon, and 20 earlier November weekdays copied from its
 // complete 3 Dec session, so a snapshot has the 20 earlier sessions the volume figure needs.
-const FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
+const FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
 const NOVEMBER_WEEKDAYS = [3, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 30];
 
 test('Spec polling: each scheduled snapshot follows the 5-minute reads of its round, so with 20 earlier sessions stored the volume figure is known every round', async () => {
@@ -543,7 +543,7 @@ test('Spec replay: a write in the same millisecond as a snapshot, after it, thro
       // The writes count from that moment on: a snapshot built now sees the quote, status 11 and the bars.
       assert.equal(reopened.latestRate(1001, at)!.lastExecution, RATES[1001].lastExecution);
       const live = buildSnapshot(reopened, STOCKS[0], new Date(at));
-      assert.deepEqual([live.session, live.indicators!.priorClose], ['closed', 236.40]);
+      assert.deepEqual([live.session, live.indicators!.priorClose], ['closed', 236.4]);
       const [saved] = reopened.snapshots('AAPL');
       const before = saved.data as { session: string; indicators: { priorClose: number | null; price: number | null } };
       assert.deepEqual([before.session, before.indicators.priorClose, before.indicators.price], ['unknown', null, null]);
@@ -580,8 +580,8 @@ test('Formal replay: snapshots rebuild the same whatever any writer stores in th
         let call = 0;
         const broker: MarketBroker = {
           search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: (call++ % 2) === 0, currentRate: null }],
-          rates: async ids => ids.map(id => ({ ...RATES[id as 1001 | 7078], lastExecution: 345 + (call++) / 100, date: new Date(clock.now()).toISOString() })),
-          candles: async (id, interval) => reply(interval === 'OneDay' ? DAILY[id] : [{ fromDate: '2026-12-04T16:55:00Z', open: 236.01, high: 346 + (call++) / 100, low: 235.8, close: 236.08, volume: 23730 + call }]),
+          rates: async ids => ids.map(id => ({ ...RATES[id as 1001 | 7078], lastExecution: 239 + (call++) / 100, date: new Date(clock.now()).toISOString() })),
+          candles: async (id, interval) => reply(interval === 'OneDay' ? DAILY[id] : [{ fromDate: '2026-12-04T16:55:00Z', open: 239.4, high: 239.6 + (call++) / 100, low: 239.1, close: 239.5, volume: 374000 + call }]),
         };
         const poller = createPoller({ broker, store, stocks: STOCKS, finnhub: null, edgar: null, clock });
         const second = createPoller({ broker, store: other, stocks: STOCKS, finnhub: null, edgar: null, clock });

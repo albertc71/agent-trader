@@ -2,7 +2,7 @@
 // the trailing window only and trades the step after it; a bar permutation keeps the bars before
 // the test window, the start and end prices and every move, and changes only their order, the same
 // way for the same seed; a validation reports every gate with its value, fails a strategy on any one
-// gate, and counts its own combinations into the deflated Sharpe's N. Bars are eToro Demo's finished
+// gate, and counts its own combinations into the deflated Sharpe's N. Bars are the generated finished
 // AAPL and VOD.L days, 11 Sep to 3 Dec 2026.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,7 +15,7 @@ import { UnknownCostError } from './backtest.ts';
 import type { Candle } from '../broker/adapter.ts';
 import type { DailyBar } from './data.ts';
 
-const raw = JSON.parse(readFileSync(new URL('../fixtures/etoro-candles.json', import.meta.url), 'utf8')) as
+const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as
   { cases: Record<'AAPL' | 'VOD.L', { now: string; daily: Candle[] }> };
 const barsOf = (symbol: 'AAPL' | 'VOD.L'): DailyBar[] => raw.cases[symbol].daily.filter(bar => bar.fromDate.slice(0, 10) < raw.cases[symbol].now.slice(0, 10))
   .sort((a, b) => a.fromDate.localeCompare(b.fromDate))

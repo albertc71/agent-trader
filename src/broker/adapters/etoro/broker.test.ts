@@ -1,9 +1,10 @@
 // Intent: the approved adapter spec - keep practice-desk's spelling tolerance, status ids (pending
 // 1,2,6,11; filled 3; partial 5; rejected 4; cancelled 7,8; terminal 9,10), closed-state-wins and both
 // positionID spellings; opens are limitIOC buys, leverage 1, settlementType real, orderCurrency usd,
-// with stopLossRate and takeProfitRate. Fixtures are eToro's live Demo answers recorded by practice-desk
-// on 5 Dec 2026, and from a BARC.L buy's lookups and the closed-trade history on 7 Dec 2026, or eToro's
-// reference examples where no live answer was recorded.
+// with stopLossRate and takeProfitRate. Fixtures keep the shapes and ids of eToro's live Demo answers
+// recorded by practice-desk on 5 Dec 2026 and of a BARC.L buy's lookups and the closed-trade history on
+// 7 Dec 2026, or follow eToro's reference examples where no live answer was recorded; every price,
+// rate and amount in them is made up.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from './broker.ts';
@@ -51,7 +52,7 @@ test('Spec opens: a buy is sent as a limitIOC buy at leverage 1, real settlement
 
 test('Spec opens: a buy without a stop below and a target above its limit is refused before sending', async () => {
   const { broker, calls } = brokerAnswering(() => ({ orderId: 1 }));
-  await assert.rejects(broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 281, takeProfitRate: 248.04 }, REQUEST_ID), NotSentError);
+  await assert.rejects(broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 239, takeProfitRate: 248.04 }, REQUEST_ID), NotSentError);
   await assert.rejects(broker.open({ symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 0 }, REQUEST_ID), NotSentError);
   assert.equal(calls.length, 0);
 });
@@ -144,7 +145,7 @@ test('Spec fills: an open lookup without a readable average price still settles 
 // (the follow-up from the live Demo proof of 7 Dec 2026), while an answer that is not the app's buy -
 // another order, instrument, symbol, action, side, settlement, leverage or a second execution, as
 // the approved adapter spec reads them - still settles nothing.
-const LONDON_FILL = { price: 287.4, units: 2.3, at: '2026-12-07T14:38:48Z', conversionRate: 0.012989, feesUsd: 0 };
+const LONDON_FILL = { price: 287.4, units: 2.3, at: '2026-12-07T14:38:48Z', conversionRate: 0.0127, feesUsd: 0 };
 const LIVE_LOOKUPS: [string, Record<string, any>, { orderId: number; instrumentId: number; symbol: string }, OpenState][] = [
   ['AAPL closed', recordedOpenLookup, { orderId: 398209780, instrumentId: 1001, symbol: 'AAPL' },
     { state: 'filled-closed', positionId: 3653860078, fill: { price: 236.44, units: 0.25, at: '2026-12-04T02:05:06.983Z', conversionRate: 1, feesUsd: 0 } }],
@@ -205,7 +206,7 @@ test('Practice-desk lesson: the portfolio reads positionID or positionId and sub
     orders: [{ amount: 10.005 }], positions: [{ positionID: 3384520391, instrumentID: 1001, units: 0.25, openRate: 241.4, stopLossRate: 0, takeProfitRate: 0 },
       { positionId: 3384520392, instrumentId: 1002 }] } }));
   const portfolio = await broker.portfolio();
-  assert.equal(portfolio.cashCents, 9993014 - 7010 - 1001);
+  assert.equal(portfolio.cashCents, 9993014 - 6035 - 1001);
   assert.deepEqual(portfolio.positions.map(position => position.positionId), [3384520391, 3384520392]);
   assert.equal(portfolio.positions[0].instrument, 'etoro:1001');
 });
@@ -243,24 +244,24 @@ test('Spec market data: search keeps exact symbol matches, rates and candles kee
     if (input.path.endsWith('/search')) return { page: 1, pageSize: 2, totalItems: 2, items: [
       { instrumentId: 2045, internalSymbolFull: 'VOD.L', displayname: 'Vodafone Group', exchangeID: 7, isCurrentlyTradable: true, currentRate: 67.75 },
       { instrumentId: 9999, internalSymbolFull: 'VOD.L.X', displayname: 'Other', exchangeID: 7, isCurrentlyTradable: true, currentRate: 1 }] };
-    if (input.path.endsWith('/rates')) return { rates: [{ instrumentID: 2045, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z', priceRateID: 1 }] };
-    return { interval: 'OneDay', candles: [{ instrumentId: 2045, candles: [{ instrumentID: 2045, fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }] }] };
+    if (input.path.endsWith('/rates')) return { rates: [{ instrumentID: 2045, ask: 67.8, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z', priceRateID: 1 }] };
+    return { interval: 'OneDay', candles: [{ instrumentId: 2045, candles: [{ instrumentID: 2045, fromDate: '2026-12-04T00:00:00Z', open: 68.8, high: 68.85, low: 67.55, close: 67.75, volume: 10652773 }] }] };
   });
   assert.deepEqual(await broker.search('VOD.L'), [{ instrumentId: 2045, symbol: 'VOD.L', displayName: 'Vodafone Group', exchangeId: 7, isCurrentlyTradable: true, currentRate: 67.75 }]);
-  assert.deepEqual(await broker.rates([2045]), [{ instrumentId: 2045, ask: 67.80, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z' }]);
+  assert.deepEqual(await broker.rates([2045]), [{ instrumentId: 2045, ask: 67.8, bid: 67.75, lastExecution: 67.75, date: '2026-12-05T11:59:58Z' }]);
   const candles = await broker.candles(2045, 'OneDay', 5);
-  assert.deepEqual(candles, { bars: [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }], rejected: 0 });
+  assert.deepEqual(candles, { bars: [{ fromDate: '2026-12-04T00:00:00Z', open: 68.8, high: 68.85, low: 67.55, close: 67.75, volume: 10652773 }], rejected: 0 });
   assert.deepEqual(calls[0].query, { fields: 'instrumentId,internalSymbolFull,displayname,exchangeID,isCurrentlyTradable,currentRate', internalSymbolFull: 'VOD.L' });
   assert.deepEqual(calls.map(call => call.path), ['/api/v1/market-data/search', '/api/v1/market-data/instruments/rates', '/api/v1/market-data/instruments/2045/history/candles/desc/OneDay/5']);
   assert.ok(calls.every(call => call.credentials === READ));
 });
 
 test('Spec market data: a candle whose date cannot be read is dropped, and the other bars are kept', async () => {
-  const good = { instrumentID: 2045, fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 };
+  const good = { instrumentID: 2045, fromDate: '2026-12-04T00:00:00Z', open: 68.8, high: 68.85, low: 67.55, close: 67.75, volume: 10652773 };
   const { broker } = brokerAnswering(() => ({ interval: 'OneDay', candles: [{ instrumentId: 2045, candles: [{ ...good, fromDate: 'not a date' }, good] }] }));
   const candles = await broker.candles(2045, 'OneDay', 5);
   // The answer says one bar was dropped, so the poller and the probe can report it as incomplete.
-  assert.deepEqual(candles, { bars: [{ fromDate: '2026-12-04T00:00:00Z', open: 69.45, high: 107, low: 69.25, close: 67.75, volume: 31250000 }], rejected: 1 });
+  assert.deepEqual(candles, { bars: [{ fromDate: '2026-12-04T00:00:00Z', open: 68.8, high: 68.85, low: 67.55, close: 67.75, volume: 10652773 }], rejected: 1 });
 });
 
 test('Spec market data: instrument metadata keeps its id, symbol, exchange and price source', async () => {
@@ -289,8 +290,8 @@ test('Spec portfolio: the holds taken out of cash are listed by order number and
     orders: [{ amount: 10.005, orderId: 13902599 }, { amount: 5 }], positions: [] } }));
   const portfolio = await broker.portfolio();
   // US$10.005 held is rounded up to 1,001 cents, as cash is rounded down.
-  assert.deepEqual(portfolio.heldOrders, [{ orderId: 13902598, cents: 7010 }, { orderId: 13902599, cents: 1001 }]);
-  assert.equal(portfolio.cashCents, 9993014 - 7010 - 1001 - 500);
+  assert.deepEqual(portfolio.heldOrders, [{ orderId: 13902598, cents: 6035 }, { orderId: 13902599, cents: 1001 }]);
+  assert.equal(portfolio.cashCents, 9993014 - 6035 - 1001 - 500);
 });
 
 test('Spec orders: an open and a close hand their last check to the transport with the write', async () => {
@@ -356,7 +357,7 @@ test('Spec venue closes: a closed trade is read with its close rate, time, net p
 // where it holds neither; the trade reads with no stop and no target, as another close.
 test("Spec venue closes: eToro's live row with its placeholders for no stop and no target reads with neither, as another close", () => {
   assert.deepEqual(parseTradeHistory([recordedHistoryTrade]), { rows: 1, trades: [{ positionId: 3653860078, instrument: 'etoro:1001', units: 0.25,
-    closeRate: 235.69, closedAt: '2026-12-04T02:21:02.947Z', stopLossRate: null, takeProfitRate: null, exit: 'other', netProfitUsd: -0.21, feesUsd: 0 }] });
+    closeRate: 235.69, closedAt: '2026-12-04T02:21:02.947Z', stopLossRate: null, takeProfitRate: null, exit: 'other', netProfitUsd: -0.19, feesUsd: 0 }] });
 });
 
 // Intent: only long, unleveraged trades are this app's, the only kind its buys open.

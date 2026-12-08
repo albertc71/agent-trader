@@ -1,7 +1,7 @@
 // Intent: the approved Phase 3 scope - a bounded weekly multi-model research run whose hypotheses
 // cite their evidence, whose Validator comes from another model family and can only veto, and whose
 // every tested hypothesis is a journal trial; approval stays an operator's act. Evidence is built
-// from real SEC filings and eToro Demo's AAPL bars; the model replies are scripted, so these tests
+// from real SEC filings and the generated AAPL bars; the model replies are scripted, so these tests
 // prove the run's handling, not a real model's answers.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -27,7 +27,7 @@ const fixtures = new URL('../fixtures/', import.meta.url);
 const form4Dir = new URL('form4/', fixtures);
 const filings = readdirSync(form4Dir).filter(f => f.endsWith('.xml')).map(f => parseForm4(readFileSync(new URL(f, form4Dir), 'utf8'), f.slice(0, -4)));
 const eightKs = parseEightKs(JSON.parse(readFileSync(new URL('edgar-nvda-submissions.json', fixtures), 'utf8')), { symbol: 'NVDA', cik: 1045810 }, '2026-08-01');
-const candles = JSON.parse(readFileSync(new URL('etoro-candles.json', fixtures), 'utf8')) as { cases: Record<'AAPL', { now: string; daily: Candle[] }> };
+const candles = JSON.parse(readFileSync(new URL('generated-candles.json', fixtures), 'utf8')) as { cases: Record<'AAPL', { now: string; daily: Candle[] }> };
 const bars = candles.cases.AAPL.daily.filter(b => b.fromDate.slice(0, 10) < candles.cases.AAPL.now.slice(0, 10)).sort((a, b) => a.fromDate.localeCompare(b.fromDate))
   .map(b => ({ date: b.fromDate.slice(0, 10), open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume ?? 0 }));
 const dataset = {

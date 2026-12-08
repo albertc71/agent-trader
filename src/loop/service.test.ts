@@ -515,7 +515,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
       return {
         cashCents: 500_000,
         heldOrders: [],
-        positions: [{ positionId: 9001, instrument: 'etoro:7078', units: 100, openRate: 106, stopLossRate: 100, takeProfitRate: 115 }],
+        positions: [{ positionId: 9001, instrument: 'etoro:7078', units: 100, openRate: 68, stopLossRate: 64, takeProfitRate: 74 }],
       };
     },
     async eligibility(symbols) {
@@ -527,7 +527,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
         allowOpenPosition: true,
         allowEntryOrders: true,
         fractionalUnits: true,
-        maxUnits: 11300,
+        maxUnits: 10000,
         minimumCents: 1000,
         allowedOrderQuantityType: 'All',
         unitsQuantityType: 'Fractional',
@@ -545,7 +545,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
     async cancel() { return { accepted: true }; },
     async editStops() { return { accepted: true }; },
     async search() {
-      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isCurrentlyTradable: exchangeOpen, currentRate: 106 }];
+      return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isCurrentlyTradable: exchangeOpen, currentRate: 68 }];
     },
     async instruments() { return [{ instrumentId: 7078, symbol: 'VOD.L' }]; },
     async rates() { return [{ instrumentId: 7078, ask: 68.2, bid: 68.0, lastExecution: 68.1, date: new Date(nowMs - 5_000).toISOString() }]; },
