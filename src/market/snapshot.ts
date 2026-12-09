@@ -112,7 +112,10 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
     indicators = computeIndicators({ market: stock.market, daily, fiveMinute: closedBy(fiveMinute), quote, observations, now: pricedAt });
   }
   const quoteMs = quote ? Date.parse(quote.at) : NaN;
-  const priceMs = barEnd ? barEnd.getTime() : quoteMs;
+  // A decision snapshot's price is as old as the read that saw its bar finished, not the bar's end:
+  // reads run at their own phase, so a closed bar first read minutes after it ended is still news.
+  const decisionBar = barEnd ? fiveMinute.find(bar => Date.parse(bar.fromDate) + BAR_MS === barEnd.getTime()) : undefined;
+  const priceMs = barEnd ? (decisionBar ? Date.parse(decisionBar.askedAt) : NaN) : quoteMs;
   const buckets = bucketize({ indicators, session, quoteAgeMs: Number.isFinite(priceMs) ? Math.max(0, now.getTime() - priceMs) : null });
   return { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators, buckets, news, filings, ...(barEnd ? { pricedAt: barEnd.toISOString() } : {}) };
 }

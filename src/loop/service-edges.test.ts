@@ -383,9 +383,10 @@ const AAPL_BREAKOUT_PLAN: SessionPlan = {
   usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
 };
 
-const chartJev = () => createJevScreener({
+const chartJev = (sent: { state: { buckets: { quote: string } } }[] = []) => createJevScreener({
   client: {
-    async systemOne() {
+    async systemOne(request: any) {
+      sent.push(request);
       return {
         model: 'jev-latest',
         answers: { entry_match: { type: 'noul', noul: 0.9 }, invalidated: { type: 'noul', noul: 0.05 } } as any,
@@ -469,6 +470,25 @@ test('Spec decision schedule: a breakout is bought only at a scheduled fire, dec
     }
     assert.equal(decisions().length, 1);
     assert.equal(orders.length, 1);
+  });
+});
+
+// Intent: the chart buckets Jev reads at a scheduled decision call the price fresh when the read that
+// saw its closed bar is fresh. The loop is started 3.5 minutes after the 11:00 New York fire, so the bar
+// that closed at 11:00 is first read then: it is 3.5 minutes past its end but seconds old as news.
+test('Spec decision freshness: a decision 3.5 minutes after the fire sends Jev the closed bar as quote fresh', async () => {
+  const clock = { nowMs: Date.parse('2026-12-07T16:03:30.000Z') };
+  const orders: { limitRate: number }[] = [];
+  const sent: { state: { buckets: { quote: string } } }[] = [];
+  const broker = timedBroker({ clock, delay: () => 250, ask: () => 205.4, isOpen: () => true, priorHigh: () => 202, orders });
+  await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null,
+    extra: { jevScreener: chartJev(sent), schedule: DEFAULT_SCHEDULE } },
+  async ({ service, plannerStore, loopStore }) => {
+    plannerStore.savePlan(AAPL_BREAKOUT_PLAN);
+    await service.tick();
+    assert.equal(loopStore.lastDecision('AAPL')?.fireAt, '2026-12-07T16:00:00.000Z');
+    assert.deepEqual(sent.map(request => request.state.buckets.quote), ['quote fresh']);
+    assert.deepEqual(orders.map(order => order.limitRate), [205.4]);
   });
 });
 
