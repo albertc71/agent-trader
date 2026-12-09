@@ -216,6 +216,7 @@ export function createTradingService(options: TradingServiceOptions) {
     } : undefined,
     // Real writes are held, and a run of rejections stops the next one, at the write itself.
     writeHold: real ? () => realGuard!.heldReason() : undefined,
+    buyHold: real ? () => realGuard!.lossHold() : undefined,
   });
 
   const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed }) : null;
@@ -465,6 +466,7 @@ export function createTradingService(options: TradingServiceOptions) {
       if (cost === null) return null;
       open += position.valueCents - cost;
     }
+    realGuard!.markLossChecked(realized);
     // A book that has lost all of its starting money is marked at one cent, a fall the drawdown halt
     // closes on; the risk engine refuses an equity of zero or below, which would stop the tick and
     // its forced closes with it.

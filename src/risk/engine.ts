@@ -365,9 +365,12 @@ export interface EngineOptions {
   sessionOpen?: (symbol: string) => boolean;
   // Why no order may be written now, read again immediately before every write; null lets it go.
   writeHold?: () => string | null;
+  // Why no buy may be written now, read again immediately before each buy's write after the saved
+  // loss state; closes do not read it, so an exit is never held by it.
+  buyHold?: () => string | null;
 }
 
-export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, real = null, sessionOpen, writeHold }: EngineOptions) {
+export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, real = null, sessionOpen, writeHold, buyHold }: EngineOptions) {
   // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
   // as on.
   function killSwitch(): { on: boolean; reasons: string[] } {
@@ -464,7 +467,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       if (loss.pausedDay === londonDate(now())) throw new NotSentError(`Buys paused after a ${dayLossLabel(config, real)} day loss until the next day`);
       if (loss.lastCents === null) throw new NotSentError('Saved loss state cannot be read');
       if (!approved.halved && drawdownBps(loss) >= bps(config.drawdownHalvePct)) throw new NotSentError(`A ${config.drawdownHalvePct}% drawdown now halves sizes; the buy needs a fresh check`);
-      hoursGuard(approved.symbol);
+      let held: string | null;
+      try { held = buyHold ? buyHold() : null; } catch { held = 'The loss inputs cannot be read; the buy needs a fresh check'; }
+      if (held) throw new NotSentError(held);
     };
   }
 

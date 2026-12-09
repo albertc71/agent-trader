@@ -10,6 +10,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { Script } from 'node:vm';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,7 +24,7 @@ import { NotSentError } from '../broker/errors.ts';
 import { scriptedRequest } from '../broker/test-request.ts';
 import { claimStore, claimStores, EnvironmentMismatchError } from '../environment.ts';
 import { createDashboardServer } from '../loop/dashboard.ts';
-import { createRuntime, EngineLockedError } from '../loop/runtime.ts';
+import { createRuntime, EngineLockedError, REAL_LOCK_PORT } from '../loop/runtime.ts';
 import { openJournal } from '../orders/journal.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig, parseRealRiskConfig } from './config.ts';
 import { judgeCosts, createRealGuard } from './guard.ts';
@@ -31,7 +32,8 @@ import { openRealStore } from './store.ts';
 import { createRiskEngine } from '../risk/engine.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { inputs } from '../risk/test-inputs.ts';
-import { LONDON_OPEN, VOD, journalOwned, openRealService, type StubState } from './test-service.ts';
+import { LONDON_OPEN, PENCE_RATE, VOD, journalOwned, openRealService, type StubState } from './test-service.ts';
+import type { ClosedPosition } from '../broker/adapter.ts';
 import { buildRecordedBars } from '../loop/test-fixtures.ts';
 
 function scratch(t: { after(fn: () => void): void }) {
@@ -269,6 +271,54 @@ test('Spec approvals: the dashboard takes an answer only from its own page, with
   assert.match(page, /Real/);
 });
 
+// The page is one template literal, so an escape written for the browser's script can be eaten on
+// the server; a script that does not parse leaves HALT, Flatten and the approvals unbound.
+// The Real lock port is held for the whole check, so a start that wrongly takes the live path stops
+// at the lock, before it reads any key or reaches eToro.
+async function holdPort(t: { after(fn: () => Promise<void>): void }, port: number) {
+  const server = createServer(socket => socket.destroy());
+  await new Promise<void>(resolve => {
+    server.once('error', () => resolve());
+    server.listen({ port, host: '127.0.0.1', exclusive: true }, () => resolve());
+  });
+  t.after(() => new Promise<void>(resolve => { if (server.listening) server.close(() => resolve()); else resolve(); }));
+}
+
+test('Spec recorded runs: a fixtures path given empty is refused before anything starts, in the runtime and in npm start', async t => {
+  const { dir } = scratch(t);
+  const machineLockPort = await freePort();
+  await holdPort(t, machineLockPort);
+  // npm start takes the default lock port; it is held too, by this check or by an engine already running.
+  await holdPort(t, REAL_LOCK_PORT);
+  for (const fixturesPath of ['', '  ']) {
+    await assert.rejects(createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort, fixturesPath, log: () => {}, armRealOrders: true,
+      riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json' }), /--fixtures needs the path of a recorded answers file/);
+    assert.equal(existsSync(join(dir, 'data-real')), false, JSON.stringify(fixturesPath));
+  }
+  const child = spawn(process.execPath, ['scripts/start.ts', '--env', 'real', '--arm-real-orders', '--port', '0', '--data', join(dir, 'cli-real'), '--fixtures', ''], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', chunk => { out += chunk; });
+  child.stderr.on('data', chunk => { out += chunk; });
+  const stopLate = setTimeout(() => child.kill(), 20_000);
+  const [code] = await once(child, 'exit');
+  clearTimeout(stopLate);
+  assert.notEqual(code, 0, out);
+  assert.match(out, /--fixtures needs the path of a recorded answers file/);
+  assert.equal(existsSync(join(dir, 'cli-real')), false);
+});
+
+test('Spec dashboard: the served page script parses on Demo and on Real', async t => {
+  for (const environment of ['demo', 'real'] as const) {
+    const dashboard = createDashboardServer({ getState: () => ({}) } as never, { environment });
+    const { port } = await dashboard.listen(0);
+    t.after(() => dashboard.close());
+    const page = await fetch(`http://127.0.0.1:${port}/`).then(res => res.text());
+    const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+    assert.equal(scripts.length, 1, environment);
+    assert.doesNotThrow(() => new Script(scripts[0]), environment);
+  }
+});
+
 test('Spec stores: a Real engine stamps its stores, refuses a Demo store, and a Demo engine refuses a Real store and writes nothing to its own', t => {
   const { dir } = scratch(t);
   const demoFile = join(dir, 'demo-orders.sqlite');
@@ -416,7 +466,9 @@ test('Spec recorded runs: recorded answers with no plan fail the planning run on
   writeFileSync(fixturesPath, JSON.stringify(session));
   const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
   const plannerConfigPath = join(dir, 'planner.json');
-  writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }));
+  // The live planner is set to its Jev-only mode, which plans on this computer: should the recorded
+  // run fall through to it again, this check fails on the plan it makes, and no model is reached.
+  writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, mode: 'jev-only', schedule: { ...planner.schedule, windowMinutes: 60 } }));
   const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await freePort(), fixturesPath, log: () => {},
     riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath, llmConfigPath: 'config/llm.json', armRealOrders: true });
   try {
@@ -433,8 +485,28 @@ test('Spec recorded runs: recorded answers with no plan fail the planning run on
 
 // npm start's own script on recorded answers, as a person starts it: the dashboard address and the
 // line saying whether Real orders are armed, read from its output.
-async function startScript(args: string[]) {
+// The engine holds the computer's one Real lock from its start, so it is stopped on every way out,
+// a failed start included, and killed outright if it ignores the stop.
+async function startScript(t: { after(fn: () => Promise<void>): void }, args: string[]) {
   const child = spawn(process.execPath, ['scripts/start.ts', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = once(child, 'exit');
+  async function stop() {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill('SIGTERM');
+    const hard = setTimeout(() => child.kill('SIGKILL'), 5_000);
+    await exited;
+    clearTimeout(hard);
+  }
+  t.after(stop);
+  try {
+    return await started(child, stop);
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
+async function started(child: ReturnType<typeof spawn>, stop: () => Promise<void>) {
   let out = '';
   const url = await new Promise<string>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`No dashboard address in time. Output: ${out}`)), 15_000);
@@ -443,9 +515,9 @@ async function startScript(args: string[]) {
       const match = /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(out);
       if (match && /Real order writes are/.test(out)) { clearTimeout(timer); resolve(match[1]); }
     };
-    child.stdout.on('data', read);
-    child.stderr.on('data', read);
-    child.on('exit', code => { clearTimeout(timer); reject(new Error(`The engine exited with ${code}. Output: ${out}`)); });
+    child.stdout!.on('data', read);
+    child.stderr!.on('data', read);
+    child.once('exit', code => { clearTimeout(timer); reject(new Error(`The engine exited with ${code}. Output: ${out}`)); });
   });
   const port = Number(new URL(url).port);
   const page = await (await fetch(url)).text();
@@ -454,12 +526,7 @@ async function startScript(args: string[]) {
     output: () => out,
     state: async () => (await fetch(`${url}/api/state`)).json() as Promise<any>,
     tick: () => post(port, '/api/tick', { origin: url, 'x-csrf-token': csrf }, {}),
-    async stop() {
-      child.removeAllListeners('exit');
-      const exited = new Promise(resolve => child.once('exit', resolve));
-      child.kill('SIGTERM');
-      await exited;
-    },
+    stop,
   };
 }
 
@@ -472,7 +539,7 @@ test('Spec order writes: npm start on recorded Real answers holds every order an
   writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }));
   const args = (data: string) => ['--env', 'real', '--port', '0', '--data', join(dir, data), '--fixtures', fixturesPath, '--planner-config', plannerConfigPath];
 
-  const held = await startScript(args('held'));
+  const held = await startScript(t, args('held'));
   try {
     assert.match(held.output(), /Real order writes are held/);
     // A second Real engine launched on its own, with its own folder and port, meets the computer's one
@@ -498,7 +565,7 @@ test('Spec order writes: npm start on recorded Real answers holds every order an
     await held.stop();
   }
 
-  const armed = await startScript([...args('armed'), '--arm-real-orders']);
+  const armed = await startScript(t, [...args('armed'), '--arm-real-orders']);
   try {
     assert.match(armed.output(), /Real order writes are ARMED/);
     let state = await armed.state();
@@ -595,6 +662,44 @@ test('Spec loss: a closed trade whose result is not known - a close with no read
     lookupOpen: async () => ({ state: 'filled-closed', orderId: 13_900_000, positionId: 3_384_520_393 }) } as never);
   assert.equal(other.awaitingCloseRecord().length, 1);
   assert.equal(other.realizedPnlCents(), null);
+});
+
+test('Spec loss: a close result the history supplies later clears the hold, while a pending close or a partial fill on a closed position keeps the result unknown', async t => {
+  const { dir, keep } = scratch(t);
+  const at = new Date(LONDON_OPEN).toISOString();
+  const gone = { cashCents: 0, heldOrders: [], positions: [] };
+  // eToro's close answer says filled with no conversion rate; later the position reads closed and
+  // eToro's history lists it with a US$1.23 loss.
+  const late = keep(openJournal(join(dir, 'late.sqlite'), () => new Date(LONDON_OPEN)));
+  await journalOwned(late, [{ positionId: 3_384_520_391, instrument: VOD }]);
+  await late.submitClose({ close: async () => ({ orderId: 13_960_001 }) }, 3_384_520_391, VOD);
+  const history: ClosedPosition[] = [];
+  const lookups = { lookupClose: async () => ({ state: 'filled', positionId: 3_384_520_391, remainingUnits: 0 }), portfolio: async () => gone,
+    lookupOpen: async () => ({ state: 'filled-closed', orderId: 13_900_000, positionId: 3_384_520_391 }), closedPositions: async () => history };
+  await late.reconcile(lookups as never);
+  assert.equal(late.realizedPnlCents(), null);
+  history.push({ positionId: 3_384_520_391, instrument: VOD, units: 10, closeRate: 68.05, closedAt: at, stopLossRate: 64, takeProfitRate: 74, exit: 'other', netProfitUsd: -1.23, feesUsd: 0 });
+  await late.reconcile(lookups as never);
+  assert.equal(late.realizedPnlCents(), -123);
+
+  // The position reads closed while the app's own close still waits for its lookup.
+  const pending = keep(openJournal(join(dir, 'pending.sqlite'), () => new Date(LONDON_OPEN)));
+  await journalOwned(pending, [{ positionId: 3_384_520_392, instrument: VOD }]);
+  await pending.submitClose({ close: async () => ({ orderId: 13_960_002 }) }, 3_384_520_392, VOD);
+  await pending.reconcile({ lookupClose: async () => ({ state: 'pending' }), portfolio: async () => gone, closedPositions: async () => [],
+    lookupOpen: async () => ({ state: 'filled-closed', orderId: 13_900_000, positionId: 3_384_520_392 }) } as never);
+  assert.equal(pending.awaitingCloseRecord().length, 0);
+  assert.equal(pending.realizedPnlCents(), null);
+
+  // A close filled 4 of the 10 units, then the position reads closed with no record of the other 6.
+  const partial = keep(openJournal(join(dir, 'partial.sqlite'), () => new Date(LONDON_OPEN)));
+  await journalOwned(partial, [{ positionId: 3_384_520_393, instrument: VOD }]);
+  await partial.submitClose({ close: async () => ({ orderId: 13_960_003 }) }, 3_384_520_393, VOD);
+  await partial.reconcile({ lookupClose: async () => ({ state: 'filled', positionId: 3_384_520_393, remainingUnits: 6,
+    fill: { price: 68.3, units: 4, at, conversionRate: PENCE_RATE, feesUsd: 0 } }), portfolio: async () => gone, closedPositions: async () => [],
+    lookupOpen: async () => ({ state: 'filled-closed', orderId: 13_900_000, positionId: 3_384_520_393 }) } as never);
+  assert.equal(partial.awaitingCloseRecord().length, 0);
+  assert.equal(partial.realizedPnlCents(), null);
 });
 
 test('Spec rejections: the fifth rejection read by the scheduled reconciliation switches HALT on, and the guard refuses the next order before that', async t => {
@@ -695,6 +800,82 @@ test('Spec rejections: five rejected orders, closes alone or closes and buys tog
     guardNow = new Date(AT.getTime() + 1_000);
     guard.resetStreak();
     assert.equal((await engine.placeClose(journal, broker as never, { ...position, positionId: 3_384_520_392 }, market, 'flatten')).intent?.state, 'accepted');
+  }
+});
+
+test('Spec rejections: orders sent before a person resumed but rejected after it count toward the new run of five', async t => {
+  const { dir, keep } = scratch(t);
+  const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  let journalNow = AT;
+  const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => journalNow));
+  let guardNow = AT;
+  const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: keep(openRealStore(join(dir, 'real.sqlite'))), journal, now: () => guardNow, ordersArmed: true,
+    broker: { quoteCosts: async () => ({ charges: [] }) } });
+  for (const [i, kind] of ['open', 'close', 'open', 'close', 'open'].entries()) {
+    const orderId = 13_980_000 + i;
+    if (kind === 'open') await journal.submitOpen({ open: async () => ({ orderId }) }, { symbol: 'VOD.L', instrument: etoroKey(7200 + i), units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+    else await journal.submitClose({ close: async () => ({ orderId }) }, 3_384_522_000 + i, VOD);
+  }
+  // A person turns the kill switch off while all five still wait for eToro's answer.
+  guardNow = new Date(AT.getTime() + 1_000);
+  guard.resetStreak();
+  journalNow = new Date(AT.getTime() + 2_000);
+  await journal.reconcile({ lookupOpen: async () => ({ state: 'rejected', executed: false }), lookupClose: async () => ({ state: 'rejected' }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [] } as never);
+  assert.equal(guard.streak(), 5);
+  assert.match(guard.heldReason() ?? '', /5 orders rejected by eToro in a row/);
+  // Rejections learned before a later resume do not count again.
+  guardNow = new Date(AT.getTime() + 3_000);
+  guard.resetStreak();
+  assert.deepEqual([guard.streak(), guard.heldReason()], [0, null]);
+});
+
+test('Spec loss: a close recorded while a buy waits for its write stops that buy until a fresh loss check counts it', async t => {
+  const at = AT.toISOString();
+  // The close the scheduled reconciliation records meanwhile: one with a known loss, one with no fill.
+  const closeFills = { 'known loss': { price: 60, units: 10, at, conversionRate: PENCE_RATE, feesUsd: 0 }, 'no fill': undefined };
+  for (const [name, fill] of Object.entries(closeFills)) {
+    const { dir, keep } = scratch(t);
+    const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+    const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => AT));
+    const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: keep(openRealStore(join(dir, 'real.sqlite'))), journal, now: () => AT, ordersArmed: true,
+      broker: { quoteCosts: async () => ({ charges: [] }) } });
+    const engine = createRiskEngine({ config: risk, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile: join(dir, 'HALT'), now: () => AT,
+      real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: TAX }, sessionOpen: () => true,
+      buyHold: guard.lossHold });
+    await journalOwned(journal, [{ positionId: 3_384_520_391, instrument: VOD }]);
+    let meanwhile = async () => {
+      meanwhile = async () => {};
+      await journal.submitClose({ close: async () => ({ orderId: 13_960_011 }) }, 3_384_520_391, VOD);
+      await journal.reconcile({ lookupOpen: async () => ({ state: 'filled', orderId: 13_900_000, positionId: 3_384_520_391 }), closedPositions: async () => [],
+        portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+        lookupClose: async () => ({ state: 'filled', positionId: 3_384_520_391, remainingUnits: 0, ...(fill ? { fill } : {}) }) } as never);
+    };
+    const written: string[] = [];
+    const broker = {
+      // The buy waits its turn in the request queue, then the final check runs and it is written.
+      open: async (order: { symbol: string }, _requestId: string, writeGuard?: () => void) => { await meanwhile(); writeGuard?.(); written.push(`buy ${order.symbol}`); return { orderId: 13_902_598 }; },
+    };
+    const input = inputs();
+    input.stock.quote!.at = new Date(AT.getTime() - 5_000).toISOString();
+    input.account.at = new Date(AT.getTime() - 20_000).toISOString();
+    input.account.equityCents = 25_000;
+    input.account.cashCents = 25_000;
+    // The own position the account shows, so its filled buy is not counted again as unsettled.
+    input.account.positions = [{ positionId: 3_384_520_391, instrument: VOD, symbol: 'VOD.L', valueCents: 865 }];
+    const proposal = { side: 'buy' as const, symbol: 'AAPL', instrument: etoroKey(1001), notionalCents: 4_000, limitRate: 238.5 };
+    const buy = () => engine.placeBuy(journal, broker as never, proposal, { account: input.account, stock: input.stock, plan: input.plan });
+    guard.markLossChecked(journal.realizedPnlCents()!);
+    const stale = await buy();
+    assert.deepEqual([stale.intent?.state, written], ['refused', []], name);
+    assert.match(stale.intent?.detail ?? '', fill ? /A close was recorded after the loss check/ : /result is not recorded/, name);
+    if (fill) {
+      // A fresh check that counts the close lets the next buy go: 10 units sold at 60p after buying at 68.2p.
+      assert.equal(journal.realizedPnlCents(), Math.round(10 * (60 - 68.2) * PENCE_RATE * 100));
+      guard.markLossChecked(journal.realizedPnlCents()!);
+      assert.equal((await buy()).intent?.state, 'accepted');
+      assert.deepEqual(written, ['buy AAPL']);
+    }
   }
 });
 

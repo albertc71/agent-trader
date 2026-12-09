@@ -57,7 +57,7 @@ const rejectedByEtoro = (intent: Intent) => intent.state === 'rejected' || (inte
 // but never shown sent, or sent with no answer, may not have reached eToro, so it is not counted.
 const answeredByEtoro = (intent: Intent) => intent.orderId !== null || rejectedByEtoro(intent);
 
-// How many of the newest orders (buys and closes) since `since` eToro rejected in a row. Orders
+// How many of the given orders (buys and closes), newest outcome first, eToro rejected in a row. Orders
 // still unsettled, and orders refused before sending, neither count nor end the run; any other
 // settled order ends it.
 export function rejectionStreak(orders: readonly Intent[]): number {
@@ -90,7 +90,7 @@ export interface RealGuardOptions {
   limits: RealLimits;
   buyTaxBps: { uk: number; us: number };
   store: RealStore;
-  journal: Pick<Journal, 'opensSince' | 'ordersSince'>;
+  journal: Pick<Journal, 'opensSince' | 'ordersSince' | 'ordersSettledSince' | 'realizedPnlCents'>;
   broker: Pick<BrokerAdapter, 'quoteCosts'>;
   now: () => Date;
   // Whether this engine was started armed to place orders; unarmed, every order is refused here.
@@ -107,8 +107,22 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
   const sentOrders = () => journal.ordersSince(['open', 'close'], EPOCH, 100_000).filter(answeredByEtoro).length;
   const approvalsNeeded = () => sentOrders() < limits.approvalsRequired;
 
+  // Counted over outcomes learned since the last reset, so an order sent before a person resumed but
+  // rejected afterwards counts toward the new run.
   function streak(): number {
-    return rejectionStreak(journal.ordersSince(['open', 'close'], store.getState(STREAK_RESET_KEY) ?? EPOCH, 100));
+    return rejectionStreak(journal.ordersSettledSince(['open', 'close'], store.getState(STREAK_RESET_KEY) ?? EPOCH, 100));
+  }
+
+  // The closed-trade result the latest loss check was marked on. A close recorded after it, by the
+  // scheduled reconciliation while a buy waits for its costs or its turn to be written, leaves that
+  // check stale, so the buy is not written until a fresh check has counted it.
+  let checkedRealized: number | null = null;
+  function markLossChecked(realized: number) { checkedRealized = realized; }
+  function lossHold(): string | null {
+    const realized = journal.realizedPnlCents();
+    if (realized === null) return "A closed trade's result is not recorded, so the loss cannot be measured; the buy needs a fresh check";
+    if (realized !== checkedRealized) return 'A close was recorded after the loss check; the buy needs a fresh check';
+    return null;
   }
 
   // What stops any order: writes not armed, or a run of rejections that has reached the limit,
@@ -163,7 +177,7 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
   // A person turning the kill switch off starts a new run of rejections.
   function resetStreak() { store.setState(STREAK_RESET_KEY, now().toISOString()); }
 
-  return { approvalsNeeded, sentOrders, beforeSend, beforeClose, heldReason, streak, resetStreak, ordersArmed };
+  return { approvalsNeeded, sentOrders, beforeSend, beforeClose, heldReason, lossHold, markLossChecked, streak, resetStreak, ordersArmed };
 }
 
 export type RealGuard = ReturnType<typeof createRealGuard>;

@@ -135,7 +135,14 @@ const STORES = ['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', '
 
 // Recorded runs write their stores into the folder they are given, so they must never be pointed at
 // the folder a live run trades from.
+// A fixtures path that was given but names nothing would read as no fixtures at all and start the
+// live engine, so it is refused wherever a launcher passes one.
+function assertFixturesPathNamed(fixturesPath: string | undefined): void {
+  if (fixturesPath !== undefined && fixturesPath.trim() === '') throw new Error('--fixtures needs the path of a recorded answers file');
+}
+
 export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixturesPath: string | undefined): void {
+  assertFixturesPathNamed(fixturesPath);
   if (fixturesPath && resolve(dataDir) === resolve(liveDataDir)) {
     throw new Error('--fixtures requires an explicit --data folder other than "data"');
   }
@@ -148,6 +155,7 @@ export async function createRuntime(options: RuntimeOptions) {
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
     throw new Error('--max-order-cents must be a positive integer');
   }
+  assertFixturesPathNamed(fixturesPath);
   mkdirSync(dataDir, { recursive: true });
   const lock = acquireEngineLock(dataDir);
   let machineLock: EngineLock | null;

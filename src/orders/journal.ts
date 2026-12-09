@@ -598,6 +598,14 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       .all(...kinds, since, limit) as Record<string, any>[]).map(toIntent);
   }
 
+  // Intents of the given kinds whose outcome was learned at or after since, newest outcome first. An
+  // order sent before since but answered after it is listed; one still unresolved is not.
+  function ordersSettledSince(kinds: readonly IntentKind[], since: string, limit = 100): Intent[] {
+    return (db.prepare(`SELECT * FROM (SELECT i.*, (SELECT MIN(e.at) FROM intent_events e WHERE e.intent_id = i.id AND e.state NOT IN (${placeholders})) AS settled_at
+        FROM intents i WHERE i.kind IN (${kinds.map(() => '?').join(', ')})) WHERE settled_at >= ? ORDER BY settled_at DESC, id DESC LIMIT ?`)
+      .all(...UNRESOLVED, ...kinds, since, limit) as Record<string, any>[]).map(toIntent);
+  }
+
   // What the units of a position still held cost when its own open filled, in US cents rounded up:
   // eToro's fill price at its own conversion rate, with the open's fees charged in proportion to the
   // units still held. Null when the open's fill was never recorded.
@@ -609,25 +617,37 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   // Closes that took units but left no readable fill, such as eToro's filled answer with no
-  // conversion rate: their result is not known.
+  // conversion rate, and whose position the venue's history has not since recorded: their result is
+  // not known. A venue close is recorded only for a position with no close fill, so it is never
+  // counted beside one.
   const closesWithoutFill = db.prepare(`SELECT COUNT(*) AS n FROM intents c WHERE c.kind = 'close' AND c.state IN ('closed', 'partial', 'terminal-partial')
-    AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = c.id)`);
+    AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = c.id)
+    AND NOT EXISTS (SELECT 1 FROM venue_closes v WHERE c.subject = 'position:' || v.position_id)`);
+
+  // Own positions eToro shows closed whose units are not all valued by close fills and venue closes:
+  // a close still waiting for its lookup, only an earlier partial fill, or no record yet. A buy with
+  // no recorded fill counts too, since its cost is not known. Units are compared with a small
+  // tolerance because eToro reports fractional units as floating point.
+  const closedNotValued = db.prepare(`SELECT COUNT(*) AS n FROM intents o WHERE o.kind = 'open' AND o.state = 'filled-closed' AND o.position_id IS NOT NULL
+    AND COALESCE((SELECT units FROM fills f WHERE f.kind = 'open' AND f.position_id = o.position_id LIMIT 1), 1e308)
+      > (SELECT COALESCE(SUM(units), 0) FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id)
+        + (SELECT COALESCE(SUM(units), 0) FROM venue_closes v WHERE v.position_id = o.position_id) + 1e-9`);
 
   // The realized result in US cents of every close the journal recorded, its own fills and the
   // venue's closes alike. Null when any close's result could not be worked out - a fill with no
-  // result, a close with no fill, or an own position the venue closed whose history is not read
-  // yet - so nothing is marked on a result that is not known.
+  // result, a close with no fill, or an own position shown closed whose units are not all valued -
+  // so nothing is marked on a result that is not known.
   function realizedPnlCents(): number | null {
     const own = db.prepare("SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n, COUNT(*) - COUNT(realized_pnl_cents) AS unknown FROM fills WHERE kind = 'close'").get() as { n: number; unknown: number };
     if (own.unknown > 0) return null;
     if ((closesWithoutFill.get() as { n: number }).n > 0) return null;
-    if (awaitingCloseRecord().length > 0) return null;
+    if ((closedNotValued.get() as { n: number }).n > 0) return null;
     const venue = (db.prepare('SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n FROM venue_closes').get() as { n: number }).n;
     return own.n + venue;
   }
 
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills,
-    awaitingCloseRecord, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, heldCostCents, realizedPnlCents, close: () => db.close() };
+    awaitingCloseRecord, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, ordersSettledSince, heldCostCents, realizedPnlCents, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

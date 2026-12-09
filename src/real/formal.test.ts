@@ -431,19 +431,20 @@ function lookupBody(answer: LookupAnswer, orderId: number): Answer {
 }
 
 // A stand-in for https.request like scriptedRequest, except that an order write may be held and
-// answered later. A restart ends the old process: its held requests are destroyed with it, so an
-// answer to one is never delivered, and the old process writes nothing more.
+// answered later. Each engine process gets its own request function, stamped with that process when
+// it opens, so a write is put down to the process that actually sent it. A restart ends the old
+// process: its held requests are destroyed with it, so an answer to one is never delivered.
 function lateRequest(answer: (sent: Sent & { process: number }) => Answer | 'late') {
   const sent: (Sent & { process: number })[] = [];
   const held: { deliver: (reply: Answer) => void; process: number; destroy: () => void }[] = [];
   let process = 0;
   let delivered = 0;
-  const request = ((url: URL, options: { method: string; headers: Record<string, string> }, callback: (res: unknown) => void) => {
+  const requestFor = (sender: number) => ((url: URL, options: { method: string; headers: Record<string, string> }, callback: (res: unknown) => void) => {
     const req = new EventEmitter() as EventEmitter & { end(body?: string): void; destroy(): void; destroyed: boolean };
     req.destroyed = false;
     req.destroy = () => { req.destroyed = true; };
     req.end = (body?: string) => {
-      const entry = { url, method: options.method, headers: options.headers, body: body ?? '', process };
+      const entry = { url, method: options.method, headers: options.headers, body: body ?? '', process: sender };
       sent.push(entry);
       const deliver = (reply: Answer) => setImmediate(() => {
         if (req.destroyed || reply === 'hang') return;
@@ -454,12 +455,12 @@ function lateRequest(answer: (sent: Sent & { process: number }) => Answer | 'lat
         res.end(reply.body ?? '');
       });
       const reply = answer(entry);
-      if (reply === 'late') held.push({ deliver, process, destroy: () => req.destroy() }); else deliver(reply);
+      if (reply === 'late') held.push({ deliver, process: sender, destroy: () => req.destroy() }); else deliver(reply);
     };
     return req;
   }) as unknown as typeof import('node:https').request;
   return {
-    request, sent, held,
+    requestFor, sent, held,
     restart: () => { for (const item of held) if (item.process === process) item.destroy(); process++; },
     get process() { return process; },
     get delivered() { return delivered; },
@@ -502,7 +503,7 @@ function realStack(t: { after(fn: () => void): void }, run: number) {
       real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: { uk: 50, us: 0 } } });
     const journal = openJournal(join(dir, 'orders.sqlite'), () => clock.now);
     const store = openRealStore(join(dir, 'real.sqlite'));
-    const broker = createEtoroBroker({ send: createTransport({ request: late.request, environment: 'real', realOrdersArmed: true }),
+    const broker = createEtoroBroker({ send: createTransport({ request: late.requestFor(late.process), environment: 'real', realOrdersArmed: true }),
       vault: { read: async () => CREDENTIALS, write: async () => ({ app: 'example-public-key', user: 'example-write-private-key' }) }, environment: 'real' });
     const guard = createRealGuard({ limits: real, buyTaxBps: { uk: 50, us: 0 }, store, journal, broker, now: () => clock.now, ordersArmed: true });
     return { engine, journal, store, broker, guard, close: () => { journal.close(); store.close(); riskStore.close(); } };
