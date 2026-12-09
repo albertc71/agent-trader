@@ -1,6 +1,5 @@
-// Intent: the scheduler writes no scheduled US plan on a day the New York Stock Exchange is closed, so no
-// AI allowance is spent planning a session that cannot trade. Only the US plan follows NYSE's calendar, and
-// it is checked, counted and written for the London date it serves, whatever zone the window is set in.
+// Intent (README Planner schedule): skip scheduled plans on all-day exchange closures to avoid AI spend.
+// The exchange calendar is read for the London date the plan serves, whatever zone the window is set in.
 // Intent: a schedule set in another zone starts no second UK plan for a London session whose plan is already
 // saved, so the UK plan too is looked up and written under the London date it serves.
 import test from 'node:test';
@@ -13,6 +12,7 @@ import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from './config.ts';
 import type { PlannerConfig } from './config.ts';
 import { openPlannerStore } from './store.ts';
 import { dueScheduledMarkets } from './scheduler.ts';
+import { LSE_HOLIDAYS } from '../market/test-lse-days.ts';
 import { NYSE_EARLY_CLOSES, NYSE_HOLIDAYS } from '../market/test-nyse-days.ts';
 
 async function withStore(fn: (store: ReturnType<typeof openPlannerStore>) => void | Promise<void>) {
@@ -133,23 +133,22 @@ test('Formal schedule: across every day of 2026 to 2028 the US plan is due exact
   });
 });
 
-// Rule: whatever zone the window is set in, a saved scheduled UK plan keeps the UK plan from being due again
-// for the same London date, and the plan the planner saves carries the London date of the moment it was
-// started. The UK plan is due exactly when the time falls in its window on a Monday to Friday of the
-// window's own clock and no scheduled UK plan is saved yet for the London date of that moment. This reads
-// one caller that checks, saves, then checks again; it says nothing of two processes checking at once.
-// No London holiday calendar is read here: the UK plan does not follow one yet.
-test('Formal schedule: across every day of 2026 to 2028 a UK plan saved under its London date keeps a London, Tokyo or Honolulu window from being due again that date', async () => {
+// Rule: a scheduled UK plan is never due for an LSE holiday or weekend, regardless of planning time zone.
+// On a trading day, half days included, the window must also be on a weekday on its own clock. A saved
+// plan for the London date prevents the next tick from starting another; this doesn't model two callers
+// checking at once.
+test('Formal schedule: on every London date of 2026 to 2028 a UK plan is due only for an LSE session with no plan saved, across three time zones', async () => {
   const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   assert.equal(shipped.schedule.timeZone, 'Europe/London');
+  const holidays = new Set(LSE_HOLIDAYS);
+  const isWeekday = (date: string) => weekdayOf(date) >= 1 && weekdayOf(date) <= 5;
 
-  // Each window reads every day in order from its own empty planner store, so a London date's plan is saved
-  // before the next day's window is read. `londonDateOf` names the London date of the window on a date,
-  // worked out from the zone's offset rather than read from the scheduler.
-  const check = async (config: PlannerConfig, instant: (date: string, minute: number) => Date, londonDateOf: (date: string) => string) => {
+  // Walk London dates so every zone covers the same LSE holidays, even where the window falls on the
+  // previous or next date. The selected windows' date offsets are known independently of the scheduler.
+  const check = async (config: PlannerConfig, instant: (date: string, minute: number) => Date, windowDateOf: (sessionDay: string) => string) => {
     const wrong: string[] = [];
     let planned = 0;
-    // An in-memory database: the same store code, without a disk sync for each of the 782 plans saved.
+    // Use the real SQLite store without a disk sync for each session.
     const store = openPlannerStore(':memory:');
     try {
       const [hour, minute] = config.schedule.ukTime.split(':').map(Number);
@@ -158,21 +157,23 @@ test('Formal schedule: across every day of 2026 to 2028 a UK plan saved under it
       const zone = config.schedule.timeZone;
       const ukDue = (at: Date) => dueScheduledMarkets(store, config, at).includes('uk');
       for (let day = Date.parse('2026-01-01T00:00:00Z'); day < Date.parse('2029-01-01T00:00:00Z'); day += DAY_MS) {
-        const date = new Date(day).toISOString().slice(0, 10);
-        const sessionDay = londonDateOf(date);
-        const weekday = weekdayOf(date) >= 1 && weekdayOf(date) <= 5;
-        if (ukDue(instant(date, start - 1))) wrong.push(`${zone} ${date}: due the minute before the window`);
+        const sessionDay = new Date(day).toISOString().slice(0, 10);
+        const date = windowDateOf(sessionDay);
+        const hasSession = isWeekday(sessionDay) && !holidays.has(sessionDay);
+        const expected = isWeekday(date) && hasSession;
+        const label = `${zone} ${date} (London ${sessionDay})`;
+        if (ukDue(instant(date, start - 1))) wrong.push(`${label}: due the minute before the window`);
         const at = instant(date, start);
-        if (ukDue(at) !== weekday) {
-          wrong.push(`${zone} ${date}: expected ${weekday ? 'due' : 'not due'} at the window's first minute`);
-        } else if (weekday) {
+        if (ukDue(at) !== expected) {
+          wrong.push(`${label}: expected ${expected ? 'due' : 'not due'} at the window's first minute`);
+        } else if (expected) {
           await runSessionPlan({ config: { ...config, mode: 'jev-only' }, store, market: 'uk', trigger: 'scheduled', snapshots: [], now: () => at });
           planned++;
-          if (store.latestPlan(sessionDay, 'uk')?.generatedAt !== at.toISOString()) wrong.push(`${zone} ${date}: plan not saved under ${sessionDay}`);
+          if (store.latestPlan(sessionDay, 'uk')?.generatedAt !== at.toISOString()) wrong.push(`${label}: plan not saved under ${sessionDay}`);
         }
-        // The window's second and last minutes, and the minute after it.
+        // The second and last minutes must still skip a closed day and must not repeat a saved plan.
         for (const later of [start + 1, end - 1, end]) {
-          if (ukDue(instant(date, later))) wrong.push(`${zone} ${date}: due again at minute ${later} of the day`);
+          if (ukDue(instant(date, later))) wrong.push(`${label}: unexpectedly due at minute ${later} of the day`);
         }
       }
     } finally {
@@ -187,12 +188,16 @@ test('Formal schedule: across every day of 2026 to 2028 a UK plan saved under it
     // Tokyo keeps +09:00 all year, so 07:29 to 07:59 there is 22:29 to 22:59 UTC on the day before, still
     // that day in London in winter and in summer. The minute after the window, 08:00, is 23:00 UTC, already
     // the next London date in summer, and is read only as outside the window.
-    tokyo: await check(withUkWindow(shipped, 'Asia/Tokyo', '07:30'), atOffset('+09:00'), date => shift(date, -1)),
+    tokyo: await check(withUkWindow(shipped, 'Asia/Tokyo', '07:30'), atOffset('+09:00'), day => shift(day, 1)),
     // Honolulu keeps -10:00 all year, so 21:29 to 22:00 there is 07:29 to 08:00 UTC on the day after: the
     // plan made on a Monday evening in Honolulu is Tuesday's London plan.
-    honolulu: await check(withUkWindow(shipped, 'Pacific/Honolulu', '21:30'), atOffset('-10:00'), date => shift(date, 1)),
+    honolulu: await check(withUkWindow(shipped, 'Pacific/Honolulu', '21:30'), atOffset('-10:00'), day => shift(day, -1)),
   };
-  // 2026 to 2028 hold 782 Mondays to Fridays on any clock, and each gets one plan.
-  const onePlanEach = { wrong: [], planned: 782 };
-  assert.deepEqual(windows, { london: onePlanEach, tokyo: onePlanEach, honolulu: onePlanEach });
+  // The 782 London weekdays include 24 holidays. The Tokyo window also misses 152 open London Fridays;
+  // the Honolulu window misses 140 open London Mondays. Their window clocks are already or still on weekends.
+  assert.deepEqual(windows, {
+    london: { wrong: [], planned: 758 },
+    tokyo: { wrong: [], planned: 606 },
+    honolulu: { wrong: [], planned: 618 },
+  });
 });

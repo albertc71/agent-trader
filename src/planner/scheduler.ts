@@ -37,11 +37,8 @@ function parseMinutes(hhmm: string): number {
 
 const WEEKDAYS = new Set(['Mon', 'Tue', 'Wed', 'Thu', 'Fri']);
 
-// Returns which markets ('uk' at 07:30 London, 'us' at 14:00 London) are inside their scheduled
-// window on a weekday and do not yet have a scheduled plan for today's London date. The US plan is not
-// due on a day the New York Stock Exchange does not open: its session reads closed all day, so the plan
-// could buy nothing and would only spend the planner's AI allowance. A caller that starts a due plan
-// saves it under londonDate(at), the session date this check admitted.
+// A scheduled plan needs a trading session on the London date it will be saved under.
+// Check for a session, not whether the exchange is open now: a planning window can start before the open.
 export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, at: Date): ('uk' | 'us')[] {
   const clock = londonClock(at, config.schedule.timeZone);
   if (!WEEKDAYS.has(clock.weekday)) return [];
@@ -54,7 +51,7 @@ export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, 
 
   const ukStart = parseMinutes(config.schedule.ukTime);
   if (clock.minutesSinceMidnight >= ukStart && clock.minutesSinceMidnight < ukStart + window) {
-    if (!store.hasScheduledPlan(sessionDay, 'uk')) due.push('uk');
+    if (tradingHours('UK', sessionDay) !== null && !store.hasScheduledPlan(sessionDay, 'uk')) due.push('uk');
   }
 
   const usStart = parseMinutes(config.schedule.usTime);
