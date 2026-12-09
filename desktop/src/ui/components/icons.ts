@@ -3,6 +3,7 @@
 export {
   ActivityIcon,
   BotIcon,
+  CalendarClockIcon,
   CandlestickChartIcon,
   ClipboardListIcon,
   CommandIcon,

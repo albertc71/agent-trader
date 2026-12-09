@@ -1,5 +1,5 @@
-// The seven screens. Every value comes from the engine's getState answer, the chart request or the
-// route settings; nothing here is sample data.
+// The screens. Every value comes from the engine's getState answer, the chart request, the route
+// settings or the schedule file; nothing here is sample data.
 import * as React from "react"
 
 import { RotateCcwIcon, SaveIcon } from "@/components/icons"
@@ -15,6 +15,7 @@ import type { SessionPlan } from "../../../src/planner/schema.ts"
 import { PriceChart } from "./chart"
 import { fixed, microsUsd, request, signedUsd, time, usd, type Routes, type TraderState } from "./model"
 import { usePanel } from "./panel-state"
+import { Schedule } from "./schedule"
 import { Cap, DataTable, Metric, Mono, Section } from "./parts"
 
 function Screen({ id, children }: { id: string; children: React.ReactNode }) {
@@ -313,6 +314,7 @@ export function Screens() {
     case "orders": return <Orders t={trader} />
     case "signals": return <Signals t={trader} />
     case "models": return <Models t={trader} />
+    case "schedule": return <Schedule t={trader} />
     case "risk": return <Risk t={trader} />
     case "activity": return <Activity t={trader} />
   }

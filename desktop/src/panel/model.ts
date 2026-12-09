@@ -1,6 +1,7 @@
 // What the panel knows about the engine: its request names, the shapes they answer, and formatting.
 import type { DashboardState } from "../../../src/loop/service.ts"
 import type { RouteSettings } from "../../../src/loop/route-settings.ts"
+import type { DecisionSchedule, Preset, ScheduleReview } from "../../../src/schedule/config.ts"
 import { WATCHLIST } from "../../../src/watchlist.ts"
 
 declare global {
@@ -21,6 +22,8 @@ export type EngineInfo = {
 
 export type TraderState = DashboardState & { engine: EngineInfo }
 export type Routes = RouteSettings & { changed?: string[] }
+// The schedule file as saved; error says why it cannot be read or would be refused.
+export type ScheduleFile = { presets: Preset[]; schedule: DecisionSchedule | null; error: string | null; review: ScheduleReview | null }
 export type ChartData = {
   symbol: string
   bars: Array<{ time: string; open: number; high: number; low: number; close: number }>
@@ -28,7 +31,7 @@ export type ChartData = {
   jev: Array<{ screenedAt: string; entryMatch: number; invalidated: number }>
 }
 
-export type View = "overview" | "plans" | "orders" | "signals" | "models" | "risk" | "activity"
+export type View = "overview" | "plans" | "orders" | "signals" | "models" | "schedule" | "risk" | "activity"
 
 export const SYMBOLS = WATCHLIST.map((stock) => stock.symbol)
 
@@ -42,6 +45,9 @@ type Requests = {
   "trader.config": [undefined, Routes]
   "trader.routes.save": [{ mode: string; roles: Record<string, { provider: string; model: string; effort: string }> }, Routes]
   "trader.chart": [{ symbol: string }, ChartData]
+  "trader.schedule": [undefined, ScheduleFile]
+  "trader.schedule.check": [DecisionSchedule, ScheduleReview]
+  "trader.schedule.save": [DecisionSchedule, ScheduleFile]
 }
 
 export function request<N extends keyof Requests>(name: N, input?: Requests[N][0]): Promise<Requests[N][1]> {

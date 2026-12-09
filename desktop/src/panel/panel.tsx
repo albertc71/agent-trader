@@ -1,4 +1,4 @@
-// The desktop panel: sidebar, top bar, notices and the seven screens, built from the design system in src/ui
+// The desktop panel: sidebar, top bar, notices and the eight screens, built from the design system in src/ui
 // as Packdeck's panel is.
 import * as React from "react"
 import { createRoot } from "react-dom/client"

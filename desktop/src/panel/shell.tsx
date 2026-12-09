@@ -5,6 +5,7 @@ import * as React from "react"
 import {
   ActivityIcon,
   BotIcon,
+  CalendarClockIcon,
   CandlestickChartIcon,
   ClipboardListIcon,
   CommandIcon,
@@ -41,6 +42,7 @@ export const SCREENS: Array<[View, string, React.ComponentType, string]> = [
   ["orders", "Orders", ActivityIcon, "Order journal, fills and unresolved orders"],
   ["signals", "Signals", CandlestickChartIcon, "Five-minute chart and Jev news and chart screens"],
   ["models", "Models", BotIcon, "Planner mode and each role's route"],
+  ["schedule", "Schedule", CalendarClockIcon, "When buys are decided"],
   ["risk", "Risk", ShieldIcon, "Limits, loss state, kill switch and risk gates"],
   ["activity", "Activity", RefreshCwIcon, "Loop events"],
 ]
