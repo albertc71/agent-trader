@@ -33,7 +33,7 @@ import type { Provenance } from '../provenance.ts';
 import { hasNewsFeed, marketOfSymbol, WATCHLIST } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import type { LoopStore } from './store.ts';
-import { closedBarRead, decisionGate, scheduleCron } from './decisions.ts';
+import { closedBarRead, decisionBarEnd, decisionGate, scheduleCron } from './decisions.ts';
 import { checkSchedule } from '../schedule/config.ts';
 import type { DecisionSchedule, ScheduleReview } from '../schedule/config.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
@@ -858,6 +858,15 @@ export function createTradingService(options: TradingServiceOptions) {
       const gate = decisionGate({ schedule, cron, market: stock.market, now, last: loopStore.lastDecision(stock.symbol),
         barFinished: barEnd => closedBarRead(marketStore, instrumentId, barEnd, now) });
       if (!gate.decide) {
+        // A scheduled decision that asked for a Real approval is already recorded, so the gate refuses
+        // its fire again. Once a person approves it, that same decision is resumed on its own bar, with
+        // no new decision recorded: the buy is evaluated again and every gate and the costs check run
+        // before it is sent, and only within the approval's 10 minutes.
+        const last = loopStore.lastDecision(stock.symbol);
+        if (real && last && real.store.openFor(now, { kind: 'buy', instrument: broker.key(instrumentId) })?.state === 'approved') {
+          out.set(stock.symbol, { fireAt: null, snapshot: buildSnapshot(marketStore, stock, now, decisionBarEnd(Date.parse(last.fireAt))) });
+          continue;
+        }
         const key = `${stock.symbol} ${gate.fireAt}`;
         if (gate.waiting !== null && !notedWaits.has(key)) {
           notedWaits.add(key);

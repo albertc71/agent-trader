@@ -397,6 +397,31 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
   tiny.close();
 });
 
+// Intent: the churn brake the captain asked for holds the app's own close for 60 minutes after the
+// open. eToro's first answer for a listed London buy can carry no conversion rate, so no fill and no
+// execution time is recorded; the time the order was saved comes before the fill, so the hour is
+// counted from when eToro's answer that the buy filled was first recorded, which comes after it.
+test("Spec brake history: a buy whose fill is not recorded opens, for the brakes, when eToro's answer that it filled was first recorded, not when its order was saved", async t => {
+  let now = new Date('2026-12-07T14:30:00.000Z');
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'), () => now);
+  const { orderId, instrumentId, symbol, ...sent } = RECORDED_LONDON_ORDER;
+  const complete = recordedLondonOpenLookup as Record<string, any>;
+  const [execution] = complete.positionExecutions;
+  const { avgConversionRate, ...openingWithoutRate } = execution.openingData;
+  const lookups: Lookups = {
+    lookupOpen: async expected => parseOpenLookup({ ...complete, positionExecutions: [{ ...execution, openingData: openingWithoutRate }] }, { ...expected, instrumentId }),
+    lookupClose: async () => ({ state: 'unknown' }),
+    portfolio: async () => ({ cashCents: 9_998_767, heldOrders: [], positions: [] }),
+    closedPositions: async () => [],
+  };
+  await journal.submitOpen({ open: async () => ({ orderId }) }, { symbol, instrument: 'etoro:2013', ...sent });
+  now = new Date('2026-12-07T14:39:30.000Z');
+  await journal.reconcile(lookups);
+  assert.deepEqual(journal.fills(), []);
+  assert.equal(journal.openedAt(RECORDED_LONDON_POSITION_ID), '2026-12-07T14:39:30.000Z');
+  journal.close();
+});
+
 // Intent: the churn brakes the captain asked for (no re-entry for 4 hours after a close, three
 // stop-loss exits in a day end buys, no own close within 60 minutes of the open) read when positions
 // opened and closed from the order journal, through the same eToro lookups that record them.

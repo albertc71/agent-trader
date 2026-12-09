@@ -185,7 +185,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   // check: reading, next runs, warnings, and errors for a file the engine would refuse.
   "trader.schedule"() {
     const saved = readScheduleFile(options.scheduleConfigPath);
-    return { presets: PRESETS, ...saved, review: saved.schedule ? checkSchedule(saved.schedule, new Date()) : null };
+    return { file: path.basename(options.scheduleConfigPath), presets: PRESETS, ...saved, review: saved.schedule ? checkSchedule(saved.schedule, new Date()) : null };
   },
   // Checks a schedule being edited without saving it.
   "trader.schedule.check"(input) {
@@ -198,7 +198,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   // Saves only a schedule the check accepts; it applies when the engine starts again.
   "trader.schedule.save"(input) {
     const saved = saveScheduleConfig(options.scheduleConfigPath, input);
-    return { presets: PRESETS, schedule: saved.schedule, error: null, review: saved.review };
+    return { file: path.basename(options.scheduleConfigPath), presets: PRESETS, schedule: saved.schedule, error: null, review: saved.review };
   },
   // A saved route applies when the engine starts again: the loop stops, its work in flight finishes,
   // the stores close and the lock is let go before the new engine takes it.

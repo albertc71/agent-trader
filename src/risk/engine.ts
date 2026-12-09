@@ -858,7 +858,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         const gate = forced ? 7 : flattening ? 1 : 8;
         const approval = store.logEvent(at, { kind: 'approve', gate, gateName: GATES[gate - 1], limit: forced ? 'forced close' : flattening ? 'flatten close' : 'close', symbol: position.symbol,
           beforeCents: value, afterCents: value, detail: `close position ${position.positionId}` });
-        return { approved: true as const, forced, flatten: flattening, approval: forced || flattening ? null : approval, day };
+        // Every close's row is handed back, the uncounted forced and flatten closes too: the churn brakes
+        // count all of them, so one shown never sent must be released or it would hold the stock.
+        return { approved: true as const, forced, flatten: flattening, approval, day };
       });
     } catch (error) {
       return block({ gate: 8, reason: `Engine error: ${error instanceof Error ? error.message : 'unknown'}` });

@@ -24,6 +24,7 @@ const { values } = parseArgs({
     "risk-config": { type: "string" },
     "planner-config": { type: "string" },
     "llm-config": { type: "string" },
+    "schedule-config": { type: "string" },
     "max-order-cents": { type: "string" },
     fixtures: { type: "string" },
     "arm-real-orders": { type: "boolean" },
@@ -39,7 +40,7 @@ if (environment === "real") app.setPath("userData", `${app.getPath("userData")}-
 // data as npm start does. Installed, it has no repository: it keeps its own in its user data folder
 // (%APPDATA%\agent-trader), starting from the config files it was built with.
 const home = app.isPackaged ? app.getPath("userData") : path.resolve(import.meta.dirname, "..", "..");
-const CONFIG_FILES = ["risk.json", "risk-real.json", "planner.json", "llm.json", "schedule.json"];
+const CONFIG_FILES = ["risk.json", "risk-real.json", "planner.json", "llm.json", "schedule.json", "schedule-real.json"];
 if (app.isPackaged) {
   fs.mkdirSync(path.join(home, "config"), { recursive: true });
   // A file already there is the person's own, edited by hand or by the Models or Schedule screen, and is kept.
@@ -61,7 +62,7 @@ const engineArgs = [
   "--risk-config", given("risk-config", path.join(home, defaults.riskConfig)),
   "--planner-config", given("planner-config", path.join(home, "config", "planner.json")),
   "--llm-config", given("llm-config", path.join(home, "config", "llm.json")),
-  "--schedule-config", given("schedule-config", path.join(home, "config", "schedule.json")),
+  "--schedule-config", given("schedule-config", path.join(home, defaults.scheduleConfig)),
   // A bare --max-order-cents parses as true here; it goes through too, so the engine refuses it as npm start does.
   ...(values["max-order-cents"] !== undefined ? ["--max-order-cents", String(values["max-order-cents"])] : []),
   ...(typeof values.fixtures === "string" ? ["--fixtures", given("fixtures", "")] : []),

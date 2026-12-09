@@ -12,13 +12,16 @@ export interface EnvironmentDefaults {
   dataDir: string;
   port: number;
   riskConfig: string;
+  // When buys are decided. Demo keeps the cadence it always had; Real starts on twice a day, editable on
+  // its own Schedule screen without touching Demo's file.
+  scheduleConfig: string;
   label: string;
 }
 
 // Each engine keeps its own folder and port so two can run side by side on one computer.
 export const ENVIRONMENT_DEFAULTS: Readonly<Record<Environment, Readonly<EnvironmentDefaults>>> = Object.freeze({
-  demo: Object.freeze({ dataDir: 'data', port: 3000, riskConfig: 'config/risk.json', label: 'Demo' }),
-  real: Object.freeze({ dataDir: 'data-real', port: 3001, riskConfig: 'config/risk-real.json', label: 'Real' }),
+  demo: Object.freeze({ dataDir: 'data', port: 3000, riskConfig: 'config/risk.json', scheduleConfig: 'config/schedule.json', label: 'Demo' }),
+  real: Object.freeze({ dataDir: 'data-real', port: 3001, riskConfig: 'config/risk-real.json', scheduleConfig: 'config/schedule-real.json', label: 'Real' }),
 });
 
 export function parseEnvironment(value: unknown): Environment {

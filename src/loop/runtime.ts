@@ -35,7 +35,7 @@ import { loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { checkRealKeys, createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../secrets.ts';
 import { loadLlmConfig } from '../llm/config.ts';
-import { DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
+import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
 import { credentialKeyReader } from '../llm/keys.ts';
 
 export class EngineLockedError extends Error {
@@ -92,7 +92,7 @@ export interface RuntimeOptions {
   riskConfigPath: string;
   plannerConfigPath: string;
   llmConfigPath: string;
-  // config/schedule.json: when buys are decided.
+  // When buys are decided: config/schedule.json for Demo and config/schedule-real.json for Real when not given.
   scheduleConfigPath?: string;
   maxOrderCents?: number | null;
   // A recorded-answers file (as scripts/start.ts --fixtures takes): no keys are read and nothing is sent.
@@ -149,7 +149,7 @@ export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixt
 }
 
 export async function createRuntime(options: RuntimeOptions) {
-  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath = DEFAULT_SCHEDULE_CONFIG_PATH, maxOrderCents = null, fixturesPath, log = console.log,
+  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath, maxOrderCents = null, fixturesPath, log = console.log,
     environment = 'demo', machineLockPort = REAL_LOCK_PORT, armRealOrders = false } = options;
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
@@ -183,8 +183,8 @@ export async function createRuntime(options: RuntimeOptions) {
     const plannerConfig = loadPlannerConfig(plannerConfigPath);
     // A refused config/llm.json stops the start rather than planning on routes nobody checked.
     const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig(llmConfigPath) : undefined;
-    // A refused config/schedule.json stops the start too: a schedule the check refuses is never run.
-    const schedule = loadScheduleConfig(scheduleConfigPath);
+    // A refused schedule file stops the start too: a schedule the check refuses is never run.
+    const schedule = loadScheduleConfig(scheduleConfigPath ?? (environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH));
 
     let broker: BrokerAdapter;
     let finnhub: Finnhub | null = null;

@@ -449,13 +449,19 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return { closes, closedUntimed };
   }
 
-  // When the app's buy of a position filled, or when its order was saved if no fill is recorded;
-  // null for a position the app did not open.
+  // When the app's buy of a position filled; null for a position the app did not open. A buy with no
+  // recorded fill, such as one whose currency rate could not be read, has no execution time, and the
+  // time its order was saved comes before the fill, so it would end the hour before the open early.
+  // It gives instead the first time the journal recorded eToro's answer that the buy had filled: the
+  // fill came no later, so an hour after it is an hour after the fill.
   function openedAt(positionId: number): string | null {
     const fill = db.prepare("SELECT executed_at FROM fills WHERE kind = 'open' AND position_id = ? LIMIT 1").get(positionId) as { executed_at: string } | undefined;
     if (fill) return fill.executed_at;
-    const intent = db.prepare("SELECT created_at FROM intents WHERE kind = 'open' AND position_id = ? ORDER BY created_at LIMIT 1").get(positionId) as { created_at: string } | undefined;
-    return intent?.created_at ?? null;
+    const intent = db.prepare("SELECT id, updated_at FROM intents WHERE kind = 'open' AND position_id = ? ORDER BY created_at LIMIT 1").get(positionId) as { id: string; updated_at: string } | undefined;
+    if (!intent) return null;
+    const answered = db.prepare(`SELECT MIN(at) AS at FROM intent_events WHERE intent_id = ? AND state NOT IN ('saved', 'accepted', 'unknown', 'pending')`).get(intent.id) as { at: string | null };
+    // An owned position always has such an answer; without one the latest change is the safe bound.
+    return answered.at ?? intent.updated_at;
   }
 
   const insertVenueClose = db.prepare(`INSERT INTO venue_closes (position_id, open_intent_id, instrument, units, close_rate, closed_at, exit,

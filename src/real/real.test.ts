@@ -14,7 +14,7 @@ import { once } from 'node:events';
 import { Script } from 'node:vm';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -37,6 +37,7 @@ import { inputs } from '../risk/test-inputs.ts';
 import { LONDON_OPEN, PENCE_RATE, VOD, journalOwned, openRealService, type StubState } from './test-service.ts';
 import type { ClosedPosition } from '../broker/adapter.ts';
 import { buildRecordedBars } from '../loop/test-fixtures.ts';
+import { saveScheduleConfig } from '../schedule/config.ts';
 
 // A guard answers a refusal as its reason and a pass as null or the approval's deadline.
 function refused(result: string | { approvedUntil: number } | null): string {
@@ -399,6 +400,13 @@ test('Spec engines: a second Real engine on one computer is refused, and a Real 
   await assert.rejects(createRuntime(options('data', 'real')), EnvironmentMismatchError);
 });
 
+// A schedule file in the folder that decides on every 30-second check, the choice the Schedule screen calls Every 30-second check.
+function everyCheckSchedule(dir: string) {
+  const path = join(dir, 'schedule-every-check.json');
+  writeFileSync(path, JSON.stringify({ mode: 'every-check' }));
+  return path;
+}
+
 // A US session on recorded answers in which the plan permits an AAPL buy at US$205 a share.
 function recordedAaplSession(nowIso: string) {
   return {
@@ -433,8 +441,10 @@ test('Spec approvals: a Real engine asks before its first buy, sends nothing unt
   const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
   const plannerConfigPath = join(dir, 'planner.json');
   writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }));
+  // A person may choose to decide on every check; the approval of a buy a cron fire decided has its own check below.
+  const scheduleConfigPath = everyCheckSchedule(dir);
   const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await freePort(), fixturesPath, log: () => {},
-    riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath, llmConfigPath: 'config/llm.json', armRealOrders: true });
+    riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath, llmConfigPath: 'config/llm.json', scheduleConfigPath, armRealOrders: true });
   try {
     const { service } = runtime;
     // The first tick starts the scheduled plan in the background; the buy is weighed once it is saved.
@@ -467,6 +477,146 @@ test('Spec approvals: a Real engine asks before its first buy, sends nothing unt
     await runtime.close();
   }
 });
+// Intent: the captain's answer that the decision schedule is twice a day by default and the user's to
+// change, while the Demo keeps the cadence it already had. Twice a day is 11:00 and 15:00 on weekdays
+// in each market's own time.
+const TWICE_DAILY = { mode: 'cron', cron: '0 11,15 * * 1-5', timeZone: 'market' };
+const EVERY_CHECK = { mode: 'every-check' };
+
+test('Spec schedule: launched with no schedule file named, a Real engine decides twice a day and a Demo engine on every check, from npm start too', async t => {
+  const { dir } = scratch(t);
+  const fixturesPath = join(dir, 'fixtures.json');
+  writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
+  const machineLockPort = await freePort();
+  const launch = (environment: 'demo' | 'real', data: string) => createRuntime({ environment, dataDir: join(dir, data), machineLockPort, fixturesPath, log: () => {},
+    riskConfigPath: environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : 'config/risk.json', plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json' });
+  for (const [environment, expected] of [['real', TWICE_DAILY], ['demo', EVERY_CHECK]] as const) {
+    const runtime = await launch(environment, `data-${environment}`);
+    try {
+      assert.deepEqual(runtime.service.getState().schedule.config, expected, environment);
+    } finally {
+      await runtime.close();
+    }
+  }
+  const started = await startScript(t, ['--env', 'real', '--port', '0', '--data', join(dir, 'data-script'), '--fixtures', fixturesPath]);
+  assert.deepEqual((await started.state()).schedule.config, TWICE_DAILY);
+  await started.stop();
+});
+
+test('Spec schedule: a schedule saved for the Real engine applies when it starts again, and the Demo file and engine stay as they were', async t => {
+  const { dir } = scratch(t);
+  const fixturesPath = join(dir, 'fixtures.json');
+  writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
+  mkdirSync(join(dir, 'config'));
+  const realFile = join(dir, 'config', 'schedule-real.json');
+  const demoFile = join(dir, 'config', 'schedule.json');
+  copyFileSync('config/schedule-real.json', realFile);
+  copyFileSync('config/schedule.json', demoFile);
+  const demoBefore = readFileSync(demoFile, 'utf8');
+  const machineLockPort = await freePort();
+  const launch = (environment: 'demo' | 'real', scheduleConfigPath: string) => createRuntime({ environment, dataDir: join(dir, `data-${environment}`), machineLockPort, fixturesPath,
+    log: () => {}, riskConfigPath: environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : 'config/risk.json', plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json', scheduleConfigPath });
+  const custom = { mode: 'cron', cron: '30 14 * * 1-5', timeZone: 'market' };
+  const first = await launch('real', realFile);
+  try {
+    assert.deepEqual(first.service.getState().schedule.config, TWICE_DAILY);
+    // The save the Real app's Schedule screen makes while its engine runs.
+    saveScheduleConfig(realFile, custom);
+    assert.deepEqual(first.service.getState().schedule.config, TWICE_DAILY, 'a saved schedule waits for the restart');
+  } finally {
+    await first.close();
+  }
+  const again = await launch('real', realFile);
+  try {
+    assert.deepEqual(again.service.getState().schedule.config, custom);
+  } finally {
+    await again.close();
+  }
+  assert.equal(readFileSync(demoFile, 'utf8'), demoBefore);
+  const demo = await launch('demo', demoFile);
+  try {
+    assert.deepEqual(demo.service.getState().schedule.config, EVERY_CHECK);
+  } finally {
+    await demo.close();
+  }
+});
+
+// Intent: the first ten Real orders wait for a person's approval on the dashboard and are checked again
+// when sent, and buys are decided only when the schedule says. 16:00 UTC on Monday 7 December is 11:00
+// in New York, the twice-daily default's first US run; the recorded clock stands five minutes after it.
+const CRON_FIRE = '2026-12-07T16:00:00.000Z';
+function recordedCronSession(nowIso: string, dir: string) {
+  writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(recordedAaplSession(nowIso)));
+  // The US plan is written at 14:00 London time; a three-hour window lets the first tick write it.
+  const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
+  writeFileSync(join(dir, 'planner.json'), JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 180 } }));
+  return { fixturesPath: join(dir, 'fixtures.json'), plannerConfigPath: join(dir, 'planner.json') };
+}
+
+async function cronApprovalWaiting(dir: string, nowIso: string, machineLockPort: number) {
+  const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort, log: () => {}, ...recordedCronSession(nowIso, dir),
+    riskConfigPath: DEFAULT_REAL_CONFIG_PATH, llmConfigPath: 'config/llm.json', armRealOrders: true });
+  const { service } = runtime;
+  for (let tick = 0; tick < 5 && service.getState().real!.approvals.length === 0; tick++) {
+    await service.tick();
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return runtime;
+}
+const decisions = (state: any) => state.loopEvents.filter((event: any) => event.kind === 'decision' && event.symbol === 'AAPL');
+const opens = (state: any) => state.orders.recentIntents.filter((intent: any) => intent.kind === 'open');
+
+test('Spec schedule approvals: a buy a cron fire decided and a person approved is sent once, after every gate and the costs check run again', async t => {
+  const { dir } = scratch(t);
+  const runtime = await cronApprovalWaiting(dir, '2026-12-07T16:05:00.000Z', await freePort());
+  try {
+    const { service } = runtime;
+    const waiting = service.getState();
+    assert.deepEqual(waiting.schedule.config, TWICE_DAILY);
+    assert.deepEqual(decisions(waiting).map((event: any) => event.summary.includes(`the ${CRON_FIRE} run`)), [true]);
+    const [request] = waiting.real!.approvals;
+    assert.deepEqual([request.symbol, request.state], ['AAPL', 'waiting']);
+    assert.equal(opens(waiting).length, 0);
+    const costsAsked = waiting.real!.costQuotes.length;
+    assert.deepEqual(service.decideApproval(request.id, request.token!, true, 'dashboard'), { ok: true });
+    await service.tick();
+    const sent = service.getState();
+    assert.equal(opens(sent).length, 1);
+    assert.equal(sent.real!.costQuotes.length, costsAsked + 1, 'eToro\'s costs were asked again at the send');
+    assert.equal(sent.real!.recentApprovals[0].state, 'used');
+    assert.equal(sent.real!.approvalsLeft, 9);
+    // The send resumed the fire's own decision: no second decision was recorded for it.
+    assert.equal(decisions(sent).length, 1);
+    await service.tick();
+    assert.equal(opens(service.getState()).length, 1);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('Spec schedule approvals: a buy a cron fire decided is not sent once its approval expired', async t => {
+  const { dir } = scratch(t);
+  const machineLockPort = await freePort();
+  const first = await cronApprovalWaiting(dir, '2026-12-07T16:05:00.000Z', machineLockPort);
+  try {
+    const [request] = first.service.getState().real!.approvals;
+    assert.deepEqual(first.service.decideApproval(request.id, request.token!, true, 'dashboard'), { ok: true });
+  } finally {
+    await first.close();
+  }
+  // The engine starts again 11 minutes later, past the approval's 10 minutes.
+  const later = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort, log: () => {}, ...recordedCronSession('2026-12-07T16:16:00.000Z', dir),
+    riskConfigPath: DEFAULT_REAL_CONFIG_PATH, llmConfigPath: 'config/llm.json', armRealOrders: true });
+  try {
+    await later.service.tick();
+    const state = later.service.getState();
+    assert.equal(opens(state).length, 0);
+    assert.equal(state.real!.recentApprovals[0].state, 'expired');
+  } finally {
+    await later.close();
+  }
+});
+
 test('Spec recorded runs: recorded answers with no plan fail the planning run on this computer and never reach a model provider', async t => {
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
@@ -549,7 +699,9 @@ test('Spec order writes: npm start on recorded Real answers holds every order an
   const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
   const plannerConfigPath = join(dir, 'planner.json');
   writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }));
-  const args = (data: string) => ['--env', 'real', '--port', '0', '--data', join(dir, data), '--fixtures', fixturesPath, '--planner-config', plannerConfigPath];
+  // Deciding on every check, a person's choice, so the recorded clock's 14:45 weighs a buy.
+  const args = (data: string) => ['--env', 'real', '--port', '0', '--data', join(dir, data), '--fixtures', fixturesPath, '--planner-config', plannerConfigPath,
+    '--schedule-config', everyCheckSchedule(dir)];
 
   const held = await startScript(t, args('held'));
   try {
@@ -847,7 +999,8 @@ test('Spec approvals: an approval spent before the eToro request queue still has
   const journal = keep(openJournal(join(dir, 'orders.sqlite'), now));
   const { broker, writes, queued } = queuedBroker(clock);
   const market = { instrument: VOD, exchangeOpen: true, currentlyTradable: true };
-  const position = (positionId: number) => ({ positionId, instrument: VOD, symbol: 'VOD.L', valueCents: 4_000 });
+  // Each close is of another stock, so the one-order-an-hour churn brake lets every one reach the queue.
+  const position = (positionId: number) => ({ positionId, instrument: VOD, symbol: `VOD${positionId % 10}.L`, valueCents: 4_000 });
   const approvedFor = (ms: number) => async () => ({ approvedUntil: clock.now() + ms });
   // A first close takes the minute's one write.
   assert.equal((await engine.placeClose(journal, broker, position(3_384_520_390), market, 'ordinary', approvedFor(600_000))).intent?.state, 'accepted');
@@ -945,7 +1098,8 @@ test('Spec rejections: a fifth rejection read while a close waits in the eToro r
   const { broker, writes, queued } = queuedBroker(clock);
   // A first close takes the minute's one write; the next waits its turn.
   const market = { instrument: VOD, exchangeOpen: true, currentlyTradable: true };
-  const position = (positionId: number) => ({ positionId, instrument: VOD, symbol: 'VOD.L', valueCents: 4_000 });
+  // Each close is of another stock, so the one-order-an-hour churn brake lets both reach the queue.
+  const position = (positionId: number) => ({ positionId, instrument: VOD, symbol: `VOD${positionId % 10}.L`, valueCents: 4_000 });
   assert.equal((await engine.placeClose(journal, broker, position(3_384_520_390), market)).intent?.state, 'accepted');
   const waiting = engine.placeClose(journal, broker, position(3_384_520_391), market);
   await queued();

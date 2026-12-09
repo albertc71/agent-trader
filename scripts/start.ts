@@ -13,7 +13,7 @@ import { DEFAULT_PLANNER_CONFIG_PATH } from '../src/planner/config.ts';
 import { DEFAULT_CONFIG_PATH } from '../src/risk/config.ts';
 import { DEFAULT_REAL_CONFIG_PATH } from '../src/real/config.ts';
 import { ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, parseEnvironment } from '../src/environment.ts';
-import { DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
+import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
 
 const { values } = parseArgs({
   options: {
@@ -22,7 +22,7 @@ const { values } = parseArgs({
     port: { type: 'string' },
     'risk-config': { type: 'string' },
     'planner-config': { type: 'string', default: DEFAULT_PLANNER_CONFIG_PATH },
-    'schedule-config': { type: 'string', default: DEFAULT_SCHEDULE_CONFIG_PATH },
+    'schedule-config': { type: 'string' },
     'max-order-cents': { type: 'string' },
     fixtures: { type: 'string' },
     'arm-real-orders': { type: 'boolean', default: false },
@@ -53,7 +53,7 @@ const runtime = await createRuntime({
   riskConfigPath: values['risk-config'] ?? (environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : DEFAULT_CONFIG_PATH),
   plannerConfigPath: values['planner-config'],
   llmConfigPath: DEFAULT_LLM_CONFIG_PATH,
-  scheduleConfigPath: values['schedule-config'],
+  scheduleConfigPath: values['schedule-config'] ?? (environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH),
   maxOrderCents: values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null,
   fixturesPath: values.fixtures,
   armRealOrders: values['arm-real-orders'],

@@ -23,6 +23,7 @@ import { BrokerStatusError, NotSentError } from '../broker/errors.ts';
 import { scriptedRequest, type Answer, type Sent } from '../broker/test-request.ts';
 import { ENVIRONMENTS, type Environment } from '../environment.ts';
 import { openJournal } from '../orders/journal.ts';
+import { HOLD_BEFORE_OWN_CLOSE_MS, ORDER_GAP_MS } from '../risk/brakes.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { createRiskEngine } from '../risk/engine.ts';
 import type { CheckInputs, Proposal } from '../risk/engine.ts';
@@ -315,7 +316,10 @@ test(`Formal verification (property, seed ${SEED + 2}, 90 accounts of up to 8 ho
     // The drawdown runs hold 90 shares a position, US$77.96 each at 68.2p, so Vodafone falling to 20p
     // takes more than 10% of the book's US$250; the others hold 10.
     const units = exit === 'drawdown' ? 90 : 10;
-    const state: StubState = { nowMs: LONDON_OPEN, positions: [], touched: [], cancelled: [], closes: [], units };
+    // A news exit is the app's own ordinary close, which the churn brakes hold for an hour after the
+    // buy filled at the London open and an hour after the last order of the stock; the news runs start
+    // an hour after the fills, and each close sent moves the clock past the hour before the next.
+    const state: StubState = { nowMs: exit === 'news' ? LONDON_OPEN + HOLD_BEFORE_OWN_CLOSE_MS + 60_000 : LONDON_OPEN, positions: [], touched: [], cancelled: [], closes: [], units };
     const { journal, loopStore, build } = openRealService(dir, keep, state);
     // The engine's own Vodafone positions, one to three, filled at 68.2p.
     const owned = Array.from({ length: between(next, 1, 3) }, (_, i) => ({ positionId: 3_384_520_000 + run * 10 + i, instrument: VOD }));
@@ -348,8 +352,10 @@ test(`Formal verification (property, seed ${SEED + 2}, 90 accounts of up to 8 ho
       counts.valued += valued.length;
       if (exit === 'flatten') service.setFlatten(true, 'test');
       if (exit === 'drawdown') state.price = 20;
-      for (let tick = 0; tick < 4; tick++) {
-        state.nowMs += 60_000;
+      let sentBefore = state.closes!.length;
+      for (let tick = 0; tick < (exit === 'news' ? 8 : 4); tick++) {
+        state.nowMs += exit === 'news' && state.closes!.length > sentBefore ? ORDER_GAP_MS + 60_000 : 60_000;
+        sentBefore = state.closes!.length;
         await service.tick();
         // A person approves each close the engine asks for; the next tick sends it.
         for (const request of service.getState().real!.approvals.filter(item => item.state === 'waiting')) {
@@ -544,6 +550,7 @@ function realStack(t: { after(fn: () => void): void }, run: number) {
       const input = inputs();
       input.stock.quote!.at = new Date(clock.now.getTime() - 5_000).toISOString();
       input.account.at = new Date(clock.now.getTime() - 20_000).toISOString();
+      input.stock.chartScreenedAt = new Date(clock.now.getTime() - 180_000).toISOString();
       input.account.equityCents = 25_000;
       input.account.cashCents = 25_000;
       placing = engine.placeBuy(journal, broker, { ...AAPL_SMALL }, { account: input.account, stock: input.stock, plan: input.plan }, guard.beforeSend);
@@ -562,7 +569,8 @@ function realStack(t: { after(fn: () => void): void }, run: number) {
     }
     const wrote = writes(subject) - before;
     assert.ok(wrote <= 1, `one order wrote ${wrote}`);
-    clock.now = new Date(clock.now.getTime() + 61_000);
+    // Past the churn brakes' one order of a stock an hour, so only the rule under test holds the next order.
+    clock.now = new Date(clock.now.getTime() + ORDER_GAP_MS + 1_000);
     if (wrote === 0) return 'held';
     if (answer === 'late') { heldOwner.push(subject); spec[subject] = { maybeLive: true, latestOrderId: null }; return 'sent'; }
     // A 400 is eToro refusing the order before it is made; every other answer may have reached it.
