@@ -5,11 +5,15 @@
 // restarts and candles read late or never, and checks each decision against those rules.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openMarketStore } from '../market/store.ts';
 import { random } from '../risk/test-inputs.ts';
 import { zoneFor } from '../schedule/config.ts';
 import { fireTimes, parseCron } from '../schedule/cron.ts';
 import type { Market } from '../watchlist.ts';
-import { decisionGate } from './decisions.ts';
+import { closedBarRead, decisionGate } from './decisions.ts';
 import type { LastDecision } from './decisions.ts';
 
 const MINUTE = 60_000;
@@ -92,4 +96,19 @@ test(`Formal verification (property test, ${CASES} generated crons over one week
   }
   // The generated weeks reach decisions and waits on unfinished candles.
   assert.ok(decided > 300 && waitedOnCandles > 300, JSON.stringify({ decided, waitedOnCandles }));
+});
+
+// The property test above stands in for the store's read; this one reads the real market store. eToro
+// lists the bar still forming, so a 15:55 bar read at 15:58:30 is not the bar that closed at 16:00.
+test('Spec closed bar: the bar ending at a fire counts as closed only once a read sent after its end is stored', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-decisions-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const fire = new Date('2026-12-07T16:00:00.000Z');
+  const forming = { fromDate: '2026-12-07T15:55:00Z', open: 205.1, high: 205.6, low: 204.9, close: 205.3, volume: 120_000 };
+  store.putCandles(1001, 'FiveMinutes', [forming], '2026-12-07T15:58:30.400Z', '2026-12-07T15:58:30.000Z');
+  assert.equal(closedBarRead(store, 1001, fire, new Date('2026-12-07T16:00:20.000Z')), false);
+  store.putCandles(1001, 'FiveMinutes', [{ ...forming, high: 205.8, close: 205.7, volume: 210_000 }], '2026-12-07T16:00:15.300Z', '2026-12-07T16:00:15.000Z');
+  assert.equal(closedBarRead(store, 1001, fire, new Date('2026-12-07T16:00:10.000Z')), false, 'not yet stored at 16:00:10');
+  assert.equal(closedBarRead(store, 1001, fire, new Date('2026-12-07T16:00:20.000Z')), true);
 });
