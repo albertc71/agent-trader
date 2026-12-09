@@ -440,16 +440,37 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     stop_loss_rate, take_profit_rate, net_profit_usd, fees_usd, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   // The check that the position still waits and the write share one transaction, so a close the
   // app sends for it meanwhile, or another run recording it, leaves it unrecorded here.
+  // The waiting buy a history entry is the close record of, or undefined. A position number whose buy
+  // named another instrument is not this buy's position. After the bot's own partial close only a
+  // later entry for exactly the units left is this record.
+  function waitingBuyOf(closed: ClosedPosition): Record<string, any> | undefined {
+    const row = awaitingOne.get(...CLOSE_SETTLES_BY_LOOKUP, closed.positionId) as Record<string, any> | undefined;
+    if (!row || intentInstrument(toIntent(row).payload) !== closed.instrument) return undefined;
+    const left = unitsLeftAfterOwnCloses.get(closed.positionId) as { open: number | null; closed: number | null };
+    const matches = left.closed === null || (left.open !== null && Math.abs(left.open - left.closed - closed.units) <= UNITS_ROUNDOFF &&
+      closedAfterOwnCloses(closed.positionId, closed.closedAt));
+    return matches ? row : undefined;
+  }
+
+  // With recoverOwnBook a position is recorded only from a history that holds one verified close for
+  // it: the same entry delivered twice is one, while two entries that differ cannot both be its close,
+  // so the position keeps waiting whichever comes first.
+  function oneClosePerPosition(listed: ClosedPosition[]): ClosedPosition[] {
+    const byPosition = new Map<number, Map<string, ClosedPosition>>();
+    for (const closed of listed) {
+      if (!waitingBuyOf(closed)) continue;
+      const entries = byPosition.get(closed.positionId) ?? new Map<string, ClosedPosition>();
+      entries.set(JSON.stringify(closed), closed);
+      byPosition.set(closed.positionId, entries);
+    }
+    return [...byPosition.values()].filter(entries => entries.size === 1).map(entries => [...entries.values()][0]);
+  }
+
   function recordVenueClose(closed: ClosedPosition) {
     db.exec('BEGIN IMMEDIATE');
     try {
-      const row = awaitingOne.get(...CLOSE_SETTLES_BY_LOOKUP, closed.positionId) as Record<string, any> | undefined;
-      // A position number whose buy named another instrument is not this buy's position. After the
-      // bot's own partial close only a later entry for exactly the units left is this record.
-      const left = row ? unitsLeftAfterOwnCloses.get(closed.positionId) as { open: number | null; closed: number | null } : undefined;
-      const matches = !left || left.closed === null || (left.open !== null && Math.abs(left.open - left.closed - closed.units) <= UNITS_ROUNDOFF &&
-        closedAfterOwnCloses(closed.positionId, closed.closedAt));
-      if (row && matches && intentInstrument(toIntent(row).payload) === closed.instrument) {
+      const row = waitingBuyOf(closed);
+      if (row) {
         insertVenueClose.run(closed.positionId, row.id, closed.instrument, closed.units, closed.closeRate, closed.closedAt, closed.exit,
           closed.stopLossRate, closed.takeProfitRate, closed.netProfitUsd, closed.feesUsd, Math.round(closed.netProfitUsd * 100), stamp());
       }
@@ -600,9 +621,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     if (awaiting.length > 0) {
       try {
         const waiting = new Set(awaiting.map(intent => intent.positionId));
-        for (const closed of await broker.closedPositions(historySince(awaiting))) {
-          if (waiting.has(closed.positionId)) recordVenueClose(closed);
-        }
+        const listed = (await broker.closedPositions(historySince(awaiting))).filter(closed => waiting.has(closed.positionId));
+        for (const closed of options.recoverOwnBook ? oneClosePerPosition(listed) : listed) recordVenueClose(closed);
       } catch { /* the positions keep waiting, and orders list names them, until a later round reads the history */ }
     }
     return unresolved();

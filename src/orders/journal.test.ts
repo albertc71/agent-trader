@@ -353,7 +353,18 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
     assert.deepEqual(journal.awaitingCloseRecord().map(intent => intent.positionId), [RECORDED_POSITION_ID]);
   }
 
-  history = [wholeRow, restRow];
+  // Two later rows for the 0.13 units left that report different results cannot both be its close, in
+  // either order, so neither is taken.
+  const otherResult = { ...restRow, netProfit: -0.25, closeRate: 234.52, closeTimestamp: '2026-12-04T02:41:30.518Z' };
+  for (const rows of [[restRow, otherResult], [otherResult, restRow]]) {
+    history = rows;
+    await journal.reconcile(lookups);
+    assert.equal(journal.realizedPnlCents(), null);
+    assert.deepEqual(journal.awaitingCloseRecord().map(intent => intent.positionId), [RECORDED_POSITION_ID]);
+  }
+
+  // The same row delivered twice is one close.
+  history = [wholeRow, restRow, { ...restRow }];
   await journal.reconcile(lookups);
   assert.deepEqual(journal.fills().map(row => [row.kind, row.units, row.realizedPnlCents]), [['close', 0.13, -10], ['close', 0.12, -9], ['open', 0.25, null]]);
   assert.equal(journal.realizedPnlCents(), -19);
@@ -1214,6 +1225,7 @@ async function runSplitSequence(path: string, sequence: SplitStep[]) {
   const partial = structuredClone(recordedCloseLookup);
   partial.positions[0].units = 0.125;
   let restClosed = false;
+  let goneUnrecorded = false;
   let history: unknown[] = [];
   const lookups: Lookups = {
     lookupOpen: async expected => {
@@ -1236,9 +1248,13 @@ async function runSplitSequence(path: string, sequence: SplitStep[]) {
     else if (event === 'rest-closes') restClosed = true;
     else if (event === 'rest-listed') { if (restClosed && !history.includes(restRow)) history = [...history, restRow]; }
     else if (event === 'restart') { journal = openJournal(path, undefined, { recoverOwnBook: true }); journals.push(journal); }
-    else await journal.reconcile(lookups);
+    else {
+      await journal.reconcile(lookups);
+      if (restClosed && !history.includes(restRow)) goneUnrecorded = true;
+    }
     const closes = closesOf(journal);
     const fromHistory = closes.filter(fill => fill.intentId === null);
+    if (event === 'round' && restClosed && history.includes(restRow)) assert.equal(fromHistory.length, 1, `a listed rest not recorded by a round in ${label}`);
     assert.ok(closes.reduce((sum, fill) => sum + fill.units!, 0) <= 0.25 + 1e-9, `more units closed than bought in ${label}`);
     assert.ok(fromHistory.length <= 1, `two history records in ${label}`);
     for (const fill of fromHistory) {
@@ -1246,10 +1262,11 @@ async function runSplitSequence(path: string, sequence: SplitStep[]) {
       assert.deepEqual([fill.units, fill.price, fill.realizedPnlCents], [0.125, 231.73, -59], label);
     }
     const realized = journal.realizedPnlCents();
-    // Before the rest is recorded the closed result is the bot's own close, or unknown once a round saw
+    // Before the rest is recorded the closed result is the bot's own close, and unknown once a round saw
     // eToro no longer hold the rest; after, both closes, each counted once.
     if (fromHistory.length) assert.equal(realized, -9 - 59, label);
-    else assert.ok(realized === -9 || (restClosed && realized === null), `closed result ${realized} in ${label}`);
+    else if (goneUnrecorded) assert.equal(realized, null, `a known result while the rest is unrecorded in ${label}`);
+    else assert.equal(realized, -9, label);
   };
   for (const event of sequence) await step(event);
   await step('rest-listed');
