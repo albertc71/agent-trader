@@ -108,7 +108,7 @@ try {
     if (trigger === 'scheduled') {
       const due = dueScheduledMarkets(plannerStore, config, now());
       if (!due.includes(market)) {
-        console.error(`Scheduled ${market.toUpperCase()} run refused: outside schedule window or already completed for ${londonDate(now())}`);
+        console.error(`Scheduled ${market.toUpperCase()} run refused: outside schedule window, exchange closed all day, or already completed for ${londonDate(now())}`);
         process.exitCode = 2;
         admitted = false;
       }
