@@ -446,15 +446,17 @@ test('Spec quote timing: on a first start, the tick 30 s after the first reads q
 test('Spec decision schedule: a breakout is bought only at a scheduled fire, decided once, on the candle closed at the fire', async () => {
   const clock = { nowMs: Date.parse('2026-12-07T15:30:00.000Z') };
   const orders: { limitRate: number }[] = [];
+  // Each Jev chart screen sends eToro-derived chart buckets to a model, so they are sent only at fires.
+  const sent: { state: { buckets: { quote: string } } }[] = [];
   const broker = timedBroker({ clock, delay: () => 250, ask: () => 205.4, isOpen: () => true, priorHigh: () => 202, orders });
   await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null,
-    extra: { jevScreener: chartJev(), schedule: DEFAULT_SCHEDULE } },
+    extra: { jevScreener: chartJev(sent), schedule: DEFAULT_SCHEDULE } },
   async ({ service, plannerStore, loopStore }) => {
     plannerStore.savePlan(AAPL_BREAKOUT_PLAN);
     const decisions = () => loopStore.events(50).filter(event => event.kind === 'decision').map(event => event.summary);
     // 10:30 New York: the price is above the prior-day high, but no fire is due.
     await service.tick();
-    assert.deepEqual([orders.length, decisions()], [0, []]);
+    assert.deepEqual([orders.length, decisions(), sent.length], [0, [], 0]);
 
     // 11:00:30 New York: the fire is due and the candle 10:55 to 11:00 was read after it closed.
     clock.nowMs = Date.parse('2026-12-07T16:00:30.000Z');
@@ -470,6 +472,7 @@ test('Spec decision schedule: a breakout is bought only at a scheduled fire, dec
     }
     assert.equal(decisions().length, 1);
     assert.equal(orders.length, 1);
+    assert.equal(sent.length, 1);
   });
 });
 
