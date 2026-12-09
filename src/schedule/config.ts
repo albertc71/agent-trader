@@ -36,7 +36,8 @@ export const PRESETS: readonly Preset[] = Object.freeze([
   { id: 'every-check', label: 'Every 30-second check', schedule: { mode: 'every-check' } },
 ]);
 
-// A stock is decided at most once in this span, whatever the schedule says.
+// Under a cron schedule a stock is decided at most once in this span, whatever the cron says; under
+// every-check the decision gate is not used and only the churn brakes hold orders.
 export const DECISION_MIN_GAP_MS = 60 * 60_000;
 // A fire's decision waits up to this long for the 5-minute candle that ends at the fire to be read
 // finished; after it, the fire is missed.
