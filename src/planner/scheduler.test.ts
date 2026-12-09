@@ -55,9 +55,11 @@ test('Spec schedule: a 02:00 Tokyo US window starts no plan on Thanksgiving even
 const LONDON_SUMMER = [['2026-03-29', '2026-10-25'], ['2027-03-28', '2027-10-31'], ['2028-03-26', '2028-10-29']];
 const DAY_MS = 86_400_000;
 
-// Rule: whatever zone the window is set in, the scheduled US plan is due in its window exactly when NYSE
-// opens on the London date the plan is saved under, early closes included, and is never due when NYSE does
-// not open that date: a weekend or an NYSE holiday.
+// Rule: whatever zone the window is set in, the scheduled US plan is due exactly when all of these hold: the
+// time falls in its window on a Monday to Friday of the window's own clock, NYSE opens on the London date the
+// plan is saved under, early closes included, and no scheduled US plan is saved yet for that date. It is
+// never due when NYSE does not open that date: a weekend or an NYSE holiday. Every case here starts with no
+// plan saved; the tests above show a saved plan stops a second one.
 test('Formal schedule: across every day of 2026 to 2028 the US plan is due exactly on NYSE\'s published trading days, for a London, Tokyo or Honolulu window', async () => {
   await withStore(store => {
     const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
