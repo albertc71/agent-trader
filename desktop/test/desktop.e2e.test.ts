@@ -6,7 +6,7 @@
 // AGENT_TRADER_DESKTOP_SHOT_SCALE (such as 2) and AGENT_TRADER_DESKTOP_SHOT_THEME (light or dark) fix the
 // pictures' pixel scale and theme whatever this computer's display settings are; desktop/intro uses them.
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -149,7 +149,18 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-type App = { page: Page; process: ChildProcess; exited: Promise<unknown> };
+type App = { page: Page; quit: () => Promise<void> };
+
+async function waitFor(what: string, ms: number, done: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([done, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${what}`)), ms);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function launch(t: import("node:test").TestContext, root: string, args: string[]): Promise<App> {
   const [exe, app] = packaged ? [packaged, []] : [createRequire(import.meta.url)("electron") as string, [desktop]];
@@ -157,26 +168,37 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   // Its own Electron profile keeps the app's single-instance lock away from an agent-trader already open,
   // and keeps an installed app's own config and data folder in the scratch folder.
   const child = spawn(exe, [...app, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: "ignore" });
-  const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
+  const spawned = once(child, "spawn");
+  const closed = new Promise<void>((resolve) => child.once("close", resolve));
+  const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
   let browser: Browser | undefined;
   let page: Page | undefined;
+  let quitting: Promise<void> | undefined;
+  const quit = () => quitting ??= waitFor("the app to quit", 120_000, (async () => {
+    if (running() && page && !page.isClosed()) await page.close({ runBeforeUnload: true });
+    if (browser?.isConnected()) await browser.close();
+    // Electron can finish its quit handlers before Windows reports the child has closed.
+    await closed;
+    assert.equal(child.exitCode, 0, `Desktop app did not exit normally (signal: ${child.signalCode})`);
+  })());
   t.after(async () => {
-    // The window is closed as a person closes it, so the app's quit stops the engine and closes its
-    // stores before the folder is removed; killing the app outright can leave the engine holding them.
-    if (child.exitCode === null && child.signalCode === null && page) {
-      page.evaluate(() => window.close()).catch(() => undefined);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([exited, new Promise((resolve) => { timer = setTimeout(resolve, 30_000) })]);
-      clearTimeout(timer);
+    try {
+      if (page) await quit();
+    } finally {
+      if (running()) child.kill();
+      await waitFor("the desktop process to close", 10_000, closed);
+      try {
+        if (browser?.isConnected()) await browser.close();
+      } finally {
+        // Chromium subprocesses can still be releasing profile handles after Electron closes on Windows.
+        await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      }
     }
-    await browser?.close().catch(() => undefined);
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await exited;
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
   });
+  await spawned;
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
-    if (child.exitCode !== null) throw new Error(`Desktop app exited with ${child.exitCode}`);
+    if (!running()) throw new Error(`Desktop app exited with ${child.exitCode} (signal: ${child.signalCode})`);
     if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
     if (tries === 300) throw new Error("Desktop app did not open its debugging port");
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -194,7 +216,7 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
     scaled.set(page, cdp);
   }
   if (shotTheme) await page.emulateMedia({ colorScheme: shotTheme });
-  return { page, process: child, exited };
+  return { page, quit };
 }
 
 async function shot(page: Page, name: string): Promise<void> {
@@ -233,12 +255,6 @@ async function until(what: string, deadline: number, done: () => boolean | Promi
 
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
-}
-
-async function mainPid(app: App): Promise<number> {
-  const cdp = await app.page.context().browser()!.newBrowserCDPSession();
-  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
-  return processInfo.find((info) => info.type === "browser")!.id;
 }
 
 // npm start on the same data folder, as a person might run it beside the app.
@@ -489,10 +505,8 @@ test("desktop window drives every screen and control through its own engine", { 
   await shot(page, "narrow");
 
   // Closing the window stops the engine and lets data\engine.lock go.
-  const main = await mainPid(app);
   const engine = restarted.engine.pid as number;
-  page.evaluate(() => window.close()).catch(() => undefined);
-  await until("the app to quit", Date.now() + 60_000, () => !alive(main));
+  await app.quit();
   await until("the engine to stop", Date.now() + 10_000, () => !alive(engine));
   assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false);
   const lock = acquireEngineLock(run.data);
@@ -580,23 +594,22 @@ test("HALT pressed while a restart waits for a tick leaves the restarted engine 
 
 // Closing the window lets the engine's work in flight finish and lets data\engine.lock go, also when the
 // window closes during a restart: the engine the restart starts is stopped, not cut off.
-test("closing the window during a restart stops the restarted engine before the app exits", { timeout: 120_000 }, async (t) => {
+test("closing the window during a restart stops the restarted engine before the app exits", { timeout: 240_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
   const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
   fs.writeFileSync(run.fixturesPath, JSON.stringify({ ...fixtures, portfolioDelayMs: 1500 }));
   const app = await launch(t, root, run.args);
   const engine = (await state(app.page)).engine.pid as number;
-  const main = await mainPid(app);
 
-  // The restart waits for the tick in flight; the window closes while it does.
-  app.page.evaluate(() => {
+  // The restart waits for the tick in flight. Dispatch both IPCs before closing the window, without
+  // waiting for replies that may be lost when the window closes.
+  await app.page.evaluate(() => {
     const request = (window as any).traderRequest;
     void request("trader.tick").catch(() => undefined);
     void request("trader.restart").catch(() => undefined);
-    window.close();
-  }).catch(() => undefined);
-  await until("the app to quit", Date.now() + 60_000, () => !alive(main));
+  });
+  await app.quit();
   await until("the engine to stop", Date.now() + 10_000, () => !alive(engine));
   assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false, "the restarted engine let engine.lock go");
   const lock = acquireEngineLock(run.data);
