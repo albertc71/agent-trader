@@ -1,9 +1,10 @@
 // When an engine decides buys, read from its own config/schedule.json. every-check decides on every
 // 30-second check while a market is open, as the trading loop always has; cron decides only at the
 // times a cron schedule names. Whatever the schedule, the risk engine's brakes still hold every stock
-// to one order an hour and a 4-hour wait after a close, and the decision gate never decides a stock
-// twice within an hour. A schedule is checked before it is saved: one that cannot be read, never
-// fires, or fires twice within an hour is refused.
+// to one order an hour and a 4-hour wait after a close. Under a cron schedule the decision gate also
+// never decides a stock twice within an hour; under every-check the brakes alone hold it. A cron
+// schedule is checked before it is saved: one that cannot be read, never fires, or fires twice within
+// an hour is refused.
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { REGULAR_SESSION, tradingHours } from '../market/calendar.ts';
@@ -45,6 +46,10 @@ export const DECISION_WINDOW_MS = 15 * 60_000;
 export const BUSY_DECISIONS_PER_DAY = 4;
 const BAR_MINUTES = 5;
 const HORIZON_MS = 366 * 86_400_000;
+// The most fires a year's scan reads in one time zone. Fires an hour or more apart number at most one
+// per hour of the 366-day horizon, so a schedule with one more than that has a gap under an hour among
+// them and is refused on it: a cron firing every minute is read to its first refusal, not for a year.
+const MOST_FIRES = 366 * 24 + 1;
 const MARKETS: readonly Market[] = ['UK', 'US'];
 
 export function parseScheduleConfig(value: unknown): DecisionSchedule {
@@ -103,6 +108,8 @@ export interface ScheduleReview {
   mostPerDay: number;
 }
 
+export const EVERY_CHECK_WARNING = 'It decides each stock on every 30-second check, more than once an hour. Only the risk engine\'s brakes then hold a stock to one order an hour and no buy within 4 hours of a close. eToro\'s UK terms ban scalping (clause 23.1(e)) without defining it.';
+
 const clock = (ms: number, zone: string) => {
   const local = localIn(zone, ms);
   return `${String(local.hour).padStart(2, '0')}:${String(local.minute).padStart(2, '0')}`;
@@ -112,7 +119,7 @@ const clock = (ms: number, zone: string) => {
 // within an hour, and when it decides each market.
 export function checkSchedule(schedule: DecisionSchedule, now: Date, nextCount = 6): ScheduleReview {
   if (schedule.mode === 'every-check') {
-    return { errors: [], warnings: [], reading: 'Every 30-second check while a market is open', nextRuns: [], mostPerDay: 0 };
+    return { errors: [], warnings: [EVERY_CHECK_WARNING], reading: 'Every 30-second check while a market is open', nextRuns: [], mostPerDay: 0 };
   }
   let cron;
   try { cron = parseCron(schedule.cron); } catch (error) {
@@ -129,12 +136,12 @@ export function checkSchedule(schedule: DecisionSchedule, now: Date, nextCount =
   const zones = schedule.timeZone === MARKET_TIME ? MARKETS.map(market => ({ zone: REGULAR_SESSION[market].zone, markets: [market] })) : [{ zone: schedule.timeZone, markets: [...MARKETS] }];
   let anyFire = false;
   for (const { zone, markets } of zones) {
-    const fires = fireTimes(cron, zone, start, start + HORIZON_MS);
+    const fires = fireTimes(cron, zone, start, start + HORIZON_MS, MOST_FIRES);
     if (fires.length > 0) anyFire = true;
     for (let i = 1; i < fires.length; i++) {
       const gap = fires[i] - fires[i - 1];
       if (gap < DECISION_MIN_GAP_MS) {
-        errors.push(`It fires at ${clock(fires[i - 1], zone)} and ${clock(fires[i], zone)} ${zoneWord(zone)} time, ${gap / 60_000} minutes apart. Each stock is decided at most once an hour: eToro's UK terms ban scalping (clause 23.1(e)), so a schedule that fires more often is refused.`);
+        errors.push(`It fires at ${clock(fires[i - 1], zone)} and ${clock(fires[i], zone)} ${zoneWord(zone)} time, ${gap / 60_000} minute${gap === 60_000 ? '' : 's'} apart. Each stock is decided at most once an hour: eToro's UK terms ban scalping (clause 23.1(e)), so a schedule that fires more often is refused.`);
         break;
       }
     }

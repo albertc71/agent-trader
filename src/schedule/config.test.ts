@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkSchedule, DEFAULT_SCHEDULE, loadScheduleConfig, PRESETS, saveScheduleConfig } from './config.ts';
+import { checkSchedule, DEFAULT_SCHEDULE, EVERY_CHECK_WARNING, loadScheduleConfig, PRESETS, saveScheduleConfig } from './config.ts';
 
 // Sunday 6 December 2026, before the week's first fire; London is on GMT and New York on EST.
 const SUNDAY = new Date('2026-12-06T12:00:00Z');
@@ -40,6 +40,24 @@ test('Spec schedule: a schedule that fires twice within an hour is refused', () 
   assert.match(review.errors[1], /10:00 and 10:30 New York time, 30 minutes apart/);
   // An hour apart is allowed.
   assert.deepEqual(checkSchedule(cron('0 10,11 * * 1-5'), SUNDAY).errors, []);
+});
+
+// A cron firing every minute fires 527,040 times in the year the check reads; read in full, the check
+// took over 3 seconds on a desktop PC, and the editor runs it as the cron is typed.
+test('Spec schedule: a cron firing every minute is refused on its first gap without reading the whole year', () => {
+  const started = performance.now();
+  const review = checkSchedule(cron('* * * * *'), SUNDAY);
+  const tookMs = performance.now() - started;
+  assert.equal(review.errors.length, 2);
+  assert.match(review.errors[0], /12:00 and 12:01 London time, 1 minute apart/);
+  assert.ok(tookMs < 1_000, `the check took ${Math.round(tookMs)} ms`);
+});
+
+test('Spec schedule: every-check is warned that it decides more than once an hour, held only by the brakes', () => {
+  const review = checkSchedule({ mode: 'every-check' }, SUNDAY);
+  assert.deepEqual(review.errors, []);
+  assert.deepEqual(review.warnings, [EVERY_CHECK_WARNING]);
+  assert.match(EVERY_CHECK_WARNING, /more than once an hour.*brakes.*clause 23\.1\(e\)/);
 });
 
 test('Spec schedule: a schedule that never fires, cannot be read or names no time zone is refused', () => {
