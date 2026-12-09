@@ -11,11 +11,11 @@ import type { Observation, StoredCandle } from './store.ts';
 // the clock (extended hours), while the open, the gap and volume mean the exchange's regular session,
 // so intraday figures use only 5-minute bars inside each exchange's hours for that day (calendar.ts),
 // in its own time zone: on an NYSE early close the session ends at 13:00 New York and counts as a
-// whole session of those hours, and a day the exchange does not open has no session. eToro's US daily
-// volumes repeat across days and disagree with the 5-minute bars (read on 5 Dec 2026), so volume is
-// measured from regular-session 5-minute bars, which the store keeps collecting; until it holds
-// MIN_VOLUME_DAYS earlier sessions, the ratio is unknown, and the bucket for Jev stays unknown until it
-// holds VOLUME_DAYS.
+// whole session of those hours, and on a day the exchange does not open no 5-minute bar counts.
+// eToro's US daily volumes repeat across days and disagree with the 5-minute bars (read on 5 Dec
+// 2026), so volume is measured from regular-session 5-minute bars, which the store keeps collecting;
+// until it holds MIN_VOLUME_DAYS earlier sessions, the ratio is unknown, and the bucket for Jev stays
+// unknown until it holds VOLUME_DAYS.
 
 export const VOLUME_DAYS = 20;
 export const MIN_VOLUME_DAYS = 3;

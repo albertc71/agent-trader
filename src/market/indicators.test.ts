@@ -218,7 +218,7 @@ test('Spec indicators: on the early close of 24 Dec 2026 the session ends at 13:
   close(untilClose.volumeRatio, 1.171611);
 });
 
-test('Spec indicators: an early close counts in the volume history as a whole session of 09:30 to 13:00, and bars on an NYSE holiday make no session', () => {
+test('Spec indicators: an early close counts in the volume history as a whole session of 09:30 to 13:00, and 5-minute bars on an NYSE holiday make no session', () => {
   const { daily } = fixture.cases.AAPL;
   // Monday 28 Dec at 14:00 New York, with bars on Christmas Day as if eToro served them.
   const now = '2026-12-28T19:00:00Z';

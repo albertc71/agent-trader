@@ -33,7 +33,7 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 //    isCurrentlyTradable instead of isOpen and isExchangeOpen.
 // 6: a US session is closed on New York's holidays and from 13:00 New York on its early closes.
 // 7: intraday figures and volume history use each day's own hours: a US session's bars end at 13:00
-//    New York on its early closes, and a day the exchange does not open has no session.
+//    New York on its early closes, and no 5-minute bar counts on a day the exchange does not open.
 export const SNAPSHOT_RULES = 7;
 
 export interface TaggedItem {
