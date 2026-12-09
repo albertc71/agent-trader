@@ -94,10 +94,12 @@ test('Formal trading hours: every minute of 2026 to 2028 in London agrees with L
 });
 
 // Builds a 5-minute bar every 5 minutes round the clock for every local day of 2026 to 2028, as eToro's
-// US bars run, and lists each day whose session figures, today and as the next day's earlier session,
-// differ from those of the bars inside the typed hours, holidays and early closes.
+// US bars run, and lists each day whose session figures differ from those of the bars inside the typed
+// hours, holidays and early closes: today's on every day, and the volume history, with the day before as
+// an earlier session, on each day historyOn picks. A day without the history check reads only its own bars.
 function sessionFigures(market: Market, exchange: {
   winterOffsetHours: number; summer: string[][]; holidays: string[]; earlyCloses: string[]; open: number; close: number; earlyClose: number;
+  historyOn?: (date: string, before: string | null) => boolean;
 }) {
   const holidays = new Set(exchange.holidays);
   const earlyCloses = new Set(exchange.earlyCloses);
@@ -135,17 +137,23 @@ function sessionFigures(market: Market, exchange: {
   const dates = [...days.keys()];
   const wrong: string[] = [];
   let trading = 0;
+  let history = 0;
   for (const [i, date] of dates.entries()) {
     const bars = days.get(date)!;
     const before = i > 0 ? dates[i - 1] : null;
+    const withHistory = exchange.historyOn?.(date, before) ?? true;
     // 23:59:59 local time, after the day's last bar began.
     const now = new Date(Date.parse(bars[bars.length - 1].fromDate) + 299_000);
-    const figures = computeIndicators({ market, daily: [], fiveMinute: [...references, ...(before ? days.get(before)! : []), ...bars], quote: null, now });
+    const fiveMinute = withHistory ? [...references, ...(before ? days.get(before)! : []), ...bars] : bars;
+    const figures = computeIndicators({ market, daily: [], fiveMinute, quote: null, now });
     const hours = hoursOf(date);
     const today = [figures.sessionToday, figures.sessionOpen, figures.sessionHigh, figures.sessionLow, figures.volumeToday, figures.minutesSinceOpen];
     const expected = hours ? [true, 1000 + hours.open, 1001 + hours.close - 5, 999 + hours.open, volumeIn(hours, hours.close), hours.close - hours.open] : [false, null, null, null, null, null];
     if (JSON.stringify(today) !== JSON.stringify(expected)) wrong.push(`${date} today ${JSON.stringify(today)} expected ${JSON.stringify(expected)}`);
     if (hours && !figures.sessionComplete) wrong.push(`${date} today not complete`);
+    if (hours) trading++;
+    if (!withHistory) continue;
+    history++;
     // The day before as an earlier session, beside the three references: its whole session in the
     // average, and what it had traded by the end of today's last slot in the ratio.
     const earlier = before ? hoursOf(before) : null;
@@ -157,10 +165,9 @@ function sessionFigures(market: Market, exchange: {
     if (hours) {
       const usual = sessions.reduce((total, day) => total + volumeIn(day, Math.min(day.close, hours.close)), 0) / sessions.length;
       if (!near(figures.volumeRatio, volumeIn(hours, hours.close) / usual)) wrong.push(`${date} ratio ${figures.volumeRatio}, expected ${volumeIn(hours, hours.close) / usual}`);
-      trading++;
     }
   }
-  return { days: dates.length, trading, wrong };
+  return { days: dates.length, trading, history, wrong };
 }
 
 // Rule: a 5-minute bar counts in a US stock's session figures and volume history only when it starts
@@ -170,15 +177,22 @@ test('Formal session figures: on every New York day of 2026 to 2028 only the bar
   const checked = sessionFigures('US', { winterOffsetHours: -5, summer: NEW_YORK_SUMMER, holidays: NYSE_HOLIDAYS, earlyCloses: NYSE_EARLY_CLOSES,
     open: 9 * 60 + 30, close: 16 * 60, earlyClose: 13 * 60 });
   assert.deepEqual(checked.wrong.slice(0, 20), []);
-  assert.deepEqual([checked.days, checked.trading], [1096, 753]);
+  assert.deepEqual([checked.days, checked.trading, checked.history], [1096, 753, 1096]);
 });
 
 // Rule: a 5-minute bar counts in a London stock's session figures and volume history only when it starts
 // inside LSE's hours for its London day: never at a weekend or on an LSE holiday, 08:00 to 12:30 on an
 // LSE half day, and 08:00 to 16:30 on every other weekday.
+// Today's figures are checked on every day. The volume history is checked where an LSE holiday or half day
+// can change it - on the closure itself and on the day after, which reads it as its earlier session - and
+// on 23 Dec 2026, an ordinary day after an ordinary day, as the control; the New York check covers the
+// history after weekends and ordinary days with the same code.
 test('Formal session figures: on every London day of 2026 to 2028 only the bars inside LSE\'s published hours count, today and as an earlier session', () => {
+  const closures = new Set([...LSE_HOLIDAYS, ...LSE_HALF_DAYS]);
   const checked = sessionFigures('UK', { winterOffsetHours: 0, summer: LONDON_SUMMER, holidays: LSE_HOLIDAYS, earlyCloses: LSE_HALF_DAYS,
-    open: 8 * 60, close: 16 * 60 + 30, earlyClose: 12 * 60 + 30 });
+    open: 8 * 60, close: 16 * 60 + 30, earlyClose: 12 * 60 + 30,
+    historyOn: (date, before) => closures.has(date) || (before !== null && closures.has(before)) || date === '2026-12-23' });
   assert.deepEqual(checked.wrong.slice(0, 20), []);
-  assert.deepEqual([checked.days, checked.trading], [1096, 758]);
+  // 30 closures, 26 days after one that are not closures themselves, and the control.
+  assert.deepEqual([checked.days, checked.trading, checked.history], [1096, 758, 57]);
 });
