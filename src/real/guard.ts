@@ -58,12 +58,13 @@ const rejectedByEtoro = (intent: Intent) => intent.state === 'rejected' || (inte
 const answeredByEtoro = (intent: Intent) => intent.orderId !== null || rejectedByEtoro(intent);
 
 // How many of the given orders (buys and closes), newest outcome first, eToro rejected in a row. Orders
-// still unsettled, orders refused before sending, and orders a person released by hand are not
-// eToro's answers, so they neither count nor end the run; any other settled order ends it.
+// still unsettled, and orders refused before sending, neither count nor end the run; any other
+// settled order ends it. The journal's venueOutcomesAfter already leaves out refusals before sending
+// and orders a person released by hand.
 export function rejectionStreak(orders: readonly Intent[]): number {
   let streak = 0;
   for (const intent of orders) {
-    if (UNRESOLVED.includes(intent.state) || intent.state === 'operator-resolved') continue;
+    if (UNRESOLVED.includes(intent.state)) continue;
     if (rejectedByEtoro(intent)) { streak++; continue; }
     if (intent.state === 'refused') continue;
     break;
@@ -90,7 +91,7 @@ export interface RealGuardOptions {
   limits: RealLimits;
   buyTaxBps: { uk: number; us: number };
   store: RealStore;
-  journal: Pick<Journal, 'opensSince' | 'ordersSince' | 'ordersSettledAfter' | 'lastEventSeq' | 'realizedPnlCents'>;
+  journal: Pick<Journal, 'opensSince' | 'ordersSince' | 'venueOutcomesAfter' | 'lastEventSeq' | 'realizedPnlCents' | 'heldUnits'>;
   broker: Pick<BrokerAdapter, 'quoteCosts'>;
   now: () => Date;
   // Whether this engine was started armed to place orders; unarmed, every order is refused here.
@@ -114,18 +115,25 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
   // from the journal's first event, the side that holds orders.
   function streak(): number {
     const after = Number(store.getState(STREAK_RESET_KEY) ?? 0);
-    return rejectionStreak(journal.ordersSettledAfter(['open', 'close'], Number.isSafeInteger(after) ? after : 0, 100));
+    return rejectionStreak(journal.venueOutcomesAfter(['open', 'close'], Number.isSafeInteger(after) ? after : 0, 100));
   }
 
-  // The closed-trade result the latest loss check was marked on. A close recorded after it, by the
-  // scheduled reconciliation while a buy waits for its costs or its turn to be written, leaves that
-  // check stale, so the buy is not written until a fresh check has counted it.
-  let checkedRealized: number | null = null;
-  function markLossChecked(realized: number) { checkedRealized = realized; }
-  function lossHold(): string | null {
+  // The book the latest loss check was marked on: the closed trades' result and the units each own
+  // position holds by the journal. A close or fill recorded after it, by the scheduled reconciliation
+  // while a buy waits for its costs or its turn to be written, leaves that check stale, so the buy is
+  // not written until a fresh check has counted it. The units are compared too, since a close at its
+  // buying price, or two that offset, leave the result unchanged. Null when a result is not recorded.
+  function book(): string | null {
     const realized = journal.realizedPnlCents();
-    if (realized === null) return "A closed trade's result is not recorded, so the loss cannot be measured; the buy needs a fresh check";
-    if (realized !== checkedRealized) return 'A close was recorded after the loss check; the buy needs a fresh check';
+    if (realized === null) return null;
+    return JSON.stringify([realized, [...journal.heldUnits()].sort((a, b) => a[0] - b[0])]);
+  }
+  let checkedBook: string | null = null;
+  function markLossChecked() { checkedBook = book(); }
+  function lossHold(): string | null {
+    const current = book();
+    if (current === null) return "A closed trade's result is not recorded, so the loss cannot be measured; the buy needs a fresh check";
+    if (current !== checkedBook) return 'A close or fill was recorded after the loss check; the buy needs a fresh check';
     return null;
   }
 

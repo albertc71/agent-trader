@@ -458,14 +458,14 @@ export function createTradingService(options: TradingServiceOptions) {
   // closed trade with no recorded result. Null too when the positions eToro listed do not hold the
   // units the journal's fills and closes leave, since the portfolio was read before awaits a
   // reconciliation can record a close during: that close's result would be counted beside the
-  // position's value, or a position eToro closed would drop out unvalued. A loss cannot be measured
-  // then, so no buy is made.
+  // position's value, or a position eToro closed would drop out unvalued. An own position whose
+  // filled units are not recorded never agrees. A loss cannot be measured then, so no buy is made.
   function bookEquityCents(positions: HeldPosition[], unitsOf: Map<number, number | null>): number | null {
     if (!real) return null;
     const realized = journal.realizedPnlCents();
     if (realized === null) return null;
-    const held = [...journal.heldUnits()].filter(([, units]) => units > UNITS_TOLERANCE);
-    if (held.length !== unitsOf.size || held.some(([positionId, units]) => !(Math.abs((unitsOf.get(positionId) ?? NaN) - units) <= UNITS_TOLERANCE))) return null;
+    const held = [...journal.heldUnits()].filter(([, units]) => units === null || units > UNITS_TOLERANCE);
+    if (held.length !== unitsOf.size || held.some(([positionId, units]) => units === null || !(Math.abs((unitsOf.get(positionId) ?? NaN) - units) <= UNITS_TOLERANCE))) return null;
     let open = 0;
     for (const position of positions) {
       const units = unitsOf.get(position.positionId);
@@ -474,7 +474,7 @@ export function createTradingService(options: TradingServiceOptions) {
       if (cost === null) return null;
       open += position.valueCents - cost;
     }
-    realGuard!.markLossChecked(realized);
+    realGuard!.markLossChecked();
     // A book that has lost all of its starting money is marked at one cent, a fall the drawdown halt
     // closes on; the risk engine refuses an equity of zero or below, which would stop the tick and
     // its forced closes with it.

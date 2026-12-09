@@ -599,12 +599,22 @@ test('Spec engines: npm start that fails after it took the Real lock is stopped,
   await assert.rejects(startScript(t, args('failed'), { onSpawn: child => { failed = child; }, afterAddress: async () => { throw new Error('the first page could not be read'); } }),
     /the first page could not be read/);
   const child = failed as ChildProcess | null;
-  assert.ok(child && (child.exitCode !== null || child.signalCode !== null), 'the engine whose start failed has exited');
-  const next = await startScript(t, args('next'));
   try {
-    assert.match(next.output(), /Real order writes are held/);
+    assert.ok(child && (child.exitCode !== null || child.signalCode !== null), 'the engine whose start failed has exited');
+    const next = await startScript(t, args('next'));
+    try {
+      assert.match(next.output(), /Real order writes are held/);
+    } finally {
+      await next.stop();
+    }
   } finally {
-    await next.stop();
+    // An engine still running here holds the lock and its data folder, which the scratch folder's
+    // removal would wait on, so the check would hang rather than fail.
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const gone = once(child, 'exit');
+      child.kill('SIGKILL');
+      await gone;
+    }
   }
 });
 
@@ -689,12 +699,15 @@ test('Spec loss: a close recorded while the tick values the book it read, or a p
   await service.tick();
   assert.equal(service.getState().account.equityCents, 25_000 + Math.round(10 * (60 - 68.2) * PENCE_RATE * 100));
 
-  // eToro no longer lists an own position whose close the journal has not recorded yet.
-  const vanished = await ownBookService(t, [3_384_520_392]);
-  vanished.state.positions = [];
-  await vanished.service.tick();
-  assert.match(vanished.service.getState().status.lastError ?? '', /eToro's positions and the journal's fills disagree/);
-  assert.equal(vanished.service.getState().account.equityCents, null);
+  // eToro no longer lists an own position whose close the journal has not recorded yet, whether or not
+  // its buy's fill was recorded.
+  for (const fill of [true, false]) {
+    const vanished = await ownBookService(t, [3_384_520_392], { fill });
+    vanished.state.positions = [];
+    await vanished.service.tick();
+    assert.match(vanished.service.getState().status.lastError ?? '', /eToro's positions and the journal's fills disagree/, `fill recorded: ${fill}`);
+    assert.equal(vanished.service.getState().account.equityCents, null, `fill recorded: ${fill}`);
+  }
 });
 
 test('Spec loss: a closed trade whose result is not known - a close with no readable fill, or an own position eToro closed whose history is not read - leaves the realized result unknown', async t => {
@@ -995,12 +1008,32 @@ test('Spec rejections: the run is read in the order eToro\'s answers were record
     await journal.reconcile(lookups(new Map([[13_986_010, 'rejected']])));
     assert.equal(guard.streak(), 5);
   }
+
+  // More orders than the guard reads at once are refused before sending between four rejections and a
+  // fifth; they are not eToro's answers, so the four still count.
+  {
+    const { dir, keep } = scratch(t);
+    const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => AT));
+    const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: keep(openRealStore(join(dir, 'real.sqlite'))), journal, now: () => AT, ordersArmed: true,
+      broker: { quoteCosts: async () => ({ charges: [] }) } });
+    for (let i = 0; i < 4; i++) await journal.submitOpen({ open: async () => ({ orderId: 13_988_000 + i }) }, buy(30 + i));
+    await journal.reconcile(lookups(new Map([0, 1, 2, 3].map(i => [13_988_000 + i, 'rejected']))));
+    for (let i = 0; i < 101; i++) {
+      const refused = await journal.submitOpen({ open: async () => { throw new NotSentError('Kill switch on'); } }, buy(100 + i));
+      assert.equal(refused.state, 'refused');
+    }
+    await journal.submitOpen({ open: async () => ({ orderId: 13_988_010 }) }, buy(40));
+    await journal.reconcile(lookups(new Map([[13_988_010, 'rejected']])));
+    assert.equal(guard.streak(), 5);
+  }
 });
 
 test('Spec loss: a close recorded while a buy waits for its write stops that buy until a fresh loss check counts it', async t => {
   const at = AT.toISOString();
-  // The close the scheduled reconciliation records meanwhile: one with a known loss, one with no fill.
-  const closeFills = { 'known loss': { price: 60, units: 10, at, conversionRate: PENCE_RATE, feesUsd: 0 }, 'no fill': undefined };
+  // The close the scheduled reconciliation records meanwhile: one with a known loss, one at its buying
+  // price, which leaves the closed trades' result unchanged, and one with no fill.
+  const closeFills = { 'known loss': { price: 60, units: 10, at, conversionRate: PENCE_RATE, feesUsd: 0 },
+    'break even': { price: 68.2, units: 10, at, conversionRate: PENCE_RATE, feesUsd: 0 }, 'no fill': undefined };
   for (const [name, fill] of Object.entries(closeFills)) {
     const { dir, keep } = scratch(t);
     const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
@@ -1029,7 +1062,7 @@ test('Spec loss: a close recorded while a buy waits for its write stops that buy
     input.account.positions = [{ positionId: 3_384_520_391, instrument: VOD, symbol: 'VOD.L', valueCents: 865 }];
     const proposal = { side: 'buy' as const, symbol: 'AAPL', instrument: etoroKey(1001), notionalCents: 4_000, limitRate: 238.5 };
     const buy = () => engine.placeBuy(journal, broker, proposal, { account: input.account, stock: input.stock, plan: input.plan });
-    guard.markLossChecked(journal.realizedPnlCents()!);
+    guard.markLossChecked();
     const waiting = buy();
     await queued();
     // While the buy waits its turn, the scheduled reconciliation records the position's close.
@@ -1040,15 +1073,16 @@ test('Spec loss: a close recorded while a buy waits for its write stops that buy
     clock.advance(5_000);
     const stale = await waiting;
     assert.deepEqual([stale.intent?.state, writes()], ['refused', [CLOSE_WRITE(3_384_520_380)]], name);
-    assert.match(stale.intent?.detail ?? '', fill ? /A close was recorded after the loss check/ : /result is not recorded/, name);
+    assert.match(stale.intent?.detail ?? '', fill ? /A close or fill was recorded after the loss check/ : /result is not recorded/, name);
     if (fill) {
-      // A fresh check that counts the close lets the next buy go: 10 units sold at 60p after buying at 68.2p.
-      assert.equal(journal.realizedPnlCents(), Math.round(10 * (60 - 68.2) * PENCE_RATE * 100));
-      guard.markLossChecked(journal.realizedPnlCents()!);
+      // A fresh check that counts the close lets the next buy go: 10 units sold at the close's price
+      // after buying at 68.2p.
+      assert.equal(journal.realizedPnlCents(), Math.round(10 * (fill.price - 68.2) * PENCE_RATE * 100), name);
+      guard.markLossChecked();
       clock.advance(60_000);
       fresh();
       const next = await buy();
-      assert.equal(next.intent?.state, 'accepted', JSON.stringify(next.verdict));
+      assert.equal(next.intent?.state, 'accepted', `${name}: ${JSON.stringify(next.verdict)}`);
       assert.deepEqual(writes(), [CLOSE_WRITE(3_384_520_380), 'POST /api/v2/trading/execution/orders']);
     }
   }

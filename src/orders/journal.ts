@@ -598,13 +598,17 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       .all(...kinds, since, limit) as Record<string, any>[]).map(toIntent);
   }
 
-  // Intents of the given kinds whose outcome was recorded after the journal event numbered after,
-  // newest outcome first by event number, which orders two outcomes recorded in the same millisecond
-  // as they were written. An order sent before the cursor but answered after it is listed; one still
-  // unresolved is not.
-  function ordersSettledAfter(kinds: readonly IntentKind[], after: number, limit = 100): Intent[] {
+  // Intents of the given kinds whose outcome the venue gave and the journal recorded after the event
+  // numbered after, newest outcome first by event number, which orders two outcomes recorded in the
+  // same millisecond as they were written. An order sent before the cursor but answered after it is
+  // listed; one still unresolved is not. An intent refused with no 4xx answer from the venue was
+  // refused before sending, and one a person released by hand was settled by no answer, so neither is
+  // listed, and the limit counts only the venue's outcomes.
+  function venueOutcomesAfter(kinds: readonly IntentKind[], after: number, limit = 100): Intent[] {
     return (db.prepare(`SELECT * FROM (SELECT i.*, (SELECT MIN(e.seq) FROM intent_events e WHERE e.intent_id = i.id AND e.state NOT IN (${placeholders})) AS settled_seq
-        FROM intents i WHERE i.kind IN (${kinds.map(() => '?').join(', ')})) WHERE settled_seq > ? ORDER BY settled_seq DESC LIMIT ?`)
+        FROM intents i WHERE i.kind IN (${kinds.map(() => '?').join(', ')})
+          AND i.state <> 'operator-resolved' AND NOT (i.state = 'refused' AND COALESCE(i.detail, '') NOT GLOB 'HTTP 4[0-9][0-9]*'))
+      WHERE settled_seq > ? ORDER BY settled_seq DESC LIMIT ?`)
       .all(...UNRESOLVED, ...kinds, after, limit) as Record<string, any>[]).map(toIntent);
   }
 
@@ -614,14 +618,14 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   // The units each own position still holds by the journal's record: its open fill's units less every
-  // close fill and venue close recorded against it. A position whose open fill is not recorded is
-  // not listed.
+  // close fill and venue close recorded against it. A position whose open fill is not recorded holds
+  // units the journal cannot count, listed as null.
   const heldUnitsRows = db.prepare(`SELECT o.position_id AS position_id, f.units
       - (SELECT COALESCE(SUM(c.units), 0) FROM fills c WHERE c.kind = 'close' AND c.position_id = o.position_id)
       - (SELECT COALESCE(SUM(v.units), 0) FROM venue_closes v WHERE v.position_id = o.position_id) AS units
-    FROM intents o JOIN fills f ON f.intent_id = o.id AND f.kind = 'open' WHERE o.kind = 'open' AND o.position_id IS NOT NULL`);
-  function heldUnits(): Map<number, number> {
-    return new Map((heldUnitsRows.all() as { position_id: number; units: number }[]).map(row => [row.position_id, row.units]));
+    FROM intents o LEFT JOIN fills f ON f.intent_id = o.id AND f.kind = 'open' WHERE o.kind = 'open' AND o.position_id IS NOT NULL`);
+  function heldUnits(): Map<number, number | null> {
+    return new Map((heldUnitsRows.all() as { position_id: number; units: number | null }[]).map(row => [row.position_id, row.units]));
   }
 
   // What the units of a position still held cost when its own open filled, in US cents rounded up:
@@ -665,7 +669,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills,
-    awaitingCloseRecord, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, ordersSettledAfter, lastEventSeq, heldUnits, heldCostCents, realizedPnlCents, close: () => db.close() };
+    awaitingCloseRecord, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, venueOutcomesAfter, lastEventSeq, heldUnits, heldCostCents, realizedPnlCents, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;
