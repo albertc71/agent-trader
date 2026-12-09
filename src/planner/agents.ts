@@ -245,6 +245,10 @@ export interface RunSessionPlanOptions {
   snapshots: Snapshot[];
   jevSignals?: Record<string, JevSignal>;
   now?: () => Date;
+  // The London date the plan serves and is saved under; read from now() when omitted. A scheduled run
+  // passes the date its window was admitted for, so a run that reads the clock after London midnight
+  // still writes that session's plan, never the next day's.
+  date?: string;
   signal?: AbortSignal;
   claudeProgram?: ClaudeProgram | null;
   checkCliState?: typeof claudeState;
@@ -371,7 +375,7 @@ async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, 
 export async function runSessionPlan(options: RunSessionPlanOptions): Promise<SessionPlan> {
   const now = options.now ?? (() => new Date());
   const at = now();
-  const date = londonDate(at);
+  const date = options.date ?? londonDate(at);
   const generatedAt = at.toISOString();
   const { config, market, trigger, snapshots, jevSignals } = options;
 

@@ -1,3 +1,5 @@
+import { tradingHours } from '../market/calendar.ts';
+import { londonDate } from '../risk/store.ts';
 import type { PlannerConfig } from './config.ts';
 import type { EscalationAdmission, PlannerStore } from './store.ts';
 
@@ -36,7 +38,10 @@ function parseMinutes(hhmm: string): number {
 const WEEKDAYS = new Set(['Mon', 'Tue', 'Wed', 'Thu', 'Fri']);
 
 // Returns which markets ('uk' at 07:30 London, 'us' at 14:00 London) are inside their scheduled
-// window on a weekday and do not yet have a scheduled plan for today's London date.
+// window on a weekday and do not yet have a scheduled plan for today's London date. The US plan is not
+// due on a day the New York Stock Exchange does not open: its session reads closed all day, so the plan
+// could buy nothing and would only spend the planner's AI allowance. A caller that starts a due US plan
+// saves it under londonDate(at), the session date this check admitted.
 export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, at: Date): ('uk' | 'us')[] {
   const clock = londonClock(at, config.schedule.timeZone);
   if (!WEEKDAYS.has(clock.weekday)) return [];
@@ -50,7 +55,11 @@ export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, 
 
   const usStart = parseMinutes(config.schedule.usTime);
   if (clock.minutesSinceMidnight >= usStart && clock.minutesSinceMidnight < usStart + window) {
-    if (!store.hasScheduledPlan(clock.day, 'us')) due.push('us');
+    // The plan is saved and read under the London date, whatever zone the window is set in, so NYSE's
+    // calendar and the plan already saved are read for that date too. It serves New York's session on the
+    // same date, since 09:30 to 16:00 New York falls between 13:30 and 21:00 London.
+    const sessionDay = londonDate(at);
+    if (tradingHours('US', sessionDay) !== null && !store.hasScheduledPlan(sessionDay, 'us')) due.push('us');
   }
 
   return due;

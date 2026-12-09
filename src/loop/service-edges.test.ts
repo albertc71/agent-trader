@@ -17,6 +17,7 @@ import { openJevStore } from '../jev/store.ts';
 import { openMarketStore } from '../market/store.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { openJournal } from '../orders/journal.ts';
+import { runSessionPlan } from '../planner/agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../planner/config.ts';
 import type { SessionPlan } from '../planner/schema.ts';
 import { openPlannerStore } from '../planner/store.ts';
@@ -211,6 +212,38 @@ test('Spec escalation: a second escalating item while the US re-plan it started 
     assert.ok(loopStore.events(20).some(e => e.summary === 'Re-plan already running; no escalation slot used'));
     releasePlanner();
     await service.flush();
+  });
+});
+
+// Intent: no scheduled US plan is written for a day the New York Stock Exchange is closed. A US window
+// that ends at London midnight admits 24 Dec, an early close; the planner run it starts reads the clock
+// after midnight, and still writes 24 Dec's plan rather than one for Christmas, when NYSE is closed.
+test('Spec schedule: a US plan admitted just before London midnight on 24 Dec is written for 24 Dec, not Christmas', async () => {
+  const state = { nowMs: Date.parse('2026-12-24T23:59:00.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
+  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, usTime: '23:30' } };
+  let plannerRuns = 0;
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => {
+    plannerRuns++;
+    state.nowMs = Date.parse('2026-12-25T00:00:30.000Z');
+    return runSessionPlan(options);
+  };
+  const broker: BrokerAdapter = {
+    ...vodBroker(state),
+    async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
+    async search() { return [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isCurrentlyTradable: false, currentRate: 205 }]; },
+    async instruments() { return [{ instrumentId: 1001, symbol: 'AAPL' }]; },
+    async rates() { return [{ instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: new Date(state.nowMs - 5_000).toISOString() }]; },
+  };
+  await withService({
+    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+    extra: { plannerConfig, runPlanner },
+  }, async ({ service, plannerStore }) => {
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerRuns, 1);
+    assert.equal(plannerStore.latestPlan('2026-12-24', 'us')?.trigger, 'scheduled');
+    assert.equal(plannerStore.latestPlan('2026-12-25', 'us'), null);
   });
 });
 
