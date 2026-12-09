@@ -38,6 +38,12 @@ import { LONDON_OPEN, PENCE_RATE, VOD, journalOwned, openRealService, type StubS
 import type { ClosedPosition } from '../broker/adapter.ts';
 import { buildRecordedBars } from '../loop/test-fixtures.ts';
 
+// A guard answers a refusal as its reason and a pass as null or the approval's deadline.
+function refused(result: string | { approvedUntil: number } | null): string {
+  assert.equal(typeof result, 'string', 'the guard refused');
+  return result as string;
+}
+
 function scratch(t: { after(fn: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-real-'));
   const open: { close(): void }[] = [];
@@ -148,16 +154,16 @@ test('Spec approvals and costs: while approvals are needed a buy goes only on it
     broker: { quoteCosts: async () => ({ charges: [usd('marketSpread', 0.08)] }) } });
   const order = { symbol: 'AAPL', instrument: BUY.instrument, units: 0.1677, limitRate: 238.5, stopLossRate: 220, takeProfitRate: 260 };
   assert.equal(guard.approvalsNeeded(), true);
-  assert.match((await guard.beforeSend(order, 4_000))!, /needs a person's approval/);
+  assert.match(refused(await guard.beforeSend(order, 4_000)), /needs a person's approval/);
   const approve = () => { const made = store.request(now, 600_000, BUY)!; store.decide(now, made.approval.id, made.token, true, 'dashboard'); return made; };
   // The order sent must be no larger than the one approved, in cost, units and limit; each change
   // uses the approval up, marked changed, and a fresh one is needed.
   approve();
-  assert.match((await guard.beforeSend(order, 4_001))!, /over the US\$40.00 approved; it needs a fresh approval/);
+  assert.match(refused(await guard.beforeSend(order, 4_001)), /over the US\$40.00 approved; it needs a fresh approval/);
   approve();
-  assert.match((await guard.beforeSend({ ...order, units: 0.1678 }, 4_000))!, /more than the 0.1677 approved/);
+  assert.match(refused(await guard.beforeSend({ ...order, units: 0.1678 }, 4_000)), /more than the 0.1677 approved/);
   const changed = approve();
-  assert.match((await guard.beforeSend({ ...order, limitRate: 238.51 }, 4_000))!, /above the 238.5 approved/);
+  assert.match(refused(await guard.beforeSend({ ...order, limitRate: 238.51 }, 4_000)), /above the 238.5 approved/);
   assert.equal(store.recent().find(item => item.id === changed.approval.id)?.state, 'changed');
   approve();
   // A buy within its approval goes, with the approval's deadline for the write to come before.
@@ -167,10 +173,10 @@ test('Spec approvals and costs: while approvals are needed a buy goes only on it
   assert.equal(kept.length, 5);
   assert.deepEqual([kept[0].spreadBps, kept[0].verdict], [21, 'within limits']);
   // A close's approval names its position, and goes to that position alone.
-  assert.match((await guard.beforeClose({ positionId: 3_384_520_391, instrument: BUY.instrument }))!, /needs a person's approval/);
+  assert.match(refused(await guard.beforeClose({ positionId: 3_384_520_391, instrument: BUY.instrument })), /needs a person's approval/);
   const close = store.request(now, 600_000, { kind: 'close', symbol: 'AAPL', instrument: BUY.instrument, positionId: 3_384_520_391, costCents: 4_100, units: null })!;
   store.decide(now, close.approval.id, close.token, true, 'dashboard');
-  assert.match((await guard.beforeClose({ positionId: 3_384_520_392, instrument: BUY.instrument }))!, /needs a person's approval/);
+  assert.match(refused(await guard.beforeClose({ positionId: 3_384_520_392, instrument: BUY.instrument })), /needs a person's approval/);
   assert.deepEqual(await guard.beforeClose({ positionId: 3_384_520_391, instrument: BUY.instrument }), { approvedUntil: AT.getTime() + 600_000 });
 });
 
@@ -183,8 +189,8 @@ test('Spec order writes: a Real engine not started armed refuses every order in 
   const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store, journal, now: () => AT, ordersArmed: false,
     broker: { quoteCosts: async () => { asked++; return { charges: [usd('marketSpread', 0.08)] }; } } });
   const order = { symbol: 'AAPL', instrument: BUY.instrument, units: 0.1677, limitRate: 238.5, stopLossRate: 220, takeProfitRate: 260 };
-  assert.match((await guard.beforeSend(order, 4_000))!, /not armed/);
-  assert.match((await guard.beforeClose({ positionId: 3_384_520_391, instrument: BUY.instrument }))!, /not armed/);
+  assert.match(refused(await guard.beforeSend(order, 4_000)), /not armed/);
+  assert.match(refused(await guard.beforeClose({ positionId: 3_384_520_391, instrument: BUY.instrument })), /not armed/);
   assert.equal(asked, 0);
   // The transport refuses each Real order write before it is sent unless armed; reads go out.
   const credentials = { app: 'example-public-key', user: 'example-private-key' };
@@ -784,13 +790,13 @@ test('Spec rejections: the fifth rejection read by the scheduled reconciliation 
   }
   const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: realStore, journal, now: () => new Date(state.nowMs), ordersArmed: true, broker: { quoteCosts: async () => ({ charges: [usd('marketSpread', 0.01)] }) } });
   // Unsettled, they hold nothing yet: the guard asks for approval only.
-  assert.match((await guard.beforeClose({ positionId: 1, instrument: VOD }))!, /needs a person's approval/);
+  assert.match(refused(await guard.beforeClose({ positionId: 1, instrument: VOD })), /needs a person's approval/);
   state.openLookup = { state: 'rejected', executed: false };
   // The scheduled reconciliation, with no tick between, reads the rejections and switches HALT on.
   for (let wait = 0; wait < 100 && !service.getState().killSwitch.on; wait++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.match(JSON.stringify(service.getState().killSwitch), /5 orders rejected by eToro in a row/);
   // The guard refuses the next order on the count itself, whatever the switch says.
-  assert.match((await guard.beforeClose({ positionId: 1, instrument: VOD }))!, /5 orders rejected by eToro in a row/);
+  assert.match(refused(await guard.beforeClose({ positionId: 1, instrument: VOD })), /5 orders rejected by eToro in a row/);
 });
 // The eToro Real broker over its own transport and request queue, on a stand-in network that answers
 // each order write as eToro's documentation shows it: a buy with its order number, a close with its

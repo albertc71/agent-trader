@@ -181,7 +181,7 @@ test('Formal verification (bounded, every method of the Real broker once over th
   const { request, sent } = scriptedRequest(() => ({ status: 503, body: '{}' }));
   const broker = createEtoroBroker({ send: createTransport({ request, environment: 'real', realOrdersArmed: true }),
     vault: { read: async () => CREDENTIALS, write: async () => ({ app: 'example-public-key', user: 'example-write-private-key' }) }, environment: 'real' });
-  const methods = Object.keys(broker).filter(key => typeof (broker as Record<string, unknown>)[key] === 'function').sort();
+  const methods = Object.keys(broker).filter(key => typeof (broker as unknown as Record<string, unknown>)[key] === 'function').sort();
   // key and native turn eToro's ids into instrument keys and back, and write nothing.
   assert.deepEqual([...REAL_BROKER_CALLS.map(item => item.name), 'key', 'native'].sort(), methods, 'every method of the Real broker is called');
   assert.deepEqual([broker.key(1001), broker.native(etoroKey(1001)), sent.length], [etoroKey(1001), 1001, 0]);
