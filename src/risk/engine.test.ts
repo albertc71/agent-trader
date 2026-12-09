@@ -370,6 +370,30 @@ test('Spec daily count: after a 10% drawdown halt every close is sent past the l
   assert.equal(broker.sent.length, 24);
 });
 
+// Intent: the captain's churn brakes hold only the app's own ordinary closes: flatten and the 10%
+// drawdown halt must always be able to close a position, even one opened ten minutes ago whose stock
+// had an order approved this hour.
+test('Spec churn brakes: a flatten close and a drawdown forced close pass the brakes that hold an ordinary close', async t => {
+  const { engine, store, dir, keep } = engineFor(t);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const opened = { submitClose: journal.submitClose, openedAt: () => '2026-12-04T14:50:00.000Z' };
+  const broker = recordingBroker();
+  const position = (n: number) => ({ ...heldPosition(0), positionId: 3384520391 + n });
+  // A buy check reads equity at US$100,000, and an earlier close of the stock was approved at 15:00.
+  assert.equal(engine.check(AAPL_BUY, inputs()).approved, true);
+  assert.equal(engine.checkClose(position(0), OPEN_MARKET(2001)).approved, true);
+  assert.equal(blockedAt(await engine.placeClose(opened, broker, position(1), OPEN_MARKET(2001))),
+    `9: One order per stock an hour: an order for it was approved at ${NOW.toISOString()}`);
+  engine.setFlatten(true, 'the dashboard');
+  assert.equal((await engine.placeClose(opened, broker, position(1), OPEN_MARKET(2001), 'flatten')).approved, true);
+  engine.setFlatten(false, 'the dashboard');
+  // Equity read 10% under the peak halts buys; the halt's close is forced and passes the brakes.
+  engine.markEquity({ ...account(), at: '2026-12-04T14:59:50Z', equityCents: 9_000_000 });
+  assert.equal((await engine.placeClose(opened, broker, position(2), OPEN_MARKET(2001))).approved, true);
+  assert.deepEqual(store.events(2).map(event => [event.kind, event.gate, event.limit]), [['approve', 7, 'forced close'], ['approve', 1, 'flatten close']]);
+  assert.deepEqual(broker.sent, ['close 3384520392', 'close 3384520393']);
+});
+
 // Intent: the Phase 0 brief - FLATTEN blocks buys, cancels resting orders through a guarded
 // placeCancel and closes open positions, beside the kill switch rather than replacing it.
 test('Spec flatten: buys are blocked at gate 1, and a flatten state that cannot be read blocks them too', t => {
@@ -433,7 +457,7 @@ test('Spec flatten: a cancel is sent only under flatten, and flatten turned off 
 });
 
 test('Spec daily count: an order shown never to have been sent gives its slot back, and one whose answer was lost keeps it', async t => {
-  const { engine, store, dir, keep } = engineFor(t);
+  const { engine, store, dir, keep, clock } = engineFor(t);
   const journal = keep(openJournal(join(dir, 'journal.sqlite')));
   const broker = recordingBroker();
   await sendUnfilledBuys(engine, journal, broker, 18);
@@ -441,9 +465,11 @@ test('Spec daily count: an order shown never to have been sent gives its slot ba
   const lost = await engine.placeClose(journal, { close: async () => { throw new Error('connection reset'); } }, heldPosition(0), OPEN_MARKET(2001));
   assert.equal(lost.intent?.state, 'unknown');
   assert.equal(store.ordersApprovedOn('2026-12-04'), 19);
-  // A second close of that position within the hour is held by the churn brakes before it is approved.
-  assert.equal(blockedAt(await engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001))),
-    `9: One order per stock an hour: an order for it was approved at ${NOW.toISOString()}`);
+  // A second close of that position, past the churn brakes' hour, is refused by the journal before
+  // anything is sent.
+  clock.now = new Date(NOW.getTime() + 61 * 60_000);
+  await assert.rejects(engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001)), NotSentError);
+  clock.now = NOW;
   assert.equal(store.ordersApprovedOn('2026-12-04'), 19);
   // A close stopped by its last check at the write is not sent either.
   const stopped = await engine.placeClose(journal, { close: async (_positionId, _instrument, _requestId, beforeWrite) => {
@@ -451,7 +477,7 @@ test('Spec daily count: an order shown never to have been sent gives its slot ba
   assert.equal(stopped.intent?.state, 'refused');
   engine.setKillSwitch(false, 'the dashboard');
   assert.equal(store.ordersApprovedOn('2026-12-04'), 19);
-  assert.deepEqual(store.events(10).filter(event => event.kind === 'approve').slice(0, 2).map(event => event.limit), ['close not sent', 'close']);
+  assert.deepEqual(store.events(10).filter(event => event.kind === 'approve').slice(0, 3).map(event => event.limit), ['close not sent', 'close not sent', 'close']);
   // The slot given back lets the 20th order through, and no more.
   assert.equal((await engine.placeBuy(journal, broker, { ...AAPL_BUY, notionalCents: 10_000 }, inputs())).intent?.state, 'accepted');
   assert.equal(blockedAt(engine.checkClose(heldPosition(2), OPEN_MARKET(2003))), '8: 20 orders approved today, the most is 20');

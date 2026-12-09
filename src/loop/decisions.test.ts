@@ -35,7 +35,7 @@ function generatedCron(rand: () => number): string {
   return `${minutes} ${hours()} * * ${pick(['1-5', '*', '2,4'])}`;
 }
 
-test('Formal decisions: a stock is decided at most once an hour, once per fire, on a closed candle of regular hours', () => {
+test(`Formal verification (property test, ${CASES} generated crons over one week of 30-second checks, mulberry32 seeds 1001 to ${1000 + CASES}): a stock is decided at most once an hour, once per fire, on a closed candle of regular hours`, () => {
   let decided = 0;
   let waitedOnCandles = 0;
   for (let index = 1; index <= CASES; index++) {
