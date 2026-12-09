@@ -105,7 +105,7 @@ try {
     console.log(plan ? JSON.stringify(plan, null, 2) : `No ${market.toUpperCase()} plan saved for ${today}.`);
   } else if (command === 'run') {
     let admitted = true;
-    // A scheduled US run writes its plan for the London date it was admitted for, read once here.
+    // A scheduled run writes its plan for the London date it was admitted for, read once here.
     let sessionDay: string | undefined;
     if (trigger === 'scheduled') {
       const at = now();
@@ -114,7 +114,7 @@ try {
         console.error(`Scheduled ${market.toUpperCase()} run refused: outside schedule window, exchange closed all day, or already completed for ${londonDate(at)}`);
         process.exitCode = 2;
         admitted = false;
-      } else if (market === 'us') {
+      } else {
         sessionDay = londonDate(at);
       }
     } else if (trigger === 'jev-escalation') {

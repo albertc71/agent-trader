@@ -805,9 +805,9 @@ export function createTradingService(options: TradingServiceOptions) {
 
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
         for (const market of pausedFor ? [] : dueScheduledMarkets(plannerStore, plannerConfig, now)) {
-          // A US plan is written for the London date whose NYSE session was checked open, even when the
-          // planner reads the clock after midnight; London's plan keeps reading its own date.
-          schedulePlanForMarket(market, 'scheduled', market === 'us' ? londonDate(now) : undefined);
+          // Each plan is written for the London date it was admitted for, even when the planner reads the
+          // clock after midnight, so the check that admitted it finds it under that date.
+          schedulePlanForMarket(market, 'scheduled', today);
         }
 
         // 4. Build current snapshots & run Jev screening.

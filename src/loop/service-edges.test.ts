@@ -251,6 +251,40 @@ test('Spec schedule: a US plan admitted just before London midnight on 24 Dec is
   });
 });
 
+// Intent: each scheduled UK plan is written for the London session it was started for, so the scheduler,
+// which looks plans up under that date, never takes it for another session's. A UK window that ends at
+// London midnight admits Tuesday 8 Dec at 23:59; the planner run it starts reads the clock after midnight
+// and still writes 8 Dec's plan, so Wednesday's window still starts Wednesday's plan.
+test('Spec schedule: a UK plan admitted just before London midnight is written for that date, and the next day still gets its own', async () => {
+  const state = { nowMs: Date.parse('2026-12-08T23:59:00.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
+  // A 30-minute window from 23:30 ends at London midnight, so 23:59 is its last minute.
+  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, ukTime: '23:30', windowMinutes: 30 } };
+  let plannerRuns = 0;
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => {
+    plannerRuns++;
+    if (plannerRuns === 1) state.nowMs = Date.parse('2026-12-09T00:00:30.000Z');
+    return runSessionPlan(options);
+  };
+  const broker: BrokerAdapter = { ...vodBroker(state), async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
+  await withService({
+    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25,
+    extra: { plannerConfig, runPlanner },
+  }, async ({ service, plannerStore }) => {
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerRuns, 1);
+    assert.equal(plannerStore.latestPlan('2026-12-08', 'uk')?.trigger, 'scheduled');
+    assert.equal(plannerStore.latestPlan('2026-12-09', 'uk'), null);
+
+    state.nowMs = Date.parse('2026-12-09T23:35:00.000Z');
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerRuns, 2);
+    assert.equal(plannerStore.latestPlan('2026-12-09', 'uk')?.generatedAt, '2026-12-09T23:35:00.000Z');
+  });
+});
+
 // Intent: the Phase 0 brief - FLATTEN cancels the app's resting orders and closes its positions
 // while leaving the data/HALT freeze-all in force: with a halt file present nothing is written.
 test('Spec flatten: a halt file freezes flatten; without it the resting buy is cancelled and the position closed once, and AI stays paused', async () => {
