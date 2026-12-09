@@ -1,5 +1,11 @@
 import type { Market } from '../watchlist.ts';
-import { REGULAR_SESSION } from './indicators.ts';
+
+export const REGULAR_SESSION: Readonly<Record<Market, { zone: string; open: number; close: number }>> = Object.freeze({
+  // Each exchange's ordinary weekday hours in minutes after local midnight: Nasdaq and NYSE 09:30-16:00
+  // New York, LSE 08:00-16:30 London. A given day's hours come from tradingHours below.
+  US: { zone: 'America/New_York', open: 9 * 60 + 30, close: 16 * 60 },
+  UK: { zone: 'Europe/London', open: 8 * 60, close: 16 * 60 + 30 },
+});
 
 // The New York Stock Exchange's holidays and early closes, worked out from the rules NYSE has applied
 // since Juneteenth became an exchange holiday in 2022: the holidays and their observed days are NYSE

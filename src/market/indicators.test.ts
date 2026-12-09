@@ -186,6 +186,57 @@ test('Spec indicators: without the opening bar the session open is unknown', () 
   assert.deepEqual([aapl.sessionOpen, aapl.gapAtr, aapl.sessionComplete], [null, null, false]);
 });
 
+// Intent: on an NYSE early-close day the indicators measure the regular session as 09:30 to 13:00 New
+// York, so session high, low, completeness and volume leave out the extended-hours bars after the close;
+// whether eToro serves bars on an NYSE holiday such as 25 Dec, which could be counted as a session, is
+// unobserved. NYSE closes at 13:00 on Thursday 24 Dec 2026 and all day on Friday 25 Dec. Each of those
+// days, and Monday 28 Dec, is the fixture's 3 Dec bars from 00:00 to 23:55 UTC copied onto that date, so
+// 24 Dec has bars after the close as eToro's round-the-clock US bars would. Expected figures were worked
+// out from the bars with fixed UTC windows, 14:30-18:00 for 24 Dec and 14:30-21:00 for 1 to 3 Dec, not by
+// this code.
+const copyOf3Dec = (date: string) => raw.cases.AAPL.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-03'))
+  .map(bar => ({ ...bar, fromDate: `${date}${bar.fromDate.slice(10)}` }));
+const startedBy = (bars: readonly Candle[], moment: string) => bars.filter(bar => Date.parse(bar.fromDate) <= Date.parse(moment));
+const untilDec4 = raw.cases.AAPL.fiveMinute.filter(bar => Date.parse(bar.fromDate) < Date.parse('2026-12-04T00:00:00Z'));
+
+test('Spec indicators: on the early close of 24 Dec 2026 the session ends at 13:00 New York, and no bar or trade after it counts', () => {
+  // 15:30 New York.
+  const now = '2026-12-24T20:30:00Z';
+  const bars = startedBy([...untilDec4, ...copyOf3Dec('2026-12-24')], now);
+  // A trade quoted at 13:30 New York, above every bar of the session.
+  const late = { price: 238.5, at: '2026-12-24T18:30:00Z', traded: true };
+  const at = (fiveMinute: readonly Candle[]) => computeIndicators({ market: 'US', daily: fixture.cases.AAPL.daily, fiveMinute: readBy(fiveMinute, now), quote: null, observations: [late], now: new Date(now) });
+  // The 42 bars from 09:30 to 12:55; the 31 from 13:00 to 15:30, the last still forming, reach 237.80 and add
+  // 21,214,804.
+  const aapl = at(bars);
+  assert.deepEqual([aapl.sessionOpen, aapl.sessionHigh, aapl.sessionLow, aapl.volumeToday, aapl.minutesSinceOpen, aapl.sessionComplete], [233.24, 235.88, 231.93, 34369956, 210, true]);
+  // 34,369,956 against an average of 29,335,644 by 12:55 on 1 to 3 Dec.
+  close(aapl.volumeRatio, 1.171611);
+  // With no bar after 13:00 stored, every slot of the session has still ended and been read.
+  const untilClose = at(bars.filter(bar => Date.parse(bar.fromDate) < Date.parse('2026-12-24T18:00:00Z')));
+  assert.deepEqual([untilClose.sessionComplete, untilClose.volumeToday, untilClose.minutesSinceOpen], [true, 34369956, 210]);
+  close(untilClose.volumeRatio, 1.171611);
+});
+
+test('Spec indicators: an early close counts in the volume history as a whole session of 09:30 to 13:00, and 5-minute bars on an NYSE holiday make no session', () => {
+  const { daily } = fixture.cases.AAPL;
+  // Monday 28 Dec at 14:00 New York, with bars on Christmas Day as if eToro served them.
+  const now = '2026-12-28T19:00:00Z';
+  const bars = startedBy([...untilDec4, ...copyOf3Dec('2026-12-24'), ...copyOf3Dec('2026-12-25'), ...copyOf3Dec('2026-12-28')], now);
+  const monday = computeIndicators({ market: 'US', daily, fiveMinute: readBy(bars, now), quote: null, now: new Date(now) });
+  // 1, 2 and 3 Dec and 24 Dec: (45,448,037 + 55,519,843 + 61,050,191 + 34,369,956) / 4.
+  assert.equal(monday.volumeDays, 4);
+  close(monday.averageVolume20, 49097006.75, 2);
+  // Today's 41,467,792 through the 13:55 bar against 1 to 3 Dec by 13:55 and all of 24 Dec's session,
+  // 35,710,092.5 on average.
+  close(monday.volumeRatio, 1.161235);
+  // 11:00 New York on Christmas Day.
+  const christmasNow = '2026-12-25T16:00:00Z';
+  const christmas = computeIndicators({ market: 'US', daily, fiveMinute: readBy(startedBy(bars, christmasNow), christmasNow), quote: null, now: new Date(christmasNow) });
+  assert.deepEqual([christmas.sessionToday, christmas.sessionOpen, christmas.sessionHigh, christmas.sessionLow, christmas.volumeToday, christmas.minutesSinceOpen],
+    [false, null, null, null, null, null]);
+});
+
 // Intent (Phase 0: daily-bar recency): a daily history that stopped updating must not pass off an
 // old day as the prior day. The AAPL fixture's newest finished bar is Thursday 3 Dec 2026.
 test('Spec indicators: a daily history last updated more than 6 days ago gives no prior day, averages or ATR', () => {
