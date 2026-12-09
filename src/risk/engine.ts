@@ -8,9 +8,11 @@ import { isInstrumentKey } from '../broker/adapter.ts';
 import type { BrokerAdapter, HeldOrder, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
 import { intentInstrument } from '../orders/journal.ts';
 import type { Intent, Journal } from '../orders/journal.ts';
+import { buyBrake, HISTORY_LOOKBACK_MS, NO_HISTORY, ownCloseBrake } from './brakes.ts';
+import type { TradeHistory } from './brakes.ts';
 import { PRICE_PLACES, RATE_PLACES, UNIT_PLACES, exactDecimal, quoteCostCents, scaledDecimal, unitsForCents, unscaled } from '../money.ts';
 
-// Conviction requests, risk disposes: a proposed buy passes eight gates in a fixed order, and each
+// Conviction requests, risk disposes: a proposed buy passes nine gates in a fixed order, and each
 // gate may only block it or shrink its size. Size a gate removes is never spent elsewhere; it stays
 // cash. Every clamp and block is written to the clamp journal with its limit, stock, size before
 // and size after. Any failure inside the engine, and any input it cannot read, blocks the order.
@@ -101,6 +103,9 @@ export interface CheckInputs {
   stock: StockInputs;
   plan: Plan | null;
   pending: PendingOpen[];
+  // Recent closes for the churn brakes. placeBuy reads them from its journal; a check without a
+  // journal, such as a preview, passes them or is judged on none.
+  history?: TradeHistory;
 }
 
 export interface Clamp {
@@ -121,7 +126,7 @@ export interface CloseMarket {
   currentlyTradable: boolean;
 }
 
-export const GATES = ['kill switch', 'market open', 'fresh inputs', 'plan permits', 'two signals', 'size caps', 'loss rules', 'order shape'] as const;
+export const GATES = ['kill switch', 'market open', 'fresh inputs', 'plan permits', 'two signals', 'size caps', 'loss rules', 'order shape', 'churn brakes'] as const;
 
 // A gate blocks, or lists the clamps it applies in order, each to the size the one before left.
 type GateResult = { block: string } | { clamps: { sizeCents: number; limit: string }[] } | null;
@@ -136,6 +141,10 @@ interface Context {
   ordersToday: number;
   // Set when the journal's unsettled orders could not be read; gate 6 blocks on it in its turn.
   pendingUnreadable: boolean;
+  // The journal's recent closes, or null when they could not be read; gate 9 blocks on that.
+  history: TradeHistory | null;
+  // Orders approved for the stock over the brakes' lookback, newest first.
+  orders: { at: string; kind: 'buy' | 'close' }[];
 }
 
 export const marketOf = (symbol: string): 'uk' | 'us' => symbol.toUpperCase().endsWith('.L') ? 'uk' : 'us';
@@ -272,6 +281,14 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     if (free <= 0) return { block: 'No cash left after unsettled orders' };
     if (sizeCents > free) return { clamps: [{ sizeCents: free, limit: `leverage ${config.leverage}: cash left after unsettled orders` }] };
     return null;
+  },
+  // 9 churn brakes (brakes.ts): one order per stock an hour, no re-entry for 4 hours after a close,
+  // and no buys for the rest of a London day with three stop-loss exits
+  ({ proposal, now, history, orders }) => {
+    if (history === null) return { block: 'The journal\'s closes cannot be read' };
+    const reason = buyBrake({ instrument: proposal.instrument, orderTimes: orders.map(order => order.at),
+      closeOrderTimes: orders.filter(order => order.kind === 'close').map(order => order.at), history, now });
+    return reason ? { block: reason } : null;
   },
 ];
 
@@ -480,8 +497,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     return { approved: false, gate, gateName: GATES[gate - 1] ?? 'engine', reason, clamps: [] };
   }
 
-  function check(proposal: Proposal, inputs: CheckInputs): Verdict {
-    return decide(proposal, inputs, null).verdict;
+  // readHistory, when given, reads the journal's closes inside the check, as a buy to be sent does.
+  function check(proposal: Proposal, inputs: CheckInputs, readHistory: ((since: string) => TradeHistory) | null = null): Verdict {
+    return decide(proposal, inputs, null, readHistory).verdict;
   }
 
   type Decision = { verdict: Verdict; approval: number | null; day: string };
@@ -491,13 +509,25 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // held, so two writers sharing the store cannot both take the last slot, position or cash. A buy
   // to be sent (readPending given) reads the journal inside it and reserves its stock and cost
   // before the transaction ends. approval is the approve row's seq.
-  function decide(proposal: Proposal, inputs: CheckInputs, readPending: (() => PendingOpen[]) | null): Decision {
-    try { return store.transaction(() => decideInside(proposal, inputs, readPending)); } catch (error) {
+  function decide(proposal: Proposal, inputs: CheckInputs, readPending: (() => PendingOpen[]) | null, readHistory: ((since: string) => TradeHistory) | null): Decision {
+    try { return store.transaction(() => decideInside(proposal, inputs, readPending, readHistory)); } catch (error) {
       return { verdict: refuse(proposal, 0, `Engine error: ${error instanceof Error ? error.message : 'unknown'}`), approval: null, day: londonDate(now()) };
     }
   }
 
-  function decideInside(proposal: Proposal, given: CheckInputs, readPending: (() => PendingOpen[]) | null): Decision {
+  // Why gate 9 would hold a buy of the stock now, read as check() reads it, or null when it would not.
+  // The loop asks before it spends a Jev chart screen on a stock no buy of could pass.
+  function buyBrakeHold(symbol: string, instrument: InstrumentKey, readHistory: (since: string) => TradeHistory): string | null {
+    const at = now();
+    const since = new Date(at.getTime() - HISTORY_LOOKBACK_MS).toISOString();
+    let history: TradeHistory;
+    try { history = readHistory(since); } catch { return 'The journal\'s closes cannot be read'; }
+    const orders = store.approvedOrders(symbol, since);
+    return buyBrake({ instrument, orderTimes: orders.map(order => order.at),
+      closeOrderTimes: orders.filter(order => order.kind === 'close').map(order => order.at), history, now: at });
+  }
+
+  function decideInside(proposal: Proposal, given: CheckInputs, readPending: (() => PendingOpen[]) | null, readHistory: ((since: string) => TradeHistory) | null): Decision {
     const at = now();
     const day = londonDate(at);
     let inputs = given;
@@ -522,7 +552,11 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       // Pending orders that are not a list, or a journal that cannot be read, are left for gate 6 to
       // block in its turn, so the gates before it still report first.
       if (Array.isArray(fromJournal)) inputs = { ...given, pending: [...fromJournal, ...store.openReservations(day)] };
-      const ctx: Context = { config, now: at, proposal, inputs, killSwitch: switchState, loss: null!, ordersToday: 0, pendingUnreadable: fromJournal === null };
+      const since = new Date(at.getTime() - HISTORY_LOOKBACK_MS).toISOString();
+      let history: TradeHistory | null;
+      try { history = readHistory ? readHistory(since) : given.history ?? NO_HISTORY; } catch { history = null; }
+      const ctx: Context = { config, now: at, proposal, inputs, killSwitch: switchState, loss: null!, ordersToday: 0, pendingUnreadable: fromJournal === null,
+        history, orders: store.approvedOrders(proposal.symbol, since) };
       ctx.loss = markEquity(inputs.account);
       ctx.ordersToday = store.ordersApprovedOn(day);
       for (gate = 1; gate <= GATE_CHECKS.length; gate++) {
@@ -630,8 +664,8 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // the admission transaction the switch is read first, then the journal's unsettled orders - the
   // journal, not the caller, says what is unsettled - then the gates. The buy's guard rechecks the
   // switch, the day, the quote's age and the loss state immediately before the order is written.
-  async function placeBuy(journal: Pick<Journal, 'openExposure' | 'submitOpen'>, broker: Pick<BrokerAdapter, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>) {
-    const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account));
+  async function placeBuy(journal: Pick<Journal, 'openExposure' | 'submitOpen' | 'tradeHistory'>, broker: Pick<BrokerAdapter, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending' | 'history'>) {
+    const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account), since => journal.tradeHistory(since));
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
     const guard = buyGuard({ day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7) });
@@ -646,17 +680,18 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     return { verdict, intent };
   }
 
-  // A close passes the kill switch, the market gate and the daily order count only: it never adds
-  // exposure. A close made while the 10% drawdown halt is in force is the forced liquidation the
-  // halt requires, so the daily count never stops it and it does not count toward it.
-  function checkClose(position: HeldPosition, market: CloseMarket): { approved: true } | { approved: false; gate: number; reason: string } {
-    const decision = decideClose(position, market);
+  // A close passes the kill switch, the market gate, the daily order count and the churn brakes
+  // only: it never adds exposure. A close made while the 10% drawdown halt is in force is the forced
+  // liquidation the halt requires, so neither the daily count nor the brakes stop it, and it does not
+  // count toward the day's orders. openedAt is when the app opened the position, null when it did not.
+  function checkClose(position: HeldPosition, market: CloseMarket, openedAt: string | null | ((positionId: number) => string | null) = null): { approved: true } | { approved: false; gate: number; reason: string } {
+    const decision = decideClose(position, market, 'ordinary', typeof openedAt === 'function' ? openedAt : () => openedAt);
     return decision.approved ? { approved: true } : { approved: false, gate: decision.gate, reason: decision.reason };
   }
 
   // A flatten close is approved only while flatten is on. Like a forced close it never adds
   // exposure and is not counted, so the day's order count cannot keep a position open under flatten.
-  function decideClose(position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten' = 'ordinary'): ({ approved: true; forced: boolean; flatten: boolean } | { approved: false; gate: number; reason: string }) & { approval: number | null; day: string } {
+  function decideClose(position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten', readOpenedAt: (positionId: number) => string | null): ({ approved: true; forced: boolean; flatten: boolean } | { approved: false; gate: number; reason: string }) & { approval: number | null; day: string } {
     const at = now();
     const day = londonDate(at);
     const switchState = killSwitch();
@@ -682,6 +717,11 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         if (!forced && !flattening) {
           const ordersToday = store.ordersApprovedOn(day);
           if (ordersToday >= config.maxOrdersPerDay) return block({ gate: 8, reason: `${ordersToday} orders approved today, the most is ${config.maxOrdersPerDay}` });
+          let openedAt: string | null;
+          try { openedAt = readOpenedAt(position.positionId); } catch { return block({ gate: 9, reason: 'When the position opened cannot be read from the journal' }); }
+          const orderTimes = store.approvedOrders(position.symbol, new Date(at.getTime() - HISTORY_LOOKBACK_MS).toISOString()).map(order => order.at);
+          const brake = ownCloseBrake({ orderTimes, openedAt, now: at });
+          if (brake) return block({ gate: 9, reason: brake });
         }
         const value = wholeCents(position.valueCents) ? position.valueCents : 0;
         const gate = forced ? 7 : flattening ? 1 : 8;
@@ -694,8 +734,8 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     }
   }
 
-  async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<BrokerAdapter, 'close'>, position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten' = 'ordinary') {
-    const { approval, day, ...verdict } = decideClose(position, market, purpose);
+  async function placeClose(journal: Pick<Journal, 'submitClose' | 'openedAt'>, broker: Pick<BrokerAdapter, 'close'>, position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten' = 'ordinary') {
+    const { approval, day, ...verdict } = decideClose(position, market, purpose, positionId => journal.openedAt(positionId));
     if (!verdict.approved) return { ...verdict, intent: null };
     const guard = closeGuard({ day, forced: verdict.forced, flatten: verdict.flatten });
     const intent = await submitApproved(approval, notSent => journal.submitClose({
@@ -732,7 +772,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     return { approved: true as const, intent };
   }
 
-  return { check, checkClose, placeBuy, placeClose, placeCancel, markEquity, restart, killSwitch, setKillSwitch, flatten, setFlatten, events: store.events };
+  return { check, checkClose, placeBuy, placeClose, placeCancel, buyBrakeHold, markEquity, restart, killSwitch, setKillSwitch, flatten, setFlatten, events: store.events };
 }
 
 export type RiskEngine = ReturnType<typeof createRiskEngine>;

@@ -33,6 +33,9 @@ import type { Provenance } from '../provenance.ts';
 import { hasNewsFeed, marketOfSymbol, WATCHLIST } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import type { LoopStore } from './store.ts';
+import { closedBarRead, decisionGate, scheduleCron } from './decisions.ts';
+import { checkSchedule } from '../schedule/config.ts';
+import type { DecisionSchedule, ScheduleReview } from '../schedule/config.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
 
 export interface TradingServiceOptions {
@@ -63,6 +66,8 @@ export interface TradingServiceOptions {
   maxOrderCents?: number | null;
   // Stamped on every order's attribution; unknown when not given.
   provenance?: Provenance;
+  // When buys are decided, from config/schedule.json; every check when not given.
+  schedule?: DecisionSchedule;
 }
 
 export interface DashboardPosition {
@@ -127,6 +132,7 @@ export interface DashboardState {
     capUsd: number;
   };
   limits: RiskConfig;
+  schedule: { config: DecisionSchedule } & Pick<ScheduleReview, 'reading' | 'nextRuns' | 'warnings'>;
   loopEvents: ReturnType<LoopStore['events']>;
 }
 
@@ -159,7 +165,9 @@ export function createTradingService(options: TradingServiceOptions) {
     runPlanner = runSessionPlan,
     maxOrderCents = null,
     provenance = NO_PROVENANCE,
+    schedule = { mode: 'every-check' } as DecisionSchedule,
   } = options;
+  const cron = scheduleCron(schedule);
 
   // The engine sizes limit orders that fill now or never and attaches stops to each buy; a venue
   // that cannot take them is refused before anything is read or sent.
@@ -665,6 +673,32 @@ export function createTradingService(options: TradingServiceOptions) {
     return reconcilePromise;
   }
 
+  // A stock waiting on a due fire is noted once per fire, so the event list shows why it was not decided.
+  const notedWaits = new Set<string>();
+
+  function decideThisCheck(now: Date, current: Map<string, Snapshot>): Map<string, { fireAt: string | null; snapshot: Snapshot }> {
+    const out = new Map<string, { fireAt: string | null; snapshot: Snapshot }>();
+    for (const stock of stocks) {
+      const snapshot = current.get(stock.symbol);
+      if (!snapshot) continue;
+      if (cron === null || schedule.mode !== 'cron') { out.set(stock.symbol, { fireAt: null, snapshot }); continue; }
+      const instrumentId = snapshot.instrumentId;
+      if (instrumentId === null) continue;
+      const gate = decisionGate({ schedule, cron, market: stock.market, now, last: loopStore.lastDecision(stock.symbol),
+        barFinished: barEnd => closedBarRead(marketStore, instrumentId, barEnd, now) });
+      if (!gate.decide) {
+        const key = `${stock.symbol} ${gate.fireAt}`;
+        if (gate.waiting !== null && !notedWaits.has(key)) {
+          notedWaits.add(key);
+          loopStore.logEvent(now.toISOString(), 'decision-waits', stock.symbol, `Scheduled decision for the ${gate.fireAt} run waits: ${gate.waiting}`);
+        }
+        continue;
+      }
+      out.set(stock.symbol, { fireAt: gate.fireAt, snapshot: buildSnapshot(marketStore, stock, now, gate.barEnd) });
+    }
+    return out;
+  }
+
   async function tick() {
     if (tickPromise) return tickPromise;
     tickPromise = (async () => {
@@ -780,6 +814,10 @@ export function createTradingService(options: TradingServiceOptions) {
         for (const stock of stocks) {
           snapshotsBySymbol.set(stock.symbol, buildSnapshot(marketStore, stock, now));
         }
+        // The stocks whose buy is decided on this check and the snapshot each is decided on: every stock
+        // on its current snapshot under every-check, else only those a schedule fire makes due, each on
+        // a snapshot priced at the close of the finished 5-minute bar the fire falls on.
+        const decided = decideThisCheck(now, snapshotsBySymbol);
 
         if (!pausedFor) await screenNewsWithJev(account, snapshotsBySymbol);
 
@@ -805,9 +843,16 @@ export function createTradingService(options: TradingServiceOptions) {
         const plans = { uk: planEntries.uk?.plan ?? null, us: planEntries.us?.plan ?? null };
         const planSeqs = { uk: planEntries.uk?.seq ?? null, us: planEntries.us?.seq ?? null };
 
-        if (!pausedFor) await screenChartsWithJev(plans, snapshotsBySymbol);
+        // A stock the churn brakes hold gets no chart screen: no buy of it could pass gate 9 this check.
+        const screened = new Map<string, Snapshot>();
+        for (const [symbol, due] of decided) {
+          const instrumentId = due.snapshot.instrumentId;
+          if (instrumentId !== null && riskEngine.buyBrakeHold(symbol, broker.key(instrumentId), since => journal.tradeHistory(since)) !== null) continue;
+          screened.set(symbol, due.snapshot);
+        }
+        if (!pausedFor) await screenChartsWithJev(plans, screened);
 
-        // 5. Evaluate strategy rules -> sizer -> 8 risk gates -> journal/broker.
+        // 5. Evaluate strategy rules -> sizer -> 9 risk gates -> journal/broker, for the stocks decided.
         if (valuationComplete) {
           const openExposure = new Set(
             journal.openExposure()
@@ -816,8 +861,14 @@ export function createTradingService(options: TradingServiceOptions) {
           );
 
           for (const stock of stocks) {
+            const due = decided.get(stock.symbol);
+            if (!due) continue;
+            if (due.fireAt !== null) {
+              loopStore.recordDecision(stock.symbol, due.fireAt, at);
+              loopStore.logEvent(at, 'decision', stock.symbol, `Scheduled decision for the ${due.fireAt} run, on the 5-minute bar closed at ${due.snapshot.pricedAt}`);
+            }
             const plan = stock.market === 'UK' ? plans.uk : plans.us;
-            const snapshot = snapshotsBySymbol.get(stock.symbol) ?? null;
+            const snapshot = due.snapshot;
             const instrumentId = snapshot?.instrumentId ?? marketStore.instrumentId(stock.symbol);
             if (instrumentId === null) continue;
             const instrument = broker.key(instrumentId);
@@ -989,6 +1040,17 @@ export function createTradingService(options: TradingServiceOptions) {
     loopStore.logEvent(nowIso(), 'dashboard-refused', null, `Dashboard refused ${action}`, detail);
   }
 
+  // The schedule's reading and next runs, worked out again only once the first of them has passed.
+  let scheduleView: { until: number; view: DashboardState['schedule'] } | null = null;
+  function scheduleState(now: Date): DashboardState['schedule'] {
+    if (scheduleView && now.getTime() < scheduleView.until) return scheduleView.view;
+    const review = checkSchedule(schedule, now);
+    const view = { config: schedule, reading: review.reading, nextRuns: review.nextRuns, warnings: review.warnings };
+    const next = review.nextRuns[0] ? Date.parse(review.nextRuns[0].at) : Infinity;
+    scheduleView = { until: Math.min(next, now.getTime() + 60 * 60_000), view };
+    return view;
+  }
+
   function getState(): DashboardState {
     const now = nowDate();
     const today = londonDate(now);
@@ -1045,6 +1107,7 @@ export function createTradingService(options: TradingServiceOptions) {
         capUsd: riskConfig.aiDailySpendCapUsd,
       },
       limits: riskConfig,
+      schedule: scheduleState(now),
       loopEvents: loopStore.events(40),
     };
   }

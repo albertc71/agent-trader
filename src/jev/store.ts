@@ -283,7 +283,7 @@ export type EarlyExitResult =
 export async function placeEarlyExitThroughRiskEngine(params: {
   action: NewsPolicyAction;
   riskEngine: Pick<RiskEngine, 'placeClose'>;
-  journal: Pick<Journal, 'submitClose'>;
+  journal: Pick<Journal, 'submitClose' | 'openedAt'>;
   broker: Pick<BrokerAdapter, 'close'>;
   position: HeldPosition | null;
   market: CloseMarket | null;

@@ -6,6 +6,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { readRouteSettings, saveRouteSettings, type RouteEdit } from "../../src/loop/route-settings.ts";
+import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
 
 type Message = { id: number; name: string; input: unknown };
 
@@ -17,6 +18,7 @@ const { values } = parseArgs({
     "risk-config": { type: "string" },
     "planner-config": { type: "string" },
     "llm-config": { type: "string" },
+    "schedule-config": { type: "string" },
     "max-order-cents": { type: "string" },
     fixtures: { type: "string" },
   },
@@ -27,6 +29,7 @@ const options = {
   dataDir,
   riskConfigPath: values["risk-config"]!,
   ...paths,
+  scheduleConfigPath: values["schedule-config"]!,
   // Any given value goes through, an empty one included, so createRuntime refuses what npm start refuses.
   maxOrderCents: values["max-order-cents"] !== undefined ? Number(values["max-order-cents"]) : null,
   fixturesPath: values.fixtures,
@@ -146,6 +149,25 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   async "trader.routes.save"(input) {
     const saved = saveRouteSettings(paths, input as RouteEdit);
     return { ...readRouteSettings(paths), changed: saved.changed.map((file) => path.basename(file)) };
+  },
+  // The schedule file as saved, which may differ from the running engine's until a restart, with its
+  // check: reading, next runs, warnings, and errors for a file the engine would refuse.
+  "trader.schedule"() {
+    const saved = readScheduleFile(options.scheduleConfigPath);
+    return { presets: PRESETS, ...saved, review: saved.schedule ? checkSchedule(saved.schedule, new Date()) : null };
+  },
+  // Checks a schedule being edited without saving it.
+  "trader.schedule.check"(input) {
+    let schedule;
+    try { schedule = parseScheduleConfig(input); } catch (error) {
+      return { errors: [error instanceof Error ? error.message : String(error)], warnings: [], reading: "", nextRuns: [], mostPerDay: 0 };
+    }
+    return checkSchedule(schedule, new Date());
+  },
+  // Saves only a schedule the check accepts; it applies when the engine starts again.
+  "trader.schedule.save"(input) {
+    const saved = saveScheduleConfig(options.scheduleConfigPath, input);
+    return { presets: PRESETS, schedule: saved.schedule, error: null, review: saved.review };
   },
   // A saved route applies when the engine starts again: the loop stops, its work in flight finishes,
   // the stores close and the lock is let go before the new engine takes it.

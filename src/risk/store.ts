@@ -133,6 +133,11 @@ export function openRiskStore(path: string) {
   // Approved buys and closes count toward the day's order limit; a forced close during a drawdown
   // halt is journaled as 'forced close' and does not.
   const ordersApprovedOn = (day: string) => (db.prepare("SELECT COUNT(*) AS n FROM risk_events WHERE day = ? AND kind = 'approve' AND limit_name IN ('buy', 'close')").get(day) as { n: number }).n;
+  // Orders approved for a stock since a time, newest first: buys and closes of every kind, the
+  // forced and flatten closes included; one shown never to have been sent is renamed and left out.
+  const approvedOrders = (symbol: string, since: string) => (db.prepare(`SELECT at, limit_name FROM risk_events WHERE kind = 'approve' AND symbol = ? AND at >= ?
+    AND limit_name IN ('buy', 'close', 'forced close', 'flatten close') ORDER BY at DESC, seq DESC`).all(symbol, since) as { at: string; limit_name: string }[])
+    .map(row => ({ at: row.at, kind: row.limit_name === 'buy' ? 'buy' as const : 'close' as const }));
   // An approved order shown never to have been sent gives its day's slot back: its row stays in the
   // journal, renamed so it no longer counts.
   function releaseApproval(seq: number) {
@@ -273,7 +278,7 @@ export function openRiskStore(path: string) {
     });
   }
 
-  return { get, set, clear, transaction, preview, logEvent, events, ordersApprovedOn, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, clear, transaction, preview, logEvent, events, ordersApprovedOn, approvedOrders, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 

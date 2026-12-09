@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
 import type { BrokerAdapter, ClosedPosition, Fill, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
+import type { CloseRecord, TradeHistory } from '../risk/brakes.ts';
 
 // Every order intent is written to SQLite before it is sent, and what is sent is the saved copy, so
 // a caller changing its own object later cannot send something other than what was saved. An
@@ -392,6 +393,28 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return (awaitingAll.all(...CLOSE_SETTLES_BY_LOOKUP) as Record<string, any>[]).map(toIntent);
   }
 
+  // The recent closes the risk engine's brakes read: the app's close fills and eToro's own closes since
+  // `since`, and the buys eToro reports closed whose close is not recorded yet, which have no time.
+  function tradeHistory(since: string): TradeHistory {
+    const closes: CloseRecord[] = [
+      ...(db.prepare("SELECT instrument, executed_at FROM fills WHERE kind = 'close' AND executed_at >= ? ORDER BY executed_at").all(since) as Record<string, any>[])
+        .map(row => ({ instrument: row.instrument as InstrumentKey, at: row.executed_at as string, exit: 'app' as const })),
+      ...(db.prepare('SELECT instrument, closed_at, exit FROM venue_closes WHERE closed_at >= ? ORDER BY closed_at').all(since) as Record<string, any>[])
+        .map(row => ({ instrument: row.instrument as InstrumentKey, at: row.closed_at as string, exit: row.exit as CloseRecord['exit'] })),
+    ];
+    const closedUntimed = awaitingCloseRecord().map(intent => intentInstrument(intent.payload)).filter((key): key is InstrumentKey => key !== null);
+    return { closes, closedUntimed };
+  }
+
+  // When the app's buy of a position filled, or when its order was saved if no fill is recorded;
+  // null for a position the app did not open.
+  function openedAt(positionId: number): string | null {
+    const fill = db.prepare("SELECT executed_at FROM fills WHERE kind = 'open' AND position_id = ? LIMIT 1").get(positionId) as { executed_at: string } | undefined;
+    if (fill) return fill.executed_at;
+    const intent = db.prepare("SELECT created_at FROM intents WHERE kind = 'open' AND position_id = ? ORDER BY created_at LIMIT 1").get(positionId) as { created_at: string } | undefined;
+    return intent?.created_at ?? null;
+  }
+
   const insertVenueClose = db.prepare(`INSERT INTO venue_closes (position_id, open_intent_id, instrument, units, close_rate, closed_at, exit,
     stop_loss_rate, take_profit_rate, net_profit_usd, fees_usd, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   // The check that the position still waits and the write share one transaction, so a close the
@@ -555,7 +578,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills,
-    awaitingCloseRecord, operatorResolve, operatorActions, events, close: () => db.close() };
+    awaitingCloseRecord, tradeHistory, openedAt, operatorResolve, operatorActions, events, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

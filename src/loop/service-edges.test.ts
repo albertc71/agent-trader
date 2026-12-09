@@ -25,6 +25,7 @@ import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { random } from '../risk/test-inputs.ts';
 import type { WatchedStock } from '../watchlist.ts';
+import { DEFAULT_SCHEDULE } from '../schedule/config.ts';
 import { createTradingService } from './service.ts';
 import type { TradingServiceOptions } from './service.ts';
 import { openLoopStore } from './store.ts';
@@ -382,9 +383,10 @@ const AAPL_BREAKOUT_PLAN: SessionPlan = {
   usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
 };
 
-const chartJev = () => createJevScreener({
+const chartJev = (sent: { state: { buckets: { quote: string } } }[] = []) => createJevScreener({
   client: {
-    async systemOne() {
+    async systemOne(request: any) {
+      sent.push(request);
       return {
         model: 'jev-latest',
         answers: { entry_match: { type: 'noul', noul: 0.9 }, invalidated: { type: 'noul', noul: 0.05 } } as any,
@@ -435,6 +437,80 @@ test('Spec quote timing: on a first start, the tick 30 s after the first reads q
       await service.tick();
       assert.deepEqual(orders.map(order => order.limitRate), [205.4]);
     });
+});
+
+// Intent: the captain's ask that buys are decided on a schedule the user sets (twice a day by
+// default) on closed candles, while every 30-second check still polls and reconciles. Under the
+// default schedule, AAPL's breakout is decided at 11:00 New York (16:00 UTC on 7 Dec 2026) and not
+// before or after; the decision is noted once, on the 5-minute candle that closed at the fire.
+test('Spec decision schedule: a breakout is bought only at a scheduled fire, decided once, on the candle closed at the fire', async () => {
+  const clock = { nowMs: Date.parse('2026-12-07T15:30:00.000Z') };
+  const orders: { limitRate: number }[] = [];
+  // Each Jev chart screen sends eToro-derived chart buckets to a model, so they are sent only at fires.
+  const sent: { state: { buckets: { quote: string } } }[] = [];
+  const broker = timedBroker({ clock, delay: () => 250, ask: () => 205.4, isOpen: () => true, priorHigh: () => 202, orders });
+  await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null,
+    extra: { jevScreener: chartJev(sent), schedule: DEFAULT_SCHEDULE } },
+  async ({ service, plannerStore, loopStore }) => {
+    plannerStore.savePlan(AAPL_BREAKOUT_PLAN);
+    const decisions = () => loopStore.events(50).filter(event => event.kind === 'decision').map(event => event.summary);
+    // 10:30 New York: the price is above the prior-day high, but no fire is due.
+    await service.tick();
+    assert.deepEqual([orders.length, decisions(), sent.length], [0, [], 0]);
+
+    // 11:00:30 New York: the fire is due and the candle 10:55 to 11:00 was read after it closed.
+    clock.nowMs = Date.parse('2026-12-07T16:00:30.000Z');
+    await service.tick();
+    assert.deepEqual(orders.map(order => order.limitRate), [205.4]);
+    assert.deepEqual(decisions(), ['Scheduled decision for the 2026-12-07T16:00:00.000Z run, on the 5-minute bar closed at 2026-12-07T16:00:00.000Z']);
+    assert.equal(loopStore.lastDecision('AAPL')?.fireAt, '2026-12-07T16:00:00.000Z');
+
+    // Later checks inside the same fire's window decide nothing more.
+    for (const at of ['2026-12-07T16:01:00.000Z', '2026-12-07T16:10:00.000Z', '2026-12-07T16:30:00.000Z']) {
+      clock.nowMs = Date.parse(at);
+      await service.tick();
+    }
+    assert.equal(decisions().length, 1);
+    assert.equal(orders.length, 1);
+    assert.equal(sent.length, 1);
+  });
+});
+
+// Intent: the chart buckets Jev reads at a scheduled decision call the price fresh when the read that
+// saw its closed bar is fresh. The loop is started 3.5 minutes after the 11:00 New York fire, so the bar
+// that closed at 11:00 is first read then: it is 3.5 minutes past its end but seconds old as news.
+test('Spec decision freshness: a decision 3.5 minutes after the fire sends Jev the closed bar as quote fresh', async () => {
+  const clock = { nowMs: Date.parse('2026-12-07T16:03:30.000Z') };
+  const orders: { limitRate: number }[] = [];
+  const sent: { state: { buckets: { quote: string } } }[] = [];
+  const broker = timedBroker({ clock, delay: () => 250, ask: () => 205.4, isOpen: () => true, priorHigh: () => 202, orders });
+  await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null,
+    extra: { jevScreener: chartJev(sent), schedule: DEFAULT_SCHEDULE } },
+  async ({ service, plannerStore, loopStore }) => {
+    plannerStore.savePlan(AAPL_BREAKOUT_PLAN);
+    await service.tick();
+    assert.equal(loopStore.lastDecision('AAPL')?.fireAt, '2026-12-07T16:00:00.000Z');
+    assert.deepEqual(sent.map(request => request.state.buckets.quote), ['quote fresh']);
+    assert.deepEqual(orders.map(order => order.limitRate), [205.4]);
+  });
+});
+
+// Intent: a Jev chart screen is not spent on a stock the churn brakes hold, since no buy of it could pass
+// gate 9. A close of AAPL approved at 13:30 UTC holds re-entry until 17:30, past the 16:00 fire.
+test('Spec brake hold: at a fire inside the 4-hour wait after a close, the stock is decided without a Jev chart screen or an order', async () => {
+  const clock = { nowMs: Date.parse('2026-12-07T16:00:30.000Z') };
+  const orders: { limitRate: number }[] = [];
+  const sent: { state: { buckets: { quote: string } } }[] = [];
+  const broker = timedBroker({ clock, delay: () => 250, ask: () => 205.4, isOpen: () => true, priorHigh: () => 202, orders });
+  await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null,
+    extra: { jevScreener: chartJev(sent), schedule: DEFAULT_SCHEDULE } },
+  async ({ service, plannerStore, loopStore, riskStore }) => {
+    plannerStore.savePlan(AAPL_BREAKOUT_PLAN);
+    riskStore.logEvent(new Date('2026-12-07T13:30:00.000Z'), { kind: 'approve', gate: 8, gateName: 'order shape', limit: 'close', symbol: 'AAPL', beforeCents: 0, afterCents: 0, detail: null });
+    await service.tick();
+    assert.equal(loopStore.lastDecision('AAPL')?.fireAt, '2026-12-07T16:00:00.000Z');
+    assert.deepEqual([sent.length, orders.length], [0, 0]);
+  });
 });
 
 // Intent: on New York exchange holidays and early-close days no US buy goes out outside that day's actual

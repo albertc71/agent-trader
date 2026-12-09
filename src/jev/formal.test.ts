@@ -102,8 +102,9 @@ test('Formal verification (property, seed 20261206, 1000 cases): Risk Engine Gat
   t.after(() => riskStore.close());
 
   for (let c = 0; c < 1000; c++) {
-    // Keep Gate 8's 20/day order cap from masking Gate 5 across 1000 checks.
-    if (approvalsInStore >= 15) {
+    // A fresh store after each approval keeps the later gates from masking Gate 5 across 1000 checks:
+    // Gate 9 holds a stock to one order an hour, and Gate 8 caps the day at 20 orders.
+    if (approvalsInStore >= 1) {
       riskStore.close();
       riskStore = openRiskStore(':memory:');
       engine = createRiskEngine({ config, store: riskStore, haltFile, now: () => NOW });

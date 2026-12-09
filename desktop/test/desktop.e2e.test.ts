@@ -118,7 +118,7 @@ function recordedRun(root: string) {
   };
   const config = path.join(root, "config");
   fs.mkdirSync(config, { recursive: true });
-  for (const file of ["risk.json", "llm.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
+  for (const file of ["risk.json", "llm.json", "schedule.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
   // The recorded clock stands still at 14:45, after the US plan's 14:00-14:30 window, so the scratch
   // planner config widens that window to an hour for the first tick to write the plan.
   const planner = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
@@ -134,6 +134,7 @@ function recordedRun(root: string) {
       "--risk-config", path.join(config, "risk.json"),
       "--planner-config", path.join(config, "planner.json"),
       "--llm-config", path.join(config, "llm.json"),
+      "--schedule-config", path.join(config, "schedule.json"),
       "--max-order-cents", "1000",
       "--fixtures", fixturesPath,
     ],
@@ -435,6 +436,36 @@ test("desktop window drives every screen and control through its own engine", { 
   }
   await screen(page, "Models");
 
+  // Intent: the captain's ask that the user sets the decision schedule as a cron schedule in a friendly
+  // editor, twice a day by default, checked before it is saved. The recorded run decides on every check.
+  await screen(page, "Schedule");
+  await page.locator("[data-testid=schedule-reading]").waitFor();
+  assert.equal(await page.locator("[data-testid=schedule-running]").innerText(), "Every 30-second check while a market is open");
+  assert.equal(await page.locator("#schedule-preset").inputValue(), "every-check");
+  await page.selectOption("#schedule-preset", "twice-daily");
+  await page.waitForFunction(() => /^At 11:00 and 15:00, Monday to Friday/.test(document.querySelector("[data-testid=schedule-reading]")?.textContent ?? ""));
+  assert.equal(await page.locator("#schedule-cron").inputValue(), "0 11,15 * * 1-5");
+  assert.equal(await page.locator("[data-testid=schedule-next] tbody tr").count(), 6);
+  await shot(page, "schedule");
+  // A cron that fires every 15 minutes is refused, and Save stays off.
+  await page.fill("#schedule-cron", "*/15 9-16 * * 1-5");
+  await page.locator("[data-testid=schedule-error]").first().waitFor();
+  assert.match(await page.locator("[data-testid=schedule-error]").first().innerText(), /15 minutes apart.*clause 23\.1\(e\)/);
+  assert.equal(await page.locator("#schedule-preset").inputValue(), "custom");
+  assert.equal(await page.locator("#schedule-save").isDisabled(), true);
+  await shot(page, "schedule-refused");
+  await page.fill("#schedule-cron", "30 14 * * 1-5");
+  await page.waitForFunction(() => document.querySelector("[data-testid=schedule-error]") === null && (document.querySelector("[data-testid=schedule-reading]")?.textContent ?? "").startsWith("At 14:30, Monday to Friday"));
+  await page.click("#schedule-save");
+  await idle(page);
+  assert.equal(await page.locator("#notice").innerText(), "Saved schedule.json. Restart the engine to use it.");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(run.config, "schedule.json"), "utf8")), { mode: "cron", cron: "30 14 * * 1-5", timeZone: "market" });
+  await page.click("#schedule-restart");
+  await idle(page);
+  await page.waitForFunction(() => (document.querySelector("[data-testid=schedule-running]")?.textContent ?? "").startsWith("At 14:30, Monday to Friday"), undefined, { timeout: 30_000 });
+  await shot(page, "schedule-saved");
+
+  await screen(page, "Models");
   // A route npm start would refuse is refused here too, and nothing is written.
   const llmBefore = fs.readFileSync(path.join(run.config, "llm.json"), "utf8");
   await page.fill("[aria-label='analyst model']", "");

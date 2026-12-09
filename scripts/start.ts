@@ -7,6 +7,7 @@ import { assertFixturesDataDir, createRuntime, EngineLockedError } from '../src/
 import { DEFAULT_LLM_CONFIG_PATH } from '../src/llm/config.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH } from '../src/planner/config.ts';
 import { DEFAULT_CONFIG_PATH } from '../src/risk/config.ts';
+import { DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
 
 const { values } = parseArgs({
   options: {
@@ -14,6 +15,7 @@ const { values } = parseArgs({
     port: { type: 'string', default: process.env.PORT ?? '3000' },
     'risk-config': { type: 'string', default: DEFAULT_CONFIG_PATH },
     'planner-config': { type: 'string', default: DEFAULT_PLANNER_CONFIG_PATH },
+    'schedule-config': { type: 'string', default: DEFAULT_SCHEDULE_CONFIG_PATH },
     'max-order-cents': { type: 'string' },
     fixtures: { type: 'string' },
   },
@@ -34,6 +36,7 @@ const runtime = await createRuntime({
   riskConfigPath: values['risk-config'],
   plannerConfigPath: values['planner-config'],
   llmConfigPath: DEFAULT_LLM_CONFIG_PATH,
+  scheduleConfigPath: values['schedule-config'],
   maxOrderCents: values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null,
   fixturesPath: values.fixtures,
 }).catch((error: unknown) => {
