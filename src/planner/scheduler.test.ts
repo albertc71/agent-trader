@@ -178,13 +178,17 @@ test('Formal schedule: across every day of 2026 to 2028 a London, Tokyo or Honol
     return { wrong: wrong.slice(0, 20), planned };
   };
 
+  const windows = {
+    // London, the shipped 07:30 window: each plan is saved under its own date.
+    london: await check(shipped, atLondon, date => date),
+    // Tokyo keeps +09:00 all year, so 07:29 to 08:00 there is 22:29 to 23:00 UTC on the day before, still
+    // that day in London in winter and in summer.
+    tokyo: await check(withUkWindow(shipped, 'Asia/Tokyo', '07:30'), atOffset('+09:00'), date => shift(date, -1)),
+    // Honolulu keeps -10:00 all year, so 21:29 to 22:00 there is 07:29 to 08:00 UTC on the day after: the
+    // plan made on a Monday evening in Honolulu is Tuesday's London plan.
+    honolulu: await check(withUkWindow(shipped, 'Pacific/Honolulu', '21:30'), atOffset('-10:00'), date => shift(date, 1)),
+  };
   // 2026 to 2028 hold 782 Mondays to Fridays on any clock, and each gets one plan.
-  // London, the shipped 07:30 window: each plan is saved under its own date.
-  assert.deepEqual(await check(shipped, atLondon, date => date), { wrong: [], planned: 782 });
-  // Tokyo keeps +09:00 all year, so 07:29 to 08:00 there is 22:29 to 23:00 UTC on the day before, still
-  // that day in London in winter and in summer.
-  assert.deepEqual(await check(withUkWindow(shipped, 'Asia/Tokyo', '07:30'), atOffset('+09:00'), date => shift(date, -1)), { wrong: [], planned: 782 });
-  // Honolulu keeps -10:00 all year, so 21:29 to 22:00 there is 07:29 to 08:00 UTC on the day after: the plan
-  // made on a Monday evening in Honolulu is Tuesday's London plan.
-  assert.deepEqual(await check(withUkWindow(shipped, 'Pacific/Honolulu', '21:30'), atOffset('-10:00'), date => shift(date, 1)), { wrong: [], planned: 782 });
+  const onePlanEach = { wrong: [], planned: 782 };
+  assert.deepEqual(windows, { london: onePlanEach, tokyo: onePlanEach, honolulu: onePlanEach });
 });
