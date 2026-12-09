@@ -638,6 +638,7 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
   }
 });
 
+// Intent: npm start runs the trader on recorded answers, without keys, and serves its dashboard on 127.0.0.1 (README).
 test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.0.0.1 dashboard', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-cli-'));
   const fxPath = join(dir, 'fixtures.json');
@@ -694,7 +695,9 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
   try {
     const url = await new Promise<string>((resolve, reject) => {
       let out = '';
-      const timer = setTimeout(() => reject(new Error(`Timed out waiting for dashboard URL. Output: ${out}`)), 8000);
+      // A start takes 3 to 6 s alone on a Windows PC and over 8 s while npm test runs other files beside it,
+      // before printing anything; the wait only bounds a start that hangs.
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for dashboard URL. Output: ${out}`)), 30_000);
       child.stdout.on('data', chunk => {
         out += chunk.toString();
         const match = out.match(/http:\/\/127\.0\.0\.1:\d+/);
