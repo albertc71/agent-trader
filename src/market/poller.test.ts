@@ -666,7 +666,7 @@ test('Formal quote timing: a round 30 s after the round that last read quotes re
           const before = quoteReads;
           await poller.runDue();
           const read = quoteReads > before;
-          const expected = lastQuoteRound === null || at - lastQuoteRound >= QUOTE_ROUND_MS;
+          const expected: boolean = lastQuoteRound === null || at - lastQuoteRound >= QUOTE_ROUND_MS;
           assert.equal(read, expected, `${fresh ? 'fresh' : 'warm'} start; searches answer ${searchMs} ms after ${syncMs} ms of synchronous start; quotes answer after ${ratesMs} ms; round ${index + 1} at +${(at - start) / 1000} s`);
           rounds++;
           if (read) { quoting++; lastQuoteRound = at; } else quiet++;
