@@ -211,7 +211,7 @@ export function describeCron(cron: Cron): string {
   else if (minutes.length === 60) time = `Every minute during ${runs(hours, h => `${two(h)}:00-${two(h)}:59`)}`;
   else if (hours.length === 24) time = `Every hour at ${list(minutes.map(m => `:${two(m)}`))}`;
   else if (minutes.length * hours.length <= 6) time = `At ${list(hours.flatMap(h => minutes.map(m => `${two(h)}:${two(m)}`)))}`;
-  else time = `At ${list(minutes.map(m => `:${two(m)}`))} past each hour from ${two(hours[0])}:00 to ${two(hours[hours.length - 1])}:00 (${hours.length} hours)`;
+  else time = `At ${list(minutes.map(m => `:${two(m)}`))} past each hour of ${runs(hours, h => `${two(h)}:00`)} (${hours.length} hours)`;
   const weekdays = sorted(cron.weekdays);
   const weekdayText = weekdays.length === 5 && weekdays.join() === '1,2,3,4,5' ? 'Monday to Friday' : runs(weekdays, d => WEEKDAY_WORDS[d]);
   const dayText = `on day ${runs(sorted(cron.days), String)} of the month`;

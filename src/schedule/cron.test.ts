@@ -63,4 +63,7 @@ test('Spec cron: the editor reads a schedule back in plain words', () => {
   assert.equal(describeCron(parseCron('0 10-15 * * 1-5')), 'At 10:00, 11:00, 12:00, 13:00, 14:00 and 15:00, Monday to Friday');
   assert.equal(describeCron(parseCron('0 9 1,15 * *')), 'At 09:00, on day 1 and 15 of the month');
   assert.equal(describeCron(parseCron('0 12 * 1-3 1,3,5')), 'At 12:00, Monday, Wednesday and Friday, in January to March');
+  // Hours with a gap read as their runs, so the reading never names an hour the cron skips.
+  assert.equal(describeCron(parseCron('0,30 8-12,14-16 * * 1-5')), 'At :00 and :30 past each hour of 08:00 to 12:00 and 14:00 to 16:00 (8 hours), Monday to Friday');
+  assert.equal(describeCron(parseCron('15 9-16 * * 1-5')), 'At :15 past each hour of 09:00 to 16:00 (8 hours), Monday to Friday');
 });
