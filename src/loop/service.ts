@@ -843,7 +843,14 @@ export function createTradingService(options: TradingServiceOptions) {
         const plans = { uk: planEntries.uk?.plan ?? null, us: planEntries.us?.plan ?? null };
         const planSeqs = { uk: planEntries.uk?.seq ?? null, us: planEntries.us?.seq ?? null };
 
-        if (!pausedFor) await screenChartsWithJev(plans, new Map([...decided].map(([symbol, due]) => [symbol, due.snapshot])));
+        // A stock the churn brakes hold gets no chart screen: no buy of it could pass gate 9 this check.
+        const screened = new Map<string, Snapshot>();
+        for (const [symbol, due] of decided) {
+          const instrumentId = due.snapshot.instrumentId;
+          if (instrumentId !== null && riskEngine.buyBrakeHold(symbol, broker.key(instrumentId), since => journal.tradeHistory(since)) !== null) continue;
+          screened.set(symbol, due.snapshot);
+        }
+        if (!pausedFor) await screenChartsWithJev(plans, screened);
 
         // 5. Evaluate strategy rules -> sizer -> 9 risk gates -> journal/broker, for the stocks decided.
         if (valuationComplete) {

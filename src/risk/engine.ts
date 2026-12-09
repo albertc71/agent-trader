@@ -514,6 +514,18 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     }
   }
 
+  // Why gate 9 would hold a buy of the stock now, read as check() reads it, or null when it would not.
+  // The loop asks before it spends a Jev chart screen on a stock no buy of could pass.
+  function buyBrakeHold(symbol: string, instrument: InstrumentKey, readHistory: (since: string) => TradeHistory): string | null {
+    const at = now();
+    const since = new Date(at.getTime() - HISTORY_LOOKBACK_MS).toISOString();
+    let history: TradeHistory;
+    try { history = readHistory(since); } catch { return 'The journal\'s closes cannot be read'; }
+    const orders = store.approvedOrders(symbol, since);
+    return buyBrake({ instrument, orderTimes: orders.map(order => order.at),
+      closeOrderTimes: orders.filter(order => order.kind === 'close').map(order => order.at), history, now: at });
+  }
+
   function decideInside(proposal: Proposal, given: CheckInputs, readPending: (() => PendingOpen[]) | null, readHistory: ((since: string) => TradeHistory) | null): Decision {
     const at = now();
     const day = londonDate(at);
@@ -759,7 +771,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     return { approved: true as const, intent };
   }
 
-  return { check, checkClose, placeBuy, placeClose, placeCancel, markEquity, restart, killSwitch, setKillSwitch, flatten, setFlatten, events: store.events };
+  return { check, checkClose, placeBuy, placeClose, placeCancel, buyBrakeHold, markEquity, restart, killSwitch, setKillSwitch, flatten, setFlatten, events: store.events };
 }
 
 export type RiskEngine = ReturnType<typeof createRiskEngine>;

@@ -492,6 +492,24 @@ test('Spec decision freshness: a decision 3.5 minutes after the fire sends Jev t
   });
 });
 
+// Intent: a Jev chart screen is not spent on a stock the churn brakes hold, since no buy of it could pass
+// gate 9. A close of AAPL approved at 13:30 UTC holds re-entry until 17:30, past the 16:00 fire.
+test('Spec brake hold: at a fire inside the 4-hour wait after a close, the stock is decided without a Jev chart screen or an order', async () => {
+  const clock = { nowMs: Date.parse('2026-12-07T16:00:30.000Z') };
+  const orders: { limitRate: number }[] = [];
+  const sent: { state: { buckets: { quote: string } } }[] = [];
+  const broker = timedBroker({ clock, delay: () => 250, ask: () => 205.4, isOpen: () => true, priorHigh: () => 202, orders });
+  await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null,
+    extra: { jevScreener: chartJev(sent), schedule: DEFAULT_SCHEDULE } },
+  async ({ service, plannerStore, loopStore, riskStore }) => {
+    plannerStore.savePlan(AAPL_BREAKOUT_PLAN);
+    riskStore.logEvent(new Date('2026-12-07T13:30:00.000Z'), { kind: 'approve', gate: 8, gateName: 'order shape', limit: 'close', symbol: 'AAPL', beforeCents: 0, afterCents: 0, detail: null });
+    await service.tick();
+    assert.equal(loopStore.lastDecision('AAPL')?.fireAt, '2026-12-07T16:00:00.000Z');
+    assert.deepEqual([sent.length, orders.length], [0, 0]);
+  });
+});
+
 // Intent: on New York exchange holidays and early-close days no US buy goes out outside that day's actual
 // trading hours. eToro calls AAPL tradable throughout, as its live search did after New York's close on
 // 7 Dec 2026; NYSE closes at 13:00 on Thursday 24 Dec 2026 and all day on Friday 25 Dec.
