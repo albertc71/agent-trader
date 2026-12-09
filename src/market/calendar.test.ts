@@ -2,26 +2,15 @@
 // trading hours, in New York and in London, and the market indicators measure the regular session by
 // those hours, so session figures and volume history leave out the extended-hours bars after an early
 // close.
-// New York's days are NYSE's own, as published (test-nyse-days.ts).
-// London's days are LSE's own: its Business days page
-// (https://www.londonstockexchange.com/equities-trading/business-days), read on 8 Dec 2026, lists these
-// holidays and these half days, whose closing process starts at 12:30, from 24 Dec 2026 to the end of 2028.
-// LSE closes on England and Wales' bank holidays, and GOV.UK's list (https://www.gov.uk/bank-holidays),
-// read the same day, gives those of 2026 before 24 Dec.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeIndicators } from './indicators.ts';
 import { inRegularHours } from './sessions.ts';
 import type { StoredCandle } from './store.ts';
+import { LSE_HALF_DAYS, LSE_HOLIDAYS } from './test-lse-days.ts';
 import { NYSE_EARLY_CLOSES, NYSE_HOLIDAYS } from './test-nyse-days.ts';
 import type { Market } from '../watchlist.ts';
 
-const LSE_HOLIDAYS = [
-  '2026-01-01', '2026-04-03', '2026-04-06', '2026-05-04', '2026-05-25', '2026-08-31', '2026-12-25', '2026-12-28',
-  '2027-01-01', '2027-03-26', '2027-03-29', '2027-05-03', '2027-05-31', '2027-08-30', '2027-12-27', '2027-12-28',
-  '2028-01-03', '2028-04-14', '2028-04-17', '2028-05-01', '2028-05-29', '2028-08-28', '2028-12-25', '2028-12-26',
-];
-const LSE_HALF_DAYS = ['2026-12-24', '2026-12-31', '2027-12-24', '2027-12-31', '2028-12-22', '2028-12-29'];
 // Each city's clock changes, in UTC: New York 02:00 EST to EDT in March and 02:00 EDT back to EST in
 // November; London at 01:00 UTC, GMT to BST and back, on the last Sundays of March and October.
 const NEW_YORK_SUMMER = [
