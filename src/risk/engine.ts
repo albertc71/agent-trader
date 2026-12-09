@@ -784,7 +784,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // reason it returns, or a failure, blocks the buy and gives its slot and reservation back. A Real
   // engine asks the venue's costs there, and checks a person's approval.
   async function placeBuy(journal: Pick<Journal, 'openExposure' | 'submitOpen' | 'tradeHistory'>, broker: Pick<BrokerAdapter, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending' | 'history'>,
-    beforeSend?: (order: OpenOrder, costCents: number) => Promise<SendCheck>) {
+    beforeSend?: (order: OpenOrder, costCents: number) => Promise<SendCheck>, preSendCheck?: () => boolean) {
     const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account), since => journal.tradeHistory(since));
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
@@ -800,7 +800,15 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     }
     const checks = buyGuard({ symbol: proposal.symbol, day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7) });
     const inTime = approvedUntil(check);
-    const guard = () => { checks(); inTime(); };
+    const guard = () => {
+      checks(); inTime();
+      if (preSendCheck) {
+        let allowed = false;
+        try { allowed = preSendCheck() === true; } catch { /* unreadable evidence refuses the write */ }
+        if (!allowed) throw new NotSentError('Licensed feed evidence changed before the order write');
+        checks(); inTime();
+      }
+    };
     // The journal names the saved intent's id as the request id; its cost is saved under it, and the
     // buy's reservation passed to it, before anything is written, or the order is not sent.
     const intent = await submitApproved(approval, notSent => journal.submitOpen({

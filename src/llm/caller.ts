@@ -13,6 +13,9 @@ import type { Route } from './config.ts';
 import { costMicros, isFableModel, ModelPolicyError, worstCaseCallMicros } from './models.ts';
 import { HttpStatusError, sendChatCompletions, sendGemini, sendResponses, WireError } from './http.ts';
 import type { FetchLike, WireRequest, WireResult } from './http.ts';
+import { FeedClearanceError } from '../market/clearance.ts';
+import type { FeedDataset } from '../market/clearance.ts';
+import type { BoundDeployment } from '../market/deployment-binding.ts';
 
 export interface LlmCall {
   role: string;
@@ -54,6 +57,7 @@ export interface LlmCallerOptions {
   sendPlanCli?: SendPlanCli;
   sendApi?: typeof sendWithClaudeApi;
   fetch?: FetchLike;
+  licensed?: { binding: BoundDeployment; datasets: readonly FeedDataset[] };
 }
 
 // A redirect would carry the key header, and the body on a 307 or 308, to an address the config
@@ -156,6 +160,9 @@ export function createLlmCaller(options: LlmCallerOptions) {
   async function call(spec: LlmCall): Promise<LlmReply> {
     if (!Object.hasOwn(options.routes, spec.role)) throw new LlmError(`No route for role ${spec.role}`);
     const route = options.routes[spec.role];
+    if (options.licensed && (route.provider !== 'anthropic-api' || options.sendApi)) {
+      throw new FeedClearanceError('Licensed feed data cannot use this model route');
+    }
     const signal = options.signal
       ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)])
       : AbortSignal.timeout(options.timeoutMs);
@@ -212,6 +219,7 @@ export function createLlmCaller(options: LlmCallerOptions) {
         effort: route.effort,
         timeoutMs: options.timeoutMs,
         signal: options.signal,
+        licensed: options.licensed,
       });
       checkAnswerer(route, res.model);
       return res;

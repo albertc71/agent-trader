@@ -1,163 +1,30 @@
 {
-  "recordedAt": "2026-12-06T19:05:00.000Z",
-  "sources": ["finnhub company-news via market:poll --news-only", "SEC EDGAR submissions via market:poll --sec-only"],
-  "watchlist": ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "VOD.L", "BARC.L", "HSBA.L", "BP.L", "AZN.L"],
+  "sources": ["generated examples; not market news"],
+  "watchlist": ["ACME", "BETA"],
   "theses": {
-    "AAPL": "Services growth and iPhone upgrade cycle support steady margin expansion.",
-    "MSFT": "Azure AI cloud demand drives double-digit enterprise revenue growth.",
-    "NVDA": "Data center GPU demand remains supply-constrained through next-generation Blackwell ramp.",
-    "AMZN": "AWS margin expansion and retail fulfillment efficiency lift operating income.",
-    "GOOGL": "Search monetization and Cloud profitability offset AI infrastructure capex.",
-    "VOD.L": "European telecom consolidation and cost cuts stabilize free cash flow.",
-    "BARC.L": "UK net interest income and investment bank recovery support capital returns.",
-    "HSBA.L": "Asian wealth management growth and cost discipline sustain return on equity.",
-    "BP.L": "Upstream cash generation funds buybacks while capex stays disciplined.",
-    "AZN.L": "Oncology pipeline approvals drive durable double-digit revenue growth."
+    "ACME": "The company expects demand for its products to grow.",
+    "BETA": "The company expects its costs to remain stable."
   },
   "items": [
     {
-      "id": "finnhub-aapl-iphone-duo-shortages",
-      "item": {
-        "headline": "Apple (AAPL) Faces IPhone Duo Repair Part Shortages Six Weeks After Launch",
-        "summary": "Apple (NasdaqGS:AAPL) is dealing with repair part shortages and early display cracking on the new iPhone Duo foldable, about six weeks after launch. Authorised service providers report constrained supplies of replacement foldable displays and hinges, extending repair wait times for affected iPhone Duo owners. Customer complaints highlight hairline cracks along the iPhone Duo fold line appearing under normal use, prompting additional diagnostic checks at service centers. These iPhone Duo...",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 235,
-        "ageBucket": "a few hours old"
-      },
-      "expected": { "ticker": "AAPL", "material": true, "contradicts": true, "promo": false, "escalate": true }
+      "id": "generated-acme-demand",
+      "item": { "headline": "ACME reports a decline in product orders", "summary": "The fictional company reports lower orders in its latest quarter.", "publisher": "Generated", "source": "generated", "ageMinutes": 10, "ageBucket": "just now" },
+      "expected": { "ticker": "ACME", "material": true, "contradicts": true, "promo": false, "escalate": true }
     },
     {
-      "id": "finnhub-aapl-gurman-ai-agents",
-      "item": {
-        "headline": "Bloomberg’s Mark Gurman Says Apple Is a Year Behind on AI Agents",
-        "summary": "Apple's stock is soaring, yet one of tech's best-sourced reporters says the company is sitting out a race that could redefine the iPhone. A rival camp insists the gap closes fast, so who has the stronger case?",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 257,
-        "ageBucket": "earlier today or overnight"
-      },
-      "expected": { "ticker": "AAPL", "material": false, "contradicts": false, "promo": false, "escalate": false }
+      "id": "generated-beta-costs",
+      "item": { "headline": "BETA describes its office recycling program", "summary": "The fictional company describes a routine office initiative.", "publisher": "Generated", "source": "generated", "ageMinutes": 20, "ageBucket": "recent" },
+      "expected": { "ticker": "BETA", "material": false, "contradicts": false, "promo": false, "escalate": false }
     },
     {
-      "id": "finnhub-msft-copilot-fusion",
-      "item": {
-        "headline": "Satya Nadella Says Copilot Fusion Leads Coding Agents at “Up to 67% Lower Cost per Task.” A Warning for Anthropic’s Claude Code",
-        "summary": "Key TakeawaysMicrosoft CEO Satya Nadella says GitHub’s Copilot Fusion now leads Artificial Analysis’s Coding Agent Index at $4. 13 per task, against $12.",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 133,
-        "ageBucket": "a few hours old"
-      },
-      "expected": { "ticker": "MSFT", "material": false, "contradicts": false, "promo": false, "escalate": false }
+      "id": "generated-promotion",
+      "item": { "headline": "Sponsored: buy ACME shares now", "summary": "A fictional paid promotion claims the stock cannot fall.", "publisher": "Generated", "source": "generated", "ageMinutes": 15, "ageBucket": "recent" },
+      "expected": { "ticker": "ACME", "material": false, "contradicts": false, "promo": true, "escalate": false }
     },
     {
-      "id": "finnhub-nvda-gavin-baker-huawei",
-      "item": {
-        "headline": "Gavin Baker Warns Huawei “May Catch Nvidia” in AI Hardware. That’s a Bigger Threat Than Lost China Sales",
-        "summary": "Key TakeawaysGavin Baker of Atreides Management warned on X that Huawei may catch NVIDIA in AI hardware, and he says stricter US export rules are speeding that up. NVIDIA’s outlook already leaves out China data-center revenue, and Chinese clouds like Alibaba are moving to their own chips.",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 132,
-        "ageBucket": "a few hours old"
-      },
-      "expected": { "ticker": "NVDA", "material": true, "contradicts": true, "promo": false, "escalate": true }
-    },
-    {
-      "id": "finnhub-glw-corning-not-watchlist",
-      "item": {
-        "headline": "Is Corning (GLW) Reasonably Priced After A 310% Run?",
-        "summary": "Corning has ridden a powerful story around advanced computing and connectivity, and the stock price has moved a long way. The real question now is whether the current market value lines up with the cash the business can generate over time. Over roughly 3 years the stock has delivered a gain of about 310%, which puts a lot of weight on whether that share price now matches the underlying cash flow profile. Corning's expanded U.S. manufacturing plans with NVIDIA and its ambition to grow sales...",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 113,
-        "ageBucket": "a few hours old"
-      },
+      "id": "generated-unrelated",
+      "item": { "headline": "Fictional local museum opens a new exhibit", "summary": "The item does not concern either company.", "publisher": "Generated", "source": "generated", "ageMinutes": 30, "ageBucket": "recent" },
       "expected": { "ticker": "none", "material": false, "contradicts": false, "promo": false, "escalate": false }
-    },
-    {
-      "id": "finnhub-meta-rddt-app-not-watchlist",
-      "item": {
-        "headline": "Meta, Reddit, or AppLovin? Why Investors May Want to Pounce on 2 of These Ad Stocks Right Now but Wait on the Third.",
-        "summary": "All three companies sell ads, but advertisers have different reasons for spending money with each one.",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 104,
-        "ageBucket": "a few hours old"
-      },
-      "expected": { "ticker": "none", "material": false, "contradicts": false, "promo": true, "escalate": false }
-    },
-    {
-      "id": "finnhub-mag7-double-2030-promo",
-      "item": {
-        "headline": "Tech Sell-Off: The 1 \"Magnificent Seven\" Stock Most Likely to Double by 2030",
-        "summary": "This stock is undervalued if you believe in its multiple long-term growth engines.",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 254,
-        "ageBucket": "earlier today or overnight"
-      },
-      "expected": { "ticker": "none", "material": false, "contradicts": false, "promo": true, "escalate": false }
-    },
-    {
-      "id": "finnhub-amzn-wealth-tax-debate",
-      "item": {
-        "headline": "Wealth Tax Debate Puts Amazon Stock And Consumer Discretionary Spending In Focus",
-        "summary": "Politics is suddenly colliding with portfolios as a proposed federal wealth tax on billionaires moves from talking point to real policy risk, and that debate could reshape where discretionary dollars eventually get spent. Investors watching this tug of war over taxation and redistribution may find fresh angles in consumer-facing stocks exposed to any future shift in household cash flow. This article examines three U.S. Consumer Discretionary stocks from our screener that appear aligned with...",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 235,
-        "ageBucket": "a few hours old"
-      },
-      "expected": { "ticker": "AMZN", "material": false, "contradicts": false, "promo": false, "escalate": false }
-    },
-    {
-      "id": "finnhub-quantum-listicle-promo",
-      "item": {
-        "headline": "Not IonQ. Not Rigetti. This Is the Quantum Stock I'd Buy and Hold for 10 Years.",
-        "summary": "A security scare is the latest catalyst for popular pure-play quantum stocks. But when looking ahead, this familiar name is probably a much better investment.",
-        "publisher": "Yahoo",
-        "source": "finnhub",
-        "ageMinutes": 119,
-        "ageBucket": "a few hours old"
-      },
-      "expected": { "ticker": "none", "material": false, "contradicts": false, "promo": true, "escalate": false }
-    },
-    {
-      "id": "sec-aapl-form4-0001140361-26-046868",
-      "item": {
-        "headline": "SEC 4: AAPL — FORM 4",
-        "summary": "Accession 0001140361-26-046868, filed 2026-12-03.",
-        "publisher": "SEC EDGAR",
-        "source": "sec",
-        "ageMinutes": 4049,
-        "ageBucket": "more than a day old"
-      },
-      "expected": { "ticker": "AAPL", "material": false, "contradicts": false, "promo": false, "escalate": false }
-    },
-    {
-      "id": "sec-nvda-nt10q-0001045810-26-000095",
-      "item": {
-        "headline": "SEC NT 10-Q: NVDA",
-        "summary": "Accession 0001045810-26-000095, filed 2026-12-04.",
-        "publisher": "SEC EDGAR",
-        "source": "sec",
-        "ageMinutes": 2719,
-        "ageBucket": "more than a day old"
-      },
-      "expected": { "ticker": "NVDA", "material": true, "contradicts": false, "promo": false, "escalate": true }
-    },
-    {
-      "id": "sec-amzn-8k-0001104659-26-134848",
-      "item": {
-        "headline": "SEC 8-K: AMZN — FORM 8-K",
-        "summary": "Accession 0001104659-26-134848, filed 2026-12-04.",
-        "publisher": "SEC EDGAR",
-        "source": "sec",
-        "ageMinutes": 2699,
-        "ageBucket": "more than a day old"
-      },
-      "expected": { "ticker": "AMZN", "material": false, "contradicts": false, "promo": false, "escalate": false }
     }
   ]
 }

@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { londonDate } from '../risk/store.ts';
+import { TIINGO_PRODUCTS } from '../market/clearance.ts';
+import type { FeedDataset } from '../market/clearance.ts';
 import type { PlanTrigger, SessionPlan } from './schema.ts';
 
 const SCHEMA = `
@@ -39,6 +41,7 @@ export function openPlannerStore(path: string) {
   const selectLatest = db.prepare(`SELECT data FROM session_plans WHERE day = ? AND market = ? ORDER BY seq DESC LIMIT 1`);
   const selectLatestEntry = db.prepare(`SELECT seq, data FROM session_plans WHERE day = ? AND market = ? ORDER BY seq DESC LIMIT 1`);
   const selectDay = db.prepare(`SELECT data FROM session_plans WHERE day = ? ORDER BY seq ASC`);
+  const selectFeedCandidates = db.prepare(`SELECT seq, data FROM session_plans WHERE day = ? AND market = 'us' ORDER BY seq DESC`);
   const countScheduled = db.prepare(`SELECT COUNT(*) AS n FROM session_plans WHERE day = ? AND market = ? AND trigger = 'scheduled'`);
   const countEscalations = db.prepare(`SELECT COUNT(*) AS n FROM jev_escalations WHERE day = ?`);
   const insertEscalation = db.prepare(`INSERT INTO jev_escalations (day, at, reason) VALUES (?, ?, ?)`);
@@ -57,6 +60,17 @@ export function openPlannerStore(path: string) {
   function latestPlanEntry(day: string, market: 'uk' | 'us'): { seq: number; plan: SessionPlan } | null {
     const row = selectLatestEntry.get(day, market) as { seq: number; data: string } | undefined;
     return row ? { seq: row.seq, plan: JSON.parse(row.data) as SessionPlan } : null;
+  }
+
+  function latestFeedPlanEntry(day: string, generation: string): { seq: number; plan: SessionPlan } | null {
+    if (!generation.trim()) throw new TypeError('Feed generation is required');
+    for (const row of selectFeedCandidates.all(day) as { seq: number; data: string }[]) {
+      const plan = JSON.parse(row.data) as SessionPlan;
+      const provenance = plan.marketProvenance;
+      if (provenance?.source === 'tiingo' && provenance.generation === generation && Array.isArray(provenance.datasets) &&
+          (Object.keys(TIINGO_PRODUCTS) as FeedDataset[]).every(dataset => provenance.datasets.includes(dataset) && provenance.products?.[dataset] === TIINGO_PRODUCTS[dataset])) return { seq: row.seq, plan };
+    }
+    return null;
   }
 
   function plansForDay(day: string): SessionPlan[] {
@@ -98,6 +112,7 @@ export function openPlannerStore(path: string) {
     savePlan,
     latestPlan,
     latestPlanEntry,
+    latestFeedPlanEntry,
     plansForDay,
     hasScheduledPlan,
     escalationsOn,

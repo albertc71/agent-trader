@@ -1,14 +1,15 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { Entry } from '@napi-rs/keyring';
 import { readTypesafeKey } from '../src/secrets.ts';
 import { loadRiskConfig } from '../src/risk/config.ts';
 import { createJevClient, createJevScreener } from '../src/jev/client.ts';
 import { runCalibration } from '../src/jev/calibrate.ts';
+import { readFeedPolicy } from '../src/market/feed-policy.ts';
 import type { CalibrationItem } from '../src/jev/calibrate.ts';
 
-// Runs Jev news-screening calibration on real Finnhub and SEC EDGAR items recorded for the
-// watchlist, sweeping candidate thresholds and printing confusion counts and token cost.
+// Sweeps screening thresholds against generated examples; the result is not a real-world calibration.
 
 interface Fixture {
   watchlist: string[];
@@ -16,10 +17,9 @@ interface Fixture {
   items: CalibrationItem[];
 }
 
-function argValue(flag: string): string | null {
-  const index = process.argv.indexOf(flag);
-  return index >= 0 && index + 1 < process.argv.length ? process.argv[index + 1] : null;
-}
+const { values } = parseArgs({ options: { data: { type: 'string', default: 'data' }, fixture: { type: 'string' }, out: { type: 'string' } } });
+const feedPolicy = readFeedPolicy(values.data);
+if (feedPolicy.source === 'tiingo' && values.fixture) throw new Error('Licensed feed calibration accepts only the built-in generated fixture');
 
 const key = readTypesafeKey(Entry, process.env);
 if (!key) {
@@ -28,8 +28,8 @@ if (!key) {
 }
 
 const riskConfig = loadRiskConfig();
-const fixturePath = argValue('--fixture') ?? fileURLToPath(new URL('../src/fixtures/jev-calibration-items.json', import.meta.url));
-const outPath = argValue('--out');
+const fixturePath = values.fixture ?? fileURLToPath(new URL('../src/fixtures/jev-calibration-items.json', import.meta.url));
+const outPath = values.out;
 const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as Fixture;
 
 const client = createJevClient({ apiKey: key });

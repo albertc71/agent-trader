@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { londonDate } from '../risk/store.ts';
 import type { Snapshot, TaggedItem } from '../market/snapshot.ts';
 import { RATINGS } from '../risk/config.ts';
@@ -15,6 +16,12 @@ import type { CliProgram, CliState } from './cli-process.ts';
 import { isPlanCli, PLAN_CLIS } from './subscription-clis.ts';
 import type { PlanCli, SendPlanCli } from './subscription-clis.ts';
 import { buildJevFallbackPlan } from './jev-fallback.ts';
+import { FeedClearanceError, isFeedClearanceError, TIINGO_PRODUCTS } from '../market/clearance.ts';
+import { isFeedSnapshot } from '../market/feed-snapshot.ts';
+import { ageBucket } from '../market/buckets.ts';
+import type { buildFeedSnapshot } from '../market/feed-snapshot.ts';
+import type { FeedDataset } from '../market/clearance.ts';
+import type { BoundDeployment } from '../market/deployment-binding.ts';
 import type { JevSignal } from './jev-fallback.ts';
 import {
   emptyUsage,
@@ -101,6 +108,7 @@ export function buildAnalystContext(snapshots: Snapshot[], jevSignals?: Record<s
   const payload = snapshots.map(snap => ({
     symbol: snap.symbol,
     market: snap.market,
+    ...('marketProvenance' in snap ? { marketProvenance: snap.marketProvenance } : {}),
     at: snap.at,
     session: snap.session,
     indicators: snap.indicators,
@@ -269,6 +277,7 @@ export interface RunSessionPlanOptions {
   sendPlanCli?: SendPlanCli;
   readLlmKey?: (route: Route) => string | null;
   fetch?: FetchLike;
+  licensedFeed?: { binding: BoundDeployment; generation: string; datasets: readonly FeedDataset[]; snapshots: readonly ReturnType<typeof buildFeedSnapshot>[] };
 }
 
 const PLANNER_ROLES = ['analyst', 'researcher', 'manager'] as const;
@@ -301,6 +310,9 @@ async function readyPlanClis(options: RunSessionPlanOptions, providers: PlanCli[
 async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'us'): Promise<AgentCaller> {
   const llm = options.llmConfig ?? loadLlmConfig();
   const routes = requireRoutes(llm, PLANNER_ROLES);
+  if (options.licensedFeed && Object.values(routes).some(route => route.provider !== 'anthropic-api')) {
+    throw new FeedClearanceError('Licensed feed data cannot use this model route');
+  }
   if (!options.readLlmKey && Object.values(routes).some(route => route.needsKey)) {
     throw new Error('No Credential Manager reader was given for provider keys');
   }
@@ -322,11 +334,15 @@ async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'u
     sendPlanCli: options.sendPlanCli,
     sendApi: options.sendApi,
     fetch: options.fetch,
+    licensed: options.licensedFeed,
   });
 }
 
 async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, market: 'uk' | 'us'): Promise<AgentCaller> {
   const { config } = options;
+  if (options.licensedFeed && (mode === 'claude-cli' || options.sendApi)) {
+    throw new FeedClearanceError('Licensed feed data cannot use this model route');
+  }
   if (mode === 'providers') return providersCaller(options, market);
   if (mode === 'claude-cli') {
     const program = await readyClaude(options);
@@ -365,6 +381,7 @@ async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, 
         outputSchema: spec.outputSchema,
         timeoutMs: config.timeoutMs,
         signal: options.signal,
+        licensed: options.licensedFeed,
       };
       const res = await sendApi(apiSpec);
       return { text: res.text, usage: res.usage };
@@ -372,12 +389,44 @@ async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, 
   };
 }
 
+const feedPlans = new WeakSet<object>();
+
+export function isFeedPlan(plan: SessionPlan): boolean { return feedPlans.has(plan); }
+
+function freezePlan(value: unknown): void {
+  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return;
+  for (const child of Object.values(value)) freezePlan(child);
+  Object.freeze(value);
+}
+
 export async function runSessionPlan(options: RunSessionPlanOptions): Promise<SessionPlan> {
   const now = options.now ?? (() => new Date());
   const at = now();
   const date = options.date ?? londonDate(at);
   const generatedAt = at.toISOString();
-  const { config, market, trigger, snapshots, jevSignals } = options;
+  const { config, market, trigger, jevSignals } = options;
+  let snapshots = options.snapshots;
+  if (options.licensedFeed) {
+    const required: readonly FeedDataset[] = ['five-minute-bars', 'daily-bars', 'latest-price', 'company-news'];
+    const feed = options.licensedFeed;
+    if (market !== 'us' || snapshots.length || jevSignals || typeof feed.generation !== 'string' || !feed.generation.trim() || !feed.snapshots.length ||
+        required.some(dataset => !feed.datasets.includes(dataset)) ||
+        feed.snapshots.some(snapshot => !isFeedSnapshot(snapshot) || !snapshot.ready || snapshot.news === null ||
+          at.getTime() < Date.parse(snapshot.at) || at.getTime() - Date.parse(snapshot.at) >= 60_000)) {
+      throw new FeedClearanceError('Licensed planning requires complete, current US feed snapshots');
+    }
+    snapshots = feed.snapshots.map(snapshot => ({
+      symbol: snapshot.symbol, market: 'US', at: snapshot.at, instrumentId: null,
+      session: snapshot.session, indicators: snapshot.indicators, buckets: snapshot.buckets,
+      news: snapshot.news!.map(item => {
+        const minutes = Math.max(0, Math.floor((Date.parse(snapshot.at) - Date.parse(item.publishedAt)) / 60_000));
+        return { headline: item.headline, publisher: 'Tiingo', url: null, ageMinutes: minutes, age: ageBucket(minutes) };
+      }),
+      filings: 'No SEC filings supplied',
+      pricedAt: snapshot.pricedAt,
+      marketProvenance: { source: 'tiingo', generation: feed.generation, datasets: required, products: { ...TIINGO_PRODUCTS } },
+    }));
+  }
 
   const saveAndReturn = (plan: SessionPlan): SessionPlan => {
     options.store?.savePlan(plan);
@@ -385,6 +434,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
   };
 
   if (config.mode === 'jev-only') {
+    if (options.licensedFeed) throw new FeedClearanceError('Licensed feed data requires a cleared model route');
     return saveAndReturn(buildJevFallbackPlan({ date, market, generatedAt, trigger, snapshots, jevSignals, allowBuys: config.jevFallbackCanPermitBuys }));
   }
 
@@ -392,9 +442,14 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
   try {
     const caller = await modeCaller(options, mode, market);
     const plan = await runTradingAgentsPipeline({ caller, date, market, generatedAt, trigger, mode, snapshots, jevSignals });
-    return saveAndReturn(plan);
+    if (!options.licensedFeed) return saveAndReturn(plan);
+    const feedPlan: SessionPlan = { ...plan, marketProvenance: { source: 'tiingo', generation: options.licensedFeed.generation, planId: randomUUID(), datasets: [...options.licensedFeed.datasets], products: { ...TIINGO_PRODUCTS } } };
+    freezePlan(feedPlan);
+    feedPlans.add(feedPlan);
+    return saveAndReturn(feedPlan);
   } catch (error) {
-    if (options.signal?.aborted || !config.fallbackToJev) throw error;
+    if (options.licensedFeed) throw new FeedClearanceError('Licensed planning unavailable; no fallback was used');
+    if (options.signal?.aborted || !config.fallbackToJev || isFeedClearanceError(error)) throw error;
     return saveAndReturn(buildJevFallbackPlan({
       date,
       market,

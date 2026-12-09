@@ -1,6 +1,7 @@
 import { RATINGS } from '../risk/config.ts';
 import type { Rating } from '../risk/config.ts';
 import type { LlmPlannerMode, PlannerMode } from './config.ts';
+import type { FeedDataset } from '../market/clearance.ts';
 
 // Fixed menu of entry conditions a session plan may permit. The fast lane (Jev + code) checks
 // whether the live chart matches the permitted entry condition.
@@ -43,6 +44,7 @@ export interface SessionPlan {
   trigger: PlanTrigger;
   mode: PlannerMode;
   fallbackFrom?: LlmPlannerMode;
+  marketProvenance?: { source: 'tiingo'; generation: string; planId?: string; datasets: readonly FeedDataset[]; products: Readonly<Record<FeedDataset, string>> };
   marketView: string;
   noTradeReasons: string[];
   stocks: Record<string, PlannedStock>;

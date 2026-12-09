@@ -1,0 +1,42 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openFeedCopyRegistry } from './feed-copy-registry.ts';
+import { acquireEngineLock } from '../loop/engine-lock.ts';
+
+test('approved licensed-feed plan: purge registered generated copies without deleting execution state', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'feed-purge-'));
+  try {
+    const registry = openFeedCopyRegistry(dir);
+    const db = registry.registerSqlite('feed.sqlite');
+    const planner = registry.register('planner.sqlite');
+    const output = registry.register('output/run.txt');
+    const backup = registry.register('backups/feed.sqlite');
+    for (const path of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`, planner, output, backup]) writeFileSync(path, 'generated');
+    const risk = join(dir, 'risk.sqlite');
+    writeFileSync(risk, 'preserve execution state');
+    const lock = acquireEngineLock(dir);
+    assert.throws(() => registry.purge(), /Another trading engine/);
+    assert.equal(registry.isDisabled(), false);
+    assert.equal(existsSync(db), true);
+    lock.release();
+    const unregistered = join(dir, 'feed-data', 'unregistered.txt');
+    writeFileSync(unregistered, 'unregistered');
+    assert.throws(() => registry.purge(), /unregistered copy/);
+    assert.equal(registry.isDisabled(), true);
+    assert.throws(() => registry.register('new.sqlite'), /disabled after purge/);
+    assert.equal(existsSync(db), true);
+    assert.deepEqual(registry.inventory().find(entry => entry.name === 'unregistered.txt'), { name: 'unregistered.txt', registered: false });
+    registry.registerExisting('unregistered.txt');
+    assert.equal(registry.inventory().find(entry => entry.name === 'unregistered.txt')?.registered, true);
+    registry.purge();
+    assert.equal(existsSync(unregistered), false);
+    for (const path of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`, planner, output, backup]) assert.equal(existsSync(path), false);
+    assert.equal(readFileSync(risk, 'utf8'), 'preserve execution state');
+    assert.deepEqual(registry.list(), []);
+    registry.purge();
+    assert.throws(() => registry.register('../risk.sqlite'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
