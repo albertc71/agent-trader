@@ -171,29 +171,41 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   const spawned = once(child, "spawn");
   const closed = new Promise<void>((resolve) => child.once("close", resolve));
   const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+  const errors: unknown[] = [];
+  child.on("error", (error) => {
+    if (child.pid !== undefined) errors.push(error);
+  });
   let browser: Browser | undefined;
   let page: Page | undefined;
   let quitting: Promise<void> | undefined;
+  const disconnect = async () => {
+    if (!browser?.isConnected()) return;
+    try { await browser.close(); } catch (error) {
+      if (browser.isConnected()) throw error;
+    }
+  };
   const quit = () => quitting ??= waitFor("the app to quit", 120_000, (async () => {
-    if (running() && page && !page.isClosed()) await page.close({ runBeforeUnload: true });
-    if (browser?.isConnected()) await browser.close();
+    // Playwright's default close tolerates the target disappearing before Chromium replies.
+    if (running() && page && !page.isClosed()) await page.close();
+    await disconnect();
     // Electron can finish its quit handlers before Windows reports the child has closed.
     await closed;
     assert.equal(child.exitCode, 0, `Desktop app did not exit normally (signal: ${child.signalCode})`);
   })());
   t.after(async () => {
-    try {
-      if (page) await quit();
-    } finally {
+    const attempt = async (step: () => Promise<void>) => {
+      try { await step(); } catch (error) { errors.push(error); }
+    };
+    if (page && !quitting) await attempt(quit);
+    await attempt(async () => {
       if (running()) child.kill();
-      await waitFor("the desktop process to close", 10_000, closed);
-      try {
-        if (browser?.isConnected()) await browser.close();
-      } finally {
-        // Chromium subprocesses can still be releasing profile handles after Electron closes on Windows.
-        await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-      }
-    }
+      if (child.pid !== undefined) await waitFor("the desktop process to close", 10_000, closed);
+    });
+    await attempt(() => waitFor("the debugger to disconnect", 10_000, disconnect()));
+    // Chromium subprocesses can still be releasing profile handles after Electron closes on Windows.
+    await attempt(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "Desktop shutdown and cleanup failed");
   });
   await spawned;
   const endpoint = `http://127.0.0.1:${port}`;
