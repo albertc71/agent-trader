@@ -154,6 +154,8 @@ export interface DashboardState {
 
 const DEFAULT_TICK_MS = 30_000;
 const DEFAULT_META_REFRESH_MS = 5 * 60_000;
+// eToro reports fractional units as floating point, so held units are compared within this.
+const UNITS_TOLERANCE = 1e-6;
 
 export function createTradingService(options: TradingServiceOptions) {
   const {
@@ -453,11 +455,17 @@ export function createTradingService(options: TradingServiceOptions) {
   // The Real book's own equity: its open cap as starting money, plus what its closed trades made or
   // lost, plus each open position's value over what its held units cost when they filled, fees
   // included. Null when that basis is unknown: an own position with no recorded fill or units, or a
-  // closed trade with no recorded result. A loss cannot be measured then, so no buy is made.
+  // closed trade with no recorded result. Null too when the positions eToro listed do not hold the
+  // units the journal's fills and closes leave, since the portfolio was read before awaits a
+  // reconciliation can record a close during: that close's result would be counted beside the
+  // position's value, or a position eToro closed would drop out unvalued. A loss cannot be measured
+  // then, so no buy is made.
   function bookEquityCents(positions: HeldPosition[], unitsOf: Map<number, number | null>): number | null {
     if (!real) return null;
     const realized = journal.realizedPnlCents();
     if (realized === null) return null;
+    const held = [...journal.heldUnits()].filter(([, units]) => units > UNITS_TOLERANCE);
+    if (held.length !== unitsOf.size || held.some(([positionId, units]) => !(Math.abs((unitsOf.get(positionId) ?? NaN) - units) <= UNITS_TOLERANCE))) return null;
     let open = 0;
     for (const position of positions) {
       const units = unitsOf.get(position.positionId);
@@ -885,7 +893,7 @@ export function createTradingService(options: TradingServiceOptions) {
           const equity = bookEquityCents(account.positions, new Map(portfolio.positions.map(item => [item.positionId, item.units])));
           if (equity === null) {
             valuationComplete = false;
-            valuationGaps.push("the book's filled cost or a closed trade's result is not recorded");
+            valuationGaps.push("the book's filled cost or a closed trade's result is not recorded, or eToro's positions and the journal's fills disagree");
             lastAccount = lastValued;
           } else {
             account.equityCents = equity;

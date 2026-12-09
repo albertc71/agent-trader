@@ -327,8 +327,15 @@ test(`Formal verification (property, seed ${SEED + 2}, 90 accounts of up to 8 ho
       if (kind === 'own-number-other-stock') { counts.ownNumberOtherStock++; return { positionId: pick(next, owned).positionId, instrument: etoroKey(1001) }; }
       return { positionId: 4_000_000_000 + run * 10 + i, instrument: kind === 'same-stock' ? VOD : kind === 'other-stock' ? etoroKey(between(next, 1001, 1010)) : null };
     });
-    // The account lists its holdings in any order, and an own position may already be gone.
+    // The account lists its holdings in any order, and an own position may already be gone, closed at
+    // its buying price by a close the journal recorded, so the journal and the account agree.
     state.positions = [...owned.filter(() => next() < 0.85), ...foreign].sort(() => next() - 0.5);
+    for (const [i, gone] of owned.filter(own => !state.positions.includes(own)).entries()) {
+      await journal.submitClose({ close: async () => ({ orderId: 13_961_000 + i }) }, gone.positionId, VOD);
+      await journal.reconcile({ lookupOpen: async () => ({ state: 'pending' }), closedPositions: async () => [], portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+        lookupClose: async () => ({ state: 'filled', positionId: gone.positionId, remainingUnits: 0,
+          fill: { price: 68.2, units, at: new Date(LONDON_OPEN).toISOString(), conversionRate: PENCE_RATE, feesUsd: 0 } }) } as never);
+    }
     counts.foreignListed += foreign.length;
     const listedOwn = state.positions.filter(item => item.instrument === VOD && owned.some(own => own.positionId === item.positionId)).map(pairKey).sort();
     if (exit === 'news') for (const item of state.positions) loopStore.addPendingEarlyExit('2026-12-07', 'VOD.L', item.positionId, new Date(state.nowMs).toISOString());

@@ -58,12 +58,12 @@ const rejectedByEtoro = (intent: Intent) => intent.state === 'rejected' || (inte
 const answeredByEtoro = (intent: Intent) => intent.orderId !== null || rejectedByEtoro(intent);
 
 // How many of the given orders (buys and closes), newest outcome first, eToro rejected in a row. Orders
-// still unsettled, and orders refused before sending, neither count nor end the run; any other
-// settled order ends it.
+// still unsettled, orders refused before sending, and orders a person released by hand are not
+// eToro's answers, so they neither count nor end the run; any other settled order ends it.
 export function rejectionStreak(orders: readonly Intent[]): number {
   let streak = 0;
   for (const intent of orders) {
-    if (UNRESOLVED.includes(intent.state)) continue;
+    if (UNRESOLVED.includes(intent.state) || intent.state === 'operator-resolved') continue;
     if (rejectedByEtoro(intent)) { streak++; continue; }
     if (intent.state === 'refused') continue;
     break;
@@ -90,14 +90,15 @@ export interface RealGuardOptions {
   limits: RealLimits;
   buyTaxBps: { uk: number; us: number };
   store: RealStore;
-  journal: Pick<Journal, 'opensSince' | 'ordersSince' | 'ordersSettledSince' | 'realizedPnlCents'>;
+  journal: Pick<Journal, 'opensSince' | 'ordersSince' | 'ordersSettledAfter' | 'lastEventSeq' | 'realizedPnlCents'>;
   broker: Pick<BrokerAdapter, 'quoteCosts'>;
   now: () => Date;
   // Whether this engine was started armed to place orders; unarmed, every order is refused here.
   ordersArmed: boolean;
 }
 
-export const STREAK_RESET_KEY = 'rejections.resetAt';
+// The journal event number a person last turned the kill switch off at.
+export const STREAK_RESET_KEY = 'rejections.resetAfterEvent';
 const EPOCH = '1970-01-01T00:00:00.000Z';
 
 export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now, ordersArmed }: RealGuardOptions) {
@@ -107,10 +108,13 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
   const sentOrders = () => journal.ordersSince(['open', 'close'], EPOCH, 100_000).filter(answeredByEtoro).length;
   const approvalsNeeded = () => sentOrders() < limits.approvalsRequired;
 
-  // Counted over outcomes learned since the last reset, so an order sent before a person resumed but
-  // rejected afterwards counts toward the new run.
+  // Counted over outcomes recorded after the journal event the last reset saved, so an order sent
+  // before a person resumed but rejected afterwards counts toward the new run, and one rejected before
+  // it never does, even within the same millisecond. A saved value that is not an event number counts
+  // from the journal's first event, the side that holds orders.
   function streak(): number {
-    return rejectionStreak(journal.ordersSettledSince(['open', 'close'], store.getState(STREAK_RESET_KEY) ?? EPOCH, 100));
+    const after = Number(store.getState(STREAK_RESET_KEY) ?? 0);
+    return rejectionStreak(journal.ordersSettledAfter(['open', 'close'], Number.isSafeInteger(after) ? after : 0, 100));
   }
 
   // The closed-trade result the latest loss check was marked on. A close recorded after it, by the
@@ -175,7 +179,7 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
   }
 
   // A person turning the kill switch off starts a new run of rejections.
-  function resetStreak() { store.setState(STREAK_RESET_KEY, now().toISOString()); }
+  function resetStreak() { store.setState(STREAK_RESET_KEY, String(journal.lastEventSeq())); }
 
   return { approvalsNeeded, sentOrders, beforeSend, beforeClose, heldReason, lossHold, markLossChecked, streak, resetStreak, ordersArmed };
 }

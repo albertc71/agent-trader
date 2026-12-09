@@ -8,7 +8,8 @@
 // eToro answers are shaped as eToro's documentation shows them for the Real account.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { Script } from 'node:vm';
 import { request as httpRequest } from 'node:http';
@@ -21,7 +22,8 @@ import { etoroKey } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import { routesFor } from '../broker/adapters/etoro/routes.ts';
 import { NotSentError } from '../broker/errors.ts';
-import { scriptedRequest } from '../broker/test-request.ts';
+import { manualClock, scriptedRequest } from '../broker/test-request.ts';
+import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import { claimStore, claimStores, EnvironmentMismatchError } from '../environment.ts';
 import { createDashboardServer } from '../loop/dashboard.ts';
 import { createRuntime, EngineLockedError, REAL_LOCK_PORT } from '../loop/runtime.ts';
@@ -487,8 +489,11 @@ test('Spec recorded runs: recorded answers with no plan fail the planning run on
 // line saying whether Real orders are armed, read from its output.
 // The engine holds the computer's one Real lock from its start, so it is stopped on every way out,
 // a failed start included, and killed outright if it ignores the stop.
-async function startScript(t: { after(fn: () => Promise<void>): void }, args: string[]) {
+// onSpawn hands over the child as soon as it starts; afterAddress runs once the dashboard address is
+// read and before the first page is fetched, so a test can make the start fail there.
+async function startScript(t: { after(fn: () => Promise<void>): void }, args: string[], hooks: { onSpawn?: (child: ChildProcess) => void; afterAddress?: () => Promise<void> } = {}) {
   const child = spawn(process.execPath, ['scripts/start.ts', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+  hooks.onSpawn?.(child);
   const exited = once(child, 'exit');
   async function stop() {
     if (child.exitCode !== null || child.signalCode !== null) return;
@@ -499,14 +504,14 @@ async function startScript(t: { after(fn: () => Promise<void>): void }, args: st
   }
   t.after(stop);
   try {
-    return await started(child, stop);
+    return await started(child, stop, hooks.afterAddress);
   } catch (error) {
     await stop();
     throw error;
   }
 }
 
-async function started(child: ReturnType<typeof spawn>, stop: () => Promise<void>) {
+async function started(child: ReturnType<typeof spawn>, stop: () => Promise<void>, afterAddress?: () => Promise<void>) {
   let out = '';
   const url = await new Promise<string>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`No dashboard address in time. Output: ${out}`)), 15_000);
@@ -519,6 +524,7 @@ async function started(child: ReturnType<typeof spawn>, stop: () => Promise<void
     child.stderr!.on('data', read);
     child.once('exit', code => { clearTimeout(timer); reject(new Error(`The engine exited with ${code}. Output: ${out}`)); });
   });
+  await afterAddress?.();
   const port = Number(new URL(url).port);
   const page = await (await fetch(url)).text();
   const csrf = /const CSRF_TOKEN = "([0-9a-f]+)"/.exec(page)![1];
@@ -583,6 +589,25 @@ test('Spec order writes: npm start on recorded Real answers holds every order an
   }
 });
 
+test('Spec engines: npm start that fails after it took the Real lock is stopped, and the next Real engine takes the lock', async t => {
+  const { dir } = scratch(t);
+  const fixturesPath = join(dir, 'fixtures.json');
+  writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
+  const args = (data: string) => ['--env', 'real', '--port', '0', '--data', join(dir, data), '--fixtures', fixturesPath];
+  let failed: ChildProcess | null = null;
+  // The engine is up and holds the lock when its first page cannot be read.
+  await assert.rejects(startScript(t, args('failed'), { onSpawn: child => { failed = child; }, afterAddress: async () => { throw new Error('the first page could not be read'); } }),
+    /the first page could not be read/);
+  const child = failed as ChildProcess | null;
+  assert.ok(child && (child.exitCode !== null || child.signalCode !== null), 'the engine whose start failed has exited');
+  const next = await startScript(t, args('next'));
+  try {
+    assert.match(next.output(), /Real order writes are held/);
+  } finally {
+    await next.stop();
+  }
+});
+
 // A Real service on the stand-in eToro, holding the given own Vodafone positions, filled at 68.2p.
 async function ownBookService(t: { after(fn: () => void): void }, owned: number[], { extra = {}, armed = true, fill = true }: { extra?: Parameters<typeof openRealService>[3]; armed?: boolean; fill?: boolean } = {}) {
   const { dir, keep } = scratch(t);
@@ -641,6 +666,35 @@ test('Spec loss: an own position whose filled cost is not recorded leaves the bo
   const filled = await ownBookService(t, [3_384_520_391]);
   await filled.service.tick();
   assert.equal(filled.service.getState().account.equityCents, 25_000 + 865 - 867);
+});
+
+test('Spec loss: a close recorded while the tick values the book it read, or a position eToro closed before the journal knows, leaves the book unvalued until both agree', async t => {
+  let during = async () => {};
+  const { state, journal, service } = await ownBookService(t, [3_384_520_391], { extra: { readGbpUsdRate: async () => { await during(); return 1.27; } } });
+  // The tick has read eToro's portfolio with the position in it; while it reads the pound's rate, the
+  // scheduled reconciliation records the position's close at 60p.
+  during = async () => {
+    during = async () => {};
+    await journal.submitClose({ close: async () => ({ orderId: 13_960_021 }) }, 3_384_520_391, VOD);
+    await journal.reconcile({ lookupOpen: async () => ({ state: 'pending' }), closedPositions: async () => [], portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+      lookupClose: async () => ({ state: 'filled', positionId: 3_384_520_391, remainingUnits: 0,
+        fill: { price: 60, units: 10, at: new Date(LONDON_OPEN).toISOString(), conversionRate: PENCE_RATE, feesUsd: 0 } }) } as never);
+  };
+  await service.tick();
+  assert.match(service.getState().status.lastError ?? '', /eToro's positions and the journal's fills disagree/);
+  assert.equal(service.getState().account.equityCents, null);
+  // Once eToro lists the position gone, the book is its starting money less the close's loss: 10 units
+  // sold at 60p after buying at 68.2p.
+  state.positions = [];
+  await service.tick();
+  assert.equal(service.getState().account.equityCents, 25_000 + Math.round(10 * (60 - 68.2) * PENCE_RATE * 100));
+
+  // eToro no longer lists an own position whose close the journal has not recorded yet.
+  const vanished = await ownBookService(t, [3_384_520_392]);
+  vanished.state.positions = [];
+  await vanished.service.tick();
+  assert.match(vanished.service.getState().status.lastError ?? '', /eToro's positions and the journal's fills disagree/);
+  assert.equal(vanished.service.getState().account.equityCents, null);
 });
 
 test('Spec loss: a closed trade whose result is not known - a close with no readable fill, or an own position eToro closed whose history is not read - leaves the realized result unknown', async t => {
@@ -725,42 +779,74 @@ test('Spec rejections: the fifth rejection read by the scheduled reconciliation 
   // The guard refuses the next order on the count itself, whatever the switch says.
   assert.match((await guard.beforeClose({ positionId: 1, instrument: VOD }))!, /5 orders rejected by eToro in a row/);
 });
+// The eToro Real broker over its own transport and request queue, on a stand-in network that answers
+// each order write as eToro's documentation shows it: a buy with its order number, a close with its
+// orderForClose. The trading budget lets one write a minute through, so a write sent within a minute
+// of the last waits in the queue until the test moves the clock on. Reads answer 503.
+const CREDENTIALS = { app: 'example-public-key', user: 'example-private-key' };
+function queuedBroker(clock: ReturnType<typeof manualClock>) {
+  let orderId = 13_990_000;
+  const { request, sent } = scriptedRequest(entry => {
+    if (entry.method === 'GET') return { status: 503, body: '{}' };
+    if (entry.url.pathname.includes('/positions/')) return { status: 200, body: JSON.stringify({ orderForClose: { orderID: ++orderId } }) };
+    return { status: 200, body: JSON.stringify({ orderId: ++orderId }) };
+  });
+  const broker = createEtoroBroker({ send: createTransport({ request, clock, limits: { trading: 1, data: 60 }, environment: 'real', realOrdersArmed: true }),
+    vault: { read: async () => CREDENTIALS, write: async () => CREDENTIALS }, environment: 'real' });
+  const writes = () => sent.filter(entry => entry.method !== 'GET').map(entry => `${entry.method} ${entry.url.pathname}`);
+  // Resolves once a request is waiting for its turn in the queue.
+  async function queued() {
+    for (let turn = 0; clock.sleeping === 0; turn++) {
+      if (turn > 1_000) throw new Error('No request waits in the queue');
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+  return { broker, writes, queued };
+}
+const CLOSE_WRITE = (positionId: number) => `POST /api/v1/trading/execution/market-close-orders/positions/${positionId}`;
+
 test('Spec approvals: an approval spent before the eToro request queue still has to be inside its ten minutes at the write', async t => {
   const { dir, keep } = scratch(t);
   const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
-  let clock = AT.getTime();
-  const engine = createRiskEngine({ config: risk, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile: join(dir, 'HALT'), now: () => new Date(clock),
+  const clock = manualClock(AT.getTime());
+  const now = () => new Date(clock.now());
+  const engine = createRiskEngine({ config: risk, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile: join(dir, 'HALT'), now,
     real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: TAX }, sessionOpen: () => true });
-  const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => new Date(clock)));
-  const written: string[] = [];
-  let queued = 0;
-  const broker = {
-    // The request waits its turn in the queue for `queued` ms before the final check and the write.
-    close: async (positionId: number, _instrument: string, _requestId: string, guard?: () => void) => { clock += queued; guard?.(); written.push(`close ${positionId}`); return { orderId: 13_904_638 }; },
-    open: async (order: { symbol: string }, _requestId: string, guard?: () => void) => { clock += queued; guard?.(); written.push(`buy ${order.symbol}`); return { orderId: 13_902_598 }; },
-  };
+  const journal = keep(openJournal(join(dir, 'orders.sqlite'), now));
+  const { broker, writes, queued } = queuedBroker(clock);
   const market = { instrument: VOD, exchangeOpen: true, currentlyTradable: true };
   const position = (positionId: number) => ({ positionId, instrument: VOD, symbol: 'VOD.L', valueCents: 4_000 });
-  const approvedFor = (ms: number) => async () => ({ approvedUntil: clock + ms });
-  // A close approved with one second left, which waits two seconds in the queue, is not written.
-  queued = 2_000;
-  const late = await engine.placeClose(journal, broker as never, position(3_384_520_391), market, 'ordinary', approvedFor(1_000));
-  assert.deepEqual([late.intent?.state, written], ['refused', []]);
+  const approvedFor = (ms: number) => async () => ({ approvedUntil: clock.now() + ms });
+  // A first close takes the minute's one write.
+  assert.equal((await engine.placeClose(journal, broker, position(3_384_520_390), market, 'ordinary', approvedFor(600_000))).intent?.state, 'accepted');
+  // A close approved with 30 seconds left waits a minute in the queue, so its approval has run out at the write.
+  const waiting = engine.placeClose(journal, broker, position(3_384_520_391), market, 'ordinary', approvedFor(30_000));
+  await queued();
+  clock.advance(60_000);
+  const late = await waiting;
+  assert.deepEqual([late.intent?.state, writes()], ['refused', [CLOSE_WRITE(3_384_520_390)]]);
   assert.match(late.intent?.detail ?? '', /approval expired before the write/);
-  // A buy whose approval runs out at the moment of the write is not written either.
-  queued = 0;
+  // A buy whose approval runs out at the moment its turn comes is not written either. Its turn comes
+  // five seconds after it is sent, inside the quote's minute.
+  clock.advance(55_000);
   const input = inputs();
-  input.stock.quote!.at = new Date(clock - 5_000).toISOString();
-  input.account.at = new Date(clock - 20_000).toISOString();
+  input.stock.quote!.at = new Date(clock.now() - 5_000).toISOString();
+  input.account.at = new Date(clock.now() - 20_000).toISOString();
   input.account.equityCents = 25_000;
   input.account.cashCents = 25_000;
   const proposal = { side: 'buy' as const, symbol: 'AAPL', instrument: etoroKey(1001), notionalCents: 4_000, limitRate: 238.5 };
-  const buy = await engine.placeBuy(journal, broker as never, proposal, { account: input.account, stock: input.stock, plan: input.plan }, async () => ({ approvedUntil: clock }));
-  assert.deepEqual([buy.intent?.state, written], ['refused', []]);
-  // Inside its time, the close goes.
-  queued = 2_000;
-  assert.equal((await engine.placeClose(journal, broker as never, position(3_384_520_392), market, 'ordinary', approvedFor(3_000))).intent?.state, 'accepted');
-  assert.deepEqual(written, ['close 3384520392']);
+  const buying = engine.placeBuy(journal, broker, proposal, { account: input.account, stock: input.stock, plan: input.plan }, approvedFor(5_000));
+  await queued();
+  clock.advance(5_000);
+  const buy = await buying;
+  assert.deepEqual([buy.intent?.state, writes().length], ['refused', 1]);
+  assert.match(buy.intent?.detail ?? '', /approval expired before the write/);
+  // A close still inside its time when its turn comes is written.
+  const going = engine.placeClose(journal, broker, position(3_384_520_392), market, 'ordinary', approvedFor(90_000));
+  await queued();
+  clock.advance(60_000);
+  assert.equal((await going).intent?.state, 'accepted');
+  assert.deepEqual(writes(), [CLOSE_WRITE(3_384_520_390), CLOSE_WRITE(3_384_520_392)]);
 });
 
 test('Spec rejections: five rejected orders, closes alone or closes and buys together, stop the next close and the next flatten cancel at the write itself', async t => {
@@ -803,6 +889,42 @@ test('Spec rejections: five rejected orders, closes alone or closes and buys tog
   }
 });
 
+test('Spec rejections: a fifth rejection read while a close waits in the eToro request queue stops that close at its write', async t => {
+  const { dir, keep } = scratch(t);
+  const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  const clock = manualClock(AT.getTime());
+  const now = () => new Date(clock.now());
+  const journal = keep(openJournal(join(dir, 'orders.sqlite'), now));
+  const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: keep(openRealStore(join(dir, 'real.sqlite'))), journal, now, ordersArmed: true,
+    broker: { quoteCosts: async () => ({ charges: [] }) } });
+  const engine = createRiskEngine({ config: risk, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile: join(dir, 'HALT'), now,
+    real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: TAX }, sessionOpen: () => true,
+    writeHold: guard.heldReason });
+  for (const [i, kind] of ['open', 'close', 'open', 'close', 'open'].entries()) {
+    const orderId = 13_987_000 + i;
+    if (kind === 'open') await journal.submitOpen({ open: async () => ({ orderId }) }, { symbol: 'VOD.L', instrument: etoroKey(7500 + i), units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+    else await journal.submitClose({ close: async () => ({ orderId }) }, 3_384_524_000 + i, VOD);
+  }
+  const rejecting = (orderIds: number[]) => ({ portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [],
+    lookupOpen: async ({ orderId }: { orderId: number }) => orderIds.includes(orderId) ? { state: 'rejected', executed: false } : { state: 'pending' },
+    lookupClose: async (orderId: number) => orderIds.includes(orderId) ? { state: 'rejected' } : { state: 'pending' } }) as never;
+  await journal.reconcile(rejecting([13_987_000, 13_987_001, 13_987_002, 13_987_003]));
+  assert.equal(guard.streak(), 4);
+  const { broker, writes, queued } = queuedBroker(clock);
+  // A first close takes the minute's one write; the next waits its turn.
+  const market = { instrument: VOD, exchangeOpen: true, currentlyTradable: true };
+  const position = (positionId: number) => ({ positionId, instrument: VOD, symbol: 'VOD.L', valueCents: 4_000 });
+  assert.equal((await engine.placeClose(journal, broker, position(3_384_520_390), market)).intent?.state, 'accepted');
+  const waiting = engine.placeClose(journal, broker, position(3_384_520_391), market);
+  await queued();
+  // The scheduled reconciliation reads eToro's fifth rejection meanwhile.
+  await journal.reconcile(rejecting([13_987_004]));
+  clock.advance(60_000);
+  const stopped = await waiting;
+  assert.deepEqual([stopped.intent?.state, writes()], ['refused', [CLOSE_WRITE(3_384_520_390)]]);
+  assert.match(stopped.intent?.detail ?? '', /5 orders rejected by eToro in a row/);
+});
+
 test('Spec rejections: orders sent before a person resumed but rejected after it count toward the new run of five', async t => {
   const { dir, keep } = scratch(t);
   const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
@@ -824,10 +946,55 @@ test('Spec rejections: orders sent before a person resumed but rejected after it
     portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [] } as never);
   assert.equal(guard.streak(), 5);
   assert.match(guard.heldReason() ?? '', /5 orders rejected by eToro in a row/);
-  // Rejections learned before a later resume do not count again.
-  guardNow = new Date(AT.getTime() + 3_000);
+  // Rejections recorded before a later resume do not count again, even in the resume's own millisecond.
+  guardNow = journalNow;
   guard.resetStreak();
   assert.deepEqual([guard.streak(), guard.heldReason()], [0, null]);
+});
+
+test('Spec rejections: the run is read in the order eToro\'s answers were recorded: a person\'s release ends no run, and answers in one millisecond keep their order', async t => {
+  const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  const lookups = (answers: Map<number, string>) => ({ portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [],
+    lookupClose: async () => ({ state: 'pending' }),
+    lookupOpen: async ({ orderId }: { orderId: number }) => answers.get(orderId) === 'filled'
+      ? { state: 'filled', orderId, positionId: 3_384_523_000, fill: { price: 68.2, units: 10, at: AT.toISOString(), conversionRate: PENCE_RATE, feesUsd: 0 } }
+      : answers.get(orderId) === 'rejected' ? { state: 'rejected', executed: false } : { state: 'pending' } }) as never;
+  const buy = (i: number) => ({ symbol: 'VOD.L', instrument: etoroKey(7400 + i), units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+
+  // Every event of this journal falls in one millisecond. eToro fills the order whose intent id sorts
+  // last, then rejects the other five.
+  {
+    const { dir, keep } = scratch(t);
+    const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => AT));
+    const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: keep(openRealStore(join(dir, 'real.sqlite'))), journal, now: () => AT, ordersArmed: true,
+      broker: { quoteCosts: async () => ({ charges: [] }) } });
+    for (let i = 0; i < 6; i++) await journal.submitOpen({ open: async () => ({ orderId: 13_985_000 + i }) }, buy(i));
+    const sent = journal.ordersSince(['open'], '1970-01-01T00:00:00.000Z', 10).sort((a, b) => a.id < b.id ? -1 : 1);
+    const filled = sent.pop()!;
+    await journal.reconcile(lookups(new Map([[filled.orderId!, 'filled']])));
+    await journal.reconcile(lookups(new Map(sent.map(intent => [intent.orderId!, 'rejected']))));
+    assert.equal(guard.streak(), 5);
+    assert.match(guard.heldReason() ?? '', /5 orders rejected by eToro in a row/);
+  }
+
+  // A person releases an order eToro never answered, between four rejections and a fifth.
+  {
+    const { dir, keep } = scratch(t);
+    let journalNow = AT;
+    const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => journalNow));
+    const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: keep(openRealStore(join(dir, 'real.sqlite'))), journal, now: () => journalNow, ordersArmed: true,
+      broker: { quoteCosts: async () => ({ charges: [] }) } });
+    for (let i = 0; i < 4; i++) await journal.submitOpen({ open: async () => ({ orderId: 13_986_000 + i }) }, buy(10 + i));
+    await journal.reconcile(lookups(new Map([0, 1, 2, 3].map(i => [13_986_000 + i, 'rejected']))));
+    journalNow = new Date(AT.getTime() + 1_000);
+    const dropped = await journal.submitOpen({ open: async () => { throw new Error('socket hang up'); } }, buy(20));
+    assert.equal(dropped.state, 'unknown');
+    journal.operatorResolve(dropped.id, 'operator', 'Checked in eToro: no such order');
+    journalNow = new Date(AT.getTime() + 2_000);
+    await journal.submitOpen({ open: async () => ({ orderId: 13_986_010 }) }, buy(21));
+    await journal.reconcile(lookups(new Map([[13_986_010, 'rejected']])));
+    assert.equal(guard.streak(), 5);
+  }
 });
 
 test('Spec loss: a close recorded while a buy waits for its write stops that buy until a fresh loss check counts it', async t => {
@@ -837,44 +1004,52 @@ test('Spec loss: a close recorded while a buy waits for its write stops that buy
   for (const [name, fill] of Object.entries(closeFills)) {
     const { dir, keep } = scratch(t);
     const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
-    const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => AT));
-    const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: keep(openRealStore(join(dir, 'real.sqlite'))), journal, now: () => AT, ordersArmed: true,
+    const clock = manualClock(AT.getTime());
+    const now = () => new Date(clock.now());
+    const journal = keep(openJournal(join(dir, 'orders.sqlite'), now));
+    const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: keep(openRealStore(join(dir, 'real.sqlite'))), journal, now, ordersArmed: true,
       broker: { quoteCosts: async () => ({ charges: [] }) } });
-    const engine = createRiskEngine({ config: risk, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile: join(dir, 'HALT'), now: () => AT,
+    const engine = createRiskEngine({ config: risk, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile: join(dir, 'HALT'), now,
       real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: TAX }, sessionOpen: () => true,
       buyHold: guard.lossHold });
     await journalOwned(journal, [{ positionId: 3_384_520_391, instrument: VOD }]);
-    let meanwhile = async () => {
-      meanwhile = async () => {};
-      await journal.submitClose({ close: async () => ({ orderId: 13_960_011 }) }, 3_384_520_391, VOD);
-      await journal.reconcile({ lookupOpen: async () => ({ state: 'filled', orderId: 13_900_000, positionId: 3_384_520_391 }), closedPositions: async () => [],
-        portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
-        lookupClose: async () => ({ state: 'filled', positionId: 3_384_520_391, remainingUnits: 0, ...(fill ? { fill } : {}) }) } as never);
-    };
-    const written: string[] = [];
-    const broker = {
-      // The buy waits its turn in the request queue, then the final check runs and it is written.
-      open: async (order: { symbol: string }, _requestId: string, writeGuard?: () => void) => { await meanwhile(); writeGuard?.(); written.push(`buy ${order.symbol}`); return { orderId: 13_902_598 }; },
-    };
+    const { broker, writes, queued } = queuedBroker(clock);
+    // An earlier write took the minute's one turn 55 seconds before the buy.
+    await broker.close(3_384_520_380, VOD, randomUUID());
+    clock.advance(55_000);
     const input = inputs();
-    input.stock.quote!.at = new Date(AT.getTime() - 5_000).toISOString();
-    input.account.at = new Date(AT.getTime() - 20_000).toISOString();
+    const fresh = () => {
+      input.stock.quote!.at = new Date(clock.now() - 5_000).toISOString();
+      input.account.at = new Date(clock.now() - 20_000).toISOString();
+    };
+    fresh();
     input.account.equityCents = 25_000;
     input.account.cashCents = 25_000;
     // The own position the account shows, so its filled buy is not counted again as unsettled.
     input.account.positions = [{ positionId: 3_384_520_391, instrument: VOD, symbol: 'VOD.L', valueCents: 865 }];
     const proposal = { side: 'buy' as const, symbol: 'AAPL', instrument: etoroKey(1001), notionalCents: 4_000, limitRate: 238.5 };
-    const buy = () => engine.placeBuy(journal, broker as never, proposal, { account: input.account, stock: input.stock, plan: input.plan });
+    const buy = () => engine.placeBuy(journal, broker, proposal, { account: input.account, stock: input.stock, plan: input.plan });
     guard.markLossChecked(journal.realizedPnlCents()!);
-    const stale = await buy();
-    assert.deepEqual([stale.intent?.state, written], ['refused', []], name);
+    const waiting = buy();
+    await queued();
+    // While the buy waits its turn, the scheduled reconciliation records the position's close.
+    await journal.submitClose({ close: async () => ({ orderId: 13_960_011 }) }, 3_384_520_391, VOD);
+    await journal.reconcile({ lookupOpen: async () => ({ state: 'filled', orderId: 13_900_000, positionId: 3_384_520_391 }), closedPositions: async () => [],
+      portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+      lookupClose: async () => ({ state: 'filled', positionId: 3_384_520_391, remainingUnits: 0, ...(fill ? { fill } : {}) }) } as never);
+    clock.advance(5_000);
+    const stale = await waiting;
+    assert.deepEqual([stale.intent?.state, writes()], ['refused', [CLOSE_WRITE(3_384_520_380)]], name);
     assert.match(stale.intent?.detail ?? '', fill ? /A close was recorded after the loss check/ : /result is not recorded/, name);
     if (fill) {
       // A fresh check that counts the close lets the next buy go: 10 units sold at 60p after buying at 68.2p.
       assert.equal(journal.realizedPnlCents(), Math.round(10 * (60 - 68.2) * PENCE_RATE * 100));
       guard.markLossChecked(journal.realizedPnlCents()!);
-      assert.equal((await buy()).intent?.state, 'accepted');
-      assert.deepEqual(written, ['buy AAPL']);
+      clock.advance(60_000);
+      fresh();
+      const next = await buy();
+      assert.equal(next.intent?.state, 'accepted', JSON.stringify(next.verdict));
+      assert.deepEqual(writes(), [CLOSE_WRITE(3_384_520_380), 'POST /api/v2/trading/execution/orders']);
     }
   }
 });
@@ -882,9 +1057,14 @@ test('Spec loss: a close recorded while a buy waits for its write stops that buy
 test('Spec approvals: an order whose sending is in doubt does not count toward the first ten, so the tenth established order still needs approval', async t => {
   const { dir, keep } = scratch(t);
   const store = keep(openRealStore(join(dir, 'real.sqlite')));
-  const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => AT));
-  const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
-  const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store, journal, now: () => AT, ordersArmed: true, broker: { quoteCosts: async () => ({ charges: [] }) } });
+  const clock = manualClock(AT.getTime());
+  const now = () => new Date(clock.now());
+  const journal = keep(openJournal(join(dir, 'orders.sqlite'), now));
+  const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store, journal, now, ordersArmed: true, broker: { quoteCosts: async () => ({ charges: [] }) } });
+  const engine = createRiskEngine({ config: risk, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile: join(dir, 'HALT'), now,
+    real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: TAX }, sessionOpen: () => true,
+    writeHold: guard.heldReason });
   for (let i = 0; i < 9; i++) {
     await journal.submitOpen({ open: async () => ({ orderId: 13_980_000 + i }) }, { symbol: 'VOD.L', instrument: etoroKey(7200 + i), units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
   }
@@ -893,7 +1073,20 @@ test('Spec approvals: an order whose sending is in doubt does not count toward t
   assert.deepEqual(journal.ordersSince(['open'], '1970-01-01T00:00:00.000Z', 20).map(intent => intent.state).filter(state => state !== 'accepted'), ['unknown']);
   assert.equal(guard.sentOrders(), 9);
   assert.equal(guard.approvalsNeeded(), true);
-  assert.match((await guard.beforeClose({ positionId: 3_384_520_391, instrument: VOD }))!, /needs a person's approval/);
+  // The next order, a close of an own position, goes out over eToro's request queue only once a person approves it.
+  const { broker, writes } = queuedBroker(clock);
+  const market = { instrument: VOD, exchangeOpen: true, currentlyTradable: true };
+  const position = { positionId: 3_384_520_391, instrument: VOD, symbol: 'VOD.L', valueCents: 4_000 };
+  const unapproved = await engine.placeClose(journal, broker, position, market, 'ordinary', () => guard.beforeClose(position));
+  assert.deepEqual([unapproved.intent, writes()], [null, []]);
+  assert.match((unapproved as { reason?: string }).reason ?? '', /needs a person's approval/);
+  const asked = store.request(now(), 600_000, { kind: 'close', symbol: 'VOD.L', instrument: VOD, positionId: position.positionId, costCents: 4_000, units: null })!;
+  assert.equal(store.decide(now(), asked.approval.id, asked.token, true, 'dashboard').ok, true);
+  assert.equal((await engine.placeClose(journal, broker, position, market, 'ordinary', () => guard.beforeClose(position))).intent?.state, 'accepted');
+  assert.deepEqual(writes(), [CLOSE_WRITE(3_384_520_391)]);
+  // That approved close is the tenth order eToro answered, so the first ten are done.
+  assert.deepEqual([guard.sentOrders(), guard.approvalsNeeded()], [10, false]);
+  assert.equal(await guard.beforeClose({ positionId: 3_384_520_392, instrument: VOD }), null);
 });
 
 test('Spec regular hours: a Real close or buy approved in session is not written once the session reads closed at the write', async t => {
