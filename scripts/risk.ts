@@ -9,16 +9,18 @@
 //   npm run risk -- restart <equity cents>
 //   npm run risk -- spend reserve <most US$> [purpose] | spend settle <reservation> <US$> | spend record <US$> <purpose>
 // try and try-close are previews: they print the verdict and the rows a live check would write, and
-// then discard those writes, so a preview spends no daily order and moves no loss state.
+// then discard those writes, so a preview spends no daily order and moves no loss state. Like a live
+// check they read the order journal's closes and open times for the churn brakes.
 // Options: --data <folder> (default data), --config <file> (default config/risk.json),
 // --now <ISO time> to evaluate at another time.
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { DEFAULT_CONFIG_PATH, describeRiskConfig, loadRiskConfig } from '../src/risk/config.ts';
 import { londonDate, openRiskStore } from '../src/risk/store.ts';
 import { createRiskEngine } from '../src/risk/engine.ts';
 import { createSpendCap } from '../src/risk/spend.ts';
+import { openJournal } from '../src/orders/journal.ts';
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   data: { type: 'string', default: 'data' }, config: { type: 'string', default: DEFAULT_CONFIG_PATH }, now: { type: 'string' } } });
@@ -36,6 +38,14 @@ const dollars = (cents: number) => `US$${(cents / 100).toFixed(2)}`;
 // The saved pause day is history once the London day has moved on, so buys are paused only when it is today.
 const pauseStatus = (pausedDay: string | null) => `buys ${pausedDay === londonDate(now()) ? 'PAUSED today' : 'not paused today'} (last pause ${pausedDay ?? '-'})`;
 const readJson =(path: string | undefined) => { if (!path) throw new Error('A JSON file is required'); return JSON.parse(readFileSync(path, 'utf8')); };
+// The order journal beside the risk store, opened as a reader so a running engine's sends are left as
+// they are. A data folder with no journal yet has no closes and no open times.
+function withJournal<T>(read: (journal: ReturnType<typeof openJournal> | null) => T): T {
+  const path = join(values.data, 'orders.sqlite');
+  if (!existsSync(path)) return read(null);
+  const journal = openJournal(path, now, { recoverSaved: false });
+  try { return read(journal); } finally { journal.close(); }
+}
 
 function printEvents(count: number, events = engine.events(count)) {
   for (const event of [...events].reverse()) {
@@ -76,10 +86,11 @@ switch (command) {
   case 'try': {
     const input = readJson(rest[0]);
     const before = engine.events(1)[0]?.seq ?? 0;
-    const { verdict, rows } = store.preview(() => {
-      const verdict = engine.check(input.proposal, { account: input.account, stock: input.stock, plan: input.plan ?? null, pending: input.pending ?? [] });
+    const { verdict, rows } = withJournal(journal => store.preview(() => {
+      const verdict = engine.check(input.proposal, { account: input.account, stock: input.stock, plan: input.plan ?? null, pending: input.pending ?? [] },
+        journal ? since => journal.tradeHistory(since) : null);
       return { verdict, rows: engine.events(50).filter(event => event.seq > before) };
-    });
+    }));
     console.log(`Proposal: ${input.proposal.side} ${input.proposal.symbol} ${dollars(input.proposal.notionalCents)} limit ${input.proposal.limitRate}`);
     for (const clamp of verdict.clamps) console.log(`  clamp gate ${clamp.gate} ${clamp.gateName}: ${clamp.limit}, ${dollars(clamp.beforeCents)} -> ${dollars(clamp.afterCents)}`);
     if (verdict.approved) console.log(`APPROVED cost ${dollars(verdict.costCents)}: ${JSON.stringify(verdict.order)} leverage ${config.leverage}`);
@@ -91,7 +102,9 @@ switch (command) {
   case 'try-close': {
     const input = readJson(rest[0]);
     const before = engine.events(1)[0]?.seq ?? 0;
-    const { verdict, rows } = store.preview(() => ({ verdict: engine.checkClose(input.position, input.market), rows: engine.events(10).filter(event => event.seq > before) }));
+    const { verdict, rows } = withJournal(journal => store.preview(() => ({
+      verdict: engine.checkClose(input.position, input.market, journal ? positionId => journal.openedAt(positionId) : null),
+      rows: engine.events(10).filter(event => event.seq > before) })));
     console.log(`Close: ${input.position?.symbol} position ${input.position?.positionId}`);
     console.log(verdict.approved ? 'APPROVED close' : `BLOCKED at gate ${verdict.gate}: ${verdict.reason}`);
     console.log('Rows a live check would write (preview, not saved):');

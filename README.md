@@ -114,7 +114,7 @@ npm run risk -- spend reserve 0.05 analyst  # then: spend settle <reservation> 0
 npm run risk -- spend record 0.05 "portfolio manager"  # a charge with no reservation
 ```
 
-`try` and `try-close` print the verdict and the rows a live check would write, then discard them, so a preview counts toward no daily order limit and moves no loss state.
+`try` and `try-close` print the verdict and the rows a live check would write, reading the order journal's closes and open times for the churn brakes as a live check does, then discard them, so a preview counts toward no daily order limit and moves no loss state.
 
 Options: `--data <folder>` (default `data`), `--config <file>`, `--now <ISO time>`. The formal checks in `src/risk/formal.test.ts` cover four rules on the real engine: a clamp never grows an order, the kill switch blocks every order, the kill switch also stops an order it engages on between approval and the write (while the broker reads its key, and while the request waits for the trading budget, through each of the four ways the switch is on), an order of unknown outcome is never resent (replays of the order journal's spec check, through the engine and the journal), and no order passes the size caps, for US and London stocks. The kill switch checks also cover flatten closes and flatten cancels, and two more bounded checks show that flatten blocks every buy across all 128 patterns of gates 2 to 8, whether flatten is on or unreadable, set before the check or engaging between approval and the write.
 

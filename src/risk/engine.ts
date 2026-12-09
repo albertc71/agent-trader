@@ -497,8 +497,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     return { approved: false, gate, gateName: GATES[gate - 1] ?? 'engine', reason, clamps: [] };
   }
 
-  function check(proposal: Proposal, inputs: CheckInputs): Verdict {
-    return decide(proposal, inputs, null, null).verdict;
+  // readHistory, when given, reads the journal's closes inside the check, as a buy to be sent does.
+  function check(proposal: Proposal, inputs: CheckInputs, readHistory: ((since: string) => TradeHistory) | null = null): Verdict {
+    return decide(proposal, inputs, null, readHistory).verdict;
   }
 
   type Decision = { verdict: Verdict; approval: number | null; day: string };
@@ -683,8 +684,8 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // only: it never adds exposure. A close made while the 10% drawdown halt is in force is the forced
   // liquidation the halt requires, so neither the daily count nor the brakes stop it, and it does not
   // count toward the day's orders. openedAt is when the app opened the position, null when it did not.
-  function checkClose(position: HeldPosition, market: CloseMarket, openedAt: string | null = null): { approved: true } | { approved: false; gate: number; reason: string } {
-    const decision = decideClose(position, market, 'ordinary', () => openedAt);
+  function checkClose(position: HeldPosition, market: CloseMarket, openedAt: string | null | ((positionId: number) => string | null) = null): { approved: true } | { approved: false; gate: number; reason: string } {
+    const decision = decideClose(position, market, 'ordinary', typeof openedAt === 'function' ? openedAt : () => openedAt);
     return decision.approved ? { approved: true } : { approved: false, gate: decision.gate, reason: decision.reason };
   }
 
