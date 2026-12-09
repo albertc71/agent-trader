@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -30,7 +30,8 @@ import type { CheckInputs, Proposal } from '../risk/engine.ts';
 import { inputs, random } from '../risk/test-inputs.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from './config.ts';
 import { openRealStore } from './store.ts';
-import { createRealGuard } from './guard.ts';
+import { boundApproval, createRealGuard } from './guard.ts';
+import { EVERY_CHECK_DECISION } from '../loop/service.ts';
 import { LONDON_OPEN, PENCE_RATE, VOD, journalOwned, openRealService, type StubState } from './test-service.ts';
 
 const SEED = 20261209;
@@ -535,7 +536,7 @@ function realStack(t: { after(fn: () => void): void }, run: number) {
     const target = subject === 'S' ? { kind: 'buy' as const, instrument: etoroKey(1001) } : { kind: 'close' as const, positionId: NVDA_POSITION.positionId };
     if (current.store.openFor(clock.now, target)) return;
     const made = subject === 'S'
-      ? current.store.request(clock.now, 600_000, { kind: 'buy', symbol: 'AAPL', instrument: etoroKey(1001), costCents: 5_000, units: 0.2, limitRate: 238.5 })
+      ? current.store.request(clock.now, 600_000, { kind: 'buy', symbol: 'AAPL', instrument: etoroKey(1001), costCents: 5_000, units: 0.2, limitRate: 238.5, decision: 'every-check' })
       : current.store.request(clock.now, 600_000, { kind: 'close', symbol: 'NVDA', instrument: NVDA_POSITION.instrument, positionId: NVDA_POSITION.positionId, costCents: 4_000, units: null });
     if (made) current.store.decide(clock.now, made.approval.id, made.token, true, 'test');
   }
@@ -553,7 +554,8 @@ function realStack(t: { after(fn: () => void): void }, run: number) {
       input.stock.chartScreenedAt = new Date(clock.now.getTime() - 180_000).toISOString();
       input.account.equityCents = 25_000;
       input.account.cashCents = 25_000;
-      placing = engine.placeBuy(journal, broker, { ...AAPL_SMALL }, { account: input.account, stock: input.stock, plan: input.plan }, guard.beforeSend);
+      placing = engine.placeBuy(journal, broker, { ...AAPL_SMALL }, { account: input.account, stock: input.stock, plan: input.plan },
+        (sent, costCents) => guard.beforeSend(sent, costCents, current.store.openFor(clock.now, { kind: 'buy', instrument: etoroKey(1001) })?.id));
     } else {
       placing = engine.placeClose(journal, broker, NVDA_POSITION, { instrument: NVDA_POSITION.instrument, exchangeOpen: true, currentlyTradable: true }, 'ordinary',
         () => guard.beforeClose(NVDA_POSITION));
@@ -701,3 +703,95 @@ for (const [name, steps] of REAL_REPLAYS) {
 }
 
 const AAPL_SMALL: Proposal = { side: 'buy', symbol: 'AAPL', instrument: etoroKey(1001), notionalCents: 4_000, limitRate: 238.5 };
+
+// ---------------------------------------------------------------------------------------------
+// Rule 5: a Real buy is sent on a person's approval only for the decision that asked for it, on the
+// terms the person approved and inside the approval's ten minutes, whatever order a restart, a change
+// of schedule, the tenth established order and the approval's expiry come in. Once ten orders are
+// established, a buy with no approval of its own goes without one.
+
+const APPROVED_DECISION = '2026-12-07T16:00:00.000Z';
+const OTHER_FIRE = '2026-12-07T20:00:00.000Z';
+type ApprovalEvent = 'approve' | 'tenth' | 'expire' | 'restart';
+type Outcome = 'sent on its approval' | 'sent, ten done' | 'refused' | 'asks';
+
+// Every ordering of every subset of the events.
+function orderings(events: readonly ApprovalEvent[]): ApprovalEvent[][] {
+  const out: ApprovalEvent[][] = [[]];
+  for (const [index, event] of events.entries()) {
+    for (const rest of orderings([...events.slice(0, index), ...events.slice(index + 1)])) out.push([event, ...rest]);
+  }
+  return out;
+}
+
+// The rule written from the plan, apart from the code: the approval stands from approve until an
+// expire after it; the decision it was asked for sends on it only on the approved terms; any other
+// buy goes only once ten orders are established, and asks while they are not.
+function expectedOutcome(sequence: readonly ApprovalEvent[], decision: string, larger: boolean): Outcome {
+  const approvedAt = sequence.indexOf('approve');
+  const live = approvedAt >= 0 && !sequence.slice(approvedAt + 1).includes('expire');
+  if (decision === APPROVED_DECISION && live) return larger ? 'refused' : 'sent on its approval';
+  return sequence.includes('tenth') ? 'sent, ten done' : 'asks';
+}
+
+test('Formal verification (bounded, every ordering of every subset of approve, tenth order, expiry and restart, each followed by a buy from the approved fire, a later fire or an every-check tick, on the approved terms or larger): a Real buy goes on an approval only for its own decision, its terms and its ten minutes', { timeout: 300_000 }, async t => {
+  const { dir } = scratch(t, 'agent-trader-formal-approval-');
+  const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  const instrument = etoroKey(1001);
+  const approved = { units: 0.1677, limitRate: 238.5, costCents: 4_000 };
+  const sequences = orderings(['approve', 'tenth', 'expire', 'restart']);
+  let cases = 0;
+  for (const sequence of sequences) {
+    for (const decision of [APPROVED_DECISION, OTHER_FIRE, EVERY_CHECK_DECISION]) {
+      for (const larger of [false, true]) {
+        const folder = join(dir, String(cases++));
+        mkdirSync(folder);
+        let now = new Date('2026-12-07T16:05:00.000Z');
+        const open = () => {
+          const store = openRealStore(join(folder, 'real.sqlite'));
+          const journal = openJournal(join(folder, 'orders.sqlite'), () => now);
+          const guard = createRealGuard({ limits: real, buyTaxBps: { uk: 50, us: 0 }, store, journal, now: () => now, ordersArmed: true,
+            broker: { quoteCosts: async () => ({ charges: [{ kind: 'marketSpread', amount: 0.08, currency: 'USD' }] }) } });
+          return { store, journal, guard, close: () => { store.close(); journal.close(); } };
+        };
+        let stack = open();
+        try {
+          // Nine orders eToro answered before the case starts.
+          for (let i = 0; i < 9; i++) {
+            await stack.journal.submitOpen({ open: async () => ({ orderId: 13_980_000 + i }) }, { symbol: 'VOD.L', instrument: etoroKey(7200 + i), units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+          }
+          for (const event of sequence) {
+            if (event === 'approve') {
+              const made = stack.store.request(now, real.approvalExpiryMinutes * 60_000, { kind: 'buy', symbol: 'AAPL', instrument, ...approved, decision: APPROVED_DECISION })!;
+              stack.store.decide(now, made.approval.id, made.token, true, 'dashboard');
+            } else if (event === 'tenth') {
+              await stack.journal.submitOpen({ open: async () => ({ orderId: 13_990_000 }) }, { symbol: 'VOD.L', instrument: etoroKey(7300), units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+            } else if (event === 'expire') {
+              now = new Date(now.getTime() + (real.approvalExpiryMinutes + 1) * 60_000);
+            } else {
+              stack.close();
+              stack = open();
+            }
+          }
+          // The buy as the trading service sends it: on the open request only if its decision asked for it.
+          const bound = boundApproval(stack.store.openFor(now, { kind: 'buy', instrument }), decision);
+          const selected = bound?.state === 'approved' ? bound.id : undefined;
+          const order: OpenOrder = { symbol: 'AAPL', instrument, units: approved.units, limitRate: approved.limitRate, stopLossRate: 220, takeProfitRate: 260 };
+          let outcome: Outcome;
+          if (selected === undefined && stack.guard.approvalsNeeded()) outcome = 'asks';
+          else {
+            const check = await stack.guard.beforeSend(order, larger ? approved.costCents + 100 : approved.costCents, selected);
+            outcome = typeof check === 'string' ? 'refused' : check === null ? 'sent, ten done' : now.getTime() < check.approvedUntil ? 'sent on its approval' : 'refused';
+          }
+          const label = `${sequence.join(' > ') || 'nothing'}, then a buy from ${decision}${larger ? ', larger' : ''}`;
+          assert.equal(outcome, expectedOutcome(sequence, decision, larger), label);
+          if (outcome === 'sent on its approval') assert.equal(stack.store.get(bound!.id)?.state, 'used', label);
+        } finally {
+          stack.close();
+        }
+      }
+    }
+  }
+  assert.equal(sequences.length, 65);
+  assert.equal(cases, 65 * 3 * 2);
+});

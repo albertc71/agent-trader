@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   cost_cents INTEGER NOT NULL CHECK (cost_cents >= 0),
   units REAL,
   limit_rate REAL,
+  decision TEXT,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('waiting', 'approved', 'used', 'changed', 'declined', 'expired')),
@@ -38,8 +39,10 @@ CREATE TABLE IF NOT EXISTS cost_quotes (
 CREATE TABLE IF NOT EXISTS real_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
-// A buy is approved for its stock, cost, units and limit; a close for its one position. The order
-// sent on an approval may cost and buy no more, at no higher limit, than the person was shown.
+// A buy is approved for its stock, cost, units and limit, and for the one decision that asked for it:
+// a scheduled run's fire time, or every-check for an engine that decides at every check. A close is
+// approved for its one position. The order sent on an approval may cost and buy no more, at no higher
+// limit, than the person was shown.
 export interface Approval {
   id: number;
   kind: 'buy' | 'close';
@@ -49,6 +52,7 @@ export interface Approval {
   costCents: number;
   units: number | null;
   limitRate: number | null;
+  decision: string | null;
   createdAt: string;
   expiresAt: string;
   state: 'waiting' | 'approved' | 'used' | 'changed' | 'declined' | 'expired';
@@ -57,7 +61,7 @@ export interface Approval {
 
 export type ApprovalTarget = { kind: 'buy'; instrument: InstrumentKey } | { kind: 'close'; positionId: number };
 export type ApprovalRequest =
-  | { kind: 'buy'; symbol: string; instrument: InstrumentKey; costCents: number; units: number; limitRate: number }
+  | { kind: 'buy'; symbol: string; instrument: InstrumentKey; costCents: number; units: number; limitRate: number; decision: string }
   | { kind: 'close'; symbol: string; instrument: InstrumentKey; positionId: number; costCents: number; units: number | null };
 
 export interface CostRecord {
@@ -76,7 +80,7 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 const TOKEN = /^[0-9a-f]{64}$/;
 
 const toApproval = (row: Record<string, any>): Approval => ({ id: row.id, kind: row.kind, symbol: row.symbol, instrument: row.instrument, positionId: row.position_id ?? null,
-  costCents: row.cost_cents, units: row.units ?? null, limitRate: row.limit_rate ?? null, createdAt: row.created_at, expiresAt: row.expires_at, state: row.state,
+  costCents: row.cost_cents, units: row.units ?? null, limitRate: row.limit_rate ?? null, decision: row.decision ?? null, createdAt: row.created_at, expiresAt: row.expires_at, state: row.state,
   decidedAt: row.decided_at ?? null });
 
 // A buy's open request is found by its stock, a close's by its position.
@@ -88,6 +92,9 @@ export function openRealStore(path: string) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   db.exec(SCHEMA);
+  // A store made before buys named their decision gains the column; its older requests name none,
+  // so no decision can send on them.
+  if (!(db.prepare('PRAGMA table_info(approvals)').all() as { name: string }[]).some(column => column.name === 'decision')) db.exec('ALTER TABLE approvals ADD COLUMN decision TEXT');
 
   function transaction<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE');
@@ -110,9 +117,10 @@ export function openRealStore(path: string) {
       const open = db.prepare(`SELECT 1 FROM approvals WHERE ${where} AND state IN ('waiting', 'approved') LIMIT 1`).get(...args);
       if (open) return null;
       const token = randomBytes(32).toString('hex');
-      const id = Number(db.prepare(`INSERT INTO approvals (token_sha256, kind, symbol, instrument, position_id, cost_cents, units, limit_rate, created_at, expires_at, state)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting')`).run(sha256(token), order.kind, order.symbol, order.instrument,
+      const id = Number(db.prepare(`INSERT INTO approvals (token_sha256, kind, symbol, instrument, position_id, cost_cents, units, limit_rate, decision, created_at, expires_at, state)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting')`).run(sha256(token), order.kind, order.symbol, order.instrument,
         order.kind === 'close' ? order.positionId : null, order.costCents, order.units, order.kind === 'buy' ? order.limitRate : null,
+        order.kind === 'buy' ? order.decision : null,
         at.toISOString(), new Date(at.getTime() + expiryMs).toISOString()).lastInsertRowid);
       return { approval: get(id)!, token };
     });
@@ -140,20 +148,28 @@ export function openRealStore(path: string) {
     });
   }
 
-  // Takes the approved request for the order about to be sent, once. matches names how the order
-  // differs from what the person approved, or null; a match is marked used and a mismatch changed in
-  // the same write, so no second order is sent on it and a changed order is asked about afresh.
-  function useApproved(at: Date, target: ApprovalTarget, matches: (approval: Approval) => string | null): { approval: Approval; mismatch: string | null } | null {
+  // Takes the approved request for the order about to be sent, once: the one numbered id when given,
+  // and only while it is still approved for that target. matches names how the order differs from
+  // what the person approved, or null; a match is marked used and a mismatch changed in the same
+  // write, so no second order is sent on it and a changed order is asked about afresh.
+  function useApproved(at: Date, target: ApprovalTarget, matches: (approval: Approval) => string | null, id?: number): { approval: Approval; mismatch: string | null } | null {
     return transaction(() => {
       expire(at);
       const [where, args] = targetWhere(target);
-      const row = db.prepare(`SELECT * FROM approvals WHERE ${where} AND state = 'approved' ORDER BY id LIMIT 1`).get(...args) as Record<string, any> | undefined;
+      const [byId, idArgs]: [string, number[]] = id === undefined ? ['', []] : [' AND id = ?', [id]];
+      const row = db.prepare(`SELECT * FROM approvals WHERE ${where}${byId} AND state = 'approved' ORDER BY id LIMIT 1`).get(...args, ...idArgs) as Record<string, any> | undefined;
       if (!row) return null;
       const mismatch = matches(toApproval(row));
       const state = mismatch === null ? 'used' : 'changed';
       db.prepare('UPDATE approvals SET state = ? WHERE id = ?').run(state, row.id);
       return { approval: toApproval({ ...row, state }), mismatch };
     });
+  }
+
+  // Ends an open request that a different decision now replaces, so that decision can ask afresh;
+  // nothing is sent on it afterwards.
+  function supersede(at: Date, id: number) {
+    db.prepare("UPDATE approvals SET state = 'changed', decided_at = COALESCE(decided_at, ?) WHERE id = ? AND state IN ('waiting', 'approved')").run(at.toISOString(), id);
   }
 
   // The open request for a stock's buy or a position's close, waiting or approved, without using it.
@@ -186,7 +202,7 @@ export function openRealStore(path: string) {
   const getState = (key: string): string | null => (db.prepare('SELECT value FROM real_state WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null;
   const setState = (key: string, value: string) => { db.prepare('INSERT INTO real_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value); };
 
-  return { request, decide, useApproved, openFor, pending, recent, get, recordCosts, costQuotes, getState, setState, close: () => db.close() };
+  return { request, decide, useApproved, supersede, openFor, pending, recent, get, recordCosts, costQuotes, getState, setState, close: () => db.close() };
 }
 
 export type RealStore = ReturnType<typeof openRealStore>;

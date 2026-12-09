@@ -118,7 +118,7 @@ test('Spec costs check: a buy is refused above a 0.5% spread or 1% total cost, L
   assert.equal(judgeCosts({ charges: [usd('marketSpread', 0.10), usd('sdrt', 0)] }, 'VOD.L', 4000, LIMITS, TAX).totalBps, 75);
 });
 
-const BUY = { kind: 'buy' as const, symbol: 'AAPL', instrument: etoroKey(1001), costCents: 4_000, units: 0.1677, limitRate: 238.5 };
+const BUY = { kind: 'buy' as const, symbol: 'AAPL', instrument: etoroKey(1001), costCents: 4_000, units: 0.1677, limitRate: 238.5, decision: 'every-check' };
 const BUY_TARGET = { kind: 'buy' as const, instrument: BUY.instrument };
 const fits = () => null;
 const AT = new Date('2026-12-04T15:00:00Z');
@@ -159,16 +159,13 @@ test('Spec approvals and costs: while approvals are needed a buy goes only on it
   const approve = () => { const made = store.request(now, 600_000, BUY)!; store.decide(now, made.approval.id, made.token, true, 'dashboard'); return made; };
   // The order sent must be no larger than the one approved, in cost, units and limit; each change
   // uses the approval up, marked changed, and a fresh one is needed.
-  approve();
-  assert.match(refused(await guard.beforeSend(order, 4_001)), /over the US\$40.00 approved; it needs a fresh approval/);
-  approve();
-  assert.match(refused(await guard.beforeSend({ ...order, units: 0.1678 }, 4_000)), /more than the 0.1677 approved/);
+  assert.match(refused(await guard.beforeSend(order, 4_001, approve().approval.id)), /over the US\$40.00 approved; it needs a fresh approval/);
+  assert.match(refused(await guard.beforeSend({ ...order, units: 0.1678 }, 4_000, approve().approval.id)), /more than the 0.1677 approved/);
   const changed = approve();
-  assert.match(refused(await guard.beforeSend({ ...order, limitRate: 238.51 }, 4_000)), /above the 238.5 approved/);
+  assert.match(refused(await guard.beforeSend({ ...order, limitRate: 238.51 }, 4_000, changed.approval.id)), /above the 238.5 approved/);
   assert.equal(store.recent().find(item => item.id === changed.approval.id)?.state, 'changed');
-  approve();
   // A buy within its approval goes, with the approval's deadline for the write to come before.
-  assert.deepEqual(await guard.beforeSend({ ...order, units: 0.1676 }, 3_990), { approvedUntil: AT.getTime() + 600_000 });
+  assert.deepEqual(await guard.beforeSend({ ...order, units: 0.1676 }, 3_990, approve().approval.id), { approvedUntil: AT.getTime() + 600_000 });
   assert.equal(store.useApproved(now, BUY_TARGET, fits), null);
   const kept = store.costQuotes();
   assert.equal(kept.length, 5);
@@ -614,6 +611,50 @@ test('Spec schedule approvals: a buy a cron fire decided is not sent once its ap
     assert.equal(state.real!.recentApprovals[0].state, 'expired');
   } finally {
     await later.close();
+  }
+});
+
+// Intent: the first ten Real orders each need a person's approval: an approval is of one order, the one
+// a decision proposed, not of a stock in general. After a restart on every check, each tick is a
+// different decision, so it sends nothing on the approval a cron fire got and asks afresh. After a
+// restart on another cron schedule, no new fire is decided within the hour of the approved one, so
+// only that approved decision is sent, once, on its own terms, and no new decision is recorded.
+test('Spec schedule approvals: after a restart with another schedule, only the decision a person approved is sent on its approval, once', async t => {
+  for (const name of ['every check', 'a fire at 11:05'] as const) {
+    const { dir } = scratch(t);
+    const machineLockPort = await freePort();
+    const first = await cronApprovalWaiting(dir, '2026-12-07T16:05:00.000Z', machineLockPort);
+    let approved: number;
+    try {
+      const [request] = first.service.getState().real!.approvals;
+      approved = request.id;
+      assert.deepEqual(first.service.decideApproval(request.id, request.token!, true, 'dashboard'), { ok: true }, name);
+    } finally {
+      await first.close();
+    }
+    // Five minutes later, inside the approval's ten minutes, the engine starts on the other schedule;
+    // the 11:05 fire has its five-minute bar closed by then.
+    const scheduleConfigPath = join(dir, 'schedule-changed.json');
+    writeFileSync(scheduleConfigPath, JSON.stringify(name === 'every check' ? EVERY_CHECK : { mode: 'cron', cron: '5 11 * * 1-5', timeZone: 'market' }));
+    const again = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort, log: () => {}, ...recordedCronSession('2026-12-07T16:10:00.000Z', dir),
+      riskConfigPath: DEFAULT_REAL_CONFIG_PATH, llmConfigPath: 'config/llm.json', scheduleConfigPath, armRealOrders: true });
+    try {
+      for (let tick = 0; tick < 3; tick++) await again.service.tick();
+      const state = again.service.getState();
+      const kept = state.real!.recentApprovals.find(item => item.id === approved);
+      if (name === 'every check') {
+        assert.equal(opens(state).length, 0, name);
+        assert.equal(kept?.state, 'changed', name);
+        assert.deepEqual(state.real!.approvals.map(item => [item.symbol, item.state, item.id === approved]), [['AAPL', 'waiting', false]], name);
+      } else {
+        assert.equal(opens(state).length, 1, name);
+        assert.equal(kept?.state, 'used', name);
+        assert.deepEqual(state.real!.approvals, [], name);
+        assert.equal(decisions(state).length, 1, name);
+      }
+    } finally {
+      await again.close();
+    }
   }
 });
 

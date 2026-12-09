@@ -87,6 +87,13 @@ export function approvalMismatch(approval: Approval, order: { kind: 'buy'; order
   return null;
 }
 
+// The open buy request a decision may send on: only the one it asked for itself. A request another
+// decision asked for, an earlier fire, an every-check tick or a store made before requests named
+// their decision, is not this decision's approval.
+export function boundApproval(open: Approval | null, decision: string): Approval | null {
+  return open !== null && open.kind === 'buy' && open.decision === decision ? open : null;
+}
+
 export interface RealGuardOptions {
   limits: RealLimits;
   buyTaxBps: { uk: number; us: number };
@@ -147,18 +154,21 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
     return null;
   }
 
-  // Uses up the approved request for an order while approvals are needed. A refusal names why; a
-  // used approval gives its deadline, which the write itself must still be inside.
-  function takeApproval(target: Parameters<RealStore['useApproved']>[1], check: (approval: Approval) => string | null, what: string): SendCheck {
-    if (!approvalsNeeded()) return null;
-    const taken = store.useApproved(now(), target, check);
+  // Uses up the approved request for an order while approvals are needed. A buy is sent only on the
+  // request its decision selected; once selected, that request is used, its terms matched and its
+  // deadline carried to the write even if another order became the tenth meanwhile. A refusal names
+  // why; a used approval gives its deadline, which the write itself must still be inside.
+  function takeApproval(target: Parameters<RealStore['useApproved']>[1], check: (approval: Approval) => string | null, what: string, selected?: number): SendCheck {
+    if (selected === undefined && !approvalsNeeded()) return null;
+    if (selected === undefined && target.kind === 'buy') return `This ${what} needs a person's approval on the dashboard`;
+    const taken = store.useApproved(now(), target, check, selected);
     if (!taken) return `This ${what} needs a person's approval on the dashboard`;
     return taken.mismatch === null ? { approvedUntil: Date.parse(taken.approval.expiresAt) } : `${taken.mismatch}; it needs a fresh approval`;
   }
 
   // Runs after the gates approve a buy and before it is saved or written: the hold, eToro's costs,
-  // then, while approvals are needed, the stock's approved request, which is used up here.
-  async function beforeSend(order: OpenOrder, costCents: number): Promise<SendCheck> {
+  // then the approved request selected for the buy's decision, which is used up here.
+  async function beforeSend(order: OpenOrder, costCents: number, selected?: number): Promise<SendCheck> {
     const held = heldReason();
     if (held) return held;
     const at = now();
@@ -175,7 +185,7 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
     store.recordCosts({ at: at.toISOString(), symbol: order.symbol, instrument: order.instrument, costCents, spreadBps: verdict.spreadBps, totalBps: verdict.totalBps,
       verdict: verdict.reason ?? 'within limits', answer: quote });
     if (!verdict.ok) return verdict.reason;
-    return takeApproval({ kind: 'buy', instrument: order.instrument }, approval => approvalMismatch(approval, { kind: 'buy', order, costCents }), 'buy');
+    return takeApproval({ kind: 'buy', instrument: order.instrument }, approval => approvalMismatch(approval, { kind: 'buy', order, costCents }), 'buy', selected);
   }
 
   // Runs after the engine approves a close and before it is written: the hold, then, while approvals

@@ -162,8 +162,21 @@ async function waitFor(what: string, ms: number, done: Promise<void>): Promise<v
   }
 }
 
-async function launch(t: import("node:test").TestContext, root: string, args: string[]): Promise<App> {
-  const [exe, app] = packaged ? [packaged, []] : [createRequire(import.meta.url)("electron") as string, [desktop]];
+// The built app run from a copy in a scratch folder, so the repository it would otherwise take as its
+// home, and the config files there it falls back to, stay out of reach; it loads its packages from
+// the desktop folder's own through a junction.
+function scratchApp(root: string): { app: string; home: string } {
+  const home = path.join(root, "app");
+  const app = path.join(home, "desktop");
+  fs.mkdirSync(app, { recursive: true });
+  fs.cpSync(path.join(desktop, "dist"), path.join(app, "dist"), { recursive: true });
+  fs.copyFileSync(path.join(desktop, "package.json"), path.join(app, "package.json"));
+  fs.symlinkSync(path.join(desktop, "node_modules"), path.join(app, "node_modules"), "junction");
+  return { app, home };
+}
+
+async function launch(t: import("node:test").TestContext, root: string, args: string[], appFolder = desktop): Promise<App> {
+  const [exe, app] = packaged ? [packaged, []] : [createRequire(import.meta.url)("electron") as string, [appFolder]];
   const port = await freePort();
   // Its own Electron profile keeps the app's single-instance lock away from an agent-trader already open,
   // and keeps an installed app's own config and data folder in the scratch folder.
@@ -540,7 +553,10 @@ test("a Real window reads and saves the schedule file it is given and leaves the
   fs.copyFileSync(path.join(repo, "config", "schedule-real.json"), given);
   const demoFile = path.join(run.config, "schedule.json");
   const demoBefore = fs.readFileSync(demoFile, "utf8");
-  const repoRealBefore = fs.readFileSync(path.join(repo, "config", "schedule-real.json"), "utf8");
+  // Run from a scratch copy: an app that ignored the given file would fall back to this one, which the
+  // copy's home does not have, never to the repository's own.
+  const { app, home } = scratchApp(root);
+  const fallback = path.join(home, "config", "schedule-real.json");
   const { page } = await launch(t, root, [
     "--env", "real",
     "--data", path.join(root, "data-real"),
@@ -549,7 +565,7 @@ test("a Real window reads and saves the schedule file it is given and leaves the
     "--llm-config", path.join(run.config, "llm.json"),
     "--schedule-config", given,
     "--fixtures", run.fixturesPath,
-  ]);
+  ], app);
   await screen(page, "Schedule");
   await page.locator("[data-testid=schedule-reading]").waitFor();
   assert.match(await page.locator("[data-testid=schedule-running]").innerText(), /^At 11:00 and 15:00, Monday to Friday/);
@@ -561,7 +577,7 @@ test("a Real window reads and saves the schedule file it is given and leaves the
   assert.equal(await page.locator("#notice").innerText(), "Saved schedule-real-given.json. Restart the engine to use it.");
   assert.deepEqual(JSON.parse(fs.readFileSync(given, "utf8")), { mode: "cron", cron: "30 14 * * 1-5", timeZone: "market" });
   assert.equal(fs.readFileSync(demoFile, "utf8"), demoBefore);
-  assert.equal(fs.readFileSync(path.join(repo, "config", "schedule-real.json"), "utf8"), repoRealBefore);
+  assert.equal(fs.existsSync(fallback), false);
   await page.click("#schedule-restart");
   await idle(page);
   await page.waitForFunction(() => (document.querySelector("[data-testid=schedule-running]")?.textContent ?? "").startsWith("At 14:30, Monday to Friday"), undefined, { timeout: 30_000 });
