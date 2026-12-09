@@ -23,6 +23,7 @@ import type { SessionPlan } from '../planner/schema.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
+import type { RiskStore } from '../risk/store.ts';
 import { random } from '../risk/test-inputs.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import { DEFAULT_SCHEDULE } from '../schedule/config.ts';
@@ -83,8 +84,9 @@ function openStores(dir: string, now: () => number) {
   };
 }
 
+// reading, when given, stands between the loop and its risk store, as a database that is slow to answer.
 async function withService(
-  setup: { nowMs: () => number; broker: BrokerAdapter; stocks: WatchedStock[]; gbpUsd: () => number | null; extra?: Partial<TradingServiceOptions> },
+  setup: { nowMs: () => number; broker: BrokerAdapter; stocks: WatchedStock[]; gbpUsd: () => number | null; extra?: Partial<TradingServiceOptions>; reading?: (store: RiskStore) => RiskStore },
   run: (ctx: ReturnType<typeof openStores> & { service: ReturnType<typeof createTradingService>; haltFile: string }) => Promise<void>,
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-edges-'));
@@ -92,6 +94,7 @@ async function withService(
   const service = createTradingService({
     broker: setup.broker,
     ...stores,
+    riskStore: setup.reading ? setup.reading(stores.riskStore) : stores.riskStore,
     riskConfig: loadRiskConfig(DEFAULT_CONFIG_PATH),
     plannerConfig: { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const },
     finnhub: null,
@@ -615,6 +618,92 @@ test('Spec trading hours: a London close read at 12:29:30 on the 24 Dec half day
   assert.deepEqual(await closes('2026-12-24T12:29:30.000Z', 'portfolio'), { sent: 0, blocked: ['Exchange closed'], notSent: [] });
   assert.deepEqual(await closes('2026-12-24T12:29:30.000Z', 'write'), { sent: 0, blocked: [], notSent: ['Exchange closed at the write'] });
 });
+
+// Spec check replays. Rule they cover: no London buy or close is written at or after LSE's close, and a
+// check whose gate 2 runs after the close is blocked there. A written spec of the cutoff (the steps of a
+// buy and of an ordinary, forced and flatten close: each saved-state read of the check, gate 2, the
+// approval, the waits for the key and the request budget, each read of the last check, its hours read
+// and the write) was explored over every place the close can fall. With gate 2 reading the clock of the
+// check's start, or the last check reading the hours before its saved-state reads, it found the orders
+// below; these replay them on the real loop, engine, stores and journal from 12:29:30 London on the
+// Thursday 24 Dec 2026 half day, the close falling during the named saved-state read. The spec takes a
+// step that only reads the clock or the calendar as taking no time, and ends at the write.
+const CLOSE_AT = Date.parse('2026-12-24T12:30:00.000Z');
+type Replay = { order: 'buy' | 'forced close' | 'flatten close'; during: string; expected: { sent: number; blocked: string[]; notSent: (string | null)[] } };
+const CUTOFF_REPLAYS: Replay[] = [
+  { order: 'buy', during: 'none', expected: { sent: 1, blocked: [], notSent: [] } },
+  { order: 'buy', during: 'the check\'s count of the day\'s orders', expected: { sent: 0, blocked: ['Exchange closed'], notSent: [] } },
+  { order: 'buy', during: 'the last check\'s loss state read', expected: { sent: 0, blocked: [], notSent: ['Exchange closed at the write'] } },
+  { order: 'forced close', during: 'none', expected: { sent: 1, blocked: [], notSent: [] } },
+  { order: 'forced close', during: 'the check\'s kill switch read', expected: { sent: 0, blocked: ['Exchange closed'], notSent: [] } },
+  { order: 'forced close', during: 'the last check\'s halt read', expected: { sent: 0, blocked: [], notSent: ['Exchange closed at the write'] } },
+  { order: 'flatten close', during: 'none', expected: { sent: 1, blocked: [], notSent: [] } },
+  { order: 'flatten close', during: 'the last check\'s flatten read', expected: { sent: 0, blocked: [], notSent: ['Exchange closed at the write'] } },
+];
+
+for (const { order, during, expected } of CUTOFF_REPLAYS) {
+  const outcome = expected.sent ? 'is sent' : expected.blocked.length > 0 ? 'is blocked by gate 2' : 'is not sent';
+  test(`Spec check replay: a London ${order} on the 24 Dec half day ${during === 'none' ? 'with no close during its checks' : `with the close during ${during}`} ${outcome}`, async () => {
+    const clock = { nowMs: Date.parse('2026-12-24T12:29:30.000Z') };
+    const close = () => { clock.nowMs = Math.max(clock.nowMs, CLOSE_AT); };
+    // A write's last check runs inside the broker's open or close; the switch read a close's own check
+    // starts with follows the loop's lookup of the position's instrument id.
+    let writing = false, closing = false;
+    const reading = (store: RiskStore): RiskStore => ({
+      ...store,
+      ordersApprovedOn: day => { if (during === 'the check\'s count of the day\'s orders') close(); return store.ordersApprovedOn(day); },
+      lossState: () => { if (writing && during === 'the last check\'s loss state read') close(); return store.lossState(); },
+      lossHalted: () => { if (writing && during === 'the last check\'s halt read') close(); return store.lossHalted(); },
+      get: key => {
+        if (key === 'killSwitch' && closing && during === 'the check\'s kill switch read') { closing = false; close(); }
+        if (key === 'flatten' && writing && during === 'the last check\'s flatten read') close();
+        return store.get(key);
+      },
+    });
+    let sent = 0;
+    let blocked: string[] = [];
+    let notSent: (string | null)[] = [];
+    const read = (riskStore: RiskStore, journal: ReturnType<typeof openJournal>) => {
+      blocked = riskStore.events(20).filter(event => event.kind === 'block' && event.gate === 2).map(event => event.limit);
+      notSent = journal.recent(5).filter(intent => intent.state === 'refused').map(intent => intent.detail);
+    };
+    if (order === 'buy') {
+      const plan: SessionPlan = { ...AAPL_BREAKOUT_PLAN, date: '2026-12-24', market: 'uk', stocks: { 'VOD.L': { ...AAPL_BREAKOUT_PLAN.stocks.AAPL, symbol: 'VOD.L' } }, ratings: { 'VOD.L': 'Buy' } };
+      const orders: { limitRate: number }[] = [];
+      const timed = timedBroker({ clock, delay: () => 250, ask: () => 70.4, isOpen: () => true, priorHigh: () => 70, orders });
+      const broker: BrokerAdapter = { ...timed, async open(item, requestId, guard) { writing = true; return timed.open(item, requestId, guard); } };
+      await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25, extra: { jevScreener: chartJev() }, reading },
+        async ({ service, plannerStore, riskStore, journal }) => {
+          plannerStore.savePlan(plan);
+          await service.tick();
+          read(riskStore, journal);
+        });
+      sent = orders.length;
+    } else {
+      const state = { get nowMs() { return clock.nowMs; }, exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+      const vod = vodBroker(state);
+      const broker: BrokerAdapter = {
+        ...vod,
+        native: instrument => { closing = true; return vod.native(instrument); },
+        async close(positionId, instrument, requestId, guard) { writing = true; return vod.close(positionId, instrument, requestId, guard); },
+      };
+      // A forced close runs while the drawdown halt is in force and the pound rate is missing, as in the
+      // drawdown halt edge case above; a flatten close runs under flatten.
+      await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => order === 'forced close' ? null : 1.25, reading },
+        async ({ service, riskStore, journal }) => {
+          if (order === 'forced close') {
+            service.riskEngine.markEquity({ at: '2026-12-24T08:00:00.000Z', equityCents: 1_000_000, cashCents: 1_000_000, heldOrders: [], positions: [] });
+            service.riskEngine.markEquity({ at: '2026-12-24T09:00:00.000Z', equityCents: 880_000, cashCents: 880_000, heldOrders: [], positions: [] });
+          } else service.setFlatten(true, 'the dashboard');
+          closing = false;
+          await service.tick();
+          read(riskStore, journal);
+        });
+      sent = state.closeCalls;
+    }
+    assert.deepEqual({ sent, blocked, notSent }, expected);
+  });
+}
 
 // Rule: whatever time each answer of a tick's poll takes, the moment that tick decides at reads every
 // instrument, quote, bar and open flag its own poll stored.

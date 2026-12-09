@@ -10,7 +10,9 @@
 //   npm run risk -- spend reserve <most US$> [purpose] | spend settle <reservation> <US$> | spend record <US$> <purpose>
 // try and try-close are previews: they print the verdict and the rows a live check would write, and
 // then discard those writes, so a preview spends no daily order and moves no loss state. Like a live
-// check they read the order journal's closes and open times for the churn brakes.
+// check they read the order journal's closes and open times for the churn brakes. Gate 2 takes the
+// exchange's state from the file's exchangeOpen alone; the trading loop's check also reads the
+// exchange's calendar hours, at the check and again before the write, which a preview does not.
 // Options: --data <folder> (default data), --config <file> (default config/risk.json),
 // --now <ISO time> to evaluate at another time.
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
