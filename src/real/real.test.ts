@@ -26,7 +26,8 @@ import { manualClock, scriptedRequest } from '../broker/test-request.ts';
 import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import { claimStore, claimStores, EnvironmentMismatchError } from '../environment.ts';
 import { createDashboardServer } from '../loop/dashboard.ts';
-import { createRuntime, EngineLockedError, REAL_LOCK_PORT } from '../loop/runtime.ts';
+import { createRuntime, EngineLockedError, REAL_LOCK_PORT, recordedParts } from '../loop/runtime.ts';
+import { openPlannerStore } from '../planner/store.ts';
 import { openJournal } from '../orders/journal.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig, parseRealRiskConfig } from './config.ts';
 import { judgeCosts, createRealGuard } from './guard.ts';
@@ -655,6 +656,81 @@ test('Spec schedule approvals: after a restart with another schedule, only the d
     } finally {
       await again.close();
     }
+  }
+});
+
+// Intent: each of the first ten Real orders goes only on a person's approval, inside its ten minutes.
+// Two buys a cron fire decided are approved; the check that resumes them admits both on their
+// approvals. While the first is sent and becomes the tenth order eToro answered, the second's approval
+// runs out. That buy is sent on its own approval or not at all: it never goes as an eleventh order
+// with no approval. The service runs on recorded answers, and its buy writes go through the eToro
+// Real broker and transport to a stand-in network, where they are counted.
+test('Spec schedule approvals: a resumed buy whose approval runs out while the buy before it becomes the tenth order is not written', async t => {
+  for (const runsOut of [false, true]) {
+    const { dir, keep } = scratch(t);
+    const nowIso = '2026-12-07T16:05:00.000Z';
+    const state: StubState = { nowMs: Date.parse(nowIso), positions: [], touched: [], cancelled: [] };
+    const aapl = recordedAaplSession(nowIso);
+    const msft = { instrumentId: 1002, symbol: 'MSFT' };
+    let advance = false;
+    const fx: Record<string, any> = {
+      ...aapl,
+      eligibility: { ...aapl.eligibility, MSFT: { ...aapl.eligibility.AAPL, ...msft } },
+      search: { ...aapl.search, MSFT: [{ ...aapl.search.AAPL[0], ...msft, displayName: 'Microsoft Corp' }] },
+      rates: { ...aapl.rates, '1002': { ...aapl.rates['1001'], instrumentId: 1002 } },
+      candles: { ...aapl.candles, '1002': { OneDay: aapl.candles['1001'].OneDay.map(bar => ({ ...bar, instrumentId: 1002 })),
+        FiveMinutes: aapl.candles['1001'].FiveMinutes.map(bar => ({ ...bar, instrumentId: 1002 })) } },
+      news: { AAPL: [], MSFT: [] },
+      filings: { AAPL: [], MSFT: [] },
+      plan: { ...aapl.plan, stocks: { ...aapl.plan.stocks, MSFT: { ...aapl.plan.stocks.AAPL, symbol: 'MSFT' } }, ratings: { AAPL: 'Buy', MSFT: 'Buy' } },
+      // eToro's costs answer is read inside each buy before its approval is used; each read takes five
+      // seconds of the clock once the approvals are given, so time passes between the two buys.
+      get costs() {
+        if (advance) state.nowMs += 5_000;
+        return { AAPL: aapl.costs.AAPL, MSFT: { ...aapl.costs.AAPL, instrumentId: 1002 } };
+      },
+    };
+    const plannerStore = keep(openPlannerStore(join(dir, 'planner-recorded.sqlite')));
+    const parts = recordedParts(fx, () => plannerStore, 'real');
+    const { request, sent } = scriptedRequest(entry => entry.method === 'GET' ? { status: 503, body: '{}' } : { status: 200, body: JSON.stringify({ orderId: 13_995_000 + sent.length }) });
+    const etoro = createEtoroBroker({ send: createTransport({ request, clock: manualClock(state.nowMs), limits: { trading: 60, data: 60 }, environment: 'real', realOrdersArmed: true }),
+      vault: { read: async () => CREDENTIALS, write: async () => CREDENTIALS }, environment: 'real' });
+    const writes = () => sent.filter(entry => entry.method !== 'GET').length;
+    const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
+    const built = openRealService(dir, keep, state, {
+      broker: { ...parts.broker, open: etoro.open }, finnhub: parts.finnhub, edgar: parts.edgar, jevScreener: parts.jevScreener, runPlanner: parts.runPlanner as never,
+      plannerStore, plannerConfig: { ...planner, mode: 'jev-only', schedule: { ...planner.schedule, windowMinutes: 180 } },
+      stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }, { symbol: 'MSFT', market: 'US', cik: 789019 }],
+      schedule: TWICE_DAILY as never,
+    });
+    // Nine orders eToro answered, buys it cancelled unfilled, which hold nothing.
+    for (let i = 0; i < 9; i++) {
+      const orderId = 13_980_000 + i;
+      await built.journal.submitOpen({ open: async () => ({ orderId }) }, { symbol: 'VOD.L', instrument: etoroKey(7200 + i), units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+    }
+    await built.journal.reconcile({ lookupOpen: async () => ({ state: 'cancelled', executed: false }), lookupClose: async () => ({ state: 'pending' }),
+      portfolio: async () => ({ cashCents: 1_000_000, heldOrders: [], positions: [] }), closedPositions: async () => [] });
+    const service = built.build();
+    for (let tick = 0; tick < 6 && service.getState().real!.approvals.length < 2; tick++) {
+      await service.tick();
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const asked = service.getState().real!;
+    assert.deepEqual([asked.approvalsLeft, asked.approvals.map(item => [item.symbol, item.state])], [1, [['AAPL', 'waiting'], ['MSFT', 'waiting']]]);
+    assert.equal(decisions(service.getState()).length, 1);
+    for (const item of asked.approvals) assert.equal(built.realStore.decide(new Date(state.nowMs), item.id, item.token!, true, 'dashboard').ok, true);
+    // The second approval has three seconds left when the check that resumes both starts.
+    if (runsOut) {
+      const db = keep(new DatabaseSync(join(dir, 'real.sqlite')));
+      db.prepare("UPDATE approvals SET expires_at = ? WHERE symbol = 'MSFT'").run(new Date(state.nowMs + 3_000).toISOString());
+    }
+    advance = true;
+    await service.tick();
+    const after = service.getState();
+    const states = Object.fromEntries(after.real!.recentApprovals.map(item => [item.symbol, item.state]));
+    assert.equal(writes(), runsOut ? 1 : 2, runsOut ? 'the buy whose approval ran out was written' : 'both approved buys are written');
+    assert.deepEqual(states, runsOut ? { AAPL: 'used', MSFT: 'expired' } : { AAPL: 'used', MSFT: 'used' });
+    assert.equal(after.real!.approvalsLeft, 0);
   }
 });
 

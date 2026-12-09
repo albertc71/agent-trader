@@ -852,13 +852,14 @@ export function createTradingService(options: TradingServiceOptions) {
 
   // Each stock decided this check, with the decision a Real buy approval must name: the scheduled
   // run's fire time, or every-check for an engine deciding at every check. fireAt is set only for a
-  // new scheduled decision, which the tick records.
-  function decideThisCheck(now: Date, current: Map<string, Snapshot>): Map<string, { fireAt: string | null; decision: string; snapshot: Snapshot }> {
-    const out = new Map<string, { fireAt: string | null; decision: string; snapshot: Snapshot }>();
+  // new scheduled decision, which the tick records. approval is the approved request a resumed decision
+  // was admitted on, which its buy is sent on or not at all.
+  function decideThisCheck(now: Date, current: Map<string, Snapshot>): Map<string, { fireAt: string | null; decision: string; approval: number | null; snapshot: Snapshot }> {
+    const out = new Map<string, { fireAt: string | null; decision: string; approval: number | null; snapshot: Snapshot }>();
     for (const stock of stocks) {
       const snapshot = current.get(stock.symbol);
       if (!snapshot) continue;
-      if (cron === null || schedule.mode !== 'cron') { out.set(stock.symbol, { fireAt: null, decision: EVERY_CHECK_DECISION, snapshot }); continue; }
+      if (cron === null || schedule.mode !== 'cron') { out.set(stock.symbol, { fireAt: null, decision: EVERY_CHECK_DECISION, approval: null, snapshot }); continue; }
       const instrumentId = snapshot.instrumentId;
       if (instrumentId === null) continue;
       const gate = decisionGate({ schedule, cron, market: stock.market, now, last: loopStore.lastDecision(stock.symbol),
@@ -871,8 +872,9 @@ export function createTradingService(options: TradingServiceOptions) {
         // asked for, an earlier fire or an every-check tick, resumes nothing.
         const last = loopStore.lastDecision(stock.symbol);
         const open = real && last ? real.store.openFor(now, { kind: 'buy', instrument: broker.key(instrumentId) }) : null;
-        if (last && boundApproval(open, last.fireAt)?.state === 'approved') {
-          out.set(stock.symbol, { fireAt: null, decision: last.fireAt, snapshot: buildSnapshot(marketStore, stock, now, decisionBarEnd(Date.parse(last.fireAt))) });
+        const admitted = last ? boundApproval(open, last.fireAt) : null;
+        if (last && admitted?.state === 'approved') {
+          out.set(stock.symbol, { fireAt: null, decision: last.fireAt, approval: admitted.id, snapshot: buildSnapshot(marketStore, stock, now, decisionBarEnd(Date.parse(last.fireAt))) });
           continue;
         }
         const key = `${stock.symbol} ${gate.fireAt}`;
@@ -882,7 +884,7 @@ export function createTradingService(options: TradingServiceOptions) {
         }
         continue;
       }
-      out.set(stock.symbol, { fireAt: gate.fireAt, decision: gate.fireAt, snapshot: buildSnapshot(marketStore, stock, now, gate.barEnd) });
+      out.set(stock.symbol, { fireAt: gate.fireAt, decision: gate.fireAt, approval: null, snapshot: buildSnapshot(marketStore, stock, now, gate.barEnd) });
     }
     return out;
   }
@@ -1139,10 +1141,13 @@ export function createTradingService(options: TradingServiceOptions) {
               // An unarmed engine asks for nothing: its guard refuses the buy and logs why.
               // Only a request this decision asked for can send it, and once selected it is used even
               // if another buy became the tenth order meanwhile; a request another decision asked for
-              // is ended so this one can ask afresh.
+              // is ended so this one can ask afresh. A resumed decision was admitted on its approval at
+              // the start of the check, and its buy is sent on that approval or not at all: looked up
+              // again here, an approval that ran out meanwhile could leave it to go with none once
+              // another buy became the tenth order.
               const buyTarget = { kind: 'buy' as const, instrument };
-              let selected: number | undefined;
-              if (real && realGuard!.ordersArmed) {
+              let selected: number | undefined = due.approval ?? undefined;
+              if (real && realGuard!.ordersArmed && selected === undefined) {
                 const open = real.store.openFor(now, buyTarget);
                 const bound = boundApproval(open, due.decision);
                 if (bound?.state === 'approved') selected = bound.id;

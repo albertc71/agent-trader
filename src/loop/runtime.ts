@@ -319,7 +319,7 @@ export async function createRuntime(options: RuntimeOptions) {
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>;
 
 // Recorded eToro, news and Jev answers for a run that sends nothing, read from a --fixtures file.
-function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment) {
+export function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment) {
   const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
   const clock: Clock = { now: () => fixedNowMs, sleep: async () => {} };
   // Recorded eToro lookup answers, keyed by order number, go through the same parsers as live ones.

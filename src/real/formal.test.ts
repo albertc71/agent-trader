@@ -705,15 +705,17 @@ for (const [name, steps] of REAL_REPLAYS) {
 const AAPL_SMALL: Proposal = { side: 'buy', symbol: 'AAPL', instrument: etoroKey(1001), notionalCents: 4_000, limitRate: 238.5 };
 
 // ---------------------------------------------------------------------------------------------
-// Rule 5: a Real buy is sent on a person's approval only for the decision that asked for it, on the
+// Rule 5: the Real guard lets a buy through on a person's approval only for the decision that asked for it, on the
 // terms the person approved and inside the approval's ten minutes, whatever order a restart, a change
 // of schedule, the tenth established order and the approval's expiry come in. Once ten orders are
-// established, a buy with no approval of its own goes without one.
+// established, a buy with no approval of its own goes without one. Checked here at the guard and the
+// approvals store, the layer that decides; the trading service's own ordering, with its writes
+// observed at the eToro transport, has its replay in real.test.ts.
 
 const APPROVED_DECISION = '2026-12-07T16:00:00.000Z';
 const OTHER_FIRE = '2026-12-07T20:00:00.000Z';
 type ApprovalEvent = 'approve' | 'tenth' | 'expire' | 'restart';
-type Outcome = 'sent on its approval' | 'sent, ten done' | 'refused' | 'asks';
+type Outcome = 'allowed on its approval' | 'allowed, ten done' | 'refused' | 'asks';
 
 // Every ordering of every subset of the events.
 function orderings(events: readonly ApprovalEvent[]): ApprovalEvent[][] {
@@ -730,11 +732,11 @@ function orderings(events: readonly ApprovalEvent[]): ApprovalEvent[][] {
 function expectedOutcome(sequence: readonly ApprovalEvent[], decision: string, larger: boolean): Outcome {
   const approvedAt = sequence.indexOf('approve');
   const live = approvedAt >= 0 && !sequence.slice(approvedAt + 1).includes('expire');
-  if (decision === APPROVED_DECISION && live) return larger ? 'refused' : 'sent on its approval';
-  return sequence.includes('tenth') ? 'sent, ten done' : 'asks';
+  if (decision === APPROVED_DECISION && live) return larger ? 'refused' : 'allowed on its approval';
+  return sequence.includes('tenth') ? 'allowed, ten done' : 'asks';
 }
 
-test('Formal verification (bounded, every ordering of every subset of approve, tenth order, expiry and restart, each followed by a buy from the approved fire, a later fire or an every-check tick, on the approved terms or larger): a Real buy goes on an approval only for its own decision, its terms and its ten minutes', { timeout: 300_000 }, async t => {
+test('Formal verification (bounded, at the Real guard and approvals store: every ordering of every subset of approve, tenth order, expiry and restart, each followed by a buy from the approved fire, a later fire or an every-check tick, on the approved terms or larger): the guard lets a Real buy through on an approval only for its own decision, its terms and its ten minutes', { timeout: 300_000 }, async t => {
   const { dir } = scratch(t, 'agent-trader-formal-approval-');
   const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
   const instrument = etoroKey(1001);
@@ -773,7 +775,7 @@ test('Formal verification (bounded, every ordering of every subset of approve, t
               stack = open();
             }
           }
-          // The buy as the trading service sends it: on the open request only if its decision asked for it.
+          // The buy as the trading service picks its approval: the open request only if its decision asked for it.
           const bound = boundApproval(stack.store.openFor(now, { kind: 'buy', instrument }), decision);
           const selected = bound?.state === 'approved' ? bound.id : undefined;
           const order: OpenOrder = { symbol: 'AAPL', instrument, units: approved.units, limitRate: approved.limitRate, stopLossRate: 220, takeProfitRate: 260 };
@@ -781,11 +783,11 @@ test('Formal verification (bounded, every ordering of every subset of approve, t
           if (selected === undefined && stack.guard.approvalsNeeded()) outcome = 'asks';
           else {
             const check = await stack.guard.beforeSend(order, larger ? approved.costCents + 100 : approved.costCents, selected);
-            outcome = typeof check === 'string' ? 'refused' : check === null ? 'sent, ten done' : now.getTime() < check.approvedUntil ? 'sent on its approval' : 'refused';
+            outcome = typeof check === 'string' ? 'refused' : check === null ? 'allowed, ten done' : now.getTime() < check.approvedUntil ? 'allowed on its approval' : 'refused';
           }
           const label = `${sequence.join(' > ') || 'nothing'}, then a buy from ${decision}${larger ? ', larger' : ''}`;
           assert.equal(outcome, expectedOutcome(sequence, decision, larger), label);
-          if (outcome === 'sent on its approval') assert.equal(stack.store.get(bound!.id)?.state, 'used', label);
+          if (outcome === 'allowed on its approval') assert.equal(stack.store.get(bound!.id)?.state, 'used', label);
         } finally {
           stack.close();
         }
