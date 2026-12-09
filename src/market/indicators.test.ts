@@ -206,7 +206,8 @@ test('Spec indicators: on the early close of 24 Dec 2026 the session ends at 13:
   // A trade quoted at 13:30 New York, above every bar of the session.
   const late = { price: 238.5, at: '2026-12-24T18:30:00Z', traded: true };
   const at = (fiveMinute: readonly Candle[]) => computeIndicators({ market: 'US', daily: fixture.cases.AAPL.daily, fiveMinute: readBy(fiveMinute, now), quote: null, observations: [late], now: new Date(now) });
-  // The 42 bars from 09:30 to 12:55; the 30 from 13:00 to 15:25 reach 237.80 and add 19,619,067.
+  // The 42 bars from 09:30 to 12:55; the 31 from 13:00 to 15:30, the last still forming, reach 237.80 and add
+  // 21,214,804.
   const aapl = at(bars);
   assert.deepEqual([aapl.sessionOpen, aapl.sessionHigh, aapl.sessionLow, aapl.volumeToday, aapl.minutesSinceOpen, aapl.sessionComplete], [233.24, 235.88, 231.93, 34369956, 210, true]);
   // 34,369,956 against an average of 29,335,644 by 12:55 on 1 to 3 Dec.
