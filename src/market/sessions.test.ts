@@ -64,6 +64,24 @@ test('Spec trading hours: a US stock reads closed on a New York holiday and from
   assert.deepEqual([at('US', 1001, '2026-11-26T15:00:00.000Z'), at('UK', 7078, '2026-11-26T15:00:00.000Z')], ['closed', 'open']);
 }));
 
+// Intent: on London Stock Exchange holidays and half days a London stock reads closed outside that day's
+// actual trading hours. What eToro's search answers then has not been seen, so the flag here is true
+// throughout; LSE's closing process starts at 12:30 on Thursday 24 Dec 2026, and LSE is shut on Friday
+// 25 Dec and on Monday 28 Dec, Boxing Day's substitute, when New York trades as usual.
+test('Spec trading hours: a London stock reads closed on a London holiday and from 12:30 on a half day while eToro still says tradable', () => withStore(store => {
+  const at = (market: 'US' | 'UK', id: number, time: string) => {
+    noteSearchFlag(store, { instrumentId: id, isCurrentlyTradable: true }, new Date(Date.parse(time) - 60_000).toISOString());
+    return sessionState(store, market, id, time);
+  };
+  // 24 Dec: 08:00, 12:29:59, 12:30 and 16:29:59 in London, which is on GMT.
+  assert.deepEqual(['2026-12-24T08:00:00.000Z', '2026-12-24T12:29:59.000Z', '2026-12-24T12:30:00.000Z', '2026-12-24T16:29:59.000Z'].map(time => at('UK', 7078, time)),
+    ['open', 'open', 'closed', 'closed']);
+  assert.equal(at('UK', 7078, '2026-12-25T10:00:00.000Z'), 'closed');
+  assert.deepEqual(sessionEvidence(store, 'UK', 7078, '2026-12-25T10:00:00.000Z'), { state: 'closed', flag: null });
+  // 28 Dec, 15:00 in London and 10:00 in New York.
+  assert.deepEqual([at('UK', 7078, '2026-12-28T15:00:00.000Z'), at('US', 1001, '2026-12-28T15:00:00.000Z')], ['closed', 'open']);
+}));
+
 test('Spec trading hours: regular hours follow each exchange\'s own clock changes', () => {
   // Monday 15 Mar 2027: New York is on summer time and London is not yet, so New York opens 13:30 London.
   assert.deepEqual(['2027-03-15T13:29:59Z', '2027-03-15T13:30:00Z', '2027-03-15T19:59:59Z', '2027-03-15T20:00:00Z'].map(time => inRegularHours('US', time)),

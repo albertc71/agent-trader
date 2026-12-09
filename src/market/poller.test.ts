@@ -7,7 +7,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { setImmediate as tick } from 'node:timers/promises';
 import { createPoller, currentCall } from './poller.ts';
@@ -22,6 +23,8 @@ import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import { FeedStatusError } from '../news/http.ts';
 import type { Candle, CandleInterval, Instrument } from '../broker/adapter.ts';
 import type { WatchedStock } from '../watchlist.ts';
+import { parseOpsConfig } from '../ops/monitor.ts';
+import { readOps } from '../ops/readings.ts';
 
 const STOCKS: WatchedStock[] = [{ symbol: 'AAPL', market: 'US', cik: 320193 }, { symbol: 'VOD.L', market: 'UK' }];
 const IDS: Record<string, number> = { AAPL: 1001, 'VOD.L': 7078 };
@@ -184,6 +187,150 @@ test('Spec trading hours: on New York\'s 24 Dec early close AAPL is quoted every
     assert.deepEqual(fiveMinuteReads(holiday), ['15:00']);
     assert.equal(session(holiday), 'market closed');
   } finally { early.cleanup(); holiday.cleanup(); }
+});
+
+// Intent: on London Stock Exchange holidays and half days the poller does not quote London stocks outside
+// that day's actual trading hours. eToro's search answers VOD.L tradable throughout, since what it answers
+// on those days has not been seen.
+test('Spec trading hours: on London\'s 24 Dec half day VOD.L is quoted every 30 s and read every 5 minutes until 12:30, and on 28 Dec not at all', async () => {
+  // Thursday 24 Dec 2026 from 12:20 London, whose closing process starts at 12:30 that day.
+  const half = setup('2026-12-24T12:20:00Z', { AAPL: true, 'VOD.L': true }, true);
+  // Monday 28 Dec 2026 from 10:00 London, Boxing Day's substitute and an LSE holiday.
+  const holiday = setup('2026-12-28T10:00:00Z', { AAPL: true, 'VOD.L': true }, true);
+  try {
+    const quoted = (env: ReturnType<typeof setup>) => (env.store.db.prepare('SELECT fetched_at FROM rates WHERE instrument_id = 7078 ORDER BY fetched_at').all() as { fetched_at: string }[]).map(row => row.fetched_at.slice(11, 19));
+    const fiveMinuteReads = (env: ReturnType<typeof setup>) => (env.store.db.prepare("SELECT at FROM fetch_log WHERE source = 'etoro' AND target LIKE 'candles VOD.L FiveMinutes %' ORDER BY seq").all() as { at: string }[]).map(row => row.at.slice(11, 16));
+    const session = (env: ReturnType<typeof setup>) => buildSnapshot(env.store, STOCKS[1], new Date(env.clock.now())).buckets!.session;
+
+    await runFor(half, 20 * 60_000);
+    assert.deepEqual(quoted(half), Array.from({ length: 20 }, (_, i) => new Date(Date.parse('2026-12-24T12:20:00Z') + i * 30_000).toISOString().slice(11, 19)));
+    assert.deepEqual(fiveMinuteReads(half), ['12:20', '12:25']);
+    assert.equal(session(half), 'market closed');
+
+    await runFor(holiday, 10 * 60_000);
+    assert.deepEqual(quoted(holiday), []);
+    assert.deepEqual(fiveMinuteReads(holiday), ['10:00']);
+    assert.equal(session(holiday), 'market closed');
+  } finally { half.cleanup(); holiday.cleanup(); }
+});
+
+// eToro's answers on the wire to quote requests, the first held back by a 429 asking for a 60-second wait
+// unless held is false, and every request sent, with the moment it went and the instrument ids it asked for.
+// keyRead runs each time the Read key is read, before the request it is for is checked and sent.
+function heldBy429(env: ReturnType<typeof setup>, { held = true, keyRead = () => {} }: { held?: boolean; keyRead?: () => void } = {}) {
+  const sent: { at: string; ids: string | null }[] = [];
+  const { request } = scriptedRequest(entry => {
+    sent.push({ at: new Date(env.clock.now()).toISOString(), ids: entry.url.searchParams.get('instrumentIds') });
+    if (held && sent.length === 1) return { status: 429, headers: { 'retry-after': '60' } };
+    const asked = (entry.url.searchParams.get('instrumentIds') ?? '').split(',').map(Number);
+    return { status: 200, body: JSON.stringify({ rates: asked.map(id => ({ ...RATES[id as 1001 | 7078], date: new Date(env.clock.now()).toISOString() })) }) };
+  });
+  const credentials = { app: 'example-public-key', user: 'example-private-key' };
+  const broker = createEtoroBroker({ send: createTransport({ request, clock: env.clock }), vault: { read: async () => { keyRead(); return credentials; }, write: async () => credentials } });
+  return { sent, broker };
+}
+
+// Each quote request's log line: who logged it, what it asked for, whether it counts as a good read, and its detail.
+const ratesLog = (env: ReturnType<typeof setup>) => (env.store.db.prepare("SELECT source, target, ok, detail FROM fetch_log WHERE target LIKE 'rates %' ORDER BY seq").all() as Record<string, unknown>[])
+  .map(row => [row.source, String(row.target).replace(/ \(.*?\)/g, ''), row.ok, row.detail]);
+
+async function ratesRound(env: ReturnType<typeof setup>, poller: ReturnType<typeof createPoller>) {
+  const round = poller.pollRates(false);
+  while (env.clock.sleeping === 0) await tick();
+  env.clock.advance(60_000);
+  await round;
+  return ratesLog(env);
+}
+
+const OPS = parseOpsConfig(JSON.parse(readFileSync(join(resolve(fileURLToPath(new URL('../..', import.meta.url))), 'config', 'ops.json'), 'utf8')));
+
+// Intent: no London quote is asked for after LSE's 12:30 close on a half day, even by a request formed before
+// it, and the request the poller stops is no failed eToro read, so the Ops monitor reads no market data
+// failure from the close. On Thursday 24 Dec 2026 the batch formed at 12:29:30 London is held by a 429
+// until 12:30:30.
+test('Spec trading hours: a VOD.L quote formed at 12:29:30 on the 24 Dec half day and held by a 429 past 12:30 is not asked for again', { timeout: 10_000 }, async () => {
+  const env = setup('2026-12-24T12:29:30Z', { AAPL: true, 'VOD.L': true });
+  try {
+    const { sent, broker } = heldBy429(env);
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-24T09:00:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: true }, '2026-12-24T12:29:00.000Z');
+    const poller = createPoller({ broker, store: env.store, stocks: [STOCKS[1]], finnhub: null, edgar: null, clock: env.clock });
+    assert.deepEqual(await ratesRound(env, poller), [['poller', 'rates VOD.L 7078 open', 1, 'Not sent: at the request VOD.L read closed']]);
+    assert.deepEqual(sent, [{ at: '2026-12-24T12:29:30.000Z', ids: '7078' }]);
+    assert.equal(env.store.db.prepare('SELECT COUNT(*) AS n FROM rates').get()!.n, 0);
+    assert.deepEqual(readOps(env.dir, OPS, new Date('2026-12-24T12:31:00.000Z')), []);
+  } finally { env.cleanup(); }
+});
+
+// Intent: a London-only quote batch formed before LSE's half-day close and stopped before its first request
+// asks eToro for nothing, logs the poller's own line rather than a failed eToro read, and leaves the Ops
+// monitor with no market data failure. On Thursday 24 Dec 2026 New York opens at 14:30 London, so the batch
+// formed at 12:29:30 holds VOD.L alone, and its key read lasts until 12:30.
+test('Spec trading hours: a London-only quote batch formed at 12:29:30 on the 24 Dec half day whose key read lasts until 12:30 sends no request', { timeout: 10_000 }, async () => {
+  const env = setup('2026-12-24T12:29:30Z', { AAPL: true, 'VOD.L': true });
+  try {
+    const { sent, broker } = heldBy429(env, { held: false, keyRead: () => env.clock.advance(Date.parse('2026-12-24T12:30:00.000Z') - env.clock.now()) });
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-23T14:00:00.000Z');
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-24T09:00:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-24T12:29:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: true }, '2026-12-24T12:29:00.000Z');
+    const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
+    await poller.pollRates(false);
+    assert.deepEqual(ratesLog(env), [['poller', 'rates VOD.L 7078 open', 1, 'Not sent: at the request VOD.L read closed']]);
+    assert.deepEqual(sent, []);
+    assert.equal(env.store.db.prepare('SELECT COUNT(*) AS n FROM rates').get()!.n, 0);
+    assert.deepEqual(readOps(env.dir, OPS, new Date('2026-12-24T12:31:00.000Z')), []);
+  } finally { env.cleanup(); }
+});
+
+// Intent: a stock whose exchange is still open keeps its quote when another in the same batch closes while
+// the batch waits. On Tuesday 22 Dec 2026 the batch formed at 16:29:30 London is held by a 429 past London's
+// 16:30 close; New York is open until 21:00 London.
+test('Spec trading hours: a quote batch held past London\'s close is asked for again without VOD.L, and AAPL is still quoted', { timeout: 10_000 }, async () => {
+  const env = setup('2026-12-22T16:29:30Z', { AAPL: true, 'VOD.L': true });
+  try {
+    const { sent, broker } = heldBy429(env);
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-22T14:00:00.000Z');
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-22T09:00:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-22T16:29:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: true }, '2026-12-22T16:29:00.000Z');
+    const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
+    assert.deepEqual(await ratesRound(env, poller), [
+      ['poller', 'rates AAPL 1001 open, VOD.L 7078 open', 1, 'Not sent: at the request VOD.L read closed'],
+      ['etoro', 'rates AAPL 1001 open', 1, '1 quotes'],
+    ]);
+    assert.deepEqual(sent, [{ at: '2026-12-22T16:29:30.000Z', ids: '1001,7078' }, { at: '2026-12-22T16:30:30.000Z', ids: '1001' }]);
+    assert.deepEqual(env.store.db.prepare('SELECT instrument_id FROM rates').all().map(row => row.instrument_id), [1001]);
+  } finally { env.cleanup(); }
+});
+
+// Spec check replay. Rule: no London quote is asked for at or after LSE's close. A written spec of the
+// quote request (two stocks, the batch formed, the budget wait, the recheck's flag reads, one 429 and its
+// retry) was explored over every place the close can fall; with each stock's hours judged at its own flag
+// read it found this order, where London closes while VOD.L's own flag is read again just before the request.
+// On Tuesday 22 Dec 2026 the batch is formed at 16:29:59.5 London, and the close falls during that read.
+test('Spec check replay: London closes while VOD.L\'s flag is read just before the quote request, and only AAPL is asked for', { timeout: 10_000 }, async () => {
+  const env = setup('2026-12-22T16:29:59.500Z', { AAPL: true, 'VOD.L': true });
+  try {
+    const { sent, broker } = heldBy429(env, { held: false });
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-22T14:00:00.000Z');
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-22T09:00:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-22T16:29:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: true }, '2026-12-22T16:29:00.000Z');
+    // VOD.L's flag is read once to form the batch, then again immediately before the request.
+    let vodReads = 0;
+    const store: typeof env.store = { ...env.store, sessionFlag: (id, asOf, only) => {
+      if (id === 7078 && ++vodReads === 2) env.clock.advance(Date.parse('2026-12-22T16:30:00.000Z') - env.clock.now());
+      return env.store.sessionFlag(id, asOf, only);
+    } };
+    const poller = createPoller({ broker, store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
+    await poller.pollRates(false);
+    assert.deepEqual(ratesLog(env), [
+      ['poller', 'rates AAPL 1001 open, VOD.L 7078 open', 1, 'Not sent: at the request VOD.L read closed'],
+      ['etoro', 'rates AAPL 1001 open', 1, '1 quotes'],
+    ]);
+    assert.deepEqual(sent, [{ at: '2026-12-22T16:30:00.000Z', ids: '1001' }]);
+  } finally { env.cleanup(); }
 });
 
 test('Spec polling: a failed call is logged and the other stocks are still read', async () => {

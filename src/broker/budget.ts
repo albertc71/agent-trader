@@ -73,3 +73,16 @@ export async function withRequestStarts<T>(run: () => Promise<T>): Promise<{ val
 export function noteRequestStart(at: number) {
   requestStarts.getStore()?.push(at);
 }
+
+// A check made immediately before each request the work run by withSendCheck sends, after any wait
+// for the request budget or a 429, so a read formed earlier is not sent once it is no longer due. A
+// NotSentError it throws stops that request with nothing sent.
+const sendChecks = new AsyncLocalStorage<() => void>();
+export function withSendCheck<T>(check: () => void, run: () => Promise<T>): Promise<T> {
+  return sendChecks.run(check, run);
+}
+
+// Called by a transport immediately before each request is written, so withSendCheck's check runs.
+export function checkBeforeSend() {
+  sendChecks.getStore()?.();
+}

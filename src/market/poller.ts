@@ -1,7 +1,7 @@
 import type { BrokerAdapter, CandleInterval } from '../broker/adapter.ts';
-import { systemClock, withRequestStarts } from '../broker/budget.ts';
+import { systemClock, withRequestStarts, withSendCheck } from '../broker/budget.ts';
 import type { Clock } from '../broker/budget.ts';
-import { BrokerStatusError } from '../broker/errors.ts';
+import { BrokerStatusError, NotSentError } from '../broker/errors.ts';
 import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { FeedStatusError } from '../news/http.ts';
@@ -9,7 +9,7 @@ import { hasNewsFeed } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildSnapshot, SNAPSHOT_RULES } from './snapshot.ts';
-import { noteSearchFlag, sessionEvidence, sessionState } from './sessions.ts';
+import { inRegularHours, noteSearchFlag, sessionEvidence, sessionState } from './sessions.ts';
 import type { MarketStore, NewsInput } from './store.ts';
 
 // Polls eToro market data, Finnhub news and SEC filings for the watchlist into the store. Each job
@@ -41,6 +41,10 @@ const FILINGS_LOOKBACK_MS = 30 * 24 * 60 * 60_000;
 
 // A refusal is logged by its status only: a provider's error body can echo the request, key included,
 // and the fetch log is kept in the file and printed. The other errors carry this project's own fixed text.
+// A read the poller itself stopped before sending, as no longer due, rather than one the provider
+// failed: it is logged as the poller's, so it counts as no failed provider read.
+class NotDueError extends NotSentError {}
+
 const reason = (error: unknown) => error instanceof BrokerStatusError || error instanceof FeedStatusError ? `HTTP ${error.status}`
   : error instanceof Error ? error.message : 'failed';
 
@@ -88,7 +92,8 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
       store.log(source, target, gap === null, gap ?? describe(value), started, call);
       return value;
     } catch (error) {
-      store.log(source, target, false, reason(error), started, call);
+      if (error instanceof NotDueError) store.log('poller', target, true, error.message, started, call);
+      else store.log(source, target, false, reason(error), started, call);
       return null;
     }
   }
@@ -121,20 +126,40 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   // state is unknown. A stock whose exchange is closed gets none. The log names each stock with the
   // state that put it in the batch and the flag that decided it. A stock quoted more than once in one
   // answer is logged as failed and none of its quotes is stored, since none can be told to be the one.
+  // A batch can wait for the request budget, or a 429, past a close: each stock's state is read again
+  // as each request is about to go, and a batch holding one no longer due is not sent but formed again,
+  // with the poller's own log line in place of a failed eToro read. The hours are read last, after the
+  // flag reads, so a close while those run still stops the request.
   async function pollRates(includeUnknown: boolean) {
-    const now = stamp();
-    const batch = resolved().map(item => ({ ...item, ...sessionEvidence(store, item.stock.market, item.id, now) })).filter(({ state }) => state === 'open' || (includeUnknown && state === 'unknown'));
-    if (batch.length === 0) return;
-    const ids = batch.map(item => item.id);
-    const target = `rates ${batch.map(({ stock, id, state, flag }) => `${stock.symbol} ${id} ${state}${flag ? ` (${flag.source} at ${flag.at})` : ''}`).join(', ')}`;
-    const quotes = (items: readonly { instrumentId: number }[], id: number) => items.filter(rate => rate.instrumentId === id).length;
-    const rates = await attempt('etoro', target, () => broker.rates(ids), items => `${items.length} quotes`, items => {
-      const absent = ids.filter(id => quotes(items, id) === 0);
-      const gaps = [...(absent.length > 0 ? [`no quote for ${absent.join(',')}`] : []),
-        ...ids.filter(id => quotes(items, id) > 1).map(id => `${quotes(items, id)} quotes for ${id}`)];
-      return gaps.length > 0 ? gaps.join('; ') : null;
-    });
-    if (rates) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId) && quotes(rates, rate.instrumentId) === 1), stamp());
+    const evidence = (item: { stock: WatchedStock; id: number }, at: string) => ({ ...item, ...sessionEvidence(store, item.stock.market, item.id, at) });
+    const due = ({ state }: { state: string }) => state === 'open' || (includeUnknown && state === 'unknown');
+    for (;;) {
+      const now = stamp();
+      const batch = resolved().map(item => evidence(item, now)).filter(due);
+      if (batch.length === 0) return;
+      const ids = batch.map(item => item.id);
+      const target = `rates ${batch.map(({ stock, id, state, flag }) => `${stock.symbol} ${id} ${state}${flag ? ` (${flag.source} at ${flag.at})` : ''}`).join(', ')}`;
+      const quotes = (items: readonly { instrumentId: number }[], id: number) => items.filter(rate => rate.instrumentId === id).length;
+      let lapsed = false;
+      const recheck = () => {
+        const read = stamp();
+        const states = batch.map(item => evidence(item, read));
+        const last = stamp();
+        const gone = states.map(item => inRegularHours(item.stock.market, last) ? item : { ...item, state: 'closed' as const }).filter(item => !due(item));
+        if (gone.length === 0) return;
+        lapsed = true;
+        throw new NotDueError(`Not sent: at the request ${gone.map(({ stock, state }) => `${stock.symbol} read ${state}`).join(', ')}`);
+      };
+      const rates = await attempt('etoro', target, () => withSendCheck(recheck, () => broker.rates(ids)), items => `${items.length} quotes`, items => {
+        const absent = ids.filter(id => quotes(items, id) === 0);
+        const gaps = [...(absent.length > 0 ? [`no quote for ${absent.join(',')}`] : []),
+          ...ids.filter(id => quotes(items, id) > 1).map(id => `${quotes(items, id)} quotes for ${id}`)];
+        return gaps.length > 0 ? gaps.join('; ') : null;
+      });
+      if (lapsed) continue;
+      if (rates) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId) && quotes(rates, rate.instrumentId) === 1), stamp());
+      return;
+    }
   }
 
   // The first read of a stock takes the full 1,000 bars; later reads take what is missing plus two.

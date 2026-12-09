@@ -23,6 +23,7 @@ import type { SessionPlan } from '../planner/schema.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
+import type { RiskStore } from '../risk/store.ts';
 import { random } from '../risk/test-inputs.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import { DEFAULT_SCHEDULE } from '../schedule/config.ts';
@@ -83,8 +84,9 @@ function openStores(dir: string, now: () => number) {
   };
 }
 
+// reading, when given, stands between the loop and its risk store, as a database that is slow to answer.
 async function withService(
-  setup: { nowMs: () => number; broker: BrokerAdapter; stocks: WatchedStock[]; gbpUsd: () => number | null; extra?: Partial<TradingServiceOptions> },
+  setup: { nowMs: () => number; broker: BrokerAdapter; stocks: WatchedStock[]; gbpUsd: () => number | null; extra?: Partial<TradingServiceOptions>; reading?: (store: RiskStore) => RiskStore },
   run: (ctx: ReturnType<typeof openStores> & { service: ReturnType<typeof createTradingService>; haltFile: string }) => Promise<void>,
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-edges-'));
@@ -92,6 +94,7 @@ async function withService(
   const service = createTradingService({
     broker: setup.broker,
     ...stores,
+    riskStore: setup.reading ? setup.reading(stores.riskStore) : stores.riskStore,
     riskConfig: loadRiskConfig(DEFAULT_CONFIG_PATH),
     plannerConfig: { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const },
     finnhub: null,
@@ -532,6 +535,175 @@ test('Spec trading hours: a breakout is bought at 12:45 New York on the 24 Dec e
   assert.deepEqual(await bought('2026-12-24T18:15:00.000Z'), []);
   assert.deepEqual(await bought('2026-12-25T16:00:00.000Z'), []);
 });
+
+// Intent: on London Stock Exchange holidays and half days no London buy goes out outside that day's actual
+// trading hours. eToro calls VOD.L tradable throughout, since what it answers on those days has not been
+// seen; LSE's closing process starts at 12:30 on Thursday 24 Dec 2026, and LSE is shut on Monday 28 Dec.
+test('Spec trading hours: a London breakout is bought at 12:15 on the 24 Dec half day, but not at 12:45 nor on 28 Dec', async () => {
+  const plan: SessionPlan = { ...AAPL_BREAKOUT_PLAN, market: 'uk', stocks: { 'VOD.L': { ...AAPL_BREAKOUT_PLAN.stocks.AAPL, symbol: 'VOD.L' } }, ratings: { 'VOD.L': 'Buy' } };
+  const bought = async (at: string) => {
+    const clock = { nowMs: Date.parse(at) };
+    const orders: { limitRate: number }[] = [];
+    const broker = timedBroker({ clock, delay: () => 250, ask: () => 70.4, isOpen: () => true, priorHigh: () => 70, orders });
+    await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25, extra: { jevScreener: chartJev() } },
+      async ({ service, plannerStore }) => {
+        plannerStore.savePlan({ ...plan, date: at.slice(0, 10) });
+        await service.tick();
+      });
+    return orders.map(order => order.limitRate);
+  };
+  // London is on GMT, so these are 12:15 and 12:45 on 24 Dec and 10:00 on 28 Dec in London.
+  assert.deepEqual(await bought('2026-12-24T12:15:00.000Z'), [70.4]);
+  assert.deepEqual(await bought('2026-12-24T12:45:00.000Z'), []);
+  assert.deepEqual(await bought('2026-12-28T10:00:00.000Z'), []);
+});
+
+// Intent: no London order goes out after LSE's 12:30 close on a half day, even one the loop decided on from
+// inputs read just before it. The tick reads its inputs for the moment its poll ended, 12:29:30 in London
+// here, then waits 40 s either for the account reading, before gate 2 checks the order, or for the write.
+// Each run gives the limits sent, gate 2's blocks and the reasons the journal records for orders not sent.
+test('Spec trading hours: a London buy read at 12:29:30 on the 24 Dec half day is not sent once a wait carries it past 12:30', async () => {
+  const plan: SessionPlan = { ...AAPL_BREAKOUT_PLAN, market: 'uk', stocks: { 'VOD.L': { ...AAPL_BREAKOUT_PLAN.stocks.AAPL, symbol: 'VOD.L' } }, ratings: { 'VOD.L': 'Buy' } };
+  const bought = async (at: string, slow: 'portfolio' | 'write') => {
+    const clock = { nowMs: Date.parse(at) };
+    const orders: { limitRate: number }[] = [];
+    const timed = timedBroker({ clock, delay: () => 250, ask: () => 70.4, isOpen: () => true, priorHigh: () => 70, orders });
+    const broker: BrokerAdapter = {
+      ...timed,
+      async portfolio() { if (slow === 'portfolio') clock.nowMs += 40_000; return timed.portfolio(); },
+      async open(order, requestId, guard) { if (slow === 'write') clock.nowMs += 40_000; return timed.open(order, requestId, guard); },
+    };
+    let blocked: string[] = [];
+    let notSent: (string | null)[] = [];
+    await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25, extra: { jevScreener: chartJev() } },
+      async ({ service, plannerStore, riskStore, journal }) => {
+        plannerStore.savePlan({ ...plan, date: at.slice(0, 10) });
+        await service.tick();
+        blocked = riskStore.events(20).filter(event => event.kind === 'block' && event.gate === 2).map(event => event.limit);
+        notSent = journal.recent(5).filter(intent => intent.state === 'refused').map(intent => intent.detail);
+      });
+    return { sent: orders.map(order => order.limitRate), blocked, notSent };
+  };
+  // London is on GMT. Twenty minutes earlier the same waits end inside the hours, and the buy goes.
+  assert.deepEqual(await bought('2026-12-24T12:09:30.000Z', 'portfolio'), { sent: [70.4], blocked: [], notSent: [] });
+  assert.deepEqual(await bought('2026-12-24T12:09:30.000Z', 'write'), { sent: [70.4], blocked: [], notSent: [] });
+  assert.deepEqual(await bought('2026-12-24T12:29:30.000Z', 'portfolio'), { sent: [], blocked: ['Exchange closed'], notSent: [] });
+  assert.deepEqual(await bought('2026-12-24T12:29:30.000Z', 'write'), { sent: [], blocked: [], notSent: ['Exchange closed at the write'] });
+});
+
+// Intent: as for a buy, no London close goes out after LSE's 12:30 close on a half day. A pending early exit
+// is retried from a snapshot read at 12:29:30 in London; the account reading or the write then waits 40 s.
+// Each run gives the closes sent, gate 2's blocks and the reasons the journal records for closes not sent.
+test('Spec trading hours: a London close read at 12:29:30 on the 24 Dec half day is not sent once a wait carries it past 12:30', async () => {
+  const closes = async (at: string, slow: 'portfolio' | 'write') => {
+    const state = { nowMs: Date.parse(at), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+    const vod = vodBroker(state);
+    const broker: BrokerAdapter = {
+      ...vod,
+      async portfolio() { if (slow === 'portfolio') state.nowMs += 40_000; return vod.portfolio(); },
+      async close(positionId, instrument, requestId, guard) { if (slow === 'write') state.nowMs += 40_000; return vod.close(positionId, instrument, requestId, guard); },
+    };
+    let blocked: string[] = [];
+    let notSent: (string | null)[] = [];
+    await withService({ nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25 }, async ({ service, loopStore, riskStore, journal }) => {
+      loopStore.addPendingEarlyExit('2026-12-24', 'VOD.L', 9001, at);
+      await service.tick();
+      blocked = riskStore.events(20).filter(event => event.kind === 'block' && event.gate === 2).map(event => event.limit);
+      notSent = journal.recent(5).filter(intent => intent.state === 'refused').map(intent => intent.detail);
+    });
+    return { sent: state.closeCalls, blocked, notSent };
+  };
+  assert.deepEqual(await closes('2026-12-24T12:09:30.000Z', 'portfolio'), { sent: 1, blocked: [], notSent: [] });
+  assert.deepEqual(await closes('2026-12-24T12:09:30.000Z', 'write'), { sent: 1, blocked: [], notSent: [] });
+  assert.deepEqual(await closes('2026-12-24T12:29:30.000Z', 'portfolio'), { sent: 0, blocked: ['Exchange closed'], notSent: [] });
+  assert.deepEqual(await closes('2026-12-24T12:29:30.000Z', 'write'), { sent: 0, blocked: [], notSent: ['Exchange closed at the write'] });
+});
+
+// Spec check replays. Rule they cover: no London buy or close is written at or after LSE's close, and a
+// check whose gate 2 runs after the close is blocked there. A written spec of the cutoff (the steps of a
+// buy and of an ordinary, forced and flatten close: each saved-state read of the check, gate 2, the
+// approval, the waits for the key and the request budget, each read of the last check, its hours read
+// and the write) was explored over every place the close can fall. With gate 2 reading the clock of the
+// check's start, or the last check reading the hours before its saved-state reads, it found the orders
+// below; these replay them on the real loop, engine, stores and journal from 12:29:30 London on the
+// Thursday 24 Dec 2026 half day, the close falling during the named saved-state read. The spec takes a
+// step that only reads the clock or the calendar as taking no time, and ends at the write.
+const CLOSE_AT = Date.parse('2026-12-24T12:30:00.000Z');
+type Replay = { order: 'buy' | 'forced close' | 'flatten close'; during: string; expected: { sent: number; blocked: string[]; notSent: (string | null)[] } };
+const CUTOFF_REPLAYS: Replay[] = [
+  { order: 'buy', during: 'none', expected: { sent: 1, blocked: [], notSent: [] } },
+  { order: 'buy', during: 'the check\'s count of the day\'s orders', expected: { sent: 0, blocked: ['Exchange closed'], notSent: [] } },
+  { order: 'buy', during: 'the last check\'s loss state read', expected: { sent: 0, blocked: [], notSent: ['Exchange closed at the write'] } },
+  { order: 'forced close', during: 'none', expected: { sent: 1, blocked: [], notSent: [] } },
+  { order: 'forced close', during: 'the check\'s kill switch read', expected: { sent: 0, blocked: ['Exchange closed'], notSent: [] } },
+  { order: 'forced close', during: 'the last check\'s halt read', expected: { sent: 0, blocked: [], notSent: ['Exchange closed at the write'] } },
+  { order: 'flatten close', during: 'none', expected: { sent: 1, blocked: [], notSent: [] } },
+  { order: 'flatten close', during: 'the last check\'s flatten read', expected: { sent: 0, blocked: [], notSent: ['Exchange closed at the write'] } },
+];
+
+for (const { order, during, expected } of CUTOFF_REPLAYS) {
+  const outcome = expected.sent ? 'is sent' : expected.blocked.length > 0 ? 'is blocked by gate 2' : 'is not sent';
+  test(`Spec check replay: a London ${order} on the 24 Dec half day ${during === 'none' ? 'with no close during its checks' : `with the close during ${during}`} ${outcome}`, async () => {
+    const clock = { nowMs: Date.parse('2026-12-24T12:29:30.000Z') };
+    const close = () => { clock.nowMs = Math.max(clock.nowMs, CLOSE_AT); };
+    // A write's last check runs inside the broker's open or close; the switch read a close's own check
+    // starts with follows the loop's lookup of the position's instrument id.
+    let writing = false, closing = false;
+    const reading = (store: RiskStore): RiskStore => ({
+      ...store,
+      ordersApprovedOn: day => { if (during === 'the check\'s count of the day\'s orders') close(); return store.ordersApprovedOn(day); },
+      lossState: () => { if (writing && during === 'the last check\'s loss state read') close(); return store.lossState(); },
+      lossHalted: () => { if (writing && during === 'the last check\'s halt read') close(); return store.lossHalted(); },
+      get: key => {
+        if (key === 'killSwitch' && closing && during === 'the check\'s kill switch read') { closing = false; close(); }
+        if (key === 'flatten' && writing && during === 'the last check\'s flatten read') close();
+        return store.get(key);
+      },
+    });
+    let sent = 0;
+    let blocked: string[] = [];
+    let notSent: (string | null)[] = [];
+    const read = (riskStore: RiskStore, journal: ReturnType<typeof openJournal>) => {
+      blocked = riskStore.events(20).filter(event => event.kind === 'block' && event.gate === 2).map(event => event.limit);
+      notSent = journal.recent(5).filter(intent => intent.state === 'refused').map(intent => intent.detail);
+    };
+    if (order === 'buy') {
+      const plan: SessionPlan = { ...AAPL_BREAKOUT_PLAN, date: '2026-12-24', market: 'uk', stocks: { 'VOD.L': { ...AAPL_BREAKOUT_PLAN.stocks.AAPL, symbol: 'VOD.L' } }, ratings: { 'VOD.L': 'Buy' } };
+      const orders: { limitRate: number }[] = [];
+      const timed = timedBroker({ clock, delay: () => 250, ask: () => 70.4, isOpen: () => true, priorHigh: () => 70, orders });
+      const broker: BrokerAdapter = { ...timed, async open(item, requestId, guard) { writing = true; return timed.open(item, requestId, guard); } };
+      await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25, extra: { jevScreener: chartJev() }, reading },
+        async ({ service, plannerStore, riskStore, journal }) => {
+          plannerStore.savePlan(plan);
+          await service.tick();
+          read(riskStore, journal);
+        });
+      sent = orders.length;
+    } else {
+      const state = { get nowMs() { return clock.nowMs; }, exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+      const vod = vodBroker(state);
+      const broker: BrokerAdapter = {
+        ...vod,
+        native: instrument => { closing = true; return vod.native(instrument); },
+        async close(positionId, instrument, requestId, guard) { writing = true; return vod.close(positionId, instrument, requestId, guard); },
+      };
+      // A forced close runs while the drawdown halt is in force and the pound rate is missing, as in the
+      // drawdown halt edge case above; a flatten close runs under flatten.
+      await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => order === 'forced close' ? null : 1.25, reading },
+        async ({ service, riskStore, journal }) => {
+          if (order === 'forced close') {
+            service.riskEngine.markEquity({ at: '2026-12-24T08:00:00.000Z', equityCents: 1_000_000, cashCents: 1_000_000, heldOrders: [], positions: [] });
+            service.riskEngine.markEquity({ at: '2026-12-24T09:00:00.000Z', equityCents: 880_000, cashCents: 880_000, heldOrders: [], positions: [] });
+          } else service.setFlatten(true, 'the dashboard');
+          closing = false;
+          await service.tick();
+          read(riskStore, journal);
+        });
+      sent = state.closeCalls;
+    }
+    assert.deepEqual({ sent, blocked, notSent }, expected);
+  });
+}
 
 // Rule: whatever time each answer of a tick's poll takes, the moment that tick decides at reads every
 // instrument, quote, bar and open flag its own poll stored.
