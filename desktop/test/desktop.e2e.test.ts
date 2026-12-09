@@ -184,14 +184,16 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
       if (browser.isConnected()) throw error;
     }
   };
-  const quit = () => quitting ??= waitFor("the app to quit", 120_000, (async () => {
-    // Playwright's default close tolerates the target disappearing before Chromium replies.
-    if (running() && page && !page.isClosed()) await page.close();
-    await disconnect();
-    // Electron can finish its quit handlers before Windows reports the child has closed.
-    await closed;
+  const quit = () => quitting ??= (async () => {
+    await waitFor("the window to close and the debugger to disconnect", 30_000, (async () => {
+      // Playwright's default close tolerates the target disappearing before Chromium replies.
+      if (running() && page && !page.isClosed()) await page.close();
+      await disconnect();
+    })());
+    // On Windows the child can stay alive long after Electron has reported quit.
+    await waitFor("the Electron child to close", process.platform === "win32" ? 240_000 : 120_000, closed);
     assert.equal(child.exitCode, 0, `Desktop app did not exit normally (signal: ${child.signalCode})`);
-  })());
+  })();
   t.after(async () => {
     const attempt = async (step: () => Promise<void>) => {
       try { await step(); } catch (error) { errors.push(error); }
@@ -283,7 +285,7 @@ async function npmStart(args: string[]): Promise<{ code: number | null; output: 
 
 // Intent: the captain's ask for an agent-trader app built from shadcn components as Packdeck is, running
 // the trader itself, with the controls, screens and route editing of the approved plan.
-test("desktop window drives every screen and control through its own engine", { timeout: 240_000 }, async (t) => {
+test("desktop window drives every screen and control through its own engine", { timeout: 360_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
   const app = await launch(t, root, run.args);
@@ -606,7 +608,7 @@ test("HALT pressed while a restart waits for a tick leaves the restarted engine 
 
 // Closing the window lets the engine's work in flight finish and lets data\engine.lock go, also when the
 // window closes during a restart: the engine the restart starts is stopped, not cut off.
-test("closing the window during a restart stops the restarted engine before the app exits", { timeout: 240_000 }, async (t) => {
+test("closing the window during a restart stops the restarted engine before the app exits", { timeout: 360_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
   const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
