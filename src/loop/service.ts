@@ -24,7 +24,7 @@ import { admitEscalation, dueScheduledMarkets } from '../planner/scheduler.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
 import { createRiskEngine } from '../risk/engine.ts';
-import type { AccountInputs, HeldPosition, StockInputs } from '../risk/engine.ts';
+import type { AccountInputs, HeldPosition, SendCheck, StockInputs } from '../risk/engine.ts';
 import { createSpendCap } from '../risk/spend.ts';
 import { londonDate } from '../risk/store.ts';
 import type { RiskStore } from '../risk/store.ts';
@@ -214,6 +214,8 @@ export function createTradingService(options: TradingServiceOptions) {
       const instrumentId = marketStore.instrumentId(symbol);
       return instrumentId !== null && sessionState(marketStore, marketOfSymbol(symbol), instrumentId, nowIso()) === 'open';
     } : undefined,
+    // Real writes are held, and a run of rejections stops the next one, at the write itself.
+    writeHold: real ? () => realGuard!.heldReason() : undefined,
   });
 
   const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed }) : null;
@@ -724,7 +726,7 @@ export function createTradingService(options: TradingServiceOptions) {
     }
   }
 
-  // A Real engine whose buys eToro rejected rejectionsToHalt times in a row turns its kill switch on;
+  // A Real engine whose orders eToro rejected rejectionsToHalt times in a row turns its kill switch on;
   // a person turning it off again starts a new count. It runs after every buy and every
   // reconciliation; the guard refuses the next order on the count itself even before this runs.
   function checkRejections() {
@@ -732,7 +734,7 @@ export function createTradingService(options: TradingServiceOptions) {
     try {
       const streak = realGuard!.streak();
       if (streak >= real.limits.rejectionsToHalt && !riskEngine.killSwitch().on) {
-        setKillSwitch(true, `${streak} buys rejected by eToro in a row`);
+        setKillSwitch(true, `${streak} orders rejected by eToro in a row`);
       }
     } catch (error) {
       // A count that cannot be read cannot show the account is fine, so the switch goes on.
@@ -757,7 +759,7 @@ export function createTradingService(options: TradingServiceOptions) {
   // Every order a Real engine sends counts toward its first approvals, closes as well as buys: a
   // close the engine approves, whatever asked for it, is held for a person's approval of that
   // position until the first orders have gone. Its check runs inside placeClose after every gate.
-  function realCloseCheck(position: HeldPosition): (() => Promise<string | null>) | undefined {
+  function realCloseCheck(position: HeldPosition): (() => Promise<SendCheck>) | undefined {
     if (!realGuard || !real) return undefined;
     const instrument = position.instrument;
     return async () => {
@@ -1209,7 +1211,10 @@ export function createTradingService(options: TradingServiceOptions) {
     loopStore.logEvent(nowIso(), 'flatten', null, `Flatten turned ${on ? 'ON' : 'OFF'}`, reason);
   }
 
+  // A Real engine not armed for orders may buy nothing, and its eToro-derived charts and plans may not
+  // go to a model provider before eToro's clearance, so it sends no planner or Jev call either.
   function aiPauseReason(): string | null {
+    if (real && !real.ordersArmed) return 'Real order writes are not armed';
     const switchState = riskEngine.killSwitch();
     if (switchState.on) return `kill switch on (${switchState.reasons.join('; ')})`;
     const flattenState = riskEngine.flatten();

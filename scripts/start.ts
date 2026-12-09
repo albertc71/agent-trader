@@ -45,7 +45,7 @@ assertFixturesDataDir(dataDir, defaults.dataDir, values.fixtures);
 
 // Takes the data folder's engine.lock first, and for Real the computer's one Real lock: a second
 // engine on the same folder, such as the desktop app's, or a second Real engine anywhere, is refused
-// here, naming the process that holds it.
+// here, naming the process that holds the folder or, for the Real lock, its loopback port.
 const runtime = await createRuntime({
   environment,
   dataDir,

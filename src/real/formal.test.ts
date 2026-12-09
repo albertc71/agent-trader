@@ -30,7 +30,7 @@ import { inputs, random } from '../risk/test-inputs.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from './config.ts';
 import { openRealStore } from './store.ts';
 import { createRealGuard } from './guard.ts';
-import { LONDON_OPEN, VOD, journalOwned, openRealService, type StubState } from './test-service.ts';
+import { LONDON_OPEN, PENCE_RATE, VOD, journalOwned, openRealService, type StubState } from './test-service.ts';
 
 const SEED = 20261209;
 const pick = <T>(next: () => number, items: readonly T[]) => items[Math.floor(next() * items.length)];
@@ -366,17 +366,54 @@ test(`Formal verification (property, seed ${SEED + 2}, 90 accounts of up to 8 ho
     JSON.stringify(counts));
 });
 
+// Rule 3 at its edge: a book whose closed trades lost more than its US$250 stake is still valued,
+// so the drawdown halt still closes the position it holds. Four earlier 90-share Vodafone trades
+// bought at 68.2p closed at 1p, each losing about US$77; the fifth position is still open.
+test('Formal verification (rule 3 at its edge): a book whose closed trades lost more than its stake still closes its last own position on the drawdown halt', { timeout: 60_000 }, async t => {
+  const { dir, keep } = scratch(t, 'agent-trader-real-floor-');
+  const owned = Array.from({ length: 5 }, (_, i) => ({ positionId: 3_384_530_000 + i, instrument: VOD }));
+  const state: StubState = { nowMs: LONDON_OPEN, positions: [...owned], touched: [], cancelled: [], closes: [], units: 90 };
+  const { journal, build } = openRealService(dir, keep, state);
+  await journalOwned(journal, owned, 90);
+  const service = build();
+  try {
+    await service.tick();
+    assert.ok(service.getState().account.equityCents! > 24_000, 'the book starts near its stake');
+    const lost = owned.slice(0, 4);
+    for (const [i, item] of lost.entries()) await journal.submitClose({ close: async () => ({ orderId: 13_990_000 + i }) }, item.positionId, VOD);
+    await journal.reconcile({ lookupOpen: async () => ({ state: 'pending' }), portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [],
+      lookupClose: async (orderId: number) => ({ state: 'filled', positionId: lost[orderId - 13_990_000].positionId, remainingUnits: 0,
+        fill: { price: 1, units: 90, at: new Date(state.nowMs).toISOString(), conversionRate: PENCE_RATE, feesUsd: 0 } }) } as never);
+    assert.ok(journal.realizedPnlCents()! < -25_000, `realized ${journal.realizedPnlCents()}`);
+    state.positions = owned.slice(4);
+    for (let tick = 0; tick < 3; tick++) {
+      state.nowMs += 60_000;
+      await service.tick();
+      for (const request of service.getState().real!.approvals.filter(item => item.state === 'waiting')) service.decideApproval(request.id, request.token!, true, 'dashboard');
+    }
+    assert.equal(service.getState().account.drawdownHalted, true);
+    assert.deepEqual(state.closes!.map(pairKey), [pairKey(owned[4])]);
+  } finally {
+    await service.stop();
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
-// Rule 4: a Real buy whose outcome is unknown is never sent again; a second buy of the same stock is
-// written only after eToro said the first was refused, rejected or cancelled with nothing filled.
+// Rule 4: a Real order whose outcome is unknown is never sent again; a second buy of the same stock,
+// or a second close of the same position, is written only after eToro said the first was refused,
+// rejected or cancelled with nothing filled.
 //
-// The spec of the rule, kept apart from the code: each buy written may be live from the moment it is
-// written. It stops being live only when the process that wrote it hears eToro refuse it (a 400), or a
-// lookup of its own order number says rejected or cancelled. An answer can arrive late, after later
-// steps; a restart closes the old process first, and an answer the old process was waiting for is
-// then never heard. A lookup answered pending (statuses 1, 2, 6, 11 and 12), malformed, 503 or failed
-// settles nothing. The replays after the property are the shortest orders that broke the rule with a
-// safeguard removed, run on the Real broker, transport, journal, engine and guard.
+// The spec of the rule extends the journal's written spec (src/orders/journal.test.ts) and its
+// replays through the risk engine (src/risk/formal.test.ts) - two subjects, late answers, restarts,
+// lookups - to the Real stack: a buy subject S and a close subject P. Each order written may be live
+// from the moment it is written. It stops being live only when the process that wrote it hears eToro
+// refuse it (a 400), or, for a buy, a lookup of its own order number says rejected or cancelled. An
+// answer can arrive late, after later steps. A restart stops the old process: its waiting requests
+// end with it, so an answer it was waiting for is never delivered, and it writes nothing more; the
+// next process opens a new engine, journal and guard on the same files. A lookup answered pending
+// (statuses 1, 2, 6, 11 and 12), malformed, 503 or failed settles nothing, and in this stack no
+// close lookup answers. The replays after the property are the shortest orders that broke the rule
+// with a safeguard removed, run on the Real broker, transport, journal, engine and guard.
 
 const COSTS_OK = JSON.stringify({ instrumentId: 1001, costs: [{ costType: 'marketSpread', value: 0.02, currency: 'USD' }] });
 type OpenAnswer = '200' | '503' | 'network-error' | '400';
@@ -394,114 +431,152 @@ function lookupBody(answer: LookupAnswer, orderId: number): Answer {
 }
 
 // A stand-in for https.request like scriptedRequest, except that an order write may be held and
-// answered later, or never when its process has gone.
-function lateRequest(answer: (sent: Sent) => Answer | 'late') {
-  const sent: Sent[] = [];
-  const held: { deliver: (reply: Answer) => void; process: number }[] = [];
+// answered later. A restart ends the old process: its held requests are destroyed with it, so an
+// answer to one is never delivered, and the old process writes nothing more.
+function lateRequest(answer: (sent: Sent & { process: number }) => Answer | 'late') {
+  const sent: (Sent & { process: number })[] = [];
+  const held: { deliver: (reply: Answer) => void; process: number; destroy: () => void }[] = [];
   let process = 0;
+  let delivered = 0;
   const request = ((url: URL, options: { method: string; headers: Record<string, string> }, callback: (res: unknown) => void) => {
     const req = new EventEmitter() as EventEmitter & { end(body?: string): void; destroy(): void; destroyed: boolean };
     req.destroyed = false;
     req.destroy = () => { req.destroyed = true; };
     req.end = (body?: string) => {
-      const entry = { url, method: options.method, headers: options.headers, body: body ?? '' };
+      const entry = { url, method: options.method, headers: options.headers, body: body ?? '', process };
       sent.push(entry);
       const deliver = (reply: Answer) => setImmediate(() => {
         if (req.destroyed || reply === 'hang') return;
+        delivered++;
         if (reply === 'network-error') { req.emit('error', new Error('ECONNRESET')); return; }
         const res = Object.assign(new PassThrough(), { statusCode: reply.status, headers: reply.headers ?? {} });
         callback(res);
         res.end(reply.body ?? '');
       });
       const reply = answer(entry);
-      if (reply === 'late') held.push({ deliver, process }); else deliver(reply);
+      if (reply === 'late') held.push({ deliver, process, destroy: () => req.destroy() }); else deliver(reply);
     };
     return req;
   }) as unknown as typeof import('node:https').request;
-  return { request, sent, held, restart: () => { process++; }, get process() { return process; } };
+  return {
+    request, sent, held,
+    restart: () => { for (const item of held) if (item.process === process) item.destroy(); process++; },
+    get process() { return process; },
+    get delivered() { return delivered; },
+  };
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-// The Real stack as an engine runs it, one process at a time, with the spec's state beside it.
+// S is the AAPL buy, P the close of a held NVDA position.
+type Subject = 'S' | 'P';
+const NVDA_POSITION = { positionId: 3_384_520_391, instrument: etoroKey(1137), symbol: 'NVDA', valueCents: 4_000 };
+const CLOSE_PATH = `/api/v1/trading/execution/market-close-orders/positions/${NVDA_POSITION.positionId}`;
+
+// The Real stack as an engine runs it, one process at a time - its risk engine and store, journal,
+// approvals store, broker and guard - with the spec's state beside it.
 function realStack(t: { after(fn: () => void): void }, run: number) {
   const clock = { now: new Date('2026-12-04T15:00:00Z') };
-  const { engine, real, dir, keep } = realEngine(t, clock);
-  const path = join(dir, 'orders.sqlite');
+  const { dir, keep } = scratch(t, 'agent-trader-real-resend-');
+  const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
   let orderSeq = 13_902_598 + run * 100;
   let lookupAnswer: LookupAnswer = 'status 1';
-  let nextAnswer: OpenAnswer | 'late' = '200';
+  const nextAnswer: Record<Subject, OpenAnswer | 'late'> = { S: '200', P: '200' };
   const late = lateRequest(entry => {
     if (entry.url.pathname === '/api/v2/trading/info/costs') return { status: 200, body: COSTS_OK };
-    if (entry.url.pathname === ORDERS_PATH) return nextAnswer === 'late' ? 'late' : openReply(nextAnswer);
+    if (entry.url.pathname === ORDERS_PATH) return nextAnswer.S === 'late' ? 'late' : orderReply('S', nextAnswer.S);
+    if (entry.url.pathname === CLOSE_PATH) return nextAnswer.P === 'late' ? 'late' : orderReply('P', nextAnswer.P);
     if (entry.url.pathname === '/api/v2/trading/info/orders:lookup') return lookupBody(lookupAnswer, Number(entry.url.searchParams.get('orderId')));
+    // Close lookups and the portfolio answer 503: in this stack only a heard 400 ends a close.
     return { status: 503, body: '{}' };
   });
-  function openReply(answer: OpenAnswer): Answer {
-    if (answer === '200') return { status: 200, body: JSON.stringify({ orderId: ++orderSeq }) };
+  function orderReply(subject: Subject, answer: OpenAnswer): Answer {
+    if (answer === '200') return { status: 200, body: JSON.stringify(subject === 'S' ? { orderId: ++orderSeq } : { orderForClose: { orderID: ++orderSeq } }) };
     if (answer === 'network-error') return 'network-error';
     return { status: Number(answer), body: '{}' };
   }
-  // One engine process: its journal, store, broker and guard. A restart closes it and opens the next.
+  // One engine process. A restart closes every part of it and opens the next on the same files.
   const open = () => {
-    const journal = openJournal(path, () => clock.now);
+    const riskStore = openRiskStore(join(dir, 'risk.sqlite'));
+    const engine = createRiskEngine({ config: risk, store: riskStore, haltFile: join(dir, 'HALT'), now: () => clock.now,
+      real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: { uk: 50, us: 0 } } });
+    const journal = openJournal(join(dir, 'orders.sqlite'), () => clock.now);
     const store = openRealStore(join(dir, 'real.sqlite'));
     const broker = createEtoroBroker({ send: createTransport({ request: late.request, environment: 'real', realOrdersArmed: true }),
       vault: { read: async () => CREDENTIALS, write: async () => ({ app: 'example-public-key', user: 'example-write-private-key' }) }, environment: 'real' });
     const guard = createRealGuard({ limits: real, buyTaxBps: { uk: 50, us: 0 }, store, journal, broker, now: () => clock.now, ordersArmed: true });
-    return { journal, store, broker, guard, close: () => { journal.close(); store.close(); } };
+    return { engine, journal, store, broker, guard, close: () => { journal.close(); store.close(); riskStore.close(); } };
   };
   let current = open();
   // Closed with the scratch folder's other files, before the folder is removed.
   keep({ close: () => current.close() });
-  // The spec: whether a buy written may be live, and the order number its own process heard for it.
-  const spec = { maybeLive: false, latestOrderId: null as number | null };
-  const writes = () => late.sent.filter(item => item.url.pathname === ORDERS_PATH).length;
+  // The spec: for each subject, whether an order written may be live, and the order number its own
+  // process heard for it.
+  const spec: Record<Subject, { maybeLive: boolean; latestOrderId: number | null }> = { S: { maybeLive: false, latestOrderId: null }, P: { maybeLive: false, latestOrderId: null } };
+  const pathOf = (subject: Subject) => subject === 'S' ? ORDERS_PATH : CLOSE_PATH;
+  const writes = (subject: Subject) => late.sent.filter(item => item.url.pathname === pathOf(subject)).length;
+  const heldOwner: Subject[] = [];
 
-  async function buy(answer: OpenAnswer | 'late'): Promise<'sent' | 'held'> {
-    nextAnswer = answer;
-    const approval = current.store.openFor(clock.now, { kind: 'buy', instrument: etoroKey(1001) });
-    if (!approval) {
-      const made = current.store.request(clock.now, 600_000, { kind: 'buy', symbol: 'AAPL', instrument: etoroKey(1001), costCents: 5_000, units: 0.2, limitRate: 238.5 });
-      if (made) current.store.decide(clock.now, made.approval.id, made.token, true, 'test');
+  function approve(subject: Subject) {
+    const target = subject === 'S' ? { kind: 'buy' as const, instrument: etoroKey(1001) } : { kind: 'close' as const, positionId: NVDA_POSITION.positionId };
+    if (current.store.openFor(clock.now, target)) return;
+    const made = subject === 'S'
+      ? current.store.request(clock.now, 600_000, { kind: 'buy', symbol: 'AAPL', instrument: etoroKey(1001), costCents: 5_000, units: 0.2, limitRate: 238.5 })
+      : current.store.request(clock.now, 600_000, { kind: 'close', symbol: 'NVDA', instrument: NVDA_POSITION.instrument, positionId: NVDA_POSITION.positionId, costCents: 4_000, units: null });
+    if (made) current.store.decide(clock.now, made.approval.id, made.token, true, 'test');
+  }
+
+  async function order(subject: Subject, answer: OpenAnswer | 'late'): Promise<'sent' | 'held'> {
+    nextAnswer[subject] = answer;
+    approve(subject);
+    const before = writes(subject);
+    const { engine, journal, broker, guard } = current;
+    let placing: Promise<unknown>;
+    if (subject === 'S') {
+      const input = inputs();
+      input.stock.quote!.at = new Date(clock.now.getTime() - 5_000).toISOString();
+      input.account.at = new Date(clock.now.getTime() - 20_000).toISOString();
+      input.account.equityCents = 25_000;
+      input.account.cashCents = 25_000;
+      placing = engine.placeBuy(journal, broker, { ...AAPL_SMALL }, { account: input.account, stock: input.stock, plan: input.plan }, guard.beforeSend);
+    } else {
+      placing = engine.placeClose(journal, broker, NVDA_POSITION, { instrument: NVDA_POSITION.instrument, exchangeOpen: true, currentlyTradable: true }, 'ordinary',
+        () => guard.beforeClose(NVDA_POSITION));
     }
-    const input = inputs();
-    input.stock.quote!.at = new Date(clock.now.getTime() - 5_000).toISOString();
-    input.account.at = new Date(clock.now.getTime() - 20_000).toISOString();
-    input.account.equityCents = 25_000;
-    input.account.cashCents = 25_000;
-    const before = writes();
-    const placing = engine.placeBuy(current.journal, current.broker, { ...AAPL_SMALL }, { account: input.account, stock: input.stock, plan: input.plan }, current.guard.beforeSend).catch(() => undefined);
+    placing = placing.catch(() => undefined);
     if (answer === 'late') {
-      // Wait until the order is written and held, or the buy has ended without writing.
+      // Wait until the order is written and held, or the order has ended without writing.
       let ended = false;
       void placing.then(() => { ended = true; });
-      for (let i = 0; i < 200 && !ended && writes() === before; i++) await settle();
+      for (let i = 0; i < 200 && !ended && writes(subject) === before; i++) await settle();
     } else {
       await placing;
     }
-    const wrote = writes() - before;
-    assert.ok(wrote <= 1, `one buy wrote ${wrote} orders`);
+    const wrote = writes(subject) - before;
+    assert.ok(wrote <= 1, `one order wrote ${wrote}`);
     clock.now = new Date(clock.now.getTime() + 61_000);
     if (wrote === 0) return 'held';
-    if (answer === 'late') { spec.maybeLive = true; spec.latestOrderId = null; return 'sent'; }
+    if (answer === 'late') { heldOwner.push(subject); spec[subject] = { maybeLive: true, latestOrderId: null }; return 'sent'; }
     // A 400 is eToro refusing the order before it is made; every other answer may have reached it.
-    spec.maybeLive = answer !== '400';
-    spec.latestOrderId = answer === '200' ? orderSeq : null;
+    spec[subject] = { maybeLive: answer !== '400', latestOrderId: answer === '200' ? orderSeq : null };
     return 'sent';
   }
 
-  // Answers the oldest held write. Only the process that wrote it can hear the answer.
+  // Answers the oldest held write. Only the process that wrote it can hear the answer; one whose
+  // process has gone is never delivered.
   async function answerHeld(answer: OpenAnswer): Promise<boolean> {
     const item = late.held.shift();
+    const subject = heldOwner.shift()!;
     if (!item) return false;
     const heard = item.process === late.process;
-    const isLatest = late.held.length === 0;
-    item.deliver(openReply(answer));
+    const isLatest = !heldOwner.includes(subject);
+    const deliveredBefore = late.delivered;
+    item.deliver(orderReply(subject, answer));
     for (let i = 0; i < 20; i++) await settle();
+    assert.equal(late.delivered - deliveredBefore, heard ? 1 : 0, 'an answer reached a stopped process');
     if (heard && isLatest) {
-      if (answer === '400') spec.maybeLive = false;
-      if (answer === '200') spec.latestOrderId = orderSeq;
+      if (answer === '400') spec[subject].maybeLive = false;
+      if (answer === '200') spec[subject].latestOrderId = orderSeq;
     }
     return heard;
   }
@@ -510,9 +585,9 @@ function realStack(t: { after(fn: () => void): void }, run: number) {
     lookupAnswer = answer;
     const before = late.sent.length;
     await current.journal.reconcile(current.broker);
-    // Only eToro's answer about the latest order itself ends it.
-    const askedLatest = spec.latestOrderId !== null && late.sent.slice(before).some(item => item.url.pathname === '/api/v2/trading/info/orders:lookup' && Number(item.url.searchParams.get('orderId')) === spec.latestOrderId);
-    if (askedLatest && (answer === 'rejected' || answer === 'cancelled')) spec.maybeLive = false;
+    // Only eToro's answer about the latest buy itself ends it; no lookup ends a close here.
+    const askedLatest = spec.S.latestOrderId !== null && late.sent.slice(before).some(item => item.url.pathname === '/api/v2/trading/info/orders:lookup' && Number(item.url.searchParams.get('orderId')) === spec.S.latestOrderId);
+    if (askedLatest && (answer === 'rejected' || answer === 'cancelled')) spec.S.maybeLive = false;
   }
 
   function restart() {
@@ -521,24 +596,33 @@ function realStack(t: { after(fn: () => void): void }, run: number) {
     current = open();
   }
 
-  return { buy, answerHeld, lookup, restart, spec, held: () => late.held.length };
+  return { order, answerHeld, lookup, restart, spec, held: () => late.held.length, sentBy: (process: number) => late.sent.filter(item => item.process === process).length, process: () => late.process };
 }
 
-test(`Formal verification (property, seed ${SEED + 3}, 400 sequences of up to 10 buys, late answers, lookups and restarts that close the old process, on the Real broker, transport, journal and guard): an unknown Real order is never resent`, { timeout: 300_000 }, async t => {
+test(`Formal verification (property, seed ${SEED + 3}, 400 sequences of up to 10 buys and closes, late answers, lookups and restarts that stop the old process, on the Real broker, transport, journal, engine and guard): an unknown Real order is never resent`, { timeout: 300_000 }, async t => {
   const next = random(SEED + 3);
-  let heldUnknown = 0, resentAfterNo = 0, lateHeard = 0, lateOrphaned = 0;
+  const counts = { heldUnknown: { S: 0, P: 0 }, resentAfterNo: { S: 0, P: 0 }, lateHeard: 0, lateStopped: 0, restarts: 0 };
   for (let run = 0; run < 400; run++) {
     const stack = realStack(t, run);
     const trace: string[] = [];
     const steps = between(next, 1, 10);
     for (let step = 0; step < steps; step++) {
-      const verb = pick(next, ['buy', 'buy', 'answer', 'lookup', 'restart'] as const);
-      if (verb === 'restart') { stack.restart(); trace.push('restart'); continue; }
+      const verb = pick(next, ['buy', 'buy', 'close', 'close', 'answer', 'lookup', 'restart'] as const);
+      if (verb === 'restart') {
+        const old = stack.process();
+        const sentBefore = stack.sentBy(old);
+        stack.restart();
+        trace.push('restart');
+        counts.restarts++;
+        // The stopped process writes nothing more, whatever comes after.
+        t.after(() => assert.equal(stack.sentBy(old), sentBefore, `run ${run}: a stopped process wrote: ${trace.join(' > ')}`));
+        continue;
+      }
       if (verb === 'answer') {
         if (stack.held() === 0) continue;
         const answer = pick(next, OPEN_ANSWERS);
         trace.push(`late answer ${answer}`);
-        if (await stack.answerHeld(answer)) lateHeard++; else lateOrphaned++;
+        if (await stack.answerHeld(answer)) counts.lateHeard++; else counts.lateStopped++;
         continue;
       }
       if (verb === 'lookup') {
@@ -547,45 +631,54 @@ test(`Formal verification (property, seed ${SEED + 3}, 400 sequences of up to 10
         await stack.lookup(answer);
         continue;
       }
+      const subject: Subject = verb === 'buy' ? 'S' : 'P';
       const answer = pick(next, [...OPEN_ANSWERS, 'late', 'late'] as const);
-      const wasLive = stack.spec.maybeLive;
-      const outcome = await stack.buy(answer);
-      trace.push(`buy ${answer} ${outcome}`);
+      const wasLive = stack.spec[subject].maybeLive;
+      const outcome = await stack.order(subject, answer);
+      trace.push(`${verb} ${answer} ${outcome}`);
       if (outcome === 'sent') {
-        assert.ok(!wasLive, `run ${run}: a buy was written while an earlier one may be live: ${trace.join(' > ')}`);
-        if (trace.some(item => item.startsWith('lookup rejected') || item.startsWith('lookup cancelled') || item === 'late answer 400')) resentAfterNo++;
+        assert.ok(!wasLive, `run ${run}: a ${verb} was written while an earlier one may be live: ${trace.join(' > ')}`);
+        if (trace.slice(0, -1).some(item => item.startsWith(`${verb} 400`) || item === 'late answer 400' || (subject === 'S' && /^lookup (rejected|cancelled)/.test(item)))) counts.resentAfterNo[subject]++;
       } else if (wasLive) {
-        heldUnknown++;
+        counts.heldUnknown[subject]++;
       }
     }
     // Answer whatever is still held, so no request outlives its run.
     while (stack.held() > 0) await stack.answerHeld('503');
   }
-  assert.ok(heldUnknown > 100 && resentAfterNo > 5 && lateHeard > 20 && lateOrphaned > 5,
-    `buys held while an order was unknown ${heldUnknown}, sent again after a no ${resentAfterNo}, late answers heard ${lateHeard}, late answers to a closed process ${lateOrphaned}`);
+  assert.ok(counts.heldUnknown.S > 50 && counts.heldUnknown.P > 50 && counts.resentAfterNo.S > 5 && counts.resentAfterNo.P > 5
+    && counts.lateHeard > 20 && counts.lateStopped > 5 && counts.restarts > 100, JSON.stringify(counts));
 });
 
 // The spec's shortest orders, replayed on the Real stack. "sent" or "held" is the spec's answer for
-// that buy.
+// that order.
 const REAL_REPLAYS: [string, string[]][] = [
   ['a 5xx answer keeps the stock locked', ['buy 503 sent', 'buy 200 held']],
   ['a buy still awaiting its answer keeps the stock locked', ['buy late sent', 'buy 200 held']],
-  ['a late answer to a closed process is never heard, and the stock stays locked after the restart', ['buy late sent', 'restart', 'answer 200', 'buy 200 held', 'lookup rejected', 'buy 200 held']],
+  ['a late answer to a stopped process is never delivered, and the stock stays locked after the restart', ['buy late sent', 'restart', 'answer 200', 'buy 200 held', 'lookup rejected', 'buy 200 held']],
   ['a late refusal heard by its own process frees the stock', ['buy late sent', 'answer 400', 'buy 200 sent']],
   ['a late order number heard by its own process lets a lookup settle it', ['buy late sent', 'answer 200', 'lookup cancelled', 'buy 200 sent']],
   ['a restart after a lost answer keeps the stock locked', ['buy network-error sent', 'restart', 'lookup rejected', 'buy 200 held']],
   ['an order eToro reports pending as status 12 keeps the stock locked', ['buy 200 sent', 'lookup status 12', 'buy 200 held', 'lookup rejected', 'buy 200 sent']],
+  ['a close awaiting its answer keeps its position locked, across a restart that stops it', ['close late sent', 'close 200 held', 'restart', 'answer 200', 'close 200 held']],
+  ['a refused close frees its position, while a lost one keeps it locked', ['close 400 sent', 'close network-error sent', 'close 200 held']],
+  ['a close in doubt does not lock a buy of another stock', ['close 503 sent', 'buy 200 sent', 'close 200 held']],
 ];
 
 for (const [name, steps] of REAL_REPLAYS) {
-  test(`Formal verification replay (spec, on the Real broker, transport, journal and guard): ${name}`, { timeout: 30_000 }, async t => {
+  test(`Formal verification replay (spec, on the Real broker, transport, journal, engine and guard): ${name}`, { timeout: 30_000 }, async t => {
     const stack = realStack(t, 0);
     for (const step of steps) {
       const [verb, a, b] = step.split(' ');
-      if (verb === 'buy') assert.equal(await stack.buy(a as OpenAnswer | 'late'), b, step);
+      if (verb === 'buy' || verb === 'close') assert.equal(await stack.order(verb === 'buy' ? 'S' : 'P', a as OpenAnswer | 'late'), b, step);
       else if (verb === 'answer') await stack.answerHeld(a as OpenAnswer);
       else if (verb === 'lookup') await stack.lookup(step.slice('lookup '.length) as LookupAnswer);
-      else stack.restart();
+      else {
+        const old = stack.process();
+        const sentBefore = stack.sentBy(old);
+        stack.restart();
+        t.after(() => assert.equal(stack.sentBy(old), sentBefore, 'the stopped process wrote'));
+      }
     }
     while (stack.held() > 0) await stack.answerHeld('503');
   });

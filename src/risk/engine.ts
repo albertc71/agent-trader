@@ -346,6 +346,10 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
   },
 ];
 
+// What a check before sending answers: a reason the order may not go, null to let it go, or, for an
+// order a person approved, the time (ms since the epoch) the write must come before.
+export type SendCheck = string | null | { approvedUntil: number };
+
 export interface EngineOptions {
   config: RiskConfig;
   store: RiskStore;
@@ -359,9 +363,11 @@ export interface EngineOptions {
   // written, so a buy or close held up by the costs check or the request budget never goes out after
   // the close. Without it the market gate's reading at the check stands.
   sessionOpen?: (symbol: string) => boolean;
+  // Why no order may be written now, read again immediately before every write; null lets it go.
+  writeHold?: () => string | null;
 }
 
-export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, real = null, sessionOpen }: EngineOptions) {
+export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, real = null, sessionOpen, writeHold }: EngineOptions) {
   // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
   // as on.
   function killSwitch(): { on: boolean; reasons: string[] } {
@@ -413,6 +419,16 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   function sendGuard() {
     const switchState = killSwitch();
     if (switchState.on) throw new NotSentError(`Kill switch on: ${switchState.reasons.join('; ')}`);
+    let held: string | null;
+    try { held = writeHold ? writeHold() : null; } catch { held = 'The write hold cannot be read'; }
+    if (held) throw new NotSentError(held);
+  }
+
+  // A person's approval stands until its deadline, which the write itself must be inside.
+  function approvedUntil(check: SendCheck) {
+    return () => {
+      if (check !== null && typeof check === 'object' && !(now().getTime() < check.approvedUntil)) throw new NotSentError('The approval expired before the write; the order needs a fresh approval');
+    };
   }
 
   function inSession(symbol: string) {
@@ -744,20 +760,23 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // reason it returns, or a failure, blocks the buy and gives its slot and reservation back. A Real
   // engine asks the venue's costs there, and checks a person's approval.
   async function placeBuy(journal: Pick<Journal, 'openExposure' | 'submitOpen'>, broker: Pick<BrokerAdapter, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending'>,
-    beforeSend?: (order: OpenOrder, costCents: number) => Promise<string | null>) {
+    beforeSend?: (order: OpenOrder, costCents: number) => Promise<SendCheck>) {
     const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account));
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
+    let check: SendCheck = null;
     if (beforeSend) {
-      let reason: string | null;
-      try { reason = await beforeSend(verdict.order, costCents); } catch (error) { reason = `Check before sending failed: ${error instanceof Error ? error.message : 'unknown'}`; }
-      if (reason !== null) {
+      try { check = await beforeSend(verdict.order, costCents); } catch (error) { check = `Check before sending failed: ${error instanceof Error ? error.message : 'unknown'}`; }
+      if (typeof check === 'string') {
+        const reason = check;
         release(approval);
         logBlock(now(), 8, reason, proposal.symbol, costCents);
         return { verdict: { approved: false as const, gate: 8, gateName: GATES[7], reason, clamps: verdict.clamps }, intent: null };
       }
     }
-    const guard = buyGuard({ day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7), symbol: proposal.symbol });
+    const checks = buyGuard({ day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7), symbol: proposal.symbol });
+    const inTime = approvedUntil(check);
+    const guard = () => { checks(); inTime(); };
     // The journal names the saved intent's id as the request id; its cost is saved under it, and the
     // buy's reservation passed to it, before anything is written, or the order is not sent.
     const intent = await submitApproved(approval, notSent => journal.submitOpen({
@@ -840,19 +859,22 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // reason it returns, or a failure, blocks the close and gives its slot back. A Real engine checks
   // its hold and a person's approval there.
   async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<BrokerAdapter, 'close'>, position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten' = 'ordinary',
-    beforeSend?: () => Promise<string | null>) {
+    beforeSend?: () => Promise<SendCheck>) {
     const { approval, day, ...verdict } = decideClose(position, market, purpose);
     if (!verdict.approved) return { ...verdict, intent: null };
+    let check: SendCheck = null;
     if (beforeSend) {
-      let reason: string | null;
-      try { reason = await beforeSend(); } catch (error) { reason = `Check before sending failed: ${error instanceof Error ? error.message : 'unknown'}`; }
-      if (reason !== null) {
+      try { check = await beforeSend(); } catch (error) { check = `Check before sending failed: ${error instanceof Error ? error.message : 'unknown'}`; }
+      if (typeof check === 'string') {
+        const reason = check;
         release(approval);
         logBlock(now(), 8, reason, position.symbol, position.valueCents, `close position ${position.positionId}`);
         return { approved: false as const, gate: 8, reason, intent: null };
       }
     }
-    const guard = closeGuard({ day, forced: verdict.forced, flatten: verdict.flatten, symbol: position.symbol });
+    const checks = closeGuard({ day, forced: verdict.forced, flatten: verdict.flatten, symbol: position.symbol });
+    const inTime = approvedUntil(check);
+    const guard = () => { checks(); inTime(); };
     const intent = await submitApproved(approval, notSent => journal.submitClose({
       close: (positionId: number, instrument: InstrumentKey, requestId: string) => markNotSent(notSent, () => broker.close(positionId, instrument, requestId, guard)),
     }, position.positionId, position.instrument!));

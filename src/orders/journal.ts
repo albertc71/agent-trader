@@ -608,12 +608,20 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return Math.ceil(dollars * 100 - 1e-6);
   }
 
+  // Closes that took units but left no readable fill, such as eToro's filled answer with no
+  // conversion rate: their result is not known.
+  const closesWithoutFill = db.prepare(`SELECT COUNT(*) AS n FROM intents c WHERE c.kind = 'close' AND c.state IN ('closed', 'partial', 'terminal-partial')
+    AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = c.id)`);
+
   // The realized result in US cents of every close the journal recorded, its own fills and the
-  // venue's closes alike. Null when a close's result could not be worked out, so nothing is marked
-  // on a result that is not known.
+  // venue's closes alike. Null when any close's result could not be worked out - a fill with no
+  // result, a close with no fill, or an own position the venue closed whose history is not read
+  // yet - so nothing is marked on a result that is not known.
   function realizedPnlCents(): number | null {
     const own = db.prepare("SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n, COUNT(*) - COUNT(realized_pnl_cents) AS unknown FROM fills WHERE kind = 'close'").get() as { n: number; unknown: number };
     if (own.unknown > 0) return null;
+    if ((closesWithoutFill.get() as { n: number }).n > 0) return null;
+    if (awaitingCloseRecord().length > 0) return null;
     const venue = (db.prepare('SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n FROM venue_closes').get() as { n: number }).n;
     return own.n + venue;
   }

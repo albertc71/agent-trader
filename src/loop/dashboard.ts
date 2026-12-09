@@ -135,7 +135,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   </section>
 
   <section class="card" id="real-section" hidden>
-    <h2>Real buys waiting for your approval</h2>
+    <h2>Real orders waiting for your approval</h2>
     <p class="sub" id="real-line"></p>
     <div id="approvals-container"></div>
     <h3>eToro's quoted costs</h3>
@@ -231,7 +231,12 @@ function render(state) {
   fb.dataset.nextOn = fl.on ? 'false' : 'true';
   const haltLines = [];
   if (ks.on) haltLines.push('Kill switch: ' + ks.reasons.join('; '));
-  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, resting orders cancelled, ' + (state.real ? 'the positions this engine opened closed' : 'positions closed'));
+  // A Real engine shows only what flatten asks for: its cancels and closes may be held, waiting for
+  // approval or for a session, so the line never says they happened.
+  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, ' + (state.real
+    ? 'cancels of this engine\'s resting orders and closes of the positions it opened requested' + (!state.real.ordersArmed ? '; orders are not armed, so none is sent'
+      : state.real.approvalsLeft > 0 ? '; each close waits for your approval below and for its market\'s regular session' : '; each close waits for its market\'s regular session')
+    : 'resting orders cancelled, positions closed'));
   if (!fl.readable) haltLines.push('Flatten state cannot be read: buys blocked');
   if (state.aiPausedFor) haltLines.push('Planner and Jev paused: ' + state.aiPausedFor);
   document.getElementById('halt-line').textContent = haltLines.join(' | ');

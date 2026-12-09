@@ -126,7 +126,8 @@ async function state() {
       lockPath: lock.path,
       venue: broker.venue,
       recorded: Boolean(options.fixturesPath),
-      realOrdersArmed: environment === "real" && options.armRealOrders,
+      // The service's own arming, so the panel shows what the engine does, recorded or live.
+      realOrdersArmed: service.getState().real?.ordersArmed === true,
       startedAt,
       haltFile: existsSync(path.join(dataDir, "HALT")),
     },

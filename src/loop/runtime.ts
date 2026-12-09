@@ -272,8 +272,9 @@ export async function createRuntime(options: RuntimeOptions) {
         provenance: readProvenance(riskConfigPath, plannerConfigPath),
         clock: customClock,
         runPlanner: customRunPlanner,
-        // A recorded run sends nothing, so it plays the armed engine's whole order flow.
-        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders || fixturesPath !== undefined } : null,
+        // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
+        // can be shown on recorded answers exactly as a live start would keep it.
+        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders } : null,
       });
     } catch (error) {
       closeStores();
@@ -390,12 +391,13 @@ function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore
       return { model: result.model ?? 'jev-fixture', answers, usage: { input_tokens: result.inputTokens ?? null, output_tokens: result.outputTokens ?? null } };
     },
   } as any });
-  const runPlanner = fx.plan
-    ? async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }) => {
-      const p = { ...fx.plan, market: opts.market, trigger: opts.trigger };
-      plannerStore().savePlan(p);
-      return p;
-    }
-    : undefined;
+  // Recorded answers with no plan fail the planning run here: falling back to the live planner would
+  // call a model provider from a run that must reach nothing outside this computer.
+  const runPlanner = async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }) => {
+    if (!fx.plan) throw new Error('The recorded answers hold no plan');
+    const p = { ...fx.plan, market: opts.market, trigger: opts.trigger };
+    plannerStore().savePlan(p);
+    return p;
+  };
   return { broker, finnhub, edgar, jevScreener, clock, runPlanner };
 }
