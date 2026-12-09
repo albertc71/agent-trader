@@ -327,6 +327,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // The first readable fill of an intent is kept; a later lookup of the same order adds nothing.
   const insertFill = db.prepare(`INSERT OR IGNORE INTO fills (intent_id, kind, order_id, position_id, instrument, price, units, conversion_rate,
     fees_usd, executed_at, slippage_bps, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const hasFill = db.prepare('SELECT 1 FROM fills WHERE intent_id = ?');
   const openFillOf = db.prepare("SELECT price, units, conversion_rate, fees_usd FROM fills WHERE kind = 'open' AND position_id = ? LIMIT 1");
   function recordFill(intent: Intent, positionId: number, fill: Fill) {
     const instrument = intentInstrument(intent.payload);
@@ -538,14 +539,21 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       }
     }
     // A filled open whose position the portfolio does not show may be one eToro has not listed yet
-    // or one already closed; only the order's own lookup answering closed ends it.
+    // or one already closed; only the order's own lookup answering closed ends it. A listed one is
+    // looked up again only while its opening fill is unrecorded (an answer with no conversion rate),
+    // because the loss limits hold buys until that cost is known.
     for (const intent of filledOpens()) {
       if (!intent.orderId) continue;
       const payload = intent.payload as Record<string, any>;
       try {
-        if ((await loadPortfolio()).positions.some(position => position.positionId === intent.positionId)) continue;
+        const listed = (await loadPortfolio()).positions.some(position => position.positionId === intent.positionId);
+        if (listed && hasFill.get(intent.id)) continue;
         const result = await lookupOwnOpen(broker, intent.orderId, payload);
-        if (result.state === 'filled-closed') {
+        if (listed) {
+          if ((result.state === 'filled' || result.state === 'partial-terminal') && result.fill && result.positionId === intent.positionId) {
+            recordFill(intent, result.positionId, result.fill);
+          }
+        } else if (result.state === 'filled-closed') {
           update(intent.id, 'filled-closed', { positionId: result.positionId, detail: null, lookup: true });
           if (result.fill) recordFill(get(intent.id)!, result.positionId, result.fill);
         }
