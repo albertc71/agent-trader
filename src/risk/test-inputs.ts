@@ -76,6 +76,17 @@ export function random(seed: number) {
 export const OPEN_MARKET = (id: number) => ({ instrument: etoro(id), exchangeOpen: true, currentlyTradable: true });
 export const heldPosition = (i: number) => ({ positionId: 3384520391 + i, instrument: etoro(2001 + i), symbol: `S${i}`, valueCents: 70_000 });
 
+// The i-th of many US stocks the plan rates Buy, each with its own proposal and inputs, for tests that
+// need more orders in a day than the churn brakes allow one stock (one order per stock an hour).
+export function nthStock(i: number, base: () => CheckInputs = inputs): { proposal: Proposal; input: CheckInputs } {
+  const symbol = `T${i}`;
+  const instrument = etoro(5000 + i);
+  const input = base();
+  input.stock = { ...input.stock, symbol, instrument, quote: { ...input.stock.quote!, instrument }, eligibility: { ...input.stock.eligibility!, instrument } };
+  input.plan = { ...input.plan!, ratings: { ...input.plan!.ratings, [symbol]: 'Buy' } };
+  return { proposal: { ...AAPL_BUY, symbol, instrument, notionalCents: 10_000 }, input };
+}
+
 export const MSFT_BUY: Proposal = { ...AAPL_BUY, symbol: 'MSFT', instrument: etoro(1004) };
 export const msftInputs = (snapshot: CheckInputs['account']) => {
   const { stock: aapl } = inputs();

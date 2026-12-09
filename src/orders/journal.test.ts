@@ -184,6 +184,57 @@ test("Spec fills: a London buy settles from eToro's live lookups with its fill i
   journal.close();
 });
 
+// Intent: the churn brakes the captain asked for (no re-entry for 4 hours after a close, three
+// stop-loss exits in a day end buys, no own close within 60 minutes of the open) read when positions
+// opened and closed from the order journal, through the same eToro lookups that record them.
+test("Spec brake history: the journal gives a position's open time, a close eToro made and the app's own close, and a close not yet timed", async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+  const { orderId, instrumentId, symbol, ...sent } = RECORDED_LONDON_ORDER;
+  let lookup: Record<string, any> = recordedLondonOpenLookup;
+  let positions = [{ positionId: RECORDED_LONDON_POSITION_ID, instrument: 'etoro:2013' as InstrumentKey, units: 2.3, openRate: 287.4, stopLossRate: 286.25, takeProfitRate: 288.95 }];
+  let history: unknown[] = [];
+  const lookups: Lookups = {
+    lookupOpen: async expected => parseOpenLookup(lookup, { ...expected, instrumentId }),
+    lookupClose: async () => ({ state: 'unknown' }),
+    portfolio: async () => ({ cashCents: 9_998_767, heldOrders: [], positions }),
+    closedPositions: async () => parseTradeHistory(history).trades,
+  };
+  await journal.submitOpen({ open: async () => ({ orderId }) }, { symbol, instrument: 'etoro:2013', ...sent });
+  await journal.reconcile(lookups);
+  assert.equal(journal.openedAt(RECORDED_LONDON_POSITION_ID), '2026-12-07T14:38:48Z');
+  assert.equal(journal.openedAt(RECORDED_POSITION_ID), null, 'a position the app did not open');
+  assert.deepEqual(journal.tradeHistory('2026-12-06T12:00:00Z'), { closes: [], closedUntimed: [] });
+
+  // eToro closes it at its target before its history lists the close: the stock is closed, untimed.
+  lookup = recordedLondonClosedLookup;
+  positions = [];
+  await journal.reconcile(lookups);
+  assert.deepEqual(journal.tradeHistory('2026-12-06T12:00:00Z'), { closes: [], closedUntimed: ['etoro:2013'] });
+  history = [recordedLondonHistoryTrade];
+  await journal.reconcile(lookups);
+  assert.deepEqual(journal.tradeHistory('2026-12-06T12:00:00Z'), { closes: [{ instrument: 'etoro:2013', at: '2026-12-07T14:46:04.673Z', exit: 'take-profit' }], closedUntimed: [] });
+  assert.deepEqual(journal.tradeHistory('2026-12-07T14:46:05Z'), { closes: [], closedUntimed: [] }, 'a close before since is left out');
+
+  // A buy and the app's own close of it, from the recorded Demo answers.
+  const demo: Lookups = {
+    lookupOpen: async expected => parseOpenLookup(recordedOpenLookup, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }),
+    lookupClose: async id => parseCloseLookup(recordedCloseLookup, id),
+    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: [] }),
+    closedPositions: async () => [],
+  };
+  await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
+    { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
+  await journal.reconcile(demo);
+  await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
+  await journal.reconcile(demo);
+  assert.equal(journal.openedAt(RECORDED_POSITION_ID), '2026-12-04T02:05:06.983Z');
+  assert.deepEqual(journal.tradeHistory('2026-12-03T12:00:00Z').closes, [
+    { instrument: 'etoro:1001', at: '2026-12-04T02:21:02.947Z', exit: 'app' },
+    { instrument: 'etoro:2013', at: '2026-12-07T14:46:04.673Z', exit: 'take-profit' },
+  ]);
+  journal.close();
+});
+
 test('Spec journal: an intent saved by a run that stopped before the answer is unknown after restart', { timeout: 5_000 }, async t => {
   const path = join(tempDir(t), 'journal.sqlite');
   const first = openJournal(path);

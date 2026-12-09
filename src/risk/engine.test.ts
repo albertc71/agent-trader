@@ -1,4 +1,4 @@
-// Intent: the approved risk engine spec - eight gates in order that may only block or shrink a
+// Intent: the approved risk engine spec - nine gates in order that may only block or shrink a
 // proposed buy, removed size staying cash, every clamp journaled with limit, stock, before and
 // after; loss rules; the US$3 daily AI spend cap that stops planning calls.
 import test from 'node:test';
@@ -21,7 +21,7 @@ import { openRiskStore } from './store.ts';
 import type { RiskStore } from './store.ts';
 import { createRiskEngine } from './engine.ts';
 import { loadRiskConfig } from './config.ts';
-import { AAPL_BUY, MSFT_BUY, NOW, OPEN_MARKET, VOD_BUY, VOD_NOW, account, engineFor, heldPosition, inputs, msftInputs, ukPlan, vodAccount, vodStock, etoro } from './test-inputs.ts';
+import { AAPL_BUY, MSFT_BUY, NOW, OPEN_MARKET, VOD_BUY, VOD_NOW, account, engineFor, heldPosition, inputs, msftInputs, nthStock, ukPlan, vodAccount, vodStock, etoro } from './test-inputs.ts';
 import type { CheckInputs, Proposal, RiskEngine } from './engine.ts';
 
 const blockedAt = (verdict: { approved: boolean; gate?: number; reason?: string }) => verdict.approved ? 'approved' : `${verdict.gate}: ${verdict.reason}`;
@@ -90,11 +90,12 @@ test('Spec gate 8: a buy sized at exactly the US$10.00 minimum is approved, its 
   const atAsk = engine.check({ ...AAPL_BUY, notionalCents: 1000 }, inputs());
   assert.equal(atAsk.approved, true);
   assert.equal(atAsk.order!.units, 0.041928);
-  // US$10.00 at US$3.00: 3.333333 units, which cost US$9.999999.
+  // US$10.00 at US$3.00: 3.333333 units, which cost US$9.999999. A store of its own, since the churn
+  // brakes allow one AAPL order an hour.
   const input = inputs();
   input.stock.quote!.ask = 3;
   input.stock.quote!.bid = 2.99;
-  const cheap = engine.check({ ...AAPL_BUY, notionalCents: 1000, limitRate: 3 }, input);
+  const cheap = engineFor(t).engine.check({ ...AAPL_BUY, notionalCents: 1000, limitRate: 3 }, input);
   assert.equal(cheap.approved, true);
   assert.equal(cheap.order!.units, 3.333333);
 });
@@ -110,14 +111,15 @@ test('Spec clamps: a 10% buy is cut to 5% of equity, and with 48% invested to th
   const { engine, store } = engineFor(t);
   const big = engine.check({ ...AAPL_BUY, notionalCents: 1_000_000 }, inputs());
   assert.deepEqual(big.clamps, [{ gate: 6, gateName: 'size caps', limit: '5% of equity per stock', beforeCents: 1_000_000, afterCents: 500_000 }]);
-  const input = inputs();
-  input.account.positions = [{ positionId: 1, instrument: etoro(1004), symbol: 'MSFT', valueCents: 4_800_000 }];
-  const tight = engine.check({ ...AAPL_BUY, notionalCents: 500_000 }, input);
+  // The second buy is of MSFT, since the churn brakes allow one AAPL order an hour.
+  const snapshot = account();
+  snapshot.positions = [{ positionId: 1, instrument: etoro(1137), symbol: 'NVDA', valueCents: 4_800_000 }];
+  const tight = engine.check({ ...MSFT_BUY, notionalCents: 500_000 }, { ...msftInputs(snapshot), pending: [] });
   assert.equal(tight.approved, true);
   assert.deepEqual(tight.clamps.map(clamp => [clamp.limit, clamp.beforeCents, clamp.afterCents]), [['50% of equity gross', 500_000, 200_000]]);
   const clampRows = store.events().filter(event => event.kind === 'clamp').reverse();
   assert.deepEqual(clampRows.map(event => [event.gate, event.limit, event.symbol, event.beforeCents, event.afterCents]),
-    [[6, '5% of equity per stock', 'AAPL', 1_000_000, 500_000], [6, '50% of equity gross', 'AAPL', 500_000, 200_000]]);
+    [[6, '5% of equity per stock', 'AAPL', 1_000_000, 500_000], [6, '50% of equity gross', 'MSFT', 500_000, 200_000]]);
 });
 
 test('Spec clamps: a buy cut to the per-stock cap is still blocked when gross exposure is past 50%', t => {
@@ -226,11 +228,17 @@ test('Spec unsettled orders: placeBuy costs each unsettled order at the dollars 
 });
 
 test('Spec unsettled orders: two orders with the same broker payload, approved at different pound rates, each keep the cost of their own approval', async t => {
-  const { engine, dir, keep } = engineFor(t, { now: VOD_NOW });
+  const { engine, dir, keep, clock } = engineFor(t, { now: VOD_NOW });
   const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  // Read `shift` ms after VOD_NOW: the churn brakes allow the next VOD.L order an hour after the last.
+  let shift = 0;
+  const at = (iso: string) => new Date(Date.parse(iso) + shift).toISOString();
   // eToro allows at most 1,000 VOD.L units, so both orders ask for 1,000 units at 72.4p.
-  const capped = (usdPerQuoteUnit: number) => ({ account: vodAccount(), plan: ukPlan(),
-    stock: { ...vodStock(), usdPerQuoteUnit, eligibility: { ...vodStock().eligibility!, maxUnits: 1000 } } });
+  const capped = (usdPerQuoteUnit: number) => {
+    const stock = vodStock();
+    return { account: { ...vodAccount(), at: at(vodAccount().at) }, plan: ukPlan(),
+      stock: { ...stock, usdPerQuoteUnit, quote: { ...stock.quote!, at: at(stock.quote!.at) }, chartScreenedAt: at(stock.chartScreenedAt!), eligibility: { ...stock.eligibility!, maxUnits: 1000 } } };
+  };
   // At a pound of US$0.60 the first costs US$434.40; the stand-in broker refuses it locally, before
   // anything is written to eToro.
   const first = await engine.placeBuy(journal, { open: async () => { throw new NotSentError('Refused by the stand-in broker before the write'); } }, VOD_BUY, capped(0.006));
@@ -241,10 +249,12 @@ test('Spec unsettled orders: two orders with the same broker payload, approved a
   assert.deepEqual(second.intent?.payload, first.intent?.payload);
   // A later check approves the same payload again at the lower rate, and nothing is sent: the newest
   // approval of that payload is not the unsettled order's cost.
+  shift = 61 * 60_000;
+  clock.now = new Date(VOD_NOW.getTime() + shift);
   const later = engine.check(VOD_BUY, { ...capped(0.006), pending: [] });
   assert.equal(later.approved && later.costCents, 43_440);
   assert.deepEqual(later.approved && later.order, second.intent?.payload);
-  const barc = { ...vodStock(), symbol: 'BARC.L', instrument: etoro(3002), quote: { ...vodStock().quote!, instrument: etoro(3002) }, eligibility: { ...vodStock().eligibility!, instrument: etoro(3002) } };
+  const barc = { ...vodStock(), symbol: 'BARC.L', instrument: etoro(3002), quote: { ...vodStock().quote!, instrument: etoro(3002), at: at(vodStock().quote!.at) }, chartScreenedAt: at(vodStock().chartScreenedAt!), eligibility: { ...vodStock().eligibility!, instrument: etoro(3002) } };
   const uk = { ...capped(0.012715), stock: barc, plan: { ...ukPlan(), ratings: { 'BARC.L': 'Buy' as const } } };
   uk.account.cashCents = 100_000;
   // US$1,000 cash less the US$920.57 the unsettled order was approved at leaves US$79.43.
@@ -295,7 +305,8 @@ test('Spec size caps: an open that the journal settles as filled while a buy is 
 
 test('Spec daily count: the 21st order in a day is blocked, and the next day orders resume', t => {
   const { engine, clock } = engineFor(t);
-  for (let i = 0; i < 20; i++) assert.equal(engine.check({ ...AAPL_BUY, notionalCents: 10_000 }, inputs()).approved, true);
+  // Twenty stocks, as the churn brakes allow one order per stock an hour.
+  for (let i = 0; i < 20; i++) { const { proposal, input } = nthStock(i); assert.equal(engine.check(proposal, input).approved, true); }
   assert.equal(blockedAt(engine.check({ ...AAPL_BUY, notionalCents: 10_000 }, inputs())), '8: 20 orders approved today, the most is 20');
   clock.now = new Date('2026-12-07T15:00:00Z');
   const monday = inputs();
@@ -319,9 +330,11 @@ function recordingBroker() {
 const CANCELLED_UNFILLED: Lookups = { lookupOpen: async () => ({ state: 'cancelled', executed: false }), lookupClose: async () => ({ state: 'pending' }),
   portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [] };
 
-async function sendUnfilledBuys(engine: RiskEngine, journal: Journal, broker: ReturnType<typeof recordingBroker>, count: number, input = inputs) {
+// Each buy is of another stock, as the churn brakes allow one order per stock an hour.
+async function sendUnfilledBuys(engine: RiskEngine, journal: Journal, broker: ReturnType<typeof recordingBroker>, count: number, base = inputs) {
   for (let i = 0; i < count; i++) {
-    const placed = await engine.placeBuy(journal, broker, { ...AAPL_BUY, notionalCents: 10_000 }, input());
+    const { proposal, input } = nthStock(i, base);
+    const placed = await engine.placeBuy(journal, broker, proposal, input);
     assert.equal(placed.intent?.state, 'accepted', `buy ${i + 1}`);
     await journal.reconcile(CANCELLED_UNFILLED);
   }
@@ -337,7 +350,7 @@ test('Spec daily count: closes count with buys, so after 19 buys and a close are
   assert.equal(blockedAt(buy.verdict), '8: 20 orders approved today, the most is 20');
   assert.deepEqual(await engine.placeClose(journal, broker, heldPosition(1), OPEN_MARKET(2002)),
     { approved: false, gate: 8, reason: '20 orders approved today, the most is 20', intent: null });
-  assert.deepEqual(broker.sent, [...Array(19).fill('open AAPL'), 'close 3384520391']);
+  assert.deepEqual(broker.sent, [...Array.from({ length: 19 }, (_, i) => `open T${i}`), 'close 3384520391']);
 });
 
 test('Spec daily count: after a 10% drawdown halt every close is sent past the limit and none counts; after a restart closes count again until the next day', async t => {
@@ -428,8 +441,9 @@ test('Spec daily count: an order shown never to have been sent gives its slot ba
   const lost = await engine.placeClose(journal, { close: async () => { throw new Error('connection reset'); } }, heldPosition(0), OPEN_MARKET(2001));
   assert.equal(lost.intent?.state, 'unknown');
   assert.equal(store.ordersApprovedOn('2026-12-04'), 19);
-  // A second close of that position is refused by the journal before anything is sent.
-  await assert.rejects(engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001)), NotSentError);
+  // A second close of that position within the hour is held by the churn brakes before it is approved.
+  assert.equal(blockedAt(await engine.placeClose(journal, broker, heldPosition(0), OPEN_MARKET(2001))),
+    `9: One order per stock an hour: an order for it was approved at ${NOW.toISOString()}`);
   assert.equal(store.ordersApprovedOn('2026-12-04'), 19);
   // A close stopped by its last check at the write is not sent either.
   const stopped = await engine.placeClose(journal, { close: async (_positionId, _instrument, _requestId, beforeWrite) => {
@@ -437,7 +451,7 @@ test('Spec daily count: an order shown never to have been sent gives its slot ba
   assert.equal(stopped.intent?.state, 'refused');
   engine.setKillSwitch(false, 'the dashboard');
   assert.equal(store.ordersApprovedOn('2026-12-04'), 19);
-  assert.deepEqual(store.events(10).filter(event => event.kind === 'approve').slice(0, 3).map(event => event.limit), ['close not sent', 'close not sent', 'close']);
+  assert.deepEqual(store.events(10).filter(event => event.kind === 'approve').slice(0, 2).map(event => event.limit), ['close not sent', 'close']);
   // The slot given back lets the 20th order through, and no more.
   assert.equal((await engine.placeBuy(journal, broker, { ...AAPL_BUY, notionalCents: 10_000 }, inputs())).intent?.state, 'accepted');
   assert.equal(blockedAt(engine.checkClose(heldPosition(2), OPEN_MARKET(2003))), '8: 20 orders approved today, the most is 20');
@@ -550,7 +564,8 @@ for (const [name, change, expected] of ADMISSIONS) {
     probe.exec('PRAGMA busy_timeout = 0');
     const probes: string[] = [];
     let other: Awaited<ReturnType<RiskEngine['placeBuy']>> | null = null;
-    const first: Pick<Journal, 'openExposure' | 'submitOpen'> = {
+    const first: Pick<Journal, 'openExposure' | 'submitOpen' | 'tradeHistory'> = {
+      tradeHistory: since => journal.tradeHistory(since),
       openExposure: () => {
         try { probe.exec('BEGIN IMMEDIATE'); probe.exec('ROLLBACK'); probes.push('began'); } catch (error) { probes.push((error as Error).message); }
         return journal.openExposure();
@@ -581,7 +596,8 @@ test('Spec size caps: a buy the journal refuses before writing it gives back the
   const broker = recordingBroker();
   const snapshot = account();
   snapshot.cashCents = 500_000;
-  const refusing: Pick<Journal, 'openExposure' | 'submitOpen'> = {
+  const refusing: Pick<Journal, 'openExposure' | 'submitOpen' | 'tradeHistory'> = {
+    tradeHistory: since => journal.tradeHistory(since),
     openExposure: () => journal.openExposure(),
     submitOpen: async () => { throw new NotSentError('An unresolved intent already covers the stock'); },
   };
@@ -1476,8 +1492,10 @@ test('Spec unsettled orders: a filled buy keeps its stock and cash while portfol
   // eToro's lookup of the AAPL order says its position closed, as a stop would close it.
   await journal.reconcile({ ...FILLED_LOOKUPS, lookupOpen: async ({ orderId }) => orderId === 13902598 ? { state: 'filled-closed', positionId: 3384520392 } : { state: 'pending', waitingForMarket: false } });
   assert.equal(journal.get(placed.intent!.id)?.state, 'filled-closed');
-  // US$5,000 less the US$1,000 MSFT order still unsettled.
-  const freed = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902601 }) }, AAPL_BUY, later);
+  // US$5,000 less the US$1,000 MSFT order still unsettled. The buy is of another stock, since the
+  // churn brakes hold AAPL for 4 hours after its close.
+  const { proposal: other, input: otherInput } = nthStock(1, () => later);
+  const freed = await engine.placeBuy(journal, { open: async () => ({ orderId: 13902601 }) }, { ...other, notionalCents: 400_000 }, otherInput);
   assert.equal(freed.verdict.approved, true);
   assert.deepEqual(freed.verdict.clamps, []);
 });
