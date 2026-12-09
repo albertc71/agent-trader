@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { REGULAR_SESSION, tradingHours } from '../market/calendar.ts';
 import type { Market } from '../watchlist.ts';
 import { CronError, describeCron, fireTimes, isTimeZone, localizer, parseCron } from './cron.ts';
-import type { LocalMinute } from './cron.ts';
+import type { Cron, LocalMinute } from './cron.ts';
 
 export const DEFAULT_SCHEDULE_CONFIG_PATH = fileURLToPath(new URL('../../config/schedule.json', import.meta.url));
 
@@ -50,6 +50,9 @@ const HORIZON_MS = 366 * 86_400_000;
 // per hour of the 366-day horizon, so a schedule with one more than that has a gap under an hour among
 // them and is refused on it: a cron firing every minute is read to its first refusal, not for a year.
 const MOST_FIRES = 366 * 24 + 1;
+
+// The fires the check reads in one zone over the year from `start`.
+export const scanFires = (cron: Cron, zone: string, start: number) => fireTimes(cron, zone, start, start + HORIZON_MS, MOST_FIRES);
 const MARKETS: readonly Market[] = ['UK', 'US'];
 
 export function parseScheduleConfig(value: unknown): DecisionSchedule {
@@ -136,7 +139,7 @@ export function checkSchedule(schedule: DecisionSchedule, now: Date, nextCount =
   const zones = schedule.timeZone === MARKET_TIME ? MARKETS.map(market => ({ zone: REGULAR_SESSION[market].zone, markets: [market] })) : [{ zone: schedule.timeZone, markets: [...MARKETS] }];
   let anyFire = false;
   for (const { zone, markets } of zones) {
-    const fires = fireTimes(cron, zone, start, start + HORIZON_MS, MOST_FIRES);
+    const fires = scanFires(cron, zone, start);
     if (fires.length > 0) anyFire = true;
     for (let i = 1; i < fires.length; i++) {
       const gap = fires[i] - fires[i - 1];
