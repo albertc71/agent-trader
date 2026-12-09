@@ -216,7 +216,8 @@ test('Spec trading hours: on London\'s 24 Dec half day VOD.L is quoted every 30 
 
 // eToro's answers on the wire to quote requests, the first held back by a 429 asking for a 60-second wait
 // unless held is false, and every request sent, with the moment it went and the instrument ids it asked for.
-function heldBy429(env: ReturnType<typeof setup>, held = true) {
+// keyRead runs each time the Read key is read, before the request it is for is checked and sent.
+function heldBy429(env: ReturnType<typeof setup>, { held = true, keyRead = () => {} }: { held?: boolean; keyRead?: () => void } = {}) {
   const sent: { at: string; ids: string | null }[] = [];
   const { request } = scriptedRequest(entry => {
     sent.push({ at: new Date(env.clock.now()).toISOString(), ids: entry.url.searchParams.get('instrumentIds') });
@@ -225,7 +226,7 @@ function heldBy429(env: ReturnType<typeof setup>, held = true) {
     return { status: 200, body: JSON.stringify({ rates: asked.map(id => ({ ...RATES[id as 1001 | 7078], date: new Date(env.clock.now()).toISOString() })) }) };
   });
   const credentials = { app: 'example-public-key', user: 'example-private-key' };
-  const broker = createEtoroBroker({ send: createTransport({ request, clock: env.clock }), vault: { read: async () => credentials, write: async () => credentials } });
+  const broker = createEtoroBroker({ send: createTransport({ request, clock: env.clock }), vault: { read: async () => { keyRead(); return credentials; }, write: async () => credentials } });
   return { sent, broker };
 }
 
@@ -261,6 +262,27 @@ test('Spec trading hours: a VOD.L quote formed at 12:29:30 on the 24 Dec half da
   } finally { env.cleanup(); }
 });
 
+// Intent: a London-only quote batch formed before LSE's half-day close and stopped before its first request
+// asks eToro for nothing, logs the poller's own line rather than a failed eToro read, and leaves the Ops
+// monitor with no market data failure. On Thursday 24 Dec 2026 New York opens at 14:30 London, so the batch
+// formed at 12:29:30 holds VOD.L alone, and its key read lasts until 12:30.
+test('Spec trading hours: a London-only quote batch formed at 12:29:30 on the 24 Dec half day whose key read lasts until 12:30 sends no request', { timeout: 10_000 }, async () => {
+  const env = setup('2026-12-24T12:29:30Z', { AAPL: true, 'VOD.L': true });
+  try {
+    const { sent, broker } = heldBy429(env, { held: false, keyRead: () => env.clock.advance(Date.parse('2026-12-24T12:30:00.000Z') - env.clock.now()) });
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-23T14:00:00.000Z');
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-24T09:00:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-24T12:29:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: true }, '2026-12-24T12:29:00.000Z');
+    const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
+    await poller.pollRates(false);
+    assert.deepEqual(ratesLog(env), [['poller', 'rates VOD.L 7078 open', 1, 'Not sent: at the request VOD.L read closed']]);
+    assert.deepEqual(sent, []);
+    assert.equal(env.store.db.prepare('SELECT COUNT(*) AS n FROM rates').get()!.n, 0);
+    assert.deepEqual(readOps(env.dir, OPS, new Date('2026-12-24T12:31:00.000Z')), []);
+  } finally { env.cleanup(); }
+});
+
 // Intent: a stock whose exchange is still open keeps its quote when another in the same batch closes while
 // the batch waits. On Tuesday 22 Dec 2026 the batch formed at 16:29:30 London is held by a 429 past London's
 // 16:30 close; New York is open until 21:00 London.
@@ -290,7 +312,7 @@ test('Spec trading hours: a quote batch held past London\'s close is asked for a
 test('Spec check replay: London closes while VOD.L\'s flag is read just before the quote request, and only AAPL is asked for', { timeout: 10_000 }, async () => {
   const env = setup('2026-12-22T16:29:59.500Z', { AAPL: true, 'VOD.L': true });
   try {
-    const { sent, broker } = heldBy429(env, false);
+    const { sent, broker } = heldBy429(env, { held: false });
     env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-22T14:00:00.000Z');
     env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-22T09:00:00.000Z');
     noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-22T16:29:00.000Z');
