@@ -240,7 +240,7 @@ export async function createRuntime(options: RuntimeOptions) {
 
     const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'));
     const marketStore = openMarketStore(join(dataDir, 'market.sqlite'));
-    const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { retryMissingOpenFill: environment === 'real' });
+    const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { recoverOwnBook: environment === 'real' });
     const jevStore = openJevStore(join(dataDir, 'jev.sqlite'));
     const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'));
     const loopStore = openLoopStore(join(dataDir, 'loop.sqlite'));

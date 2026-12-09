@@ -50,6 +50,8 @@ export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfo
 // The states of a close the app sent, with an order number, that a lookup can still settle: such a
 // close may still bring its own fill. An unknown close without an order number and a terminal-partial
 // close are never looked up again (stuckReason), so they are not among them.
+// eToro reports fractional units as floating point; units within this of each other are the same.
+const UNITS_MATCH = 1e-6;
 const CLOSE_SETTLES_BY_LOOKUP = UNRESOLVED.filter(state => state !== 'saved' && state !== 'terminal-partial');
 
 // eToro's closed-trade history reaches back less than a year.
@@ -214,10 +216,11 @@ export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>):
 type OpenedFill = { price: number; units: number; conversion_rate: number; fees_usd: number };
 
 // recoverSaved: false opens the journal for reading and operator actions beside a running service,
-// whose saved intents may be mid-send and must not be turned unknown. retryMissingOpenFill: a Real
-// engine looks a listed own buy up again while its opening fill is unrecorded, because its loss
-// limits hold buys until that cost is known; Demo keeps skipping listed positions.
-export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; retryMissingOpenFill?: boolean } = {}) {
+// whose saved intents may be mid-send and must not be turned unknown. recoverOwnBook: a Real
+// engine's loss limits hold buys until every own result is known, so it recovers what eToro can
+// still tell it - an opening fill missing from the first answer, a close recorded before that fill,
+// and the rest of a position eToro closed after the bot's own partial close. Demo does none of it.
+export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean } = {}) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
@@ -405,9 +408,14 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // own app, or by a close the app sent whose answer was lost or whose lookup carried no fill; it
   // waits for the venue's history to list it, and its exit reason is then read from the close rate.
   // A close mid-send blocks it so that its own fill, should it come, is the only record.
+  // With recoverOwnBook, a position the bot closed in part, whose recorded close fills leave units of
+  // its opening fill unvalued, waits for its remainder too: eToro closed the rest. Its history entry is
+  // taken only when it names exactly those remaining units, so no unit is counted twice.
   const AWAITING = `SELECT o.* FROM intents o WHERE o.kind = 'open' AND o.state = 'filled-closed' AND o.position_id IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM venue_closes v WHERE v.position_id = o.position_id)
-    AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id)
+    AND (NOT EXISTS (SELECT 1 FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id)${options.recoverOwnBook ? `
+      OR (SELECT units FROM fills f WHERE f.kind = 'open' AND f.position_id = o.position_id LIMIT 1)
+        > (SELECT SUM(units) FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id) + ${UNITS_MATCH}` : ''})
     AND NOT EXISTS (SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id
       AND (c.state = 'saved' OR (c.order_id IS NOT NULL AND c.state IN (${CLOSE_SETTLES_BY_LOOKUP.map(() => '?').join(',')}))))`;
   const awaitingAll = db.prepare(`${AWAITING} ORDER BY o.created_at, o.id`);
@@ -416,28 +424,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return (awaitingAll.all(...CLOSE_SETTLES_BY_LOOKUP) as Record<string, any>[]).map(toIntent);
   }
 
-  // The recent closes the risk engine's brakes read: the app's close fills and eToro's own closes since
-  // `since`, and the buys eToro reports closed whose close is not recorded yet, which have no time.
-  function tradeHistory(since: string): TradeHistory {
-    const closes: CloseRecord[] = [
-      ...(db.prepare("SELECT instrument, executed_at FROM fills WHERE kind = 'close' AND executed_at >= ? ORDER BY executed_at").all(since) as Record<string, any>[])
-        .map(row => ({ instrument: row.instrument as InstrumentKey, at: row.executed_at as string, exit: 'app' as const })),
-      ...(db.prepare('SELECT instrument, closed_at, exit FROM venue_closes WHERE closed_at >= ? ORDER BY closed_at').all(since) as Record<string, any>[])
-        .map(row => ({ instrument: row.instrument as InstrumentKey, at: row.closed_at as string, exit: row.exit as CloseRecord['exit'] })),
-    ];
-    const closedUntimed = awaitingCloseRecord().map(intent => intentInstrument(intent.payload)).filter((key): key is InstrumentKey => key !== null);
-    return { closes, closedUntimed };
-  }
-
-  // When the app's buy of a position filled, or when its order was saved if no fill is recorded;
-  // null for a position the app did not open.
-  function openedAt(positionId: number): string | null {
-    const fill = db.prepare("SELECT executed_at FROM fills WHERE kind = 'open' AND position_id = ? LIMIT 1").get(positionId) as { executed_at: string } | undefined;
-    if (fill) return fill.executed_at;
-    const intent = db.prepare("SELECT created_at FROM intents WHERE kind = 'open' AND position_id = ? ORDER BY created_at LIMIT 1").get(positionId) as { created_at: string } | undefined;
-    return intent?.created_at ?? null;
-  }
-
+  const unitsLeftAfterOwnCloses = db.prepare(`SELECT (SELECT units FROM fills WHERE kind = 'open' AND position_id = ?1 LIMIT 1) AS open,
+    (SELECT SUM(units) FROM fills WHERE kind = 'close' AND position_id = ?1) AS closed`);
   const insertVenueClose = db.prepare(`INSERT INTO venue_closes (position_id, open_intent_id, instrument, units, close_rate, closed_at, exit,
     stop_loss_rate, take_profit_rate, net_profit_usd, fees_usd, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   // The check that the position still waits and the write share one transaction, so a close the
@@ -446,8 +434,11 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     db.exec('BEGIN IMMEDIATE');
     try {
       const row = awaitingOne.get(...CLOSE_SETTLES_BY_LOOKUP, closed.positionId) as Record<string, any> | undefined;
-      // A position number whose buy named another instrument is not this buy's position.
-      if (row && intentInstrument(toIntent(row).payload) === closed.instrument) {
+      // A position number whose buy named another instrument is not this buy's position. After the
+      // bot's own partial close only the entry for exactly the units left is this record.
+      const left = row ? unitsLeftAfterOwnCloses.get(closed.positionId) as { open: number | null; closed: number | null } : undefined;
+      const matches = !left || left.closed === null || (left.open !== null && Math.abs(left.open - left.closed - closed.units) <= UNITS_MATCH);
+      if (row && matches && intentInstrument(toIntent(row).payload) === closed.instrument) {
         insertVenueClose.run(closed.positionId, row.id, closed.instrument, closed.units, closed.closeRate, closed.closedAt, closed.exit,
           closed.stopLossRate, closed.takeProfitRate, closed.netProfitUsd, closed.feesUsd, Math.round(closed.netProfitUsd * 100), stamp());
       }
@@ -562,13 +553,13 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     }
     // A filled open whose position the portfolio does not show may be one eToro has not listed yet
     // or one already closed; only the order's own lookup answering closed ends it. With
-    // retryMissingOpenFill, a listed one is looked up again only while its opening fill is unrecorded.
+    // recoverOwnBook, a listed one is looked up again only while its opening fill is unrecorded.
     for (const intent of filledOpens()) {
       if (!intent.orderId) continue;
       const payload = intent.payload as Record<string, any>;
       try {
         const listed = (await loadPortfolio()).positions.some(position => position.positionId === intent.positionId);
-        if (listed && (!options.retryMissingOpenFill || hasFill.get(intent.id))) continue;
+        if (listed && (!options.recoverOwnBook || hasFill.get(intent.id))) continue;
         const result = await lookupOwnOpen(broker, intent.orderId, payload);
         if (listed) {
           if ((result.state === 'filled' || result.state === 'partial-terminal') && result.fill && result.positionId === intent.positionId) {
@@ -582,7 +573,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     }
     // An own buy found closed before its opening fill was readable keeps being looked up until the
     // fill is recorded; then any close of it recorded meanwhile is valued.
-    if (options.retryMissingOpenFill) {
+    if (options.recoverOwnBook) {
       for (const intent of closedOpensWithoutFill()) {
         try {
           const result = await lookupOwnOpen(broker, intent.orderId!, intent.payload as Record<string, any>);
@@ -693,7 +684,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   const closedNotValued = db.prepare(`SELECT COUNT(*) AS n FROM intents o WHERE o.kind = 'open' AND o.state = 'filled-closed' AND o.position_id IS NOT NULL
     AND COALESCE((SELECT units FROM fills f WHERE f.kind = 'open' AND f.position_id = o.position_id LIMIT 1), 1e308)
       > (SELECT COALESCE(SUM(units), 0) FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id)
-        + (SELECT COALESCE(SUM(units), 0) FROM venue_closes v WHERE v.position_id = o.position_id) + 1e-9`);
+        + (SELECT COALESCE(SUM(units), 0) FROM venue_closes v WHERE v.position_id = o.position_id) + ${UNITS_MATCH}`);
 
   // The realized result in US cents of every close the journal recorded, its own fills and the
   // venue's closes alike. Null when any close's result could not be worked out - a fill with no

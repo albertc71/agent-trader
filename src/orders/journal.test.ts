@@ -13,7 +13,7 @@ import type { Journal, Lookups } from './journal.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { documentedHistoryTrade } from '../broker/adapters/etoro/documented-history.ts';
 import { RECORDED_CLOSE_ORDER_ID, RECORDED_LONDON_ORDER, RECORDED_LONDON_POSITION_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup,
-  recordedLondonClosedLookup, recordedLondonHistoryTrade, recordedLondonOpenLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
+  recordedHistoryTrade, recordedLondonClosedLookup, recordedLondonHistoryTrade, recordedLondonOpenLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
 import type { InstrumentKey, OpenOrder, OpenState } from '../broker/adapter.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import { BrokerStatusError, BrokerUnconfirmedError } from '../broker/errors.ts';
@@ -190,7 +190,7 @@ test("Spec fills: a London buy settles from eToro's live lookups with its fill i
 // carries no conversion rate; a later one carries it.
 test("Spec fills: on Real, a listed buy whose first answer had no conversion rate is looked up again until its fill is recorded, then no more; Demo does not look it up again", async t => {
   const dir = tempDir(t);
-  const journal = openJournal(join(dir, 'journal.sqlite'), undefined, { retryMissingOpenFill: true });
+  const journal = openJournal(join(dir, 'journal.sqlite'), undefined, { recoverOwnBook: true });
   const { orderId, instrumentId, symbol, ...sent } = RECORDED_LONDON_ORDER;
   const complete = recordedLondonOpenLookup as Record<string, any>;
   const [execution] = complete.positionExecutions;
@@ -244,7 +244,7 @@ test("Spec fills: on Real, a listed buy whose first answer had no conversion rat
 // filled before a later answer carried it, and the close is then valued from both fills.
 test("Spec fills: on Real, a full close recorded before its buy's cost was readable is valued once that cost arrives, and counted once, also after a stop between the two writes", async t => {
   const path = join(tempDir(t), 'journal.sqlite');
-  const journal = openJournal(path, undefined, { retryMissingOpenFill: true });
+  const journal = openJournal(path, undefined, { recoverOwnBook: true });
   const withoutRate = structuredClone(recordedOpenLookup) as Record<string, any>;
   delete withoutRate.positionExecutions[0].openingData.avgConversionRate;
   let lookup: Record<string, any> = withoutRate;
@@ -287,12 +287,69 @@ test("Spec fills: on Real, a full close recorded before its buy's cost was reada
   await demo.reconcile(lookups);
   assert.equal(demo.realizedPnlCents(), null);
   demo.close();
-  const reopened = openJournal(path, undefined, { retryMissingOpenFill: true });
+  const reopened = openJournal(path, undefined, { recoverOwnBook: true });
   assert.equal(reopened.realizedPnlCents(), null);
   await reopened.reconcile(lookups);
   assert.equal(reopened.realizedPnlCents(), -19);
   assert.equal(reopened.fills().length, 2);
   reopened.close();
+});
+
+// Intent: the captain's choice on the split-close review - recover from verified trade history when
+// the bot sold part of a position and eToro sold the rest, without counting any units twice, and keep
+// the hold when the history cannot be matched. The bot closes 0.12 of the recorded 0.25-unit AAPL buy
+// at eToro's recorded close rate; eToro then closes the other 0.13.
+test("Spec fills: on Real, eToro's close of the rest after the bot's partial close is recorded from history only for exactly the units left; Demo keeps waiting", async t => {
+  const dir = tempDir(t);
+  const partial = structuredClone(recordedCloseLookup);
+  partial.positions[0].units = 0.12;
+  let history: unknown[] = [];
+  const lookups: Lookups = {
+    lookupOpen: async expected => parseOpenLookup(recordedOpenLookup, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }),
+    lookupClose: async orderId => parseCloseLookup(partial, orderId),
+    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: [] }),
+    closedPositions: async () => parseTradeHistory(history).trades,
+  };
+  // eToro's history row for the whole position, and one for the 0.13 units left: 0.13 x (235.69 - 236.44) = -US$0.0975, -US$0.10 as eToro rounds it.
+  const wholeRow = recordedHistoryTrade;
+  const restRow = { ...recordedHistoryTrade, units: 0.13, netProfit: -0.1, investment: 30.74, initialInvestment: 30.74 };
+  async function splitClose(journal: Journal) {
+    history = [];
+    await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
+      { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
+    await journal.reconcile(lookups);
+    await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
+    await journal.reconcile(lookups);
+  }
+
+  const journal = openJournal(join(dir, 'real.sqlite'), undefined, { recoverOwnBook: true });
+  await splitClose(journal);
+  // 0.12 x (235.69 - 236.44) = -US$0.09: the bot's own close.
+  assert.deepEqual(journal.fills().map(row => [row.kind, row.units, row.realizedPnlCents]), [['close', 0.12, -9], ['open', 0.25, null]]);
+  assert.equal(journal.realizedPnlCents(), null);
+  assert.deepEqual(journal.awaitingCloseRecord().map(intent => intent.positionId), [RECORDED_POSITION_ID]);
+
+  // A row naming the whole position would count the bot's 0.12 units twice, so it is not taken.
+  history = [wholeRow];
+  await journal.reconcile(lookups);
+  assert.equal(journal.realizedPnlCents(), null);
+  assert.deepEqual(journal.awaitingCloseRecord().map(intent => intent.positionId), [RECORDED_POSITION_ID]);
+
+  history = [wholeRow, restRow];
+  await journal.reconcile(lookups);
+  assert.deepEqual(journal.fills().map(row => [row.kind, row.units, row.realizedPnlCents]), [['close', 0.13, -10], ['close', 0.12, -9], ['open', 0.25, null]]);
+  assert.equal(journal.realizedPnlCents(), -19);
+  assert.deepEqual([...journal.heldUnits()].map(([id, units]) => [id, Math.round(units! * 1e6) / 1e6]), [[RECORDED_POSITION_ID, 0]]);
+  assert.deepEqual(journal.awaitingCloseRecord(), []);
+  journal.close();
+
+  const demo = openJournal(join(dir, 'demo.sqlite'));
+  await splitClose(demo);
+  history = [restRow];
+  await demo.reconcile(lookups);
+  assert.equal(demo.realizedPnlCents(), null);
+  assert.equal(demo.fills().length, 2);
+  demo.close();
 });
 
 test('Spec journal: an intent saved by a run that stopped before the answer is unknown after restart', { timeout: 5_000 }, async t => {
