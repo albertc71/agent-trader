@@ -80,9 +80,13 @@ test('Spec schedule: more than four decisions a day, or fires outside regular ho
   // 09:00 New York is before the 09:30 open; London is open at 09:00.
   const early = checkSchedule(cron('0 9 * * 1-5'), SUNDAY);
   assert.deepEqual(early.warnings, [
-    'At 09:00 New York time US stocks are outside regular hours or before the session\'s first 5-minute candle closes, so those fires decide no US stock.',
+    'At 09:00 New York time, US stocks are outside regular hours or before the session\'s first 5-minute candle closes, so those fires decide no US stock.',
     'It never decides a US stock in the coming year.',
   ]);
+  // 16:30 and 16:45 London are at or after the 16:30 close; 09:00 to 09:30 New York come before the first US bar closes.
+  const quarter = checkSchedule(cron('0,15,30,45 9-16 * * 1-5'), SUNDAY);
+  assert.ok(quarter.warnings.includes('At 16:30 and 16:45 London time, London stocks are outside regular hours or before the session\'s first 5-minute candle closes, so those fires decide no London stock.'), quarter.warnings.join('\n'));
+  assert.ok(quarter.warnings.includes('At 09:00, 09:15, 09:30 and other times New York time, US stocks are outside regular hours or before the session\'s first 5-minute candle closes, so those fires decide no US stock.'), quarter.warnings.join('\n'));
 });
 
 test('Spec schedule: saving writes a checked schedule and a refused one writes nothing', () => {

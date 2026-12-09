@@ -158,12 +158,14 @@ export function checkSchedule(schedule: DecisionSchedule, now: Date, nextCount =
         const { zone: home, open, close } = REGULAR_SESSION[market];
         const local = localIn(home, fire);
         const minute = local.hour * 60 + local.minute;
-        if (local.weekday >= 1 && local.weekday <= 5 && (minute < open + BAR_MINUTES || minute >= close)) closedAt.add(`${clock(fire, home)} ${zoneWord(home)} time`);
+        if (local.weekday >= 1 && local.weekday <= 5 && (minute < open + BAR_MINUTES || minute >= close)) closedAt.add(clock(fire, home));
       }
       const name = market === 'UK' ? 'London' : 'US';
       if (closedAt.size > 0) {
         const times = [...closedAt].slice(0, 3);
-        warnings.push(`At ${times.join(', ')}${closedAt.size > 3 ? ' and other times' : ''} ${name} stocks are outside regular hours or before the session's first 5-minute candle closes, so those fires decide no ${name} stock.`);
+        const listed = closedAt.size > 3 ? `${times.join(', ')} and other times` : times.length > 1 ? `${times.slice(0, -1).join(', ')} and ${times.at(-1)}` : times[0];
+        const zoneName = zoneWord(REGULAR_SESSION[market].zone);
+        warnings.push(`At ${listed} ${zoneName} time, ${name} stocks are outside regular hours or before the session's first 5-minute candle closes, so those fires decide no ${name} stock.`);
       }
     }
   }
