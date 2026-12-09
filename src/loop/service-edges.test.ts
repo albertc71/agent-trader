@@ -533,6 +533,28 @@ test('Spec trading hours: a breakout is bought at 12:45 New York on the 24 Dec e
   assert.deepEqual(await bought('2026-12-25T16:00:00.000Z'), []);
 });
 
+// Intent: on London Stock Exchange holidays and half days no London buy goes out outside that day's actual
+// trading hours. eToro calls VOD.L tradable throughout, since what it answers on those days has not been
+// seen; LSE's closing process starts at 12:30 on Thursday 24 Dec 2026, and LSE is shut on Monday 28 Dec.
+test('Spec trading hours: a London breakout is bought at 12:15 on the 24 Dec half day, but not at 12:45 nor on 28 Dec', async () => {
+  const plan: SessionPlan = { ...AAPL_BREAKOUT_PLAN, market: 'uk', stocks: { 'VOD.L': { ...AAPL_BREAKOUT_PLAN.stocks.AAPL, symbol: 'VOD.L' } }, ratings: { 'VOD.L': 'Buy' } };
+  const bought = async (at: string) => {
+    const clock = { nowMs: Date.parse(at) };
+    const orders: { limitRate: number }[] = [];
+    const broker = timedBroker({ clock, delay: () => 250, ask: () => 70.4, isOpen: () => true, priorHigh: () => 70, orders });
+    await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25, extra: { jevScreener: chartJev() } },
+      async ({ service, plannerStore }) => {
+        plannerStore.savePlan({ ...plan, date: at.slice(0, 10) });
+        await service.tick();
+      });
+    return orders.map(order => order.limitRate);
+  };
+  // London is on GMT, so these are 12:15 and 12:45 on 24 Dec and 10:00 on 28 Dec in London.
+  assert.deepEqual(await bought('2026-12-24T12:15:00.000Z'), [70.4]);
+  assert.deepEqual(await bought('2026-12-24T12:45:00.000Z'), []);
+  assert.deepEqual(await bought('2026-12-28T10:00:00.000Z'), []);
+});
+
 // Rule: whatever time each answer of a tick's poll takes, the moment that tick decides at reads every
 // instrument, quote, bar and open flag its own poll stored.
 test('Formal tick moment: a tick decides at a moment that reads every row its own poll stored, across answer delays, stocks and tick spacings', async () => {

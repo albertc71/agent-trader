@@ -1,50 +1,96 @@
-// Intent: on New York exchange holidays and early-close days a US stock reads closed outside that day's
-// actual trading hours, as NYSE publishes them (test-nyse-days.ts), and the market indicators measure the
-// regular session by those hours, so session figures and volume history leave out the extended-hours bars
-// after an early close.
+// Intent: on exchange holidays and early-close days a stock reads closed outside that day's actual
+// trading hours, in New York and in London, and the market indicators measure the regular session by
+// those hours, so session figures and volume history leave out the extended-hours bars after an early
+// close.
+// New York's days are NYSE's own, as published (test-nyse-days.ts).
+// London's days are LSE's own: its Business days page
+// (https://www.londonstockexchange.com/equities-trading/business-days), read on 8 Dec 2026, lists these
+// holidays and these half days, whose closing process starts at 12:30, from 24 Dec 2026 to the end of 2028.
+// LSE closes on England and Wales' bank holidays, and GOV.UK's list (https://www.gov.uk/bank-holidays),
+// read the same day, gives those of 2026 before 24 Dec.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeIndicators } from './indicators.ts';
 import { inRegularHours } from './sessions.ts';
 import type { StoredCandle } from './store.ts';
 import { NYSE_EARLY_CLOSES, NYSE_HOLIDAYS } from './test-nyse-days.ts';
+import type { Market } from '../watchlist.ts';
 
-// New York's clock changes, in UTC: 02:00 EST to EDT in March, 02:00 EDT back to EST in November.
-const SUMMER_TIME = [
+const LSE_HOLIDAYS = [
+  '2026-01-01', '2026-04-03', '2026-04-06', '2026-05-04', '2026-05-25', '2026-08-31', '2026-12-25', '2026-12-28',
+  '2027-01-01', '2027-03-26', '2027-03-29', '2027-05-03', '2027-05-31', '2027-08-30', '2027-12-27', '2027-12-28',
+  '2028-01-03', '2028-04-14', '2028-04-17', '2028-05-01', '2028-05-29', '2028-08-28', '2028-12-25', '2028-12-26',
+];
+const LSE_HALF_DAYS = ['2026-12-24', '2026-12-31', '2027-12-24', '2027-12-31', '2028-12-22', '2028-12-29'];
+// Each city's clock changes, in UTC: New York 02:00 EST to EDT in March and 02:00 EDT back to EST in
+// November; London at 01:00 UTC, GMT to BST and back, on the last Sundays of March and October.
+const NEW_YORK_SUMMER = [
   ['2026-03-08T07:00:00Z', '2026-11-01T06:00:00Z'],
   ['2027-03-14T07:00:00Z', '2027-11-07T06:00:00Z'],
   ['2028-03-12T07:00:00Z', '2028-11-05T06:00:00Z'],
-].map(([from, to]) => [Date.parse(from), Date.parse(to)]);
+];
+const LONDON_SUMMER = [
+  ['2026-03-29T01:00:00Z', '2026-10-25T01:00:00Z'],
+  ['2027-03-28T01:00:00Z', '2027-10-31T01:00:00Z'],
+  ['2028-03-26T01:00:00Z', '2028-10-29T01:00:00Z'],
+];
+
+const hhmm = (minute: number) => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
+
+// Walks every minute from local midnight on 1 Jan 2026 to local midnight on 1 Jan 2029, working out the
+// exchange's local date and minute from its typed UTC offsets and clock changes, and lists each minute
+// inRegularHours answers differently from the typed hours, holidays and early closes.
+function everyMinute(market: Market, exchange: {
+  city: string; winterOffsetHours: number; summer: string[][]; holidays: string[]; earlyCloses: string[]; open: number; close: number; earlyClose: number;
+}) {
+  const holidays = new Set(exchange.holidays);
+  const earlyCloses = new Set(exchange.earlyCloses);
+  const summer = exchange.summer.map(([from, to]) => [Date.parse(from), Date.parse(to)]);
+  const from = Date.parse('2026-01-01T00:00:00Z') - exchange.winterOffsetHours * 3_600_000;
+  const to = Date.parse('2029-01-01T00:00:00Z') - exchange.winterOffsetHours * 3_600_000;
+  const wrong: string[] = [];
+  let minutes = 0;
+  let open = 0;
+  for (let at = from; at < to; at += 60_000) {
+    const offset = exchange.winterOffsetHours + (summer.some(([start, end]) => at >= start && at < end) ? 1 : 0);
+    const local = new Date(at + offset * 3_600_000);
+    const date = local.toISOString().slice(0, 10);
+    const minute = local.getUTCHours() * 60 + local.getUTCMinutes();
+    const weekday = local.getUTCDay();
+    const close = earlyCloses.has(date) ? exchange.earlyClose : exchange.close;
+    const expected = weekday >= 1 && weekday <= 5 && !holidays.has(date) && minute >= exchange.open && minute < close;
+    const iso = new Date(at).toISOString();
+    if (inRegularHours(market, iso) !== expected) wrong.push(`${iso} (${date} ${hhmm(minute)} ${exchange.city}) expected ${expected ? 'open' : 'closed'}`);
+    minutes++;
+    if (expected) open++;
+  }
+  return { holidays: holidays.size, earlyCloses: earlyCloses.size, wrong, minutes, open };
+}
 
 // Rule: a US stock can read open only at a moment inside NYSE's hours for that New York day: never at a
 // weekend or on an NYSE holiday, 09:30 to 13:00 on an NYSE early close, and 09:30 to 16:00 on every
 // other weekday.
 test('Formal trading hours: every minute of 2026 to 2028 in New York agrees with NYSE\'s published holidays and early closes', () => {
-  const holidays = new Set(NYSE_HOLIDAYS);
-  const earlyCloses = new Set(NYSE_EARLY_CLOSES);
-  assert.deepEqual([holidays.size, earlyCloses.size], [29, 5]);
-  const from = Date.parse('2026-01-01T05:00:00Z'); // midnight, 1 Jan 2026, New York
-  const to = Date.parse('2029-01-01T05:00:00Z');
-  const wrong: string[] = [];
-  let minutes = 0;
-  let open = 0;
-  for (let at = from; at < to; at += 60_000) {
-    const summer = SUMMER_TIME.some(([start, end]) => at >= start && at < end);
-    const local = new Date(at - (summer ? 4 : 5) * 3_600_000);
-    const date = local.toISOString().slice(0, 10);
-    const minute = local.getUTCHours() * 60 + local.getUTCMinutes();
-    const weekday = local.getUTCDay();
-    const close = earlyCloses.has(date) ? 13 * 60 : 16 * 60;
-    const expected = weekday >= 1 && weekday <= 5 && !holidays.has(date) && minute >= 9 * 60 + 30 && minute < close;
-    const iso = new Date(at).toISOString();
-    if (inRegularHours('US', iso) !== expected) wrong.push(`${iso} (${date} ${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')} New York) expected ${expected ? 'open' : 'closed'}`);
-    minutes++;
-    if (expected) open++;
-  }
-  assert.deepEqual(wrong.slice(0, 20), []);
+  const checked = everyMinute('US', { city: 'New York', winterOffsetHours: -5, summer: NEW_YORK_SUMMER, holidays: NYSE_HOLIDAYS, earlyCloses: NYSE_EARLY_CLOSES,
+    open: 9 * 60 + 30, close: 16 * 60, earlyClose: 13 * 60 });
+  assert.deepEqual([checked.holidays, checked.earlyCloses], [29, 5]);
+  assert.deepEqual(checked.wrong.slice(0, 20), []);
   // 1,096 days of 1,440 minutes; 782 weekdays less 29 holidays leave 753 trading days of 390 minutes,
   // of which 5 end 180 minutes early.
-  assert.deepEqual([minutes, open], [1096 * 1440, 753 * 390 - 5 * 180]);
+  assert.deepEqual([checked.minutes, checked.open], [1096 * 1440, 753 * 390 - 5 * 180]);
+});
+
+// Rule: a London stock can read open only at a moment inside LSE's hours for that London day: never at a
+// weekend or on an LSE holiday, 08:00 to 12:30 on an LSE half day, and 08:00 to 16:30 on every other
+// weekday.
+test('Formal trading hours: every minute of 2026 to 2028 in London agrees with LSE\'s published holidays and half days', () => {
+  const checked = everyMinute('UK', { city: 'London', winterOffsetHours: 0, summer: LONDON_SUMMER, holidays: LSE_HOLIDAYS, earlyCloses: LSE_HALF_DAYS,
+    open: 8 * 60, close: 16 * 60 + 30, earlyClose: 12 * 60 + 30 });
+  assert.deepEqual([checked.holidays, checked.earlyCloses], [24, 6]);
+  assert.deepEqual(checked.wrong.slice(0, 20), []);
+  // 1,096 days of 1,440 minutes; 782 weekdays less 24 holidays leave 758 trading days of 510 minutes,
+  // of which 6 end 240 minutes early.
+  assert.deepEqual([checked.minutes, checked.open], [1096 * 1440, 758 * 510 - 6 * 240]);
 });
 
 // Rule: a 5-minute bar counts in a US stock's session figures and volume history only when it starts
@@ -65,8 +111,9 @@ test('Formal session figures: on every New York day of 2026 to 2028 only the bar
     return { fromDate: new Date(at).toISOString(), open: 1000 + minute, high: 1001 + minute, low: 999 + minute, close: 1000 + minute, volume: minute / 5 + 1, fetchedAt: read, askedAt: read };
   };
   const days = new Map<string, StoredCandle[]>();
+  const newYorkSummer = NEW_YORK_SUMMER.map(([from, to]) => [Date.parse(from), Date.parse(to)]);
   for (let at = Date.parse('2026-01-01T05:00:00Z'); at < Date.parse('2029-01-01T05:00:00Z'); at += 300_000) {
-    const summer = SUMMER_TIME.some(([start, end]) => at >= start && at < end);
+    const summer = newYorkSummer.some(([start, end]) => at >= start && at < end);
     const local = new Date(at - (summer ? 4 : 5) * 3_600_000);
     const date = local.toISOString().slice(0, 10);
     if (!days.has(date)) days.set(date, []);

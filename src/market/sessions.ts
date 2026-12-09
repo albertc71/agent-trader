@@ -9,9 +9,9 @@ import type { SessionState } from './buckets.ts';
 // an exchange is open: read live on Monday 7 Dec 2026 inside New York and London regular hours, the
 // search sent no isOpen and isExchangeOpen was false for all ten watchlist stocks, while
 // isCurrentlyTradable was true for all ten. So a stock can be open only inside its exchange's hours for
-// the day, in the exchange's own time zone: closed at weekends and, for New York, on its holidays and
-// from 13:00 on its early closes (calendar.ts). Inside them, eToro decides through the search's
-// isCurrentlyTradable and through an order lookup answering that the order waits for its market
+// the day, in the exchange's own time zone: closed at weekends and on the exchange's holidays, and from
+// 13:00 New York or 12:30 London on its early closes (calendar.ts). Inside them, eToro decides through
+// the search's isCurrentlyTradable and through an order lookup answering that the order waits for its market
 // (eToro's status 11, WaitingForMarket), which shows the exchange closed. The newest observation wins.
 
 // The source names saved with each flag. Earlier builds saved their searches' isOpen and

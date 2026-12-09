@@ -186,6 +186,31 @@ test('Spec trading hours: on New York\'s 24 Dec early close AAPL is quoted every
   } finally { early.cleanup(); holiday.cleanup(); }
 });
 
+// Intent: on London Stock Exchange holidays and half days the poller does not quote London stocks outside
+// that day's actual trading hours. eToro's search answers VOD.L tradable throughout, since what it answers
+// on those days has not been seen.
+test('Spec trading hours: on London\'s 24 Dec half day VOD.L is quoted every 30 s and read every 5 minutes until 12:30, and on 28 Dec not at all', async () => {
+  // Thursday 24 Dec 2026 from 12:20 London, whose closing process starts at 12:30 that day.
+  const half = setup('2026-12-24T12:20:00Z', { AAPL: true, 'VOD.L': true }, true);
+  // Monday 28 Dec 2026 from 10:00 London, Boxing Day's substitute and an LSE holiday.
+  const holiday = setup('2026-12-28T10:00:00Z', { AAPL: true, 'VOD.L': true }, true);
+  try {
+    const quoted = (env: ReturnType<typeof setup>) => (env.store.db.prepare('SELECT fetched_at FROM rates WHERE instrument_id = 7078 ORDER BY fetched_at').all() as { fetched_at: string }[]).map(row => row.fetched_at.slice(11, 19));
+    const fiveMinuteReads = (env: ReturnType<typeof setup>) => (env.store.db.prepare("SELECT at FROM fetch_log WHERE source = 'etoro' AND target LIKE 'candles VOD.L FiveMinutes %' ORDER BY seq").all() as { at: string }[]).map(row => row.at.slice(11, 16));
+    const session = (env: ReturnType<typeof setup>) => buildSnapshot(env.store, STOCKS[1], new Date(env.clock.now())).buckets!.session;
+
+    await runFor(half, 20 * 60_000);
+    assert.deepEqual(quoted(half), Array.from({ length: 20 }, (_, i) => new Date(Date.parse('2026-12-24T12:20:00Z') + i * 30_000).toISOString().slice(11, 19)));
+    assert.deepEqual(fiveMinuteReads(half), ['12:20', '12:25']);
+    assert.equal(session(half), 'market closed');
+
+    await runFor(holiday, 10 * 60_000);
+    assert.deepEqual(quoted(holiday), []);
+    assert.deepEqual(fiveMinuteReads(holiday), ['10:00']);
+    assert.equal(session(holiday), 'market closed');
+  } finally { half.cleanup(); holiday.cleanup(); }
+});
+
 test('Spec polling: a failed call is logged and the other stocks are still read', async () => {
   const env = setup();
   try {

@@ -7,17 +7,23 @@ export const REGULAR_SESSION: Readonly<Record<Market, { zone: string; open: numb
   UK: { zone: 'Europe/London', open: 8 * 60, close: 16 * 60 + 30 },
 });
 
-// The New York Stock Exchange's holidays and early closes, worked out from the rules NYSE has applied
-// since Juneteenth became an exchange holiday in 2022: the holidays and their observed days are NYSE
-// Rule 7.2's, and NYSE closes at 1:00 p.m. on the day before Independence Day, the day after Thanksgiving
-// and Christmas Eve. calendar.test.ts checks them against NYSE's published list for 2026 to 2028.
-// Closures NYSE announces at short notice, such as a national day of mourning, are not known here.
-// London keeps its weekday hours: on 7 Dec 2026 eToro's search called London stocks untradable from
-// London's close, while it still called US stocks tradable after New York's close, so only this calendar
-// closes a US stock on a New York holiday or after an early close.
+// Each exchange's holidays and early closes, worked out from its own rules, since eToro's tradable flag
+// cannot be relied on to close a stock on those days: on 7 Dec 2026 its search still called US stocks
+// tradable after New York's close, and what it answers on a London holiday or half day has not been seen.
+// calendar.test.ts checks both exchanges against their published lists for 2026 to 2028. Closures
+// announced at short notice, such as a national day of mourning or an extra bank holiday, are not known.
+//
+// New York: the holidays and their observed days are NYSE Rule 7.2's, as NYSE has applied it since
+// Juneteenth became an exchange holiday in 2022, and NYSE closes at 1:00 p.m. on the day before
+// Independence Day, the day after Thanksgiving and Christmas Eve.
+//
+// London: the London Stock Exchange closes on England and Wales' bank holidays, and on its half days,
+// the last weekday up to 24 December and the last up to 31 December, its closing process starts at 12:30.
 
 // Minutes after midnight New York time.
 export const NYSE_EARLY_CLOSE = 13 * 60;
+// Minutes after midnight London time.
+export const LSE_EARLY_CLOSE = 12 * 60 + 30;
 
 const DAY_MS = 86_400_000;
 const dayOf = (year: number, month: number, day: number) => Date.UTC(year, month - 1, day);
@@ -27,6 +33,7 @@ const SATURDAY = 6;
 const SUNDAY = 0;
 const MONDAY = 1;
 const THURSDAY = 4;
+const atWeekend = (day: number) => weekdayOf(day) === SATURDAY || weekdayOf(day) === SUNDAY;
 
 // The nth weekday (0 for Sunday) of a month, counted from 1, or the month's last one for n = -1.
 function nthWeekday(year: number, month: number, weekday: number, n: number): number {
@@ -51,17 +58,29 @@ function easterSunday(year: number): number {
   return dayOf(year, Math.floor(n / 31), (n % 31) + 1);
 }
 
-// A fixed-date holiday on a Saturday closes the Friday before, and on a Sunday the Monday after.
+// NYSE: a fixed-date holiday on a Saturday closes the Friday before, and on a Sunday the Monday after.
 function observed(day: number): number {
   const weekday = weekdayOf(day);
   return weekday === SATURDAY ? day - DAY_MS : weekday === SUNDAY ? day + DAY_MS : day;
 }
 
-const years = new Map<number, { holidays: Set<string>; earlyCloses: Set<string> }>();
+// England and Wales: a bank holiday at a weekend moves to the next weekday that is not already a bank
+// holiday, in the order given, so Christmas on a Saturday closes Monday 27 and Boxing Day Tuesday 28.
+function substituted(days: number[]): number[] {
+  const taken: number[] = [];
+  for (let day of days) {
+    while (atWeekend(day) || taken.includes(day)) day += DAY_MS;
+    taken.push(day);
+  }
+  return taken;
+}
+
+function lastWeekdayUpTo(day: number): number {
+  while (atWeekend(day)) day -= DAY_MS;
+  return day;
+}
 
 function nyseYear(year: number) {
-  let known = years.get(year);
-  if (known) return known;
   const newYear = dayOf(year, 1, 1);
   const thanksgiving = nthWeekday(year, 11, THURSDAY, 4);
   const holidays = [
@@ -82,19 +101,43 @@ function nyseYear(year: number) {
   // Independence Day or Christmas, and at a weekend the exchange is shut anyway.
   const earlyCloses = [dayOf(year, 7, 3), dayOf(year, 12, 24)].filter(day => weekdayOf(day) >= MONDAY && weekdayOf(day) <= THURSDAY);
   earlyCloses.push(thanksgiving + DAY_MS);
+  return { holidays, earlyCloses };
+}
+
+function lseYear(year: number) {
+  const easter = easterSunday(year);
+  const holidays = [
+    ...substituted([dayOf(year, 1, 1)]),
+    easter - 2 * DAY_MS,
+    easter + DAY_MS,
+    nthWeekday(year, 5, MONDAY, 1),
+    nthWeekday(year, 5, MONDAY, -1),
+    nthWeekday(year, 8, MONDAY, -1),
+    ...substituted([dayOf(year, 12, 25), dayOf(year, 12, 26)]),
+  ];
+  return { holidays, earlyCloses: [lastWeekdayUpTo(dayOf(year, 12, 24)), lastWeekdayUpTo(dayOf(year, 12, 31))] };
+}
+
+const EARLY_CLOSE: Readonly<Record<Market, number>> = { US: NYSE_EARLY_CLOSE, UK: LSE_EARLY_CLOSE };
+const RULES: Readonly<Record<Market, (year: number) => { holidays: number[]; earlyCloses: number[] }>> = { US: nyseYear, UK: lseYear };
+const years = new Map<string, { holidays: Set<string>; earlyCloses: Set<string> }>();
+
+function closures(market: Market, year: number) {
+  const key = `${market} ${year}`;
+  let known = years.get(key);
+  if (known) return known;
+  const { holidays, earlyCloses } = RULES[market](year);
   known = { holidays: new Set(holidays.map(dateOf)), earlyCloses: new Set(earlyCloses.map(dateOf)) };
-  years.set(year, known);
+  years.set(key, known);
   return known;
 }
 
 // A market's hours on a local date (YYYY-MM-DD in the exchange's own time zone), in minutes after local
 // midnight, opening minute included and closing minute excluded; null when the exchange does not open.
 export function tradingHours(market: Market, date: string): { open: number; close: number } | null {
-  const weekday = weekdayOf(Date.parse(`${date}T00:00:00Z`));
-  if (weekday === SATURDAY || weekday === SUNDAY) return null;
+  if (atWeekend(Date.parse(`${date}T00:00:00Z`))) return null;
   const { open, close } = REGULAR_SESSION[market];
-  if (market === 'UK') return { open, close };
-  const year = nyseYear(Number(date.slice(0, 4)));
+  const year = closures(market, Number(date.slice(0, 4)));
   if (year.holidays.has(date)) return null;
-  return { open, close: year.earlyCloses.has(date) ? NYSE_EARLY_CLOSE : close };
+  return { open, close: year.earlyCloses.has(date) ? EARLY_CLOSE[market] : close };
 }
