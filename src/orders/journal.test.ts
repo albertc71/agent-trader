@@ -242,8 +242,9 @@ test("Spec fills: on Real, a listed buy whose first answer had no conversion rat
 // Intent: the approved Real loss limits count each own close's known result exactly once (review of
 // the Real engine). eToro's first answer for the AAPL buy carried no conversion rate, the bot's close
 // filled before a later answer carried it, and the close is then valued from both fills.
-test("Spec fills: on Real, a full close recorded before its buy's cost was readable is valued once that cost arrives, and counted once", async t => {
-  const journal = openJournal(join(tempDir(t), 'journal.sqlite'), undefined, { retryMissingOpenFill: true });
+test("Spec fills: on Real, a full close recorded before its buy's cost was readable is valued once that cost arrives, and counted once, also after a stop between the two writes", async t => {
+  const path = join(tempDir(t), 'journal.sqlite');
+  const journal = openJournal(path, undefined, { retryMissingOpenFill: true });
   const withoutRate = structuredClone(recordedOpenLookup) as Record<string, any>;
   delete withoutRate.positionExecutions[0].openingData.avgConversionRate;
   let lookup: Record<string, any> = withoutRate;
@@ -276,6 +277,22 @@ test("Spec fills: on Real, a full close recorded before its buy's cost was reada
   assert.equal(journal.realizedPnlCents(), -19);
   assert.equal(journal.fills().length, 2);
   journal.close();
+
+  // A stop after the buy's fill was saved and before the close was valued leaves the same rows on
+  // disk; the Real engine's next round after reopening values the close from them, Demo's does not.
+  const db = new DatabaseSync(path);
+  db.exec("UPDATE fills SET realized_pnl_cents = NULL WHERE kind = 'close'");
+  db.close();
+  const demo = openJournal(path);
+  await demo.reconcile(lookups);
+  assert.equal(demo.realizedPnlCents(), null);
+  demo.close();
+  const reopened = openJournal(path, undefined, { retryMissingOpenFill: true });
+  assert.equal(reopened.realizedPnlCents(), null);
+  await reopened.reconcile(lookups);
+  assert.equal(reopened.realizedPnlCents(), -19);
+  assert.equal(reopened.fills().length, 2);
+  reopened.close();
 });
 
 test('Spec journal: an intent saved by a run that stopped before the answer is unknown after restart', { timeout: 5_000 }, async t => {

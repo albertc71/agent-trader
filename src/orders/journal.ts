@@ -355,18 +355,19 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     }
     insertFill.run(intent.id, intent.kind, intent.orderId, positionId, instrument, fill.price, fill.units, fill.conversionRate,
       fill.feesUsd, fill.at, slippageBps, realizedPnlCents, stamp());
-    if (intent.kind === 'open') {
-      // A close recorded before its opening fill (one whose first answer had no conversion rate)
-      // was kept with an unknown result; it is valued now, once, on its own row.
-      const opened = openFillOf.get(positionId) as OpenedFill | undefined;
-      if (!opened) return;
-      for (const row of unvaluedClosesOf.all(positionId) as { id: number; price: number; units: number; conversion_rate: number; fees_usd: number }[]) {
-        setClosePnl.run(closePnlCents({ price: row.price, units: row.units, conversionRate: row.conversion_rate, feesUsd: row.fees_usd }, opened), row.id);
-      }
+  }
+  // A close recorded before its opening fill (one whose first answer had no conversion rate) is kept
+  // with an unknown result. Each Real round values every such close whose opening fill is now saved,
+  // from the two saved rows, so a stop between recording the fill and valuing the close loses nothing.
+  const unvaluedClosesWithOpenFill = db.prepare(`SELECT c.rowid AS id, c.position_id, c.price, c.units, c.conversion_rate, c.fees_usd FROM fills c
+    WHERE c.kind = 'close' AND c.realized_pnl_cents IS NULL AND EXISTS (SELECT 1 FROM fills o WHERE o.kind = 'open' AND o.position_id = c.position_id)`);
+  const setClosePnl = db.prepare('UPDATE fills SET realized_pnl_cents = ? WHERE rowid = ? AND realized_pnl_cents IS NULL');
+  function valueClosesFromSavedFills() {
+    for (const row of unvaluedClosesWithOpenFill.all() as { id: number; position_id: number; price: number; units: number; conversion_rate: number; fees_usd: number }[]) {
+      const opened = openFillOf.get(row.position_id) as OpenedFill;
+      setClosePnl.run(closePnlCents({ price: row.price, units: row.units, conversionRate: row.conversion_rate, feesUsd: row.fees_usd }, opened), row.id);
     }
   }
-  const unvaluedClosesOf = db.prepare("SELECT rowid AS id, price, units, conversion_rate, fees_usd FROM fills WHERE kind = 'close' AND position_id = ? AND realized_pnl_cents IS NULL");
-  const setClosePnl = db.prepare('UPDATE fills SET realized_pnl_cents = ? WHERE rowid = ? AND realized_pnl_cents IS NULL');
   // US dollars each side is worth at its own conversion rate; the open's fees are charged in
   // proportion to the units this close took.
   function closePnlCents(fill: Pick<Fill, 'price' | 'units' | 'conversionRate' | 'feesUsd'>, opened: OpenedFill) {
@@ -580,7 +581,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       } catch { /* it stays filled, and stays counted, until a later round */ }
     }
     // An own buy found closed before its opening fill was readable keeps being looked up until the
-    // fill is recorded, which also values any close of it recorded meanwhile.
+    // fill is recorded; then any close of it recorded meanwhile is valued.
     if (options.retryMissingOpenFill) {
       for (const intent of closedOpensWithoutFill()) {
         try {
@@ -588,6 +589,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           if (result.state === 'filled-closed' && result.fill && result.positionId === intent.positionId) recordFill(intent, result.positionId, result.fill);
         } catch { /* it keeps its unknown cost until a later round */ }
       }
+      valueClosesFromSavedFills();
     }
     // The venue's history is read only while a position it closed lacks its close record, and is
     // matched by position number. A position the history does not list yet waits for a later round.
