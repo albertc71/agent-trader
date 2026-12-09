@@ -357,6 +357,10 @@ export interface EngineOptions {
   now?: () => Date;
   // Reads the halt file's status; statSync unless a test stands in a disk whose reads fail.
   statHalt?: (path: string) => unknown;
+  // Whether a stock's exchange is inside its trading hours at a moment. Inputs are read for a fixed
+  // moment that can pass a close while the loop is still working, so gate 2 and the last check before
+  // a write read the hours again at their own moment. Always open unless given.
+  inHours?: (symbol: string, at: Date) => boolean;
   // A Real engine's dollar caps; a Demo engine has none.
   real?: RealCaps | null;
   // Whether a stock's regular session is open now, read again immediately before each order is
@@ -370,7 +374,9 @@ export interface EngineOptions {
   buyHold?: () => string | null;
 }
 
-export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, real = null, sessionOpen, writeHold, buyHold }: EngineOptions) {
+export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, inHours = () => true, real = null, sessionOpen, writeHold, buyHold }: EngineOptions) {
+  const hoursOpen = (symbol: unknown, at: Date) => typeof symbol === 'string' && inHours(symbol, at);
+
   // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
   // as on.
   function killSwitch(): { on: boolean; reasons: string[] } {
@@ -440,6 +446,13 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     if (!open) throw new NotSentError(`The ${symbol} regular session is not open at the write`);
   }
 
+  // An order approved just before its exchange closed may wait for credentials, the request budget
+  // or a saved-state read past the close; it is not sent then. Each guard reads the hours last, after
+  // every read that can wait.
+  function hoursGuard(symbol: string) {
+    if (!hoursOpen(symbol, now())) throw new NotSentError('Exchange closed at the write');
+  }
+
   // An approval stands only for the London day it was counted on; one still waiting at midnight
   // needs a fresh check, so it never spends the next day's slot under the old day's count.
   function sameDay(approvedDay: string) {
@@ -449,10 +462,10 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
 
   // A buy's guard also rechecks what may have changed while the buy waited: the day it was counted
   // on (and so the plan's session), the quote's age, and the saved loss state - a day-loss pause, a
-  // drawdown halt, or a drawdown that now halves sizes when the approved size was not halved. Any
-  // of these stops the buy, which needs a fresh check; loss state that cannot be read stops it too.
-  // A close is never stopped by the loss rules.
-  function buyGuard(approved: { day: string; quoteAt: number; halved: boolean; symbol: string }) {
+  // drawdown halt, or a drawdown that now halves sizes when the approved size was not halved - and,
+  // last, the exchange's hours. Any of these stops the buy, which needs a fresh check; loss state that
+  // cannot be read stops it too. A close is never stopped by the loss rules.
+  function buyGuard(approved: { symbol: string; day: string; quoteAt: number; halved: boolean }) {
     return () => {
       sendGuard();
       inSession(approved.symbol);
@@ -470,16 +483,16 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       let held: string | null;
       try { held = buyHold ? buyHold() : null; } catch { held = 'The loss inputs cannot be read; the buy needs a fresh check'; }
       if (held) throw new NotSentError(held);
+      hoursGuard(approved.symbol);
     };
   }
 
   // A counted close must still be on the day it was counted; a forced close must still be under the
   // halt that exempted it, since a restart in between makes it an ordinary close to be counted.
-  // A flatten close must still be under flatten, as it was approved uncounted for that reason.
-  function closeGuard(approved: { day: string; forced: boolean; flatten: boolean; symbol: string }) {
-    return () => {
-      sendGuard();
-      inSession(approved.symbol);
+  // A flatten close must still be under flatten, as it was approved uncounted for that reason. Every
+  // close must still be inside its exchange's hours, read after the other checks.
+  function closeGuard(approved: { symbol: string; day: string; forced: boolean; flatten: boolean }) {
+    const approval = () => {
       if (approved.flatten && !approved.forced) {
         if (!flattenActive()) throw new NotSentError('Flatten has been turned off; the close needs a fresh check');
         return;
@@ -491,6 +504,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     };
     return () => {
       sendGuard();
+      inSession(approved.symbol);
       approval();
       hoursGuard(approved.symbol);
     };
@@ -652,7 +666,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       let history: TradeHistory | null;
       try { history = readHistory ? readHistory(since) : given.history ?? NO_HISTORY; } catch { history = null; }
       const ctx: Context = { config, real, now: at, proposal, inputs, killSwitch: switchState, loss: null!, ordersToday: 0, pendingUnreadable: fromJournal === null,
-        history, orders: store.approvedOrders(proposal.symbol, since) };
+        history, orders: store.approvedOrders(proposal.symbol, since), inHours: () => hoursOpen(proposal.symbol, now()) };
       ctx.loss = markEquity(inputs.account);
       ctx.ordersToday = store.ordersApprovedOn(day);
       for (gate = 1; gate <= GATE_CHECKS.length; gate++) {
@@ -763,7 +777,8 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // Checks a buy against the gates and, when it passes, sends it once through the journal. Inside
   // the admission transaction the switch is read first, then the journal's unsettled orders - the
   // journal, not the caller, says what is unsettled - then the gates. The buy's guard rechecks the
-  // switch, the day, the quote's age and the loss state immediately before the order is written.
+  // switch, the day, the quote's age, the loss state and, last, the exchange's hours immediately
+  // before the order is written.
   //
   // beforeSend, when given, runs once the gates approve and before the order is saved or written; a
   // reason it returns, or a failure, blocks the buy and gives its slot and reservation back. A Real
@@ -783,7 +798,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         return { verdict: { approved: false as const, gate: 8, gateName: GATES[7], reason, clamps: verdict.clamps }, intent: null };
       }
     }
-    const checks = buyGuard({ day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7), symbol: proposal.symbol });
+    const checks = buyGuard({ symbol: proposal.symbol, day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7) });
     const inTime = approvedUntil(check);
     const guard = () => { checks(); inTime(); };
     // The journal names the saved intent's id as the request id; its cost is saved under it, and the
@@ -884,7 +899,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         return { approved: false as const, gate: 8, reason, intent: null };
       }
     }
-    const checks = closeGuard({ day, forced: verdict.forced, flatten: verdict.flatten, symbol: position.symbol });
+    const checks = closeGuard({ symbol: position.symbol, day, forced: verdict.forced, flatten: verdict.flatten });
     const inTime = approvedUntil(check);
     const guard = () => { checks(); inTime(); };
     const intent = await submitApproved(approval, notSent => journal.submitClose({

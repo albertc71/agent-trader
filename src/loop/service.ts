@@ -218,6 +218,7 @@ export function createTradingService(options: TradingServiceOptions) {
     config: riskConfig,
     haltFile,
     now: nowDate,
+    inHours: (symbol, at) => inRegularHours(marketOfSymbol(symbol), at.toISOString()),
     real: real ? { maxOrderCents: real.limits.maxOrderCents, maxOpenCents: real.limits.maxOpenCents, dayLossPauseCents: real.limits.dayLossPauseCents, buyTaxBps } : null,
     // A Real engine trades regular hours only, and reads the session again at the moment of each write.
     sessionOpen: real ? symbol => {
