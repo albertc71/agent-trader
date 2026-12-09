@@ -249,7 +249,7 @@ function Risk({ t }: { t: TraderState }) {
   const l = t.limits
   const rows: Array<[string, string]> = [
     ["Per stock / gross / positions", `${l.perStockPct}% / ${l.grossPct}% / ${l.maxPositions}`],
-    ["Day pause / halve / halt", `${l.dayLossPausePct}% / ${l.drawdownHalvePct}% / ${l.drawdownHaltPct}%`],
+    ["Day pause / halve / halt", `${t.real ? usd(t.real.limits.dayLossPauseCents) : `${l.dayLossPausePct}%`} / ${l.drawdownHalvePct}% / ${l.drawdownHaltPct}%`],
     ["Stop / target / leverage", `${l.stopLossPct}% / ${l.takeProfitPct}% / ${l.leverage}x`],
     ["Orders a day / AI cap", `${l.maxOrdersPerDay} / US$${l.aiDailySpendCapUsd}`],
     ["Quote age / limit band", `${l.quoteMaxAgeSeconds} s / ${l.limitBandPct}%`],
