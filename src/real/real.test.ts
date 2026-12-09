@@ -1,25 +1,35 @@
 // Intent: the Real engine's goal. Real caps in their own config, refused if looser; eToro's costs
 // asked before each buy, refused above a 0.5% spread or 1% total cost with London's stamp duty
-// counted; each of the first 10 Real buys approved by a person on the dashboard with a single-use
+// counted; each of the first 10 Real orders approved by a person on the dashboard with a single-use
 // token, Origin and CSRF checks and a 10-minute expiry; five rejections in a row switch HALT on;
-// stores stamped with their environment and refused by the other; one Real engine per computer.
+// stores stamped with their environment and refused by the other; one Real engine per computer;
+// regular hours only. The review of this change added: order writes held unless the engine is
+// started armed, approvals bound to the order's terms, and the book's loss measured from filled cost.
 // eToro answers are shaped as eToro's documentation shows them for the Real account.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
+import { createServer } from 'node:net';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { etoroKey } from '../broker/adapters/etoro/venue.ts';
-import { claimStore, EnvironmentMismatchError } from '../environment.ts';
+import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import { routesFor } from '../broker/adapters/etoro/routes.ts';
+import { NotSentError } from '../broker/errors.ts';
+import { scriptedRequest } from '../broker/test-request.ts';
+import { claimStore, claimStores, EnvironmentMismatchError } from '../environment.ts';
 import { createDashboardServer } from '../loop/dashboard.ts';
 import { createRuntime, EngineLockedError } from '../loop/runtime.ts';
 import { openJournal } from '../orders/journal.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig, parseRealRiskConfig } from './config.ts';
 import { judgeCosts, createRealGuard } from './guard.ts';
 import { openRealStore } from './store.ts';
-import { LONDON_OPEN, openRealService, type StubState } from './test-service.ts';
+import { createRiskEngine } from '../risk/engine.ts';
+import { openRiskStore } from '../risk/store.ts';
+import { inputs } from '../risk/test-inputs.ts';
+import { LONDON_OPEN, VOD, journalOwned, openRealService, type StubState } from './test-service.ts';
 import { buildRecordedBars } from '../loop/test-fixtures.ts';
 
 function scratch(t: { after(fn: () => void): void }) {
@@ -86,9 +96,16 @@ test('Spec costs check: a buy is refused above a 0.5% spread or 1% total cost, L
   assert.equal(judgeCosts({ charges: [usd('marketSpread', 0.10), usd('sdrt', 0.20)] }, 'VOD.L', 4000, LIMITS, TAX).totalBps, 75);
   // A charge in pounds cannot be compared with a dollar cost.
   assert.equal(judgeCosts({ charges: [{ kind: 'marketSpread', amount: 0.05, currency: 'GBP' }] }, 'VOD.L', 4000, LIMITS, TAX).ok, false);
+  // An answer naming no spread leaves the spread unmeasured: refused, never read as no spread.
+  assert.deepEqual(judgeCosts({ charges: [usd('transactionFee', 0.01)] }, 'AAPL', 4000, LIMITS, TAX).ok, false);
+  assert.deepEqual(judgeCosts({ charges: [] }, 'AAPL', 4000, LIMITS, TAX).ok, false);
+  // A London answer whose stamp duty line says US$0 still counts the law's 50 bps: 25 + 50 = 75.
+  assert.equal(judgeCosts({ charges: [usd('marketSpread', 0.10), usd('sdrt', 0)] }, 'VOD.L', 4000, LIMITS, TAX).totalBps, 75);
 });
 
-const BUY = { symbol: 'AAPL', instrument: etoroKey(1001), costCents: 4_000, units: 0.1677, limitRate: 238.5 };
+const BUY = { kind: 'buy' as const, symbol: 'AAPL', instrument: etoroKey(1001), costCents: 4_000, units: 0.1677, limitRate: 238.5 };
+const BUY_TARGET = { kind: 'buy' as const, instrument: BUY.instrument };
+const fits = () => null;
 const AT = new Date('2026-12-04T15:00:00Z');
 const later = (ms: number) => new Date(AT.getTime() + ms);
 
@@ -103,8 +120,8 @@ test('Spec approvals: a request\'s token answers it once, and a wrong token or a
   assert.equal(store.decide(later(2000), opened.approval.id, opened.token, true, 'dashboard').ok, true);
   assert.deepEqual(store.decide(later(3000), opened.approval.id, opened.token, true, 'dashboard'), { ok: false, reason: 'The request is approved' });
   // Used once by the buy it approved, then gone.
-  assert.equal(store.useApproved(later(4000), BUY.instrument)?.state, 'used');
-  assert.equal(store.useApproved(later(5000), BUY.instrument), null);
+  assert.equal(store.useApproved(later(4000), BUY_TARGET, fits)?.approval.state, 'used');
+  assert.equal(store.useApproved(later(5000), BUY_TARGET, fits), null);
   // A request not answered within 10 minutes expires, and its token no longer answers it.
   const second = store.request(later(6000), 600_000, BUY)!;
   assert.deepEqual(store.decide(later(6000 + 600_000), second.approval.id, second.token, true, 'dashboard'), { ok: false, reason: 'The request is expired' });
@@ -119,22 +136,62 @@ test('Spec approvals and costs: while approvals are needed a buy goes only on it
   const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => AT));
   const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
   let now = AT;
-  const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store, journal, now: () => now,
+  const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store, journal, now: () => now, ordersArmed: true,
     broker: { quoteCosts: async () => ({ charges: [usd('marketSpread', 0.08)] }) } });
   const order = { symbol: 'AAPL', instrument: BUY.instrument, units: 0.1677, limitRate: 238.5, stopLossRate: 220, takeProfitRate: 260 };
   assert.equal(guard.approvalsNeeded(), true);
   assert.match((await guard.beforeSend(order, 4_000))!, /needs a person's approval/);
-  const opened = store.request(now, 600_000, BUY)!;
-  store.decide(now, opened.approval.id, opened.token, true, 'dashboard');
-  assert.match((await guard.beforeSend(order, 4_001))!, /over the US\$40.00 approved/);
-  // The refused attempt used the approval; a new one is needed.
-  const again = store.request(now, 600_000, BUY)!;
-  store.decide(now, again.approval.id, again.token, true, 'dashboard');
-  assert.equal(await guard.beforeSend(order, 3_990), null);
-  assert.equal(store.useApproved(now, BUY.instrument), null);
+  const approve = () => { const made = store.request(now, 600_000, BUY)!; store.decide(now, made.approval.id, made.token, true, 'dashboard'); return made; };
+  // The order sent must be no larger than the one approved, in cost, units and limit; each change
+  // uses the approval up, marked changed, and a fresh one is needed.
+  approve();
+  assert.match((await guard.beforeSend(order, 4_001))!, /over the US\$40.00 approved; it needs a fresh approval/);
+  approve();
+  assert.match((await guard.beforeSend({ ...order, units: 0.1678 }, 4_000))!, /more than the 0.1677 approved/);
+  const changed = approve();
+  assert.match((await guard.beforeSend({ ...order, limitRate: 238.51 }, 4_000))!, /above the 238.5 approved/);
+  assert.equal(store.recent().find(item => item.id === changed.approval.id)?.state, 'changed');
+  approve();
+  assert.equal(await guard.beforeSend({ ...order, units: 0.1676 }, 3_990), null);
+  assert.equal(store.useApproved(now, BUY_TARGET, fits), null);
   const kept = store.costQuotes();
-  assert.equal(kept.length, 3);
+  assert.equal(kept.length, 5);
   assert.deepEqual([kept[0].spreadBps, kept[0].verdict], [21, 'within limits']);
+  // A close's approval names its position, and goes to that position alone.
+  assert.match((await guard.beforeClose({ positionId: 3_384_520_391, instrument: BUY.instrument }))!, /needs a person's approval/);
+  const close = store.request(now, 600_000, { kind: 'close', symbol: 'AAPL', instrument: BUY.instrument, positionId: 3_384_520_391, costCents: 4_100, units: null })!;
+  store.decide(now, close.approval.id, close.token, true, 'dashboard');
+  assert.match((await guard.beforeClose({ positionId: 3_384_520_392, instrument: BUY.instrument }))!, /needs a person's approval/);
+  assert.equal(await guard.beforeClose({ positionId: 3_384_520_391, instrument: BUY.instrument }), null);
+});
+
+test('Spec order writes: a Real engine not started armed refuses every order in its guard and its transport, and still reads', async t => {
+  const { dir, keep } = scratch(t);
+  const store = keep(openRealStore(join(dir, 'real.sqlite')));
+  const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => AT));
+  const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  let asked = 0;
+  const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store, journal, now: () => AT, ordersArmed: false,
+    broker: { quoteCosts: async () => { asked++; return { charges: [usd('marketSpread', 0.08)] }; } } });
+  const order = { symbol: 'AAPL', instrument: BUY.instrument, units: 0.1677, limitRate: 238.5, stopLossRate: 220, takeProfitRate: 260 };
+  assert.match((await guard.beforeSend(order, 4_000))!, /not armed/);
+  assert.match((await guard.beforeClose({ positionId: 3_384_520_391, instrument: BUY.instrument }))!, /not armed/);
+  assert.equal(asked, 0);
+  // The transport refuses each Real order write before it is sent unless armed; reads go out.
+  const credentials = { app: 'example-public-key', user: 'example-private-key' };
+  const routes = routesFor('real');
+  const writes = [routes.open(), routes.cancel(13_902_598), routes.close(3_384_520_391), routes.editPosition(3_384_520_391)];
+  for (const armed of [false, true]) {
+    const { request, sent } = scriptedRequest(() => ({ status: 200, body: '{}' }));
+    const send = createTransport({ request, environment: 'real', realOrdersArmed: armed });
+    for (const write of writes) {
+      const outcome = await send({ ...write, credentials, requestId: '9558c3ac-554e-4474-a30d-179c8131c3a9', body: write.method === 'DELETE' ? undefined : {} }).then(() => 'sent', error => error);
+      if (armed) assert.equal(outcome, 'sent', `armed ${write.method} ${write.path}`);
+      else assert.ok(outcome instanceof NotSentError && /not armed/.test(outcome.message), `unarmed ${write.method} ${write.path}: ${outcome}`);
+    }
+    await send({ ...routes.portfolio(), credentials, requestId: '9558c3ac-554e-4474-a30d-179c8131c3aa' });
+    assert.deepEqual(sent.map(item => `${item.method} ${item.url.pathname}`), [...(armed ? writes.map(write => `${write.method} ${write.path}`) : []), 'GET /api/v1/trading/info/real/pnl']);
+  }
 });
 
 test('Spec rejections: five buys eToro rejected in a row switch HALT on; four do not', async t => {
@@ -195,6 +252,9 @@ test('Spec approvals: the dashboard takes an answer only from its own page, with
   assert.equal((await post(port, '/api/approvals', { origin }, answer)).status, 403, 'no CSRF token');
   assert.equal((await post(port, '/api/approvals', { 'x-csrf-token': csrf }, answer)).status, 403, 'no Origin');
   assert.equal((await post(port, '/api/approvals', { 'x-csrf-token': csrf, origin: 'http://localhost:3001' }, answer)).status, 403, 'another Origin');
+  // The other routes let a portless 127.0.0.1 page through; approvals take only this page's own port.
+  assert.equal((await post(port, '/api/approvals', { 'x-csrf-token': csrf, origin: 'http://127.0.0.1' }, answer)).status, 403, 'no port');
+  assert.equal((await post(port, '/api/approvals', { 'x-csrf-token': csrf, origin: `http://127.0.0.1:${port + 1}` }, answer)).status, 403, 'another port');
   assert.equal((await post(port, '/api/approvals', { 'x-csrf-token': csrf, origin }, { id: 7, approve: true })).status, 400, 'no token');
   assert.deepEqual(decided, []);
   assert.equal((await post(port, '/api/approvals', { 'x-csrf-token': csrf, origin }, answer)).status, 200);
@@ -222,14 +282,42 @@ test('Spec stores: a Real engine stamps its stores, refuses a Demo store, and a 
   // A Demo engine whose store does not exist yet leaves it for the store to create.
   claimStore(join(dir, 'new.sqlite'), 'demo');
   assert.equal(existsSync(join(dir, 'new.sqlite')), false);
+  // A recorded Real run's stores are stamped apart from a live Real engine's, and each refuses the other.
+  const recorded = join(dir, 'recorded.sqlite');
+  claimStore(recorded, 'real-recorded');
+  assert.throws(() => claimStore(recorded, 'real'), /belongs to a recorded Real engine/);
+  assert.throws(() => claimStore(realFile, 'real-recorded'), /belongs to a Real engine/);
 });
+
+test('Spec stores: a folder with one store of another engine is refused whole, with nothing stamped', t => {
+  const { dir } = scratch(t);
+  const files = ['orders.sqlite', 'risk.sqlite', 'real.sqlite'].map(name => join(dir, name));
+  for (const file of files.slice(0, 2)) { const db = new DatabaseSync(file); db.exec('CREATE TABLE t (x)'); db.close(); }
+  claimStore(files[2], 'real');
+  const before = files.map(file => readFileSync(file));
+  // Two Demo stores and one Real one: a Real engine refuses the folder before stamping new.sqlite or
+  // anything else, and a Demo engine refuses it too.
+  assert.throws(() => claimStores([join(dir, 'new.sqlite'), ...files], 'real'), EnvironmentMismatchError);
+  assert.throws(() => claimStores([join(dir, 'new.sqlite'), ...files], 'demo'), EnvironmentMismatchError);
+  assert.deepEqual(files.map(file => readFileSync(file)), before);
+  assert.equal(existsSync(join(dir, 'new.sqlite')), false);
+});
+
+// A free local port for a test's machine lock, so it never meets a Real engine running here.
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
 
 test('Spec engines: a second Real engine on one computer is refused, and a Real engine refuses a Demo data folder', async t => {
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
   writeFileSync(fixturesPath, JSON.stringify({ now: '2026-12-07T10:00:00.000Z', portfolio: { cashCents: 25_000, heldOrders: [], positions: [] } }));
-  const machineLockDir = join(dir, 'machine');
-  const options = (data: string, environment: 'demo' | 'real') => ({ environment, dataDir: join(dir, data), machineLockDir, fixturesPath, log: () => {},
+  const machineLockPort = await freePort();
+  const options = (data: string, environment: 'demo' | 'real') => ({ environment, dataDir: join(dir, data), machineLockPort, fixturesPath, log: () => {},
     riskConfigPath: environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : 'config/risk.json', plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json' });
   const first = await createRuntime(options('data-real', 'real'));
   try {
@@ -242,6 +330,8 @@ test('Spec engines: a second Real engine on one computer is refused, and a Real 
     await first.close();
   }
   await assert.rejects(createRuntime(options('data-real', 'demo')), EnvironmentMismatchError);
+  // A recorded run's folder is stamped as recorded, so a live Real engine would refuse it.
+  assert.throws(() => claimStore(join(dir, 'data-real', 'orders.sqlite'), 'real'), /belongs to a recorded Real engine/);
   // And the Demo folder is Demo's.
   await assert.rejects(createRuntime(options('data', 'real')), EnvironmentMismatchError);
 });
@@ -280,7 +370,7 @@ test('Spec approvals: a Real engine asks before its first buy, sends nothing unt
   const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
   const plannerConfigPath = join(dir, 'planner.json');
   writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }));
-  const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockDir: join(dir, 'machine'), fixturesPath, log: () => {},
+  const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await freePort(), fixturesPath, log: () => {},
     riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath, llmConfigPath: 'config/llm.json' });
   try {
     const { service } = runtime;
@@ -313,4 +403,119 @@ test('Spec approvals: a Real engine asks before its first buy, sends nothing unt
   } finally {
     await runtime.close();
   }
+});
+// A Real service on the stand-in eToro, holding the given own Vodafone positions, filled at 68.2p.
+async function ownBookService(t: { after(fn: () => void): void }, owned: number[], { extra = {}, armed = true, fill = true }: { extra?: Parameters<typeof openRealService>[3]; armed?: boolean; fill?: boolean } = {}) {
+  const { dir, keep } = scratch(t);
+  const state: StubState = { nowMs: LONDON_OPEN, positions: owned.map(positionId => ({ positionId, instrument: VOD })), touched: [], cancelled: [], closes: [] };
+  const opened = openRealService(dir, keep, state, extra, armed);
+  if (!fill) {
+    // Opens whose fill eToro's lookup did not describe: the position is known, its cost is not.
+    for (const [i, positionId] of owned.entries()) {
+      const orderId = 13_950_000 + i;
+      await opened.journal.submitOpen({ open: async () => ({ orderId }) }, { symbol: 'VOD.L', instrument: VOD, units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+      await opened.journal.reconcile({ lookupOpen: async () => ({ state: 'filled', orderId, positionId }), lookupClose: async () => ({ state: 'pending' }),
+        portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [] });
+    }
+    const service = opened.build();
+    t.after(() => service.stop());
+    return { ...opened, state, service };
+  }
+  await journalOwned(opened.journal, owned.map(positionId => ({ positionId, instrument: VOD })));
+  const service = opened.build();
+  t.after(() => service.stop());
+  return { ...opened, state, service };
+}
+
+test('Spec approvals: while the first orders need approval a flatten close waits for a person, goes only for the approved position, and counts', async t => {
+  const { state, service } = await ownBookService(t, [3_384_520_391, 3_384_520_392]);
+  service.setFlatten(true, 'test');
+  await service.tick();
+  assert.deepEqual(state.touched, []);
+  const waiting = service.getState().real!;
+  assert.deepEqual(waiting.approvals.map(item => [item.kind, item.positionId, item.state]), [['close', 3_384_520_391, 'waiting'], ['close', 3_384_520_392, 'waiting']]);
+  // The two journaled opens reached eToro, so 8 approvals are left.
+  assert.equal(waiting.approvalsLeft, 8);
+  const first = waiting.approvals[0];
+  assert.deepEqual(service.decideApproval(first.id, first.token!, true, 'dashboard'), { ok: true });
+  await service.tick();
+  assert.deepEqual(state.closes, [{ positionId: 3_384_520_391, instrument: VOD }]);
+  assert.equal(service.getState().real!.approvalsLeft, 7);
+});
+
+test('Spec order writes: a Real service not started armed asks for no approval and sends no close', async t => {
+  const { state, service } = await ownBookService(t, [3_384_520_391], { armed: false });
+  service.setFlatten(true, 'test');
+  await service.tick();
+  await service.tick();
+  assert.deepEqual([state.touched, service.getState().real!.approvals, service.getState().real!.ordersArmed], [[], [], false]);
+  assert.match(JSON.stringify(service.getState().orders.riskEvents), /not armed/);
+});
+
+test('Spec loss: an own position whose filled cost is not recorded leaves the book unvalued, and no buy is weighed', async t => {
+  const { service } = await ownBookService(t, [3_384_520_391], { fill: false });
+  await service.tick();
+  const state = service.getState();
+  assert.match(state.status.lastError ?? '', /filled cost or a closed trade's result is not recorded/);
+  assert.equal(state.account.equityCents, null);
+  // With the fill recorded, the same book is valued from it: US$250 plus 10 x (68.1 - 68.2) pence.
+  const filled = await ownBookService(t, [3_384_520_391]);
+  await filled.service.tick();
+  assert.equal(filled.service.getState().account.equityCents, 25_000 + 865 - 867);
+});
+
+test('Spec rejections: the fifth rejection read by the scheduled reconciliation switches HALT on, and the guard refuses the next order before that', async t => {
+  const { dir, keep } = scratch(t);
+  const state: StubState = { nowMs: LONDON_OPEN, positions: [], touched: [], cancelled: [] };
+  const { journal, realStore, real, build } = openRealService(dir, keep, state, { reconcileIntervalMs: 20 });
+  const service = build();
+  t.after(() => service.stop());
+  // The service starts with nothing to settle: its first reconciliation and tick find no rejection.
+  await service.start();
+  assert.equal(service.getState().killSwitch.on, false);
+  // Five buys go out after the start; eToro rejects each, which only a later lookup reads.
+  for (let i = 0; i < 5; i++) {
+    await journal.submitOpen({ open: async () => ({ orderId: 13_902_600 + i }) }, { symbol: 'VOD.L', instrument: etoroKey(7078 + i), units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+  }
+  const guard = createRealGuard({ limits: real, buyTaxBps: TAX, store: realStore, journal, now: () => new Date(state.nowMs), ordersArmed: true, broker: { quoteCosts: async () => ({ charges: [usd('marketSpread', 0.01)] }) } });
+  // Unsettled, they hold nothing yet: the guard asks for approval only.
+  assert.match((await guard.beforeClose({ positionId: 1, instrument: VOD }))!, /needs a person's approval/);
+  state.openLookup = { state: 'rejected', executed: false };
+  // The scheduled reconciliation, with no tick between, reads the rejections and switches HALT on.
+  for (let wait = 0; wait < 100 && !service.getState().killSwitch.on; wait++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.match(JSON.stringify(service.getState().killSwitch), /5 buys rejected by eToro in a row/);
+  // The guard refuses the next order on the count itself, whatever the switch says.
+  assert.match((await guard.beforeClose({ positionId: 1, instrument: VOD }))!, /5 buys rejected by eToro in a row/);
+});
+test('Spec regular hours: a Real close or buy approved in session is not written once the session reads closed at the write', async t => {
+  const { dir, keep } = scratch(t);
+  const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  let open = true;
+  const engine = createRiskEngine({ config: risk, store: keep(openRiskStore(join(dir, 'risk.sqlite'))), haltFile: join(dir, 'HALT'), now: () => AT,
+    real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: TAX }, sessionOpen: () => open });
+  const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => AT));
+  const written: string[] = [];
+  const broker = {
+    close: async (positionId: number, _instrument: string, _requestId: string, guard?: () => void) => { guard?.(); written.push(`close ${positionId}`); return { orderId: 13_904_638 }; },
+    open: async (order: { symbol: string }, _requestId: string, guard?: () => void) => { guard?.(); written.push(`buy ${order.symbol}`); return { orderId: 13_902_598 }; },
+  };
+  const market = { instrument: VOD, exchangeOpen: true, currentlyTradable: true };
+  const position = (positionId: number) => ({ positionId, instrument: VOD, symbol: 'VOD.L', valueCents: 4_000 });
+  // The market gate read the session open; by the write it has closed.
+  open = false;
+  const late = await engine.placeClose(journal, broker as never, position(3_384_520_391), market);
+  assert.deepEqual([late.intent?.state, written], ['refused', []]);
+  assert.match(late.intent?.detail ?? '', /VOD.L regular session is not open at the write/);
+  const input = inputs();
+  input.stock.quote!.at = new Date(AT.getTime() - 5_000).toISOString();
+  input.account.at = new Date(AT.getTime() - 20_000).toISOString();
+  input.account.equityCents = 25_000;
+  input.account.cashCents = 25_000;
+  const buy = await engine.placeBuy(journal, broker as never, { side: 'buy', symbol: 'AAPL', instrument: etoroKey(1001), notionalCents: 4_000, limitRate: 238.5 },
+    { account: input.account, stock: input.stock, plan: input.plan });
+  assert.deepEqual([buy.verdict.approved, buy.intent?.state, written], [true, 'refused', []]);
+  // Open at the write, both go.
+  open = true;
+  assert.equal((await engine.placeClose(journal, broker as never, position(3_384_520_392), market)).intent?.state, 'accepted');
+  assert.deepEqual(written, ['close 3384520392']);
 });

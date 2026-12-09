@@ -1,7 +1,7 @@
 // eToro's HTTP transport: it sends only routes on the allowlist in routes.ts, with an eToro key pair.
 import https from 'node:https';
 import { randomUUID } from 'node:crypto';
-import { ORIGIN, budgetFor } from './routes.ts';
+import { ORIGIN, budgetFor, isRealOrderWrite } from './routes.ts';
 import type { Budget, Method, Query } from './routes.ts';
 import type { Environment } from '../../../environment.ts';
 import { createBudget, noteRequestStart, retryAfterMs, systemClock } from '../../budget.ts';
@@ -56,9 +56,12 @@ interface TransportOptions {
   // The account this transport may reach: a request on any other account's route is refused here,
   // before the network.
   environment?: Environment;
+  // A Real transport places, cancels, closes and edits no order unless it was started armed for
+  // the pilot; until then only reads and the costs check reach the Real account.
+  realOrdersArmed?: boolean;
 }
 
-export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart, environment = 'demo' }: TransportOptions = {}): Send {
+export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart, environment = 'demo', realOrdersArmed = false }: TransportOptions = {}): Send {
   const budgets = { trading: createBudget(limits.trading, clock), data: createBudget(limits.data, clock), costs: createBudget(limits.costs ?? DEFAULT_LIMITS.costs, clock) };
 
   function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, budget: Budget): Promise<unknown> {
@@ -109,6 +112,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
   return async function send({ method, path, query, body, credentials, requestId = randomUUID(), beforeWrite }: SendInput): Promise<unknown> {
     const budget = budgetFor({ method, path, query }, environment);
     if (!budget) throw new NotSentError('eToro route not allowed');
+    if (environment === 'real' && !realOrdersArmed && isRealOrderWrite({ method, path })) throw new NotSentError('Real order writes are not armed');
     if (!credentials || typeof credentials.app !== 'string' || !credentials.app ||
         typeof credentials.user !== 'string' || !credentials.user) throw new NotSentError('eToro credentials unavailable');
     if (typeof requestId !== 'string' || !UUID.test(requestId)) throw new NotSentError('Invalid request id');

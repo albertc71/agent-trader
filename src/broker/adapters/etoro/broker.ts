@@ -92,7 +92,10 @@ export function parsePortfolio(response: unknown, environment: Environment = 'de
   return { ...availableCash(portfolio), positions };
 }
 
-function parseEligibility(symbol: string, item: Record<string, any> | null): Eligibility {
+// allowEntryOrders is eToro's flag for whether an open order may be sent while the market is closed.
+// A Demo engine keeps requiring it, as it always has; a Real engine buys only in the regular session,
+// so the flag says nothing about whether it may buy and is not required there.
+function parseEligibility(symbol: string, item: Record<string, any> | null, environment: Environment = 'demo'): Eligibility {
   const none: Eligibility = { symbol, instrument: null, canOpen: false, canClose: false, allowOpenPosition: false, allowEntryOrders: false,
     fractionalUnits: false, maxUnits: null, minimumCents: null, allowedOrderQuantityType: null, unitsQuantityType: null };
   if (!item || !positiveInt(item.instrumentId)) return none;
@@ -108,7 +111,7 @@ function parseEligibility(symbol: string, item: Record<string, any> | null): Eli
   return {
     symbol,
     instrument: etoroKey(item.instrumentId),
-    canOpen: item.allowOpenPosition === true && item.allowEntryOrders === true && unitOrders && positiveNumber(item.maxUnitsPerOrder) && minimum !== null,
+    canOpen: item.allowOpenPosition === true && (environment === 'real' || item.allowEntryOrders === true) && unitOrders && positiveNumber(item.maxUnitsPerOrder) && minimum !== null,
     canClose: item.allowClosePosition === true,
     allowOpenPosition: item.allowOpenPosition === true,
     allowEntryOrders: item.allowEntryOrders === true,
@@ -280,7 +283,7 @@ export function createEtoroBroker({ send, vault, environment = 'demo', now = Dat
     // A symbol missing from the answer, or answered twice, is not eligible.
     return symbols.map(symbol => {
       const matches = result.eligibilities.filter((item: unknown) => lower(record(item)?.symbol) === symbol.toLowerCase());
-      return parseEligibility(symbol, matches.length === 1 ? record(matches[0]) : null);
+      return parseEligibility(symbol, matches.length === 1 ? record(matches[0]) : null, environment);
     });
   }
 

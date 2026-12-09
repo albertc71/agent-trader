@@ -2,7 +2,7 @@
 // config/risk-real.json, and a stand-in eToro Real broker that records every close, cancel and stop
 // edit. Answers are shaped as the eToro adapter returns them for Vodafone (instrument 7078).
 import { join } from 'node:path';
-import type { BrokerAdapter, InstrumentKey } from '../broker/adapter.ts';
+import type { BrokerAdapter, InstrumentKey, OpenState } from '../broker/adapter.ts';
 import { etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { NotSentError } from '../broker/errors.ts';
 import { openJevStore } from '../jev/store.ts';
@@ -25,15 +25,27 @@ export interface StubState {
   positions: { positionId: number; instrument: InstrumentKey | null }[];
   touched: number[];
   cancelled: number[];
+  // Each close request as the broker received it.
+  closes?: { positionId: number; instrument: InstrumentKey }[];
+  // Units every listed holding has, and Vodafone's last price in pence; 10 and 68.1 when not set.
+  units?: number;
+  price?: number;
+  // What eToro's open lookup answers; unknown when not set.
+  openLookup?: OpenState;
 }
 
-// Opens each position in the journal through its own submit and reconcile, as the engine's buys would.
-export async function journalOwned(journal: Journal, owned: { positionId: number; instrument: InstrumentKey }[]) {
+// Pence to dollars at the stand-in's pound of US$1.27, as eToro's fill reports it for a London stock.
+export const PENCE_RATE = 0.0127;
+
+// Opens each position in the journal through its own submit and reconcile, as the engine's buys
+// would, filled at 68.2 pence a share with no fees, so the book's cost basis is known.
+export async function journalOwned(journal: Journal, owned: { positionId: number; instrument: InstrumentKey }[], units = 10) {
   for (const [i, item] of owned.entries()) {
     const orderId = 13_900_000 + i;
-    await journal.submitOpen({ open: async () => ({ orderId }) }, { symbol: 'VOD.L', instrument: item.instrument, units: 10, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
+    await journal.submitOpen({ open: async () => ({ orderId }) }, { symbol: 'VOD.L', instrument: item.instrument, units, limitRate: 68.2, stopLossRate: 64, takeProfitRate: 74 });
     await journal.reconcile({
-      lookupOpen: async () => ({ state: 'filled', orderId, positionId: item.positionId }),
+      lookupOpen: async () => ({ state: 'filled', orderId, positionId: item.positionId,
+        fill: { price: 68.2, units, at: new Date(LONDON_OPEN).toISOString(), conversionRate: PENCE_RATE, feesUsd: 0 } }),
       lookupClose: async () => ({ state: 'pending' }),
       portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
       closedPositions: async () => [],
@@ -45,15 +57,15 @@ export function realStub(state: StubState): BrokerAdapter {
   return {
     ...etoroVenue('real'),
     async portfolio() {
-      return { cashCents: 500_000, heldOrders: [], positions: state.positions.map(p => ({ ...p, units: 10, openRate: 68, stopLossRate: 64, takeProfitRate: 74 })) };
+      return { cashCents: 500_000, heldOrders: [], positions: state.positions.map(p => ({ ...p, units: state.units ?? 10, openRate: 68, stopLossRate: 64, takeProfitRate: 74 })) };
     },
     async eligibility(symbols) {
       return symbols.map(symbol => ({ symbol, instrument: VOD, canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true,
         fractionalUnits: true, maxUnits: 10000, minimumCents: 1000, allowedOrderQuantityType: 'All', unitsQuantityType: 'Fractional' }));
     },
     async open() { throw new NotSentError('no buys through this stand-in'); },
-    async lookupOpen() { return { state: 'unknown' }; },
-    async close(positionId, _instrument, _requestId, guard) { guard?.(); state.touched.push(positionId); return { orderId: 9900 + state.touched.length }; },
+    async lookupOpen() { return state.openLookup ?? { state: 'unknown' }; },
+    async close(positionId, instrument, _requestId, guard) { guard?.(); state.touched.push(positionId); state.closes?.push({ positionId, instrument }); return { orderId: 9900 + state.touched.length }; },
     async lookupClose() { return { state: 'pending' }; },
     async closedPositions() { return []; },
     async cancel(orderId, _requestId, guard) { guard?.(); state.cancelled.push(orderId); return { accepted: true }; },
@@ -61,14 +73,18 @@ export function realStub(state: StubState): BrokerAdapter {
     async quoteCosts() { return { charges: [] }; },
     async search() { return [{ instrumentId: 7078, symbol: 'VOD.L', displayName: 'Vodafone', exchangeId: 7, isCurrentlyTradable: true, currentRate: 68 }]; },
     async instruments() { return [{ instrumentId: 7078, symbol: 'VOD.L' }]; },
-    async rates() { return [{ instrumentId: 7078, ask: 68.2, bid: 68.0, lastExecution: 68.1, date: new Date(state.nowMs - 5_000).toISOString() }]; },
+    async rates() {
+      const price = state.price ?? 68.1;
+      return [{ instrumentId: 7078, ask: price + 0.1, bid: price - 0.1, lastExecution: price, date: new Date(state.nowMs - 5_000).toISOString() }];
+    },
     async candles() { return { bars: [], rejected: 0 }; },
   };
 }
 
 // Opens every store in dir, passing each to keep so the caller closes it, and builds a Real service
-// on them; the journal is opened first so a test can fill it before the service reads it.
-export function openRealService(dir: string, keep: <T extends { close(): void }>(item: T) => T, state: StubState, extra: Partial<TradingServiceOptions> = {}) {
+// on them; the journal is opened first so a test can fill it before the service reads it. The
+// service is armed to send orders unless armed is false.
+export function openRealService(dir: string, keep: <T extends { close(): void }>(item: T) => T, state: StubState, extra: Partial<TradingServiceOptions> = {}, armed = true) {
   const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
   const journal = keep(openJournal(join(dir, 'orders.sqlite'), () => new Date(state.nowMs)));
   const riskStore = keep(openRiskStore(join(dir, 'risk.sqlite')));
@@ -80,7 +96,7 @@ export function openRealService(dir: string, keep: <T extends { close(): void }>
     riskConfig: risk, plannerConfig: { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const },
     finnhub: null, edgar: null, jevScreener: null, stocks: [{ symbol: 'VOD.L', market: 'UK' }], haltFile: join(dir, 'HALT'),
     clock: { now: () => state.nowMs, sleep: async () => {} }, tickIntervalMs: 60_000, reconcileIntervalMs: 60_000, readGbpUsdRate: async () => 1.27,
-    real: { limits: real, store: realStore },
+    real: { limits: real, store: realStore, ordersArmed: armed },
     ...extra,
   });
   return { journal, riskStore, realStore, loopStore, real, build };

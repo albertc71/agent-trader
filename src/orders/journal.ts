@@ -589,22 +589,37 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Opens created at or after since, newest first.
   function opensSince(since: string, limit = 100): Intent[] {
-    return (db.prepare("SELECT * FROM intents WHERE kind = 'open' AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?").all(since, limit) as Record<string, any>[]).map(toIntent);
+    return ordersSince(['open'], since, limit);
   }
 
-  // Every open this journal holds, whatever its state.
-  const openCount = () => (db.prepare("SELECT COUNT(*) AS n FROM intents WHERE kind = 'open'").get() as { n: number }).n;
+  // Intents of the given kinds created at or after since, newest first.
+  function ordersSince(kinds: readonly IntentKind[], since: string, limit = 100): Intent[] {
+    return (db.prepare(`SELECT * FROM intents WHERE kind IN (${kinds.map(() => '?').join(', ')}) AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(...kinds, since, limit) as Record<string, any>[]).map(toIntent);
+  }
+
+  // What the units of a position still held cost when its own open filled, in US cents rounded up:
+  // eToro's fill price at its own conversion rate, with the open's fees charged in proportion to the
+  // units still held. Null when the open's fill was never recorded.
+  function heldCostCents(positionId: number, heldUnits: number): number | null {
+    const opened = openFillOf.get(positionId) as { price: number; units: number; conversion_rate: number; fees_usd: number } | undefined;
+    if (!opened || !(heldUnits > 0) || !(opened.units > 0)) return null;
+    const dollars = heldUnits * opened.price * opened.conversion_rate + opened.fees_usd * Math.min(1, heldUnits / opened.units);
+    return Math.ceil(dollars * 100 - 1e-6);
+  }
 
   // The realized result in US cents of every close the journal recorded, its own fills and the
-  // venue's closes alike; a fill whose result could not be worked out adds nothing.
-  function realizedPnlCents(): number {
-    const own = (db.prepare("SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n FROM fills WHERE kind = 'close'").get() as { n: number }).n;
+  // venue's closes alike. Null when a close's result could not be worked out, so nothing is marked
+  // on a result that is not known.
+  function realizedPnlCents(): number | null {
+    const own = db.prepare("SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n, COUNT(*) - COUNT(realized_pnl_cents) AS unknown FROM fills WHERE kind = 'close'").get() as { n: number; unknown: number };
+    if (own.unknown > 0) return null;
     const venue = (db.prepare('SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n FROM venue_closes').get() as { n: number }).n;
-    return own + venue;
+    return own.n + venue;
   }
 
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills,
-    awaitingCloseRecord, operatorResolve, operatorActions, events, ownedPositions, opensSince, openCount, realizedPnlCents, close: () => db.close() };
+    awaitingCloseRecord, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, heldCostCents, realizedPnlCents, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

@@ -2,7 +2,9 @@
 // Jev lane, planner, strategy rules, sizer, risk engine, broker adapter, SQLite journal, minute
 // reconciliation, and the local dashboard. Nothing starts at sign-in or runs in the background.
 // --env picks the account for the whole run: demo, the default, or real, which keeps its own data
-// folder (data-real), port (3001), risk config (config/risk-real.json) and eToro keys.
+// folder (data-real), port (3001), risk config (config/risk-real.json) and eToro keys. A Real engine
+// reads the account and asks eToro's costs, but places, cancels, closes and edits no order unless it
+// is started with --arm-real-orders, which the pilot gives only after eToro has said yes.
 import { parseArgs } from 'node:util';
 import { createDashboardServer } from '../src/loop/dashboard.ts';
 import { assertFixturesDataDir, createRuntime, EngineLockedError } from '../src/loop/runtime.ts';
@@ -22,6 +24,7 @@ const { values } = parseArgs({
     'schedule-config': { type: 'string', default: DEFAULT_SCHEDULE_CONFIG_PATH },
     'max-order-cents': { type: 'string' },
     fixtures: { type: 'string' },
+    'arm-real-orders': { type: 'boolean', default: false },
   },
 });
 
@@ -34,6 +37,8 @@ const port = Number(values.port ?? (environment === 'demo' ? process.env.PORT : 
 if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error('--port must be an integer from 0 to 65535');
 }
+
+if (values['arm-real-orders'] && environment !== 'real') throw new Error('--arm-real-orders needs --env real');
 
 const dataDir = values.data ?? defaults.dataDir;
 assertFixturesDataDir(dataDir, defaults.dataDir, values.fixtures);
@@ -50,6 +55,7 @@ const runtime = await createRuntime({
   scheduleConfigPath: values['schedule-config'],
   maxOrderCents: values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null,
   fixturesPath: values.fixtures,
+  armRealOrders: values['arm-real-orders'],
 }).catch((error: unknown) => {
   if (!(error instanceof EngineLockedError) && !(error instanceof EnvironmentMismatchError)) throw error;
   console.error(error.message);
@@ -61,6 +67,7 @@ const dashboard = createDashboardServer(service, { environment });
 const address = await dashboard.listen(port);
 console.log(`agent-trader ${defaults.label} dashboard listening on ${address.url}`);
 console.log(`Kill switch off code for this run: ${dashboard.offCode}`);
+if (environment === 'real') console.log(values['arm-real-orders'] ? 'Real order writes are ARMED for this run' : 'Real order writes are held: this run reads the account and places no order');
 
 let stopping = false;
 async function shutdown(signal: string) {

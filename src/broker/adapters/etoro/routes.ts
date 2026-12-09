@@ -43,6 +43,8 @@ interface Rule {
   path: RegExp;
   budget: Budget;
   query: QueryRule;
+  // A route that places, cancels, closes or edits an order on the account.
+  write?: true;
 }
 
 const DEMO_RULES: readonly Rule[] = Object.freeze([
@@ -68,12 +70,12 @@ const REAL_RULES: readonly Rule[] = Object.freeze([
   { method: 'GET', path: /^\/api\/v1\/trading\/info\/real\/pnl$/, budget: 'data', query: NO_QUERY },
   { method: 'POST', path: /^\/api\/v2\/trading\/info\/eligibility$/, budget: 'trading', query: NO_QUERY },
   { method: 'POST', path: /^\/api\/v2\/trading\/info\/costs$/, budget: 'costs', query: NO_QUERY },
-  { method: 'POST', path: /^\/api\/v2\/trading\/execution\/orders$/, budget: 'trading', query: NO_QUERY },
+  { method: 'POST', path: /^\/api\/v2\/trading\/execution\/orders$/, budget: 'trading', query: NO_QUERY, write: true },
   { method: 'GET', path: /^\/api\/v2\/trading\/info\/orders:lookup$/, budget: 'data', query: ORDER_ID_QUERY },
-  { method: 'DELETE', path: new RegExp(`^/api/v2/trading/execution/orders/${ID}$`), budget: 'trading', query: NO_QUERY },
-  { method: 'POST', path: new RegExp(`^/api/v1/trading/execution/market-close-orders/positions/${ID}$`), budget: 'trading', query: NO_QUERY },
+  { method: 'DELETE', path: new RegExp(`^/api/v2/trading/execution/orders/${ID}$`), budget: 'trading', query: NO_QUERY, write: true },
+  { method: 'POST', path: new RegExp(`^/api/v1/trading/execution/market-close-orders/positions/${ID}$`), budget: 'trading', query: NO_QUERY, write: true },
   { method: 'GET', path: new RegExp(`^/api/v1/trading/info/real/close-orders/${ID}$`), budget: 'data', query: NO_QUERY },
-  { method: 'PATCH', path: new RegExp(`^/api/v2/trading/positions/${ID}$`), budget: 'data', query: NO_QUERY },
+  { method: 'PATCH', path: new RegExp(`^/api/v2/trading/positions/${ID}$`), budget: 'data', query: NO_QUERY, write: true },
   { method: 'GET', path: /^\/api\/v1\/trading\/info\/trade\/history$/, budget: 'data', query: HISTORY_QUERY },
 ]);
 
@@ -110,6 +112,11 @@ export function budgetFor(request: Request, environment: Environment = 'demo'): 
   if (!request || typeof request.path !== 'string' || !Object.hasOwn(RULES, environment)) return null;
   const rule = RULES[environment].find(candidate => candidate.method === request.method && candidate.path.test(request.path));
   return rule && queryMatches(rule.query, request.query) ? rule.budget : null;
+}
+
+// Whether an allowed request places, cancels, closes or edits an order on the Real account.
+export function isRealOrderWrite(request: Request): boolean {
+  return REAL_RULES.some(rule => rule.write === true && rule.method === request?.method && typeof request.path === 'string' && rule.path.test(request.path));
 }
 
 function positiveId(value: number): string {

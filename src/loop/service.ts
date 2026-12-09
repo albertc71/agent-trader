@@ -70,10 +70,12 @@ export interface TradingServiceOptions {
   // Stamped on every order's attribution; unknown when not given.
   provenance?: Provenance;
   // A Real engine's own limits and record. Without them the engine trades as Demo does, on the whole account.
-  real?: { limits: RealLimits; store: RealStore } | null;
+  // ordersArmed is whether this engine may write orders at all; unarmed, every buy and close is held.
+  real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean } | null;
 }
 
 export interface RealDashboard {
+  ordersArmed: boolean;
   approvalsLeft: number;
   approvals: (Approval & { token: string | null })[];
   recentApprovals: Approval[];
@@ -207,9 +209,14 @@ export function createTradingService(options: TradingServiceOptions) {
     haltFile,
     now: nowDate,
     real: real ? { maxOrderCents: real.limits.maxOrderCents, maxOpenCents: real.limits.maxOpenCents, dayLossPauseCents: real.limits.dayLossPauseCents, buyTaxBps } : null,
+    // A Real engine trades regular hours only, and reads the session again at the moment of each write.
+    sessionOpen: real ? symbol => {
+      const instrumentId = marketStore.instrumentId(symbol);
+      return instrumentId !== null && sessionState(marketStore, marketOfSymbol(symbol), instrumentId, nowIso()) === 'open';
+    } : undefined,
   });
 
-  const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate }) : null;
+  const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed }) : null;
   // Approval tokens live only in this process and on the dashboard page; the store keeps their hashes.
   const approvalTokens = new Map<number, string>();
 
@@ -441,18 +448,25 @@ export function createTradingService(options: TradingServiceOptions) {
   }
 
   // The Real book's own equity: its open cap as starting money, plus what its closed trades made or
-  // lost, plus each open position's value over the cost it was approved at. Null when an own
-  // position has no saved cost.
-  function bookEquityCents(positions: HeldPosition[]): number | null {
+  // lost, plus each open position's value over what its held units cost when they filled, fees
+  // included. Null when that basis is unknown: an own position with no recorded fill or units, or a
+  // closed trade with no recorded result. A loss cannot be measured then, so no buy is made.
+  function bookEquityCents(positions: HeldPosition[], unitsOf: Map<number, number | null>): number | null {
     if (!real) return null;
-    const costOf = new Map(journal.ownedPositions().map(item => [item.positionId, riskStore.intentCost(item.intentId)]));
+    const realized = journal.realizedPnlCents();
+    if (realized === null) return null;
     let open = 0;
     for (const position of positions) {
-      const cost = costOf.get(position.positionId);
-      if (cost === null || cost === undefined) return null;
+      const units = unitsOf.get(position.positionId);
+      if (units === null || units === undefined || !(units > 0)) return null;
+      const cost = journal.heldCostCents(position.positionId, units);
+      if (cost === null) return null;
       open += position.valueCents - cost;
     }
-    return real.limits.maxOpenCents + journal.realizedPnlCents() + open;
+    // A book that has lost all of its starting money is marked at one cent, a fall the drawdown halt
+    // closes on; the risk engine refuses an equity of zero or below, which would stop the tick and
+    // its forced closes with it.
+    return Math.max(1, real.limits.maxOpenCents + realized + open);
   }
 
   function schedulePlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string) {
@@ -519,7 +533,7 @@ export function createTradingService(options: TradingServiceOptions) {
     try {
       const exitResult = await placeEarlyExitThroughRiskEngine({
         action: { symbol: heldPos.symbol, blockBuy: true, proposeEarlyExit: true, requestReplan: false },
-        riskEngine,
+        riskEngine: { placeClose },
         journal,
         broker,
         position: heldPos,
@@ -711,7 +725,8 @@ export function createTradingService(options: TradingServiceOptions) {
   }
 
   // A Real engine whose buys eToro rejected rejectionsToHalt times in a row turns its kill switch on;
-  // a person turning it off again starts a new count.
+  // a person turning it off again starts a new count. It runs after every buy and every
+  // reconciliation; the guard refuses the next order on the count itself even before this runs.
   function checkRejections() {
     if (!real) return;
     try {
@@ -733,11 +748,34 @@ export function createTradingService(options: TradingServiceOptions) {
       return;
     }
     const opened = real!.store.request(nowDate(), real!.limits.approvalExpiryMinutes * 60_000, {
-      symbol: proposal.symbol, instrument: proposal.instrument, costCents: verdict.costCents, units: verdict.order.units, limitRate: verdict.order.limitRate });
+      kind: 'buy', symbol: proposal.symbol, instrument: proposal.instrument, costCents: verdict.costCents, units: verdict.order.units, limitRate: verdict.order.limitRate });
     if (!opened) return;
     approvalTokens.set(opened.approval.id, opened.token);
     loopStore.logEvent(at, 'approval', proposal.symbol, `Waiting for approval of a US$${(verdict.costCents / 100).toFixed(2)} buy until ${opened.approval.expiresAt}`);
   }
+
+  // Every order a Real engine sends counts toward its first approvals, closes as well as buys: a
+  // close the engine approves, whatever asked for it, is held for a person's approval of that
+  // position until the first orders have gone. Its check runs inside placeClose after every gate.
+  function realCloseCheck(position: HeldPosition): (() => Promise<string | null>) | undefined {
+    if (!realGuard || !real) return undefined;
+    const instrument = position.instrument;
+    return async () => {
+      if (instrument === null) return 'The position names no instrument';
+      if (realGuard.ordersArmed && realGuard.approvalsNeeded() && real.store.openFor(nowDate(), { kind: 'close', positionId: position.positionId }) === null) {
+        const opened = real.store.request(nowDate(), real.limits.approvalExpiryMinutes * 60_000, {
+          kind: 'close', symbol: position.symbol, instrument, positionId: position.positionId, costCents: Math.max(0, position.valueCents), units: null });
+        if (opened) {
+          approvalTokens.set(opened.approval.id, opened.token);
+          loopStore.logEvent(nowIso(), 'approval', position.symbol, `Waiting for approval to close position ${position.positionId} until ${opened.approval.expiresAt}`);
+        }
+      }
+      return realGuard.beforeClose({ positionId: position.positionId, instrument });
+    };
+  }
+
+  const placeClose: typeof riskEngine.placeClose = (closeJournal, closeBroker, position, market, purpose = 'ordinary') =>
+    riskEngine.placeClose(closeJournal, closeBroker, position, market, purpose, realCloseCheck(position));
 
   // A person's answer on the dashboard to one approval request. An approval runs a tick at once, in
   // which the buy passes every gate and the costs check again before it is sent.
@@ -749,7 +787,8 @@ export function createTradingService(options: TradingServiceOptions) {
       return result;
     }
     approvalTokens.delete(id);
-    loopStore.logEvent(nowIso(), 'approval', result.approval.symbol, `${approve ? 'Approved' : 'Declined'} the US$${(result.approval.costCents / 100).toFixed(2)} buy`, by);
+    const what = result.approval.kind === 'buy' ? `the US$${(result.approval.costCents / 100).toFixed(2)} buy` : `the close of position ${result.approval.positionId}`;
+    loopStore.logEvent(nowIso(), 'approval', result.approval.symbol, `${approve ? 'Approved' : 'Declined'} ${what}`, by);
     if (approve && running) tick().catch(() => undefined);
     return { ok: true };
   }
@@ -758,7 +797,8 @@ export function createTradingService(options: TradingServiceOptions) {
     if (!real) return null;
     const at = nowDate();
     return {
-      approvalsLeft: Math.max(0, real.limits.approvalsRequired - realGuard!.sentBuys()),
+      ordersArmed: real.ordersArmed,
+      approvalsLeft: Math.max(0, real.limits.approvalsRequired - realGuard!.sentOrders()),
       approvals: real.store.pending(at).map(approval => ({ ...approval, token: approval.state === 'waiting' ? approvalTokens.get(approval.id) ?? null : null })),
       recentApprovals: real.store.recent(),
       costQuotes: real.store.costQuotes(),
@@ -831,14 +871,18 @@ export function createTradingService(options: TradingServiceOptions) {
         const portfolio = ownBook(await broker.portfolio());
         const needsGbpUsd = stocks.some(s => s.market === 'UK') || portfolio.positions.length > 0;
         const gbpUsd = needsGbpUsd ? await getGbpUsdRate() : null;
+        // A Real book that cannot be valued keeps showing its last valued reading, never the whole
+        // account's equity, which the reading below would otherwise leave on the dashboard.
+        const lastValued = lastAccount;
         const built = await buildAccountInputs(portfolio, gbpUsd);
         const { account, valuationGaps } = built;
         let valuationComplete = built.valuationComplete;
         if (real && valuationComplete) {
-          const equity = bookEquityCents(account.positions);
+          const equity = bookEquityCents(account.positions, new Map(portfolio.positions.map(item => [item.positionId, item.units])));
           if (equity === null) {
             valuationComplete = false;
-            valuationGaps.push('an own position has no saved cost');
+            valuationGaps.push("the book's filled cost or a closed trade's result is not recorded");
+            lastAccount = lastValued;
           } else {
             account.equityCents = equity;
             if (lastAccount?.at === account.at) lastAccount.equityCents = equity;
@@ -852,7 +896,7 @@ export function createTradingService(options: TradingServiceOptions) {
             const open = sessionState(marketStore, marketOfSymbol(pos.symbol), nativeId, at) === 'open';
             const elig = eligibilityBySymbol.get(pos.symbol);
             try {
-              const placed = await riskEngine.placeClose(journal, broker, pos, {
+              const placed = await placeClose(journal, broker, pos, {
                 instrument: pos.instrument,
                 exchangeOpen: open,
                 currentlyTradable: elig?.canClose ?? true,
@@ -887,7 +931,7 @@ export function createTradingService(options: TradingServiceOptions) {
             if (!pos.instrument || nativeId === null || busy.has(`position:${pos.positionId}`)) continue;
             const elig = eligibilityBySymbol.get(pos.symbol);
             try {
-              const placed = await riskEngine.placeClose(journal, broker, pos, {
+              const placed = await placeClose(journal, broker, pos, {
                 instrument: pos.instrument,
                 exchangeOpen: sessionState(marketStore, marketOfSymbol(pos.symbol), nativeId, at) === 'open',
                 currentlyTradable: elig?.canClose ?? true,
@@ -1057,11 +1101,14 @@ export function createTradingService(options: TradingServiceOptions) {
               // While a Real engine's first buys need a person's approval, a buy that passes every gate
               // without an approved request asks for one instead of being sent; once approved, the next
               // tick runs every gate and the costs check again before it is sent.
-              if (real && realGuard!.approvalsNeeded() && real.store.openFor(now, instrument)?.state !== 'approved') {
-                if (real.store.openFor(now, instrument) === null) requestApproval(decision.proposal, buyInputs, at);
+              // An unarmed engine asks for nothing: its guard refuses the buy and logs why.
+              const buyTarget = { kind: 'buy' as const, instrument };
+              if (real && realGuard!.ordersArmed && realGuard!.approvalsNeeded() && real.store.openFor(now, buyTarget)?.state !== 'approved') {
+                if (real.store.openFor(now, buyTarget) === null) requestApproval(decision.proposal, buyInputs, at);
                 continue;
               }
               const placed = await riskEngine.placeBuy(journal, broker, decision.proposal, buyInputs, realGuard ? realGuard.beforeSend : undefined);
+              checkRejections();
               if (placed.intent) {
                 journal.recordAttribution(placed.intent.id, {
                   strategyId: plan ? `plan:${plan.mode}` : null,
@@ -1113,6 +1160,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
         reconciler = startReconciler(journal, reconcilingBroker, reconcileIntervalMs, () => {
           lastReconcileAt = nowIso();
+          checkRejections();
         });
 
         await tick();

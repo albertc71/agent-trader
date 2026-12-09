@@ -12,8 +12,8 @@ const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
 
 // npm run desktop -- --data <folder> points the engine elsewhere, as npm start's own options do, and
-// --env real starts a Real engine instead of the Demo one. Relative paths are read from the folder npm
-// was run in. Electron and Chromium switches are left alone.
+// --env real starts a Real engine instead of the Demo one, which places no order unless
+// --arm-real-orders is also given. Relative paths are read from the folder npm was run in. Electron and Chromium switches are left alone.
 const { values } = parseArgs({
   args: process.argv.slice(1),
   strict: false,
@@ -26,6 +26,7 @@ const { values } = parseArgs({
     "llm-config": { type: "string" },
     "max-order-cents": { type: "string" },
     fixtures: { type: "string" },
+    "arm-real-orders": { type: "boolean" },
   },
 });
 const environment = parseEnvironment(values.env);
@@ -64,6 +65,7 @@ const engineArgs = [
   // A bare --max-order-cents parses as true here; it goes through too, so the engine refuses it as npm start does.
   ...(values["max-order-cents"] !== undefined ? ["--max-order-cents", String(values["max-order-cents"])] : []),
   ...(typeof values.fixtures === "string" ? ["--fixtures", given("fixtures", "")] : []),
+  ...(values["arm-real-orders"] === true ? ["--arm-real-orders"] : []),
 ];
 // Recorded runs write their stores into the folder they are given, so they never use the live one.
 if (typeof values.fixtures === "string" && engineArgs[3] === liveData) {

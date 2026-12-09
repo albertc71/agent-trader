@@ -1,5 +1,5 @@
 // The Real engine's own record, kept in data-real/real.sqlite beside its other stores: a person's
-// approvals of the first real buys, eToro's measured costs for each buy asked about, and when a
+// approvals of the first real orders, buys and closes alike, eToro's measured costs for each buy asked about, and when a
 // person last cleared the rejection streak. Nothing here leaves the data folder.
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -9,18 +9,21 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS approvals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   token_sha256 TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL CHECK (kind IN ('buy', 'close')),
   symbol TEXT NOT NULL,
   instrument TEXT NOT NULL,
-  cost_cents INTEGER NOT NULL CHECK (cost_cents > 0),
-  units REAL NOT NULL,
-  limit_rate REAL NOT NULL,
+  position_id INTEGER,
+  cost_cents INTEGER NOT NULL CHECK (cost_cents >= 0),
+  units REAL,
+  limit_rate REAL,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('waiting', 'approved', 'used', 'declined', 'expired')),
+  state TEXT NOT NULL CHECK (state IN ('waiting', 'approved', 'used', 'changed', 'declined', 'expired')),
   decided_at TEXT,
-  decided_by TEXT
+  decided_by TEXT,
+  CHECK ((kind = 'buy' AND position_id IS NULL AND cost_cents > 0 AND units > 0 AND limit_rate > 0) OR (kind = 'close' AND position_id > 0))
 );
-CREATE INDEX IF NOT EXISTS approvals_state ON approvals (state, symbol);
+CREATE INDEX IF NOT EXISTS approvals_state ON approvals (state, kind, instrument, position_id);
 CREATE TABLE IF NOT EXISTS cost_quotes (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -35,18 +38,27 @@ CREATE TABLE IF NOT EXISTS cost_quotes (
 CREATE TABLE IF NOT EXISTS real_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
+// A buy is approved for its stock, cost, units and limit; a close for its one position. The order
+// sent on an approval may cost and buy no more, at no higher limit, than the person was shown.
 export interface Approval {
   id: number;
+  kind: 'buy' | 'close';
   symbol: string;
   instrument: InstrumentKey;
+  positionId: number | null;
   costCents: number;
-  units: number;
-  limitRate: number;
+  units: number | null;
+  limitRate: number | null;
   createdAt: string;
   expiresAt: string;
-  state: 'waiting' | 'approved' | 'used' | 'declined' | 'expired';
+  state: 'waiting' | 'approved' | 'used' | 'changed' | 'declined' | 'expired';
   decidedAt: string | null;
 }
+
+export type ApprovalTarget = { kind: 'buy'; instrument: InstrumentKey } | { kind: 'close'; positionId: number };
+export type ApprovalRequest =
+  | { kind: 'buy'; symbol: string; instrument: InstrumentKey; costCents: number; units: number; limitRate: number }
+  | { kind: 'close'; symbol: string; instrument: InstrumentKey; positionId: number; costCents: number; units: number | null };
 
 export interface CostRecord {
   at: string;
@@ -63,8 +75,14 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 // 256 bits from the system's random source, written as 64 hex characters.
 const TOKEN = /^[0-9a-f]{64}$/;
 
-const toApproval = (row: Record<string, any>): Approval => ({ id: row.id, symbol: row.symbol, instrument: row.instrument, costCents: row.cost_cents,
-  units: row.units, limitRate: row.limit_rate, createdAt: row.created_at, expiresAt: row.expires_at, state: row.state, decidedAt: row.decided_at ?? null });
+const toApproval = (row: Record<string, any>): Approval => ({ id: row.id, kind: row.kind, symbol: row.symbol, instrument: row.instrument, positionId: row.position_id ?? null,
+  costCents: row.cost_cents, units: row.units ?? null, limitRate: row.limit_rate ?? null, createdAt: row.created_at, expiresAt: row.expires_at, state: row.state,
+  decidedAt: row.decided_at ?? null });
+
+// A buy's open request is found by its stock, a close's by its position.
+const targetWhere = (target: ApprovalTarget): [string, (string | number)[]] => target.kind === 'buy'
+  ? ["kind = 'buy' AND instrument = ?", [target.instrument]]
+  : ["kind = 'close' AND position_id = ?", [target.positionId]];
 
 export function openRealStore(path: string) {
   const db = new DatabaseSync(path);
@@ -81,17 +99,20 @@ export function openRealStore(path: string) {
     db.prepare("UPDATE approvals SET state = 'expired', decided_at = COALESCE(decided_at, ?) WHERE state IN ('waiting', 'approved') AND expires_at <= ?").run(at.toISOString(), at.toISOString());
   }
 
-  // Opens a request for a person's approval of one buy and returns its token, which only the
-  // dashboard page shown to that person carries; the store keeps its hash alone. One stock has at
-  // most one open request at a time.
-  function request(at: Date, expiryMs: number, buy: { symbol: string; instrument: InstrumentKey; costCents: number; units: number; limitRate: number }): { approval: Approval; token: string } | null {
+  // Opens a request for a person's approval of one order and returns its token, which only the
+  // dashboard page shown to that person carries; the store keeps its hash alone. One stock's buy and
+  // one position's close each have at most one open request at a time.
+  function request(at: Date, expiryMs: number, order: ApprovalRequest): { approval: Approval; token: string } | null {
+    const target: ApprovalTarget = order.kind === 'buy' ? { kind: 'buy', instrument: order.instrument } : { kind: 'close', positionId: order.positionId };
     return transaction(() => {
       expire(at);
-      const open = db.prepare("SELECT 1 FROM approvals WHERE instrument = ? AND state IN ('waiting', 'approved') LIMIT 1").get(buy.instrument);
+      const [where, args] = targetWhere(target);
+      const open = db.prepare(`SELECT 1 FROM approvals WHERE ${where} AND state IN ('waiting', 'approved') LIMIT 1`).get(...args);
       if (open) return null;
       const token = randomBytes(32).toString('hex');
-      const id = Number(db.prepare(`INSERT INTO approvals (token_sha256, symbol, instrument, cost_cents, units, limit_rate, created_at, expires_at, state)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting')`).run(sha256(token), buy.symbol, buy.instrument, buy.costCents, buy.units, buy.limitRate,
+      const id = Number(db.prepare(`INSERT INTO approvals (token_sha256, kind, symbol, instrument, position_id, cost_cents, units, limit_rate, created_at, expires_at, state)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting')`).run(sha256(token), order.kind, order.symbol, order.instrument,
+        order.kind === 'close' ? order.positionId : null, order.costCents, order.units, order.kind === 'buy' ? order.limitRate : null,
         at.toISOString(), new Date(at.getTime() + expiryMs).toISOString()).lastInsertRowid);
       return { approval: get(id)!, token };
     });
@@ -119,22 +140,27 @@ export function openRealStore(path: string) {
     });
   }
 
-  // Takes the stock's approved request for the buy about to be sent, once: it is marked used in the
-  // same write, so no second buy can be sent on it.
-  function useApproved(at: Date, instrument: InstrumentKey): Approval | null {
+  // Takes the approved request for the order about to be sent, once. matches names how the order
+  // differs from what the person approved, or null; a match is marked used and a mismatch changed in
+  // the same write, so no second order is sent on it and a changed order is asked about afresh.
+  function useApproved(at: Date, target: ApprovalTarget, matches: (approval: Approval) => string | null): { approval: Approval; mismatch: string | null } | null {
     return transaction(() => {
       expire(at);
-      const row = db.prepare("SELECT * FROM approvals WHERE instrument = ? AND state = 'approved' ORDER BY id LIMIT 1").get(instrument) as Record<string, any> | undefined;
+      const [where, args] = targetWhere(target);
+      const row = db.prepare(`SELECT * FROM approvals WHERE ${where} AND state = 'approved' ORDER BY id LIMIT 1`).get(...args) as Record<string, any> | undefined;
       if (!row) return null;
-      db.prepare("UPDATE approvals SET state = 'used' WHERE id = ?").run(row.id);
-      return toApproval({ ...row, state: 'used' });
+      const mismatch = matches(toApproval(row));
+      const state = mismatch === null ? 'used' : 'changed';
+      db.prepare('UPDATE approvals SET state = ? WHERE id = ?').run(state, row.id);
+      return { approval: toApproval({ ...row, state }), mismatch };
     });
   }
 
-  // The stock's open request, waiting or approved, without using it.
-  function openFor(at: Date, instrument: InstrumentKey): Approval | null {
+  // The open request for a stock's buy or a position's close, waiting or approved, without using it.
+  function openFor(at: Date, target: ApprovalTarget): Approval | null {
     transaction(() => expire(at));
-    const row = db.prepare("SELECT * FROM approvals WHERE instrument = ? AND state IN ('waiting', 'approved') ORDER BY id LIMIT 1").get(instrument) as Record<string, any> | undefined;
+    const [where, args] = targetWhere(target);
+    const row = db.prepare(`SELECT * FROM approvals WHERE ${where} AND state IN ('waiting', 'approved') ORDER BY id LIMIT 1`).get(...args) as Record<string, any> | undefined;
     return row ? toApproval(row) : null;
   }
 

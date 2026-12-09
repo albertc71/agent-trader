@@ -18,9 +18,10 @@ const READ = { app: 'example-public-key', user: 'example-demo-read-key' };
 const WRITE = { app: 'example-public-key', user: 'example-demo-write-key' };
 const REQUEST_ID = '9558c3ac-554e-4474-a30d-179c8131c3a9';
 
-function brokerAnswering(answer: (input: SendInput) => unknown) {
+function brokerAnswering(answer: (input: SendInput) => unknown, environment: 'demo' | 'real' = 'demo') {
   const calls: SendInput[] = [];
   const broker = createEtoroBroker({
+    environment,
     vault: { read: async () => READ, write: async () => WRITE },
     send: async input => { calls.push(input); return answer(input); },
   });
@@ -232,6 +233,16 @@ test('Spec eligibility: a stock that takes no limit orders cannot be opened and 
   assert.equal(aapl.canOpen, false);
   assert.equal(aapl.allowOpenPosition, true);
   assert.equal(aapl.allowEntryOrders, false);
+});
+
+// Intent: a Real engine buys only in the regular session, and allowEntryOrders is eToro's flag for
+// sending an open order while the market is closed, so a Real engine does not require it.
+test('Spec eligibility: on the Real account a stock open in its session can be bought with allowEntryOrders false', async () => {
+  const { broker } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [{ ...liveAapl, allowEntryOrders: false }] }), 'real');
+  const [aapl] = await broker.eligibility(['AAPL']);
+  assert.deepEqual([aapl.canOpen, aapl.allowEntryOrders], [true, false]);
+  const { broker: closedToOpens } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [{ ...liveAapl, allowEntryOrders: false, allowOpenPosition: false }] }), 'real');
+  assert.equal((await closedToOpens.eligibility(['AAPL']))[0].canOpen, false);
 });
 
 test('Practice-desk lesson: two eligible leverage configurations leave the stock closed to new orders', async () => {

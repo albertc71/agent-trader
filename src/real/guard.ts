@@ -1,13 +1,14 @@
-// What a Real engine checks on top of the risk engine's gates: a person's approval of each of the
-// first buys, eToro's quoted costs before every buy, and a run of eToro rejections, which turns the
-// kill switch on. Each check refuses the buy when it cannot tell, never lets it through.
-import type { BrokerAdapter, CostQuote, OpenOrder } from '../broker/adapter.ts';
+// What a Real engine checks on top of the risk engine's gates: that its order writes are armed, a
+// person's approval of each of its first orders, buys and closes alike, eToro's quoted costs before
+// every buy, and a run of eToro rejections, which turns the kill switch on and stops every later
+// send. Each check refuses the order when it cannot tell, never lets it through.
+import type { BrokerAdapter, CostQuote, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
 import type { Intent, Journal } from '../orders/journal.ts';
 import { UNRESOLVED } from '../orders/journal.ts';
 import { marketOf, withTax } from '../risk/engine.ts';
 import { bps } from '../risk/config.ts';
 import type { RealLimits } from './config.ts';
-import type { RealStore } from './store.ts';
+import type { Approval, RealStore } from './store.ts';
 
 export interface CostVerdict {
   ok: boolean;
@@ -21,18 +22,25 @@ const STAMP_DUTY_KIND = 'sdrt';
 
 // Turns eToro's quoted charges for a buy costing costCents into whole basis points of that cost,
 // rounded up, and judges them against the Real limits. Charges come as money, not percentages; a
-// charge in any currency but US dollars cannot be compared with a dollar cost, so it refuses the
-// buy. A London buy whose answer names no stamp duty is charged the duty the law sets.
+// charge in any currency but US dollars cannot be compared with a dollar cost, and a quote naming no
+// spread leaves the spread unmeasured, so either refuses the buy. A London buy is charged at least
+// the stamp duty the law sets, whatever smaller duty the answer names.
 export function judgeCosts(quote: CostQuote, symbol: string, costCents: number, limits: Pick<RealLimits, 'maxSpreadPct' | 'maxTotalCostPct'>, buyTaxBps: { uk: number; us: number }): CostVerdict {
   const refuse = (reason: string, spreadBps: number | null = null, totalBps: number | null = null): CostVerdict => ({ ok: false, spreadBps, totalBps, reason });
   if (!Number.isSafeInteger(costCents) || costCents <= 0) return refuse('The buy has no readable cost');
   if (!quote || !Array.isArray(quote.charges)) return refuse('eToro sent no readable costs');
   if (quote.charges.some(charge => charge.currency.toUpperCase() !== 'USD')) return refuse('eToro quoted a cost in a currency other than US dollars');
+  const spreads = quote.charges.filter(charge => SPREAD_KINDS.includes(charge.kind));
+  if (spreads.length === 0) return refuse('eToro\'s quote names no spread, so the spread is not measured');
   const cents = (amount: number) => Math.ceil(amount * 100 - 1e-9);
-  const spreadCents = quote.charges.filter(charge => SPREAD_KINDS.includes(charge.kind)).reduce((sum, charge) => sum + cents(charge.amount), 0);
+  const spreadCents = spreads.reduce((sum, charge) => sum + cents(charge.amount), 0);
   let totalCents = quote.charges.reduce((sum, charge) => sum + cents(charge.amount), 0);
   const tax = buyTaxBps[marketOf(symbol)];
-  if (tax > 0 && !quote.charges.some(charge => charge.kind === STAMP_DUTY_KIND)) totalCents += withTax(costCents, tax) - costCents;
+  if (tax > 0) {
+    const quotedDuty = quote.charges.filter(charge => charge.kind === STAMP_DUTY_KIND).reduce((sum, charge) => sum + cents(charge.amount), 0);
+    const lawDuty = withTax(costCents, tax) - costCents;
+    if (quotedDuty < lawDuty) totalCents += lawDuty - quotedDuty;
+  }
   const toBps = (part: number) => Math.ceil(part * 10_000 / costCents);
   const spreadBps = toBps(spreadCents);
   const totalBps = toBps(totalCents);
@@ -41,8 +49,8 @@ export function judgeCosts(quote: CostQuote, symbol: string, costCents: number, 
   return { ok: true, spreadBps, totalBps, reason: null };
 }
 
-// An open eToro answered: one it accepted, settled or rejected. An open refused before it was sent
-// (the kill switch, a failed check) never reached eToro.
+// An order eToro answered: one it accepted, settled or rejected. An order refused before it was
+// sent (the kill switch, a failed check, writes not armed) never reached eToro.
 const reachedEtoro = (intent: Intent) => intent.state !== 'refused' || /^HTTP 4\d\d/.test(intent.detail ?? '');
 const rejectedByEtoro = (intent: Intent) => intent.state === 'rejected' || (intent.state === 'refused' && /^HTTP 4\d\d/.test(intent.detail ?? ''));
 
@@ -59,26 +67,66 @@ export function rejectionStreak(opens: readonly Intent[]): number {
   return streak;
 }
 
+// How an order about to be sent differs from what the person approved, or null. A buy may cost no
+// more, buy no more units and set no higher limit; a close must be of the approved position.
+export function approvalMismatch(approval: Approval, order: { kind: 'buy'; order: OpenOrder; costCents: number } | { kind: 'close'; positionId: number; instrument: InstrumentKey }): string | null {
+  if (approval.kind !== order.kind) return `The approval is for a ${approval.kind}, not a ${order.kind}`;
+  if (order.kind === 'close') {
+    if (approval.positionId !== order.positionId || approval.instrument !== order.instrument) return `The approval is for position ${approval.positionId}`;
+    return null;
+  }
+  if (approval.instrument !== order.order.instrument) return `The approval is for ${approval.symbol}`;
+  if (order.costCents > approval.costCents) return `The buy now costs US$${(order.costCents / 100).toFixed(2)}, over the US$${(approval.costCents / 100).toFixed(2)} approved`;
+  if (approval.units === null || order.order.units > approval.units) return `The buy is now ${order.order.units} units, more than the ${approval.units} approved`;
+  if (approval.limitRate === null || order.order.limitRate > approval.limitRate) return `The buy's limit is now ${order.order.limitRate}, above the ${approval.limitRate} approved`;
+  return null;
+}
+
 export interface RealGuardOptions {
   limits: RealLimits;
   buyTaxBps: { uk: number; us: number };
   store: RealStore;
-  journal: Pick<Journal, 'opensSince'>;
+  journal: Pick<Journal, 'opensSince' | 'ordersSince'>;
   broker: Pick<BrokerAdapter, 'quoteCosts'>;
   now: () => Date;
+  // Whether this engine was started armed to place orders; unarmed, every order is refused here.
+  ordersArmed: boolean;
 }
 
 export const STREAK_RESET_KEY = 'rejections.resetAt';
 const EPOCH = '1970-01-01T00:00:00.000Z';
 
-export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now }: RealGuardOptions) {
-  // Buys sent to eToro so far, every one since the engine's first.
-  const sentBuys = () => journal.opensSince(EPOCH, 100_000).filter(reachedEtoro).length;
-  const approvalsNeeded = () => sentBuys() < limits.approvalsRequired;
+export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now, ordersArmed }: RealGuardOptions) {
+  // Orders sent to eToro so far, buys and closes, every one since the engine's first.
+  const sentOrders = () => journal.ordersSince(['open', 'close'], EPOCH, 100_000).filter(reachedEtoro).length;
+  const approvalsNeeded = () => sentOrders() < limits.approvalsRequired;
 
-  // Runs after the gates approve a buy and before it is saved or written: eToro's costs first, then,
-  // while approvals are needed, the stock's approved request, which is used up here. A refusal names why.
+  function streak(): number {
+    return rejectionStreak(journal.opensSince(store.getState(STREAK_RESET_KEY) ?? EPOCH, 100));
+  }
+
+  // What stops any order before the order-specific checks: writes not armed, or a run of rejections
+  // that has reached the limit, whether or not the kill switch has been turned on for it yet.
+  function heldReason(): string | null {
+    if (!ordersArmed) return 'Real order writes are not armed for this engine';
+    const run = streak();
+    if (run >= limits.rejectionsToHalt) return `${run} buys rejected by eToro in a row; no order is sent until a person turns the kill switch off`;
+    return null;
+  }
+
+  // Uses up the approved request for an order while approvals are needed. A refusal names why.
+  function takeApproval(target: Parameters<RealStore['useApproved']>[1], check: (approval: Approval) => string | null, what: string): string | null {
+    if (!approvalsNeeded()) return null;
+    const taken = store.useApproved(now(), target, check);
+    if (!taken) return `This ${what} needs a person's approval on the dashboard`;
+    return taken.mismatch === null ? null : `${taken.mismatch}; it needs a fresh approval`;
+  }
+
+  // Runs after the gates approve a buy and before it is saved or written: the hold, eToro's costs,
+  // then, while approvals are needed, the stock's approved request, which is used up here.
   async function beforeSend(order: OpenOrder, costCents: number): Promise<string | null> {
+    const held = heldReason();
+    if (held) return held;
     const at = now();
     if (!broker.quoteCosts) return 'The venue answers no costs before a buy';
     let quote: CostQuote;
@@ -93,22 +141,21 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
     store.recordCosts({ at: at.toISOString(), symbol: order.symbol, instrument: order.instrument, costCents, spreadBps: verdict.spreadBps, totalBps: verdict.totalBps,
       verdict: verdict.reason ?? 'within limits', answer: quote });
     if (!verdict.ok) return verdict.reason;
-    if (approvalsNeeded()) {
-      const approval = store.useApproved(now(), order.instrument);
-      if (!approval) return 'This buy needs a person\'s approval on the dashboard';
-      if (costCents > approval.costCents) return `The buy now costs US$${(costCents / 100).toFixed(2)}, over the US$${(approval.costCents / 100).toFixed(2)} approved`;
-    }
-    return null;
+    return takeApproval({ kind: 'buy', instrument: order.instrument }, approval => approvalMismatch(approval, { kind: 'buy', order, costCents }), 'buy');
   }
 
-  function streak(): number {
-    return rejectionStreak(journal.opensSince(store.getState(STREAK_RESET_KEY) ?? EPOCH, 100));
+  // Runs after the engine approves a close and before it is written: the hold, then, while approvals
+  // are needed, the position's approved request.
+  async function beforeClose(position: { positionId: number; instrument: InstrumentKey }): Promise<string | null> {
+    const held = heldReason();
+    if (held) return held;
+    return takeApproval({ kind: 'close', positionId: position.positionId }, approval => approvalMismatch(approval, { kind: 'close', ...position }), 'close');
   }
 
   // A person turning the kill switch off starts a new run of rejections.
   function resetStreak() { store.setState(STREAK_RESET_KEY, now().toISOString()); }
 
-  return { approvalsNeeded, sentBuys, beforeSend, streak, resetStreak };
+  return { approvalsNeeded, sentOrders, beforeSend, beforeClose, streak, resetStreak, ordersArmed };
 }
 
 export type RealGuard = ReturnType<typeof createRealGuard>;

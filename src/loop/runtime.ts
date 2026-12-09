@@ -1,9 +1,9 @@
 // Builds the trading service the way npm start and the desktop app both run it: one engine lock per
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
-import { claimStore } from '../environment.ts';
+import { claimStores } from '../environment.ts';
 import type { Environment } from '../environment.ts';
 import { loadRealRiskConfig } from '../real/config.ts';
 import { openRealStore } from '../real/store.ts';
@@ -100,22 +100,34 @@ export interface RuntimeOptions {
   log?: (line: string) => void;
   // The account the engine trades, fixed for its whole run; Demo unless given.
   environment?: Environment;
-  // Where the one-Real-engine-per-computer lock lives; the user's home folder unless a test moves it.
-  machineLockDir?: string;
+  // The local port that holds the one-Real-engine-per-computer lock; REAL_LOCK_PORT unless a test moves it.
+  machineLockPort?: number;
+  // A Real engine places, cancels, closes and edits no order unless it is started armed for the pilot.
+  armRealOrders?: boolean;
 }
 
-export const REAL_LOCK_DIR = join(homedir(), '.agent-trader', 'real-engine');
+export const REAL_LOCK_PORT = 47301;
 
-// One Real engine per computer, whatever folder it is given: a second would share the account's
-// money and the open cap without seeing the first one's orders.
-function acquireMachineLock(machineLockDir: string): EngineLock {
-  mkdirSync(machineLockDir, { recursive: true });
+// One Real engine per computer, whatever folder or Windows account starts it: a second would share
+// the account's money and the open cap without seeing the first one's orders. The lock is a listening
+// socket on a fixed local port, one namespace for every account on the computer, which the operating
+// system frees when its holder exits, crashes included. Nothing is served on it.
+async function acquireMachineLock(port: number): Promise<EngineLock> {
+  const server = createServer(socket => socket.destroy());
   try {
-    return acquireEngineLock(machineLockDir);
+    await new Promise<void>((done, fail) => {
+      server.once('error', fail);
+      server.listen({ port, host: '127.0.0.1', exclusive: true }, () => done());
+    });
   } catch (error) {
-    if (error instanceof EngineLockedError) throw new EngineLockedError(join(machineLockDir, 'engine.lock'), error.holderPid, 'A Real engine already runs on this computer');
+    server.close();
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'EADDRINUSE' || code === 'EACCES') throw new EngineLockedError(`127.0.0.1:${port}`, null, 'A Real engine already runs on this computer, or another program holds its lock port');
     throw error;
   }
+  server.unref();
+  let held = true;
+  return { path: `127.0.0.1:${port}`, release() { if (held) { held = false; server.close(); } } };
 }
 
 // The SQLite stores an engine keeps in its data folder, each stamped with its environment.
@@ -130,7 +142,8 @@ export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixt
 }
 
 export async function createRuntime(options: RuntimeOptions) {
-  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, maxOrderCents = null, fixturesPath, log = console.log, environment = 'demo', machineLockDir = REAL_LOCK_DIR } = options;
+  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, maxOrderCents = null, fixturesPath, log = console.log, environment = 'demo',
+    machineLockPort = REAL_LOCK_PORT, armRealOrders = false } = options;
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
     throw new Error('--max-order-cents must be a positive integer');
@@ -139,7 +152,7 @@ export async function createRuntime(options: RuntimeOptions) {
   const lock = acquireEngineLock(dataDir);
   let machineLock: EngineLock | null;
   try {
-    machineLock = environment === 'real' ? acquireMachineLock(machineLockDir) : null;
+    machineLock = environment === 'real' ? await acquireMachineLock(machineLockPort) : null;
   } catch (error) {
     lock.release();
     throw error;
@@ -153,9 +166,10 @@ export async function createRuntime(options: RuntimeOptions) {
   }
 
   async function build() {
-    // Every store is claimed for this engine's environment before any is opened, so a Real engine
-    // never writes into a Demo folder or a Demo engine into a Real one.
-    for (const name of [...STORES, ...(environment === 'real' ? ['real.sqlite'] : [])]) claimStore(join(dataDir, name), environment);
+    // Every store is claimed for this engine before any is opened, so a Real engine never writes into
+    // a Demo folder, a Demo engine into a Real one, or a live Real engine into a recorded Real run's.
+    const owner = environment === 'real' && fixturesPath ? 'real-recorded' : environment;
+    claimStores([...STORES, ...(environment === 'real' ? ['real.sqlite'] : [])].map(name => join(dataDir, name)), owner);
     const realConfig = environment === 'real' ? loadRealRiskConfig(riskConfigPath) : null;
     const riskConfig = realConfig ? realConfig.risk : loadRiskConfig(riskConfigPath);
     const plannerConfig = loadPlannerConfig(plannerConfigPath);
@@ -183,7 +197,7 @@ export async function createRuntime(options: RuntimeOptions) {
       // A Real start is refused unless every Real key is stored and none equals a Demo key.
       if (environment === 'real') checkRealKeys(Entry);
       const vault = createVault(Entry, environment);
-      broker = createEtoroBroker({ send: createTransport({ environment }), vault, environment });
+      broker = createEtoroBroker({ send: createTransport({ environment, realOrdersArmed: armRealOrders }), vault, environment });
 
       try {
         const finnhubKey = readFinnhubKey(Entry, process.env);
@@ -258,7 +272,8 @@ export async function createRuntime(options: RuntimeOptions) {
         provenance: readProvenance(riskConfigPath, plannerConfigPath),
         clock: customClock,
         runPlanner: customRunPlanner,
-        real: realConfig && realStore ? { limits: realConfig.real, store: realStore } : null,
+        // A recorded run sends nothing, so it plays the armed engine's whole order flow.
+        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders || fixturesPath !== undefined } : null,
       });
     } catch (error) {
       closeStores();

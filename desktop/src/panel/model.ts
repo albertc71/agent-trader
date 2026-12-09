@@ -14,6 +14,7 @@ export type EngineInfo = {
   pid: number
   environment: "demo" | "real"
   approvalsUrl: string | null
+  realOrdersArmed: boolean
   dataDir: string
   lockPath: string
   venue: string

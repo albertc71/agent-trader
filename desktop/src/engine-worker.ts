@@ -23,6 +23,7 @@ const { values } = parseArgs({
     "schedule-config": { type: "string" },
     "max-order-cents": { type: "string" },
     fixtures: { type: "string" },
+    "arm-real-orders": { type: "boolean" },
   },
 });
 const environment = parseEnvironment(values.env);
@@ -37,6 +38,7 @@ const options = {
   // Any given value goes through, an empty one included, so createRuntime refuses what npm start refuses.
   maxOrderCents: values["max-order-cents"] !== undefined ? Number(values["max-order-cents"]) : null,
   fixturesPath: values.fixtures,
+  armRealOrders: values["arm-real-orders"] === true,
   log: (line: string) => console.log(line),
 };
 
@@ -124,6 +126,7 @@ async function state() {
       lockPath: lock.path,
       venue: broker.venue,
       recorded: Boolean(options.fixturesPath),
+      realOrdersArmed: environment === "real" && options.armRealOrders,
       startedAt,
       haltFile: existsSync(path.join(dataDir, "HALT")),
     },

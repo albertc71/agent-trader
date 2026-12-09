@@ -29,40 +29,73 @@ export function parseEnvironment(value: unknown): Environment {
 
 export class EnvironmentMismatchError extends Error {}
 
-// A Real engine's SQLite stores carry a one-row stamp naming Real, so a Demo engine never trades on
-// a Real engine's journal or risk state and the other way round. A Demo store carries no stamp:
-// every store written before Real existed is Demo, and leaving them unstamped keeps a running Demo
-// folder exactly as it was. So a Demo engine refuses a store stamped Real, and a Real engine refuses
-// a store that holds tables without its stamp; an empty or new file becomes the Real engine's.
-export function claimStore(path: string, environment: Environment): void {
-  if (environment === 'demo' && !existsSync(path)) return;
-  const db = new DatabaseSync(path, environment === 'demo' ? { readOnly: true } : {});
+// The engine a store belongs to: Demo, Real trading the account, or Real on recorded answers.
+export type StoreOwner = Environment | 'real-recorded';
+const OWNER_LABELS: Record<string, string> = { demo: 'Demo', real: 'Real', 'real-recorded': 'recorded Real' };
+
+// A Real engine's SQLite stores carry a one-row stamp naming their owner, so a Demo engine never
+// trades on a Real engine's journal or risk state, the other way round, and a live Real engine never
+// counts the simulated orders of a recorded Real run as its own. A Demo store carries no stamp: every
+// store written before Real existed is Demo, and leaving them unstamped keeps a running Demo folder
+// exactly as it was. So a Demo engine refuses a stamped store, and a Real engine refuses a store
+// that holds tables without its own stamp; a missing or empty file becomes the Real engine's.
+//
+// Every file is checked, reading only, before any is stamped: a folder with one refused store is
+// left exactly as it was found.
+export function claimStores(paths: readonly string[], owner: StoreOwner): void {
+  const toStamp = paths.filter(path => checkStore(path, owner));
+  for (const path of toStamp) stampStore(path, owner);
+}
+
+export function claimStore(path: string, owner: StoreOwner): void {
+  claimStores([path], owner);
+}
+
+// Throws when the store belongs to another owner; true when a Real store still needs its stamp.
+function checkStore(path: string, owner: StoreOwner): boolean {
+  if (!existsSync(path)) return owner !== 'demo';
+  const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec('PRAGMA busy_timeout = 5000;');
-    if (environment === 'real') db.exec('BEGIN IMMEDIATE');
+    const stamped = stampOf(db);
+    if (owner === 'demo') {
+      if (stamped !== null) throw mismatch(path, stamped, owner);
+      return false;
+    }
+    if (stamped === owner) return false;
+    if (stamped !== null) throw mismatch(path, stamped, owner);
+    if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+// Stamps an empty store, checking again inside the write in case another engine stamped it first.
+function stampStore(path: string, owner: StoreOwner): void {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
     try {
       const stamped = stampOf(db);
-      if (environment === 'demo') {
-        if (stamped !== null) throw mismatch(path, stamped, environment);
-        return;
-      }
       if (stamped === null) {
-        const tables = (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").get() as { n: number }).n;
-        if (tables > 0) throw mismatch(path, 'demo', environment);
-        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment = 'real'))");
-        db.prepare("INSERT INTO store_environment (id, environment) VALUES (1, 'real')").run();
-      } else if (stamped !== 'real') {
-        throw mismatch(path, stamped, environment);
+        if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
+        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded')))");
+        db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
+      } else if (stamped !== owner) {
+        throw mismatch(path, stamped, owner);
       }
       db.exec('COMMIT');
     } catch (error) {
-      if (environment === 'real') db.exec('ROLLBACK');
+      db.exec('ROLLBACK');
       throw error;
     }
   } finally {
     db.close();
   }
 }
+
+const tableCount = (db: DatabaseSync) => (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").get() as { n: number }).n;
 
 function stampOf(db: DatabaseSync): string | null {
   const hasStamp = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_environment'").get() !== undefined;
@@ -72,7 +105,8 @@ function stampOf(db: DatabaseSync): string | null {
   return typeof row?.environment === 'string' ? row.environment : 'unreadable';
 }
 
-function mismatch(path: string, stamped: string, environment: Environment): EnvironmentMismatchError {
-  const owner = stamped === 'demo' || stamped === 'real' ? ENVIRONMENT_DEFAULTS[stamped].label : 'unknown';
-  return new EnvironmentMismatchError(`${path} belongs to a${owner === 'unknown' ? 'n' : ''} ${owner} engine; a ${ENVIRONMENT_DEFAULTS[environment].label} engine does not open it`);
+function mismatch(path: string, stamped: string, owner: StoreOwner): EnvironmentMismatchError {
+  const label = (who: string) => OWNER_LABELS[who] ?? 'unknown';
+  const theirs = label(stamped);
+  return new EnvironmentMismatchError(`${path} belongs to a${/^[aeiou]/i.test(theirs) ? 'n' : ''} ${theirs} engine; a ${label(owner)} engine does not open it`);
 }

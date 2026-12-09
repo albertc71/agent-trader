@@ -5,7 +5,8 @@ import { londonDate } from './store.ts';
 import type { LossState, RiskStore } from './store.ts';
 import { NotSentError } from '../broker/errors.ts';
 import { isInstrumentKey } from '../broker/adapter.ts';
-import type { BrokerAdapter, HeldOrder, InstrumentKey, OpenOrder } from '../broker/adapter.ts';import { intentInstrument } from '../orders/journal.ts';
+import type { BrokerAdapter, HeldOrder, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
+import { intentInstrument } from '../orders/journal.ts';
 import type { Intent, Journal } from '../orders/journal.ts';
 import { buyBrake, HISTORY_LOOKBACK_MS, NO_HISTORY, ownCloseBrake } from './brakes.ts';
 import type { TradeHistory } from './brakes.ts';
@@ -313,8 +314,9 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     return null;
   },
   // 8 order shape: the daily order count of buys and closes, the limit inside the band, and leverage 1, so the
-  // size fits in the cash not already promised to unsettled orders
-  ({ inputs, config, proposal, ordersToday }, sizeCents) => {
+  // size fits in the cash not already promised to unsettled orders; on a Real engine the buy's stamp
+  // duty, and each unsettled buy's at the dearer market's rate, are paid from that cash too
+  ({ inputs, config, proposal, ordersToday, real }, sizeCents) => {
     if (ordersToday >= config.maxOrdersPerDay) return { block: `${ordersToday} orders approved today, the most is ${config.maxOrdersPerDay}` };
     const ask = exactDecimal(inputs.stock.quote!.ask, 8);
     const limit = exactDecimal(proposal.limitRate, 8);
@@ -326,10 +328,12 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     // The venue's cash already leaves out each hold it names, so an unsettled order is taken from cash
     // for whatever part of its cost no hold under its own order number covers.
     const heldFor = (orderId: number | null) => heldOrders.reduce((sum, hold) => sum + (hold.orderId === orderId ? hold.cents : 0), 0);
-    const promised = inputs.pending.reduce((sum, item) => sum + Math.max(0, item.notionalCents - heldFor(item.orderId)), 0);
-    const free = cashCents - promised;
+    const tax = real ? real.buyTaxBps[marketOf(proposal.symbol)] : 0;
+    const pendingTax = real ? Math.max(real.buyTaxBps.uk, real.buyTaxBps.us) : 0;
+    const promised = inputs.pending.reduce((sum, item) => sum + Math.max(0, withTax(item.notionalCents, pendingTax) - heldFor(item.orderId)), 0);
+    const free = beforeTax(cashCents - promised, tax);
     if (free <= 0) return { block: 'No cash left after unsettled orders' };
-    if (sizeCents > free) return { clamps: [{ sizeCents: free, limit: `leverage ${config.leverage}: cash left after unsettled orders` }] };
+    if (sizeCents > free) return { clamps: [{ sizeCents: free, limit: `leverage ${config.leverage}: cash left after unsettled orders${tax > 0 ? ' with stamp duty' : ''}` }] };
     return null;
   },
   // 9 churn brakes (brakes.ts): one order per stock an hour, no re-entry for 4 hours after a close,
@@ -351,9 +355,13 @@ export interface EngineOptions {
   statHalt?: (path: string) => unknown;
   // A Real engine's dollar caps; a Demo engine has none.
   real?: RealCaps | null;
+  // Whether a stock's regular session is open now, read again immediately before each order is
+  // written, so a buy or close held up by the costs check or the request budget never goes out after
+  // the close. Without it the market gate's reading at the check stands.
+  sessionOpen?: (symbol: string) => boolean;
 }
 
-export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, real = null }: EngineOptions) {
+export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, real = null, sessionOpen }: EngineOptions) {
   // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
   // as on.
   function killSwitch(): { on: boolean; reasons: string[] } {
@@ -407,11 +415,10 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     if (switchState.on) throw new NotSentError(`Kill switch on: ${switchState.reasons.join('; ')}`);
   }
 
-  // An order approved just before its exchange closed may wait for credentials, the request budget
-  // or a saved-state read past the close; it is not sent then. Each guard reads the hours last, after
-  // every read that can wait.
-  function hoursGuard(symbol: string) {
-    if (!hoursOpen(symbol, now())) throw new NotSentError('Exchange closed at the write');
+  function inSession(symbol: string) {
+    let open: boolean;
+    try { open = sessionOpen ? sessionOpen(symbol) === true : true; } catch { open = false; }
+    if (!open) throw new NotSentError(`The ${symbol} regular session is not open at the write`);
   }
 
   // An approval stands only for the London day it was counted on; one still waiting at midnight
@@ -423,12 +430,13 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
 
   // A buy's guard also rechecks what may have changed while the buy waited: the day it was counted
   // on (and so the plan's session), the quote's age, and the saved loss state - a day-loss pause, a
-  // drawdown halt, or a drawdown that now halves sizes when the approved size was not halved - and,
-  // last, the exchange's hours. Any of these stops the buy, which needs a fresh check; loss state that
-  // cannot be read stops it too. A close is never stopped by the loss rules.
-  function buyGuard(approved: { symbol: string; day: string; quoteAt: number; halved: boolean }) {
+  // drawdown halt, or a drawdown that now halves sizes when the approved size was not halved. Any
+  // of these stops the buy, which needs a fresh check; loss state that cannot be read stops it too.
+  // A close is never stopped by the loss rules.
+  function buyGuard(approved: { day: string; quoteAt: number; halved: boolean; symbol: string }) {
     return () => {
       sendGuard();
+      inSession(approved.symbol);
       const flattening = flattenBlock();
       if (flattening) throw new NotSentError(flattening);
       sameDay(approved.day);
@@ -446,10 +454,11 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
 
   // A counted close must still be on the day it was counted; a forced close must still be under the
   // halt that exempted it, since a restart in between makes it an ordinary close to be counted.
-  // A flatten close must still be under flatten, as it was approved uncounted for that reason. Every
-  // close must still be inside its exchange's hours, read after the other checks.
-  function closeGuard(approved: { symbol: string; day: string; forced: boolean; flatten: boolean }) {
-    const approval = () => {
+  // A flatten close must still be under flatten, as it was approved uncounted for that reason.
+  function closeGuard(approved: { day: string; forced: boolean; flatten: boolean; symbol: string }) {
+    return () => {
+      sendGuard();
+      inSession(approved.symbol);
       if (approved.flatten && !approved.forced) {
         if (!flattenActive()) throw new NotSentError('Flatten has been turned off; the close needs a fresh check');
         return;
@@ -748,7 +757,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         return { verdict: { approved: false as const, gate: 8, gateName: GATES[7], reason, clamps: verdict.clamps }, intent: null };
       }
     }
-    const guard = buyGuard({ day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7) });
+    const guard = buyGuard({ day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7), symbol: proposal.symbol });
     // The journal names the saved intent's id as the request id; its cost is saved under it, and the
     // buy's reservation passed to it, before anything is written, or the order is not sent.
     const intent = await submitApproved(approval, notSent => journal.submitOpen({
@@ -827,10 +836,23 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     }
   }
 
-  async function placeClose(journal: Pick<Journal, 'submitClose' | 'openedAt'>, broker: Pick<BrokerAdapter, 'close'>, position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten' = 'ordinary') {
-    const { approval, day, ...verdict } = decideClose(position, market, purpose, positionId => journal.openedAt(positionId));
+  // beforeSend, when given, runs once the close is approved and before it is saved or written; a
+  // reason it returns, or a failure, blocks the close and gives its slot back. A Real engine checks
+  // its hold and a person's approval there.
+  async function placeClose(journal: Pick<Journal, 'submitClose'>, broker: Pick<BrokerAdapter, 'close'>, position: HeldPosition, market: CloseMarket, purpose: 'ordinary' | 'flatten' = 'ordinary',
+    beforeSend?: () => Promise<string | null>) {
+    const { approval, day, ...verdict } = decideClose(position, market, purpose);
     if (!verdict.approved) return { ...verdict, intent: null };
-    const guard = closeGuard({ symbol: position.symbol, day, forced: verdict.forced, flatten: verdict.flatten });
+    if (beforeSend) {
+      let reason: string | null;
+      try { reason = await beforeSend(); } catch (error) { reason = `Check before sending failed: ${error instanceof Error ? error.message : 'unknown'}`; }
+      if (reason !== null) {
+        release(approval);
+        logBlock(now(), 8, reason, position.symbol, position.valueCents, `close position ${position.positionId}`);
+        return { approved: false as const, gate: 8, reason, intent: null };
+      }
+    }
+    const guard = closeGuard({ day, forced: verdict.forced, flatten: verdict.flatten, symbol: position.symbol });
     const intent = await submitApproved(approval, notSent => journal.submitClose({
       close: (positionId: number, instrument: InstrumentKey, requestId: string) => markNotSent(notSent, () => broker.close(positionId, instrument, requestId, guard)),
     }, position.positionId, position.instrument!));
