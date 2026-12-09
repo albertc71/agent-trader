@@ -321,7 +321,7 @@ function render(state) {
   document.getElementById('limits-container').innerHTML =
     '<h3>Risk Config</h3><table><tbody>' +
     '<tr><td>Per-stock / Gross / Max positions</td><td class="mono">' + lim.perStockPct + '% / ' + lim.grossPct + '% / ' + lim.maxPositions + '</td></tr>' +
-    '<tr><td>Day pause / Halve / Halt</td><td class="mono">' + lim.dayLossPausePct + '% / ' + lim.drawdownHalvePct + '% / ' + lim.drawdownHaltPct + '%</td></tr>' +
+    '<tr><td>Day pause / Halve / Halt</td><td class="mono">' + (state.real ? usd(state.real.limits.dayLossPauseCents) : lim.dayLossPausePct + '%') + ' / ' + lim.drawdownHalvePct + '% / ' + lim.drawdownHaltPct + '%</td></tr>' +
     '<tr><td>Stop / Target / Leverage</td><td class="mono">' + lim.stopLossPct + '% / ' + lim.takeProfitPct + '% / ' + lim.leverage + 'x</td></tr>' +
     '<tr><td>Max orders / day &amp; AI cap</td><td class="mono">' + lim.maxOrdersPerDay + ' / US$' + lim.aiDailySpendCapUsd + '</td></tr>' +
     '</tbody></table>' +
