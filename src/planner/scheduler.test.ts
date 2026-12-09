@@ -1,8 +1,8 @@
 // Intent: the scheduler writes no scheduled US plan on a day the New York Stock Exchange is closed, so no
 // AI allowance is spent planning a session that cannot trade. Only the US plan follows NYSE's calendar, and
 // it is checked, counted and written for the London date it serves, whatever zone the window is set in.
-// Intent: a schedule set in another zone starts no second UK plan for a London session it already planned,
-// so the UK plan too is looked up and written under the London date it serves.
+// Intent: a schedule set in another zone starts no second UK plan for a London session whose plan is already
+// saved, so the UK plan too is looked up and written under the London date it serves.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -30,8 +30,10 @@ function withUsWindow(config: PlannerConfig, timeZone: string, usTime: string): 
   return { ...config, schedule: { ...config.schedule, timeZone, usTime } };
 }
 
+// The window is pinned to 30 minutes, which the London dates the UK check expects assume: a Tokyo window
+// from 07:30 that ran past 08:00 there would reach the next London date in summer.
 function withUkWindow(config: PlannerConfig, timeZone: string, ukTime: string): PlannerConfig {
-  return { ...config, schedule: { ...config.schedule, timeZone, ukTime } };
+  return { ...config, schedule: { ...config.schedule, timeZone, ukTime, windowMinutes: 30 } };
 }
 
 test('Spec schedule: on Thanksgiving, a New York holiday, London still gets its scheduled plan', async () => {
@@ -131,12 +133,13 @@ test('Formal schedule: across every day of 2026 to 2028 the US plan is due exact
   });
 });
 
-// Rule: whatever zone the window is set in, the scheduler starts at most one scheduled UK plan for each
-// London date. The UK plan is due exactly when the time falls in its window on a Monday to Friday of the
-// window's own clock and no scheduled UK plan is saved yet for the London date of that moment, and the plan
-// the planner then saves carries that London date, so no later minute of the window finds it due again.
+// Rule: whatever zone the window is set in, a saved scheduled UK plan keeps the UK plan from being due again
+// for the same London date, and the plan the planner saves carries the London date of the moment it was
+// started. The UK plan is due exactly when the time falls in its window on a Monday to Friday of the
+// window's own clock and no scheduled UK plan is saved yet for the London date of that moment. This reads
+// one caller that checks, saves, then checks again; it says nothing of two processes checking at once.
 // No London holiday calendar is read here: the UK plan does not follow one yet.
-test('Formal schedule: across every day of 2026 to 2028 a London, Tokyo or Honolulu UK window starts one plan per London date, saved under that date', async () => {
+test('Formal schedule: across every day of 2026 to 2028 a UK plan saved under its London date keeps a London, Tokyo or Honolulu window from being due again that date', async () => {
   const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   assert.equal(shipped.schedule.timeZone, 'Europe/London');
 
@@ -180,9 +183,10 @@ test('Formal schedule: across every day of 2026 to 2028 a London, Tokyo or Honol
 
   const windows = {
     // London, the shipped 07:30 window: each plan is saved under its own date.
-    london: await check(shipped, atLondon, date => date),
-    // Tokyo keeps +09:00 all year, so 07:29 to 08:00 there is 22:29 to 23:00 UTC on the day before, still
-    // that day in London in winter and in summer.
+    london: await check(withUkWindow(shipped, 'Europe/London', '07:30'), atLondon, date => date),
+    // Tokyo keeps +09:00 all year, so 07:29 to 07:59 there is 22:29 to 22:59 UTC on the day before, still
+    // that day in London in winter and in summer. The minute after the window, 08:00, is 23:00 UTC, already
+    // the next London date in summer, and is read only as outside the window.
     tokyo: await check(withUkWindow(shipped, 'Asia/Tokyo', '07:30'), atOffset('+09:00'), date => shift(date, -1)),
     // Honolulu keeps -10:00 all year, so 21:29 to 22:00 there is 07:29 to 08:00 UTC on the day after: the
     // plan made on a Monday evening in Honolulu is Tuesday's London plan.

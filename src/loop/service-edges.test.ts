@@ -258,7 +258,8 @@ test('Spec schedule: a US plan admitted just before London midnight on 24 Dec is
 test('Spec schedule: a UK plan admitted just before London midnight is written for that date, and the next day still gets its own', async () => {
   const state = { nowMs: Date.parse('2026-12-08T23:59:00.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
   const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
-  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, ukTime: '23:30' } };
+  // A 30-minute window from 23:30 ends at London midnight, so 23:59 is its last minute.
+  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, ukTime: '23:30', windowMinutes: 30 } };
   let plannerRuns = 0;
   const runPlanner: TradingServiceOptions['runPlanner'] = async options => {
     plannerRuns++;
