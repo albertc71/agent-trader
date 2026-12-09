@@ -415,6 +415,28 @@ test('Spec tick moment: a breakout first seen by a tick\'s own poll is bought in
     });
 });
 
+// Intent: every trading-loop tick that falls 30 s after the previous quote read finds the quote job due,
+// so each tick decides on a quote its own poll just read.
+test('Spec quote timing: on a first start, the tick 30 s after the first reads quotes and buys the breakout at the ask its own poll read', async () => {
+  // The first tick's quotes wait for the open-flag search. Every eToro answer arrives a second after it
+  // is asked, about as long as the search round for a ten-stock watchlist takes.
+  const clock = { nowMs: Date.parse('2026-12-07T15:00:00.000Z') };
+  const quote = { ask: 201.5 };
+  const orders: { limitRate: number }[] = [];
+  const broker = timedBroker({ clock, delay: () => 1_000, ask: () => quote.ask, isOpen: () => true, priorHigh: () => 202, orders });
+  await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null, extra: { jevScreener: chartJev() } },
+    async ({ service, plannerStore }) => {
+      plannerStore.savePlan(AAPL_BREAKOUT_PLAN);
+      await service.tick();
+      assert.deepEqual(orders.map(order => order.limitRate), []);
+
+      clock.nowMs = Date.parse('2026-12-07T15:00:30.000Z');
+      quote.ask = 205.4;
+      await service.tick();
+      assert.deepEqual(orders.map(order => order.limitRate), [205.4]);
+    });
+});
+
 // Intent: on New York exchange holidays and early-close days no US buy goes out outside that day's actual
 // trading hours. eToro calls AAPL tradable throughout, as its live search did after New York's close on
 // 7 Dec 2026; NYSE closes at 13:00 on Thursday 24 Dec 2026 and all day on Friday 25 Dec.
