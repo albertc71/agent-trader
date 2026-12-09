@@ -392,15 +392,15 @@ export function createTradingService(options: TradingServiceOptions) {
     };
   }
 
-  function schedulePlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger) {
+  function schedulePlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string) {
     if (plannerInFlight.has(market)) return;
-    const p = runPlanForMarket(market, trigger)
+    const p = runPlanForMarket(market, trigger, date)
       .then(() => undefined)
       .finally(() => { plannerInFlight.delete(market); });
     plannerInFlight.set(market, p);
   }
 
-  async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger) {
+  async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string) {
     const now = nowDate();
     const marketStocks = stocks.filter(s => (market === 'uk' ? s.market === 'UK' : s.market === 'US'));
     const snapshots = marketStocks.map(s => buildSnapshot(marketStore, s, now));
@@ -416,6 +416,7 @@ export function createTradingService(options: TradingServiceOptions) {
         readLlmKey,
         spendCap,
         now: nowDate,
+        date,
       });
       loopStore.logEvent(
         now.toISOString(),
@@ -769,7 +770,9 @@ export function createTradingService(options: TradingServiceOptions) {
 
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
         for (const market of pausedFor ? [] : dueScheduledMarkets(plannerStore, plannerConfig, now)) {
-          schedulePlanForMarket(market, 'scheduled');
+          // A US plan is written for the London date whose NYSE session was checked open, even when the
+          // planner reads the clock after midnight; London's plan keeps reading its own date.
+          schedulePlanForMarket(market, 'scheduled', market === 'us' ? londonDate(now) : undefined);
         }
 
         // 4. Build current snapshots & run Jev screening.
