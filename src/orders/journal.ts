@@ -211,9 +211,13 @@ export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>):
   return null;
 }
 
+type OpenedFill = { price: number; units: number; conversion_rate: number; fees_usd: number };
+
 // recoverSaved: false opens the journal for reading and operator actions beside a running service,
-// whose saved intents may be mid-send and must not be turned unknown.
-export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean } = {}) {
+// whose saved intents may be mid-send and must not be turned unknown. retryMissingOpenFill: a Real
+// engine looks a listed own buy up again while its opening fill is unrecorded, because its loss
+// limits hold buys until that cost is known; Demo keeps skipping listed positions.
+export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; retryMissingOpenFill?: boolean } = {}) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
@@ -290,6 +294,11 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Opens a lookup found filled whose position eToro has not yet been seen to close. A portfolio
   // read may not show such a position yet, so a reader counts each one until a portfolio does.
+  function closedOpensWithoutFill(): Intent[] {
+    return (db.prepare(`SELECT * FROM intents i WHERE kind = 'open' AND state = 'filled-closed' AND order_id IS NOT NULL AND position_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = i.id) ORDER BY created_at, id`).all() as Record<string, any>[]).map(toIntent);
+  }
+
   function filledOpens(): Intent[] {
     return (db.prepare("SELECT * FROM intents WHERE kind = 'open' AND state IN ('filled', 'partial-terminal') ORDER BY created_at, id")
       .all() as Record<string, any>[]).map(toIntent);
@@ -341,18 +350,30 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       slippageBps = Math.round(((fill.price - payload.limitRate) / payload.limitRate) * 1_000_000) / 100;
     }
     if (intent.kind === 'close') {
-      const opened = openFillOf.get(positionId) as { price: number; units: number; conversion_rate: number; fees_usd: number } | undefined;
-      if (opened) {
-        // US dollars each side is worth at its own conversion rate; the open's fees are charged in
-        // proportion to the units this close took.
-        const proceeds = fill.units * fill.price * fill.conversionRate;
-        const cost = fill.units * opened.price * opened.conversion_rate;
-        const fees = opened.fees_usd * Math.min(1, fill.units / opened.units) + fill.feesUsd;
-        realizedPnlCents = Math.round((proceeds - cost - fees) * 100);
-      }
+      const opened = openFillOf.get(positionId) as OpenedFill | undefined;
+      if (opened) realizedPnlCents = closePnlCents(fill, opened);
     }
     insertFill.run(intent.id, intent.kind, intent.orderId, positionId, instrument, fill.price, fill.units, fill.conversionRate,
       fill.feesUsd, fill.at, slippageBps, realizedPnlCents, stamp());
+    if (intent.kind === 'open') {
+      // A close recorded before its opening fill (one whose first answer had no conversion rate)
+      // was kept with an unknown result; it is valued now, once, on its own row.
+      const opened = openFillOf.get(positionId) as OpenedFill | undefined;
+      if (!opened) return;
+      for (const row of unvaluedClosesOf.all(positionId) as { id: number; price: number; units: number; conversion_rate: number; fees_usd: number }[]) {
+        setClosePnl.run(closePnlCents({ price: row.price, units: row.units, conversionRate: row.conversion_rate, feesUsd: row.fees_usd }, opened), row.id);
+      }
+    }
+  }
+  const unvaluedClosesOf = db.prepare("SELECT rowid AS id, price, units, conversion_rate, fees_usd FROM fills WHERE kind = 'close' AND position_id = ? AND realized_pnl_cents IS NULL");
+  const setClosePnl = db.prepare('UPDATE fills SET realized_pnl_cents = ? WHERE rowid = ? AND realized_pnl_cents IS NULL');
+  // US dollars each side is worth at its own conversion rate; the open's fees are charged in
+  // proportion to the units this close took.
+  function closePnlCents(fill: Pick<Fill, 'price' | 'units' | 'conversionRate' | 'feesUsd'>, opened: OpenedFill) {
+    const proceeds = fill.units * fill.price * fill.conversionRate;
+    const cost = fill.units * opened.price * opened.conversion_rate;
+    const fees = opened.fees_usd * Math.min(1, fill.units / opened.units) + fill.feesUsd;
+    return Math.round((proceeds - cost - fees) * 100);
   }
 
   function fills(limit = 50): FillRow[] {
@@ -539,15 +560,14 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       }
     }
     // A filled open whose position the portfolio does not show may be one eToro has not listed yet
-    // or one already closed; only the order's own lookup answering closed ends it. A listed one is
-    // looked up again only while its opening fill is unrecorded (an answer with no conversion rate),
-    // because the loss limits hold buys until that cost is known.
+    // or one already closed; only the order's own lookup answering closed ends it. With
+    // retryMissingOpenFill, a listed one is looked up again only while its opening fill is unrecorded.
     for (const intent of filledOpens()) {
       if (!intent.orderId) continue;
       const payload = intent.payload as Record<string, any>;
       try {
         const listed = (await loadPortfolio()).positions.some(position => position.positionId === intent.positionId);
-        if (listed && hasFill.get(intent.id)) continue;
+        if (listed && (!options.retryMissingOpenFill || hasFill.get(intent.id))) continue;
         const result = await lookupOwnOpen(broker, intent.orderId, payload);
         if (listed) {
           if ((result.state === 'filled' || result.state === 'partial-terminal') && result.fill && result.positionId === intent.positionId) {
@@ -558,6 +578,16 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           if (result.fill) recordFill(get(intent.id)!, result.positionId, result.fill);
         }
       } catch { /* it stays filled, and stays counted, until a later round */ }
+    }
+    // An own buy found closed before its opening fill was readable keeps being looked up until the
+    // fill is recorded, which also values any close of it recorded meanwhile.
+    if (options.retryMissingOpenFill) {
+      for (const intent of closedOpensWithoutFill()) {
+        try {
+          const result = await lookupOwnOpen(broker, intent.orderId!, intent.payload as Record<string, any>);
+          if (result.state === 'filled-closed' && result.fill && result.positionId === intent.positionId) recordFill(intent, result.positionId, result.fill);
+        } catch { /* it keeps its unknown cost until a later round */ }
+      }
     }
     // The venue's history is read only while a position it closed lacks its close record, and is
     // matched by position number. A position the history does not list yet waits for a later round.

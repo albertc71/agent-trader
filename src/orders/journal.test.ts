@@ -185,10 +185,12 @@ test("Spec fills: a London buy settles from eToro's live lookups with its fill i
 });
 
 // Intent: the approved Real loss limits measure the bot's own book from verified fill cost, and a
-// hold on an unknown cost clears once eToro supplies it (review of the Real engine). eToro's first
-// answer for a listed London buy carries no conversion rate; a later one carries it.
-test("Spec fills: a listed buy whose first answer had no conversion rate is looked up again until its fill is recorded, then no more", async t => {
-  const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
+// hold on an unknown cost clears once eToro supplies it; Demo, which has no such hold, keeps its
+// reads as they were (review of the Real engine). eToro's first answer for a listed London buy
+// carries no conversion rate; a later one carries it.
+test("Spec fills: on Real, a listed buy whose first answer had no conversion rate is looked up again until its fill is recorded, then no more; Demo does not look it up again", async t => {
+  const dir = tempDir(t);
+  const journal = openJournal(join(dir, 'journal.sqlite'), undefined, { retryMissingOpenFill: true });
   const { orderId, instrumentId, symbol, ...sent } = RECORDED_LONDON_ORDER;
   const complete = recordedLondonOpenLookup as Record<string, any>;
   const [execution] = complete.positionExecutions;
@@ -223,6 +225,56 @@ test("Spec fills: a listed buy whose first answer had no conversion rate is look
   before = asked;
   await journal.reconcile(lookups);
   assert.equal(asked - before, 0, 'once the fill is recorded, a listed position is not looked up again');
+  journal.close();
+
+  const demo = openJournal(join(dir, 'demo.sqlite'));
+  lookup = { ...complete, positionExecutions: [{ ...execution, openingData: openingWithoutRate }] };
+  await demo.submitOpen({ open: async () => ({ orderId }) }, { symbol, instrument: 'etoro:2013', ...sent });
+  await demo.reconcile(lookups);
+  lookup = complete;
+  before = asked;
+  await demo.reconcile(lookups);
+  assert.equal(asked - before, 0, 'Demo does not look a listed position up again');
+  assert.deepEqual(demo.fills(), []);
+  demo.close();
+});
+
+// Intent: the approved Real loss limits count each own close's known result exactly once (review of
+// the Real engine). eToro's first answer for the AAPL buy carried no conversion rate, the bot's close
+// filled before a later answer carried it, and the close is then valued from both fills.
+test("Spec fills: on Real, a full close recorded before its buy's cost was readable is valued once that cost arrives, and counted once", async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'), undefined, { retryMissingOpenFill: true });
+  const withoutRate = structuredClone(recordedOpenLookup) as Record<string, any>;
+  delete withoutRate.positionExecutions[0].openingData.avgConversionRate;
+  let lookup: Record<string, any> = withoutRate;
+  let asked = 0;
+  const lookups: Lookups = {
+    lookupOpen: async expected => { asked += 1; return parseOpenLookup(lookup, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }); },
+    lookupClose: async orderId => parseCloseLookup(recordedCloseLookup, orderId),
+    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: [] }),
+    closedPositions: async () => [],
+  };
+  const buy = await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
+    { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
+  await journal.reconcile(lookups);
+  const close = await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
+  await journal.reconcile(lookups);
+  assert.equal(journal.get(buy.id)!.state, 'filled-closed');
+  assert.equal(journal.get(close.id)!.state, 'closed');
+  assert.deepEqual(journal.fills().map(row => [row.kind, row.realizedPnlCents]), [['close', null]]);
+  assert.equal(journal.realizedPnlCents(), null);
+
+  lookup = recordedOpenLookup;
+  await journal.reconcile(lookups);
+  // 0.25 x (235.69 - 236.44) = -US$0.1875, which rounds to -19 cents, as the recorded close of this buy.
+  assert.deepEqual(journal.fills().map(row => [row.kind, row.realizedPnlCents]), [['close', -19], ['open', null]]);
+  assert.equal(journal.realizedPnlCents(), -19);
+
+  const before = asked;
+  await journal.reconcile(lookups);
+  assert.equal(asked - before, 0, "once the buy's fill is recorded it is not looked up again");
+  assert.equal(journal.realizedPnlCents(), -19);
+  assert.equal(journal.fills().length, 2);
   journal.close();
 });
 
