@@ -156,6 +156,45 @@ test('Spec snapshot: a London stock with no instrument id yet reads unknown at 1
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+// Intent: a London stock's snapshot follows LSE's real hours. On the 24 Dec 2026 half day the session ends at
+// 12:30, so the 12:25 bar counts and neither the 12:30 closing-auction bar nor a trade at 12:40 does; on
+// Tuesday 29 Dec, the next regular day after the 25 and 28 Dec holidays, the volume history counts the half
+// day as a whole session of 08:00 to 12:30 and leaves out bars sent on the 28 Dec holiday. London is on GMT.
+// Prices sit at VOD.L's level in the fixture (around 69 to 71), volumes at a few hundred thousand shares a
+// 5-minute bar, with millions in the closing auction.
+test('Spec snapshot: on the 24 Dec half day a London session ends with the 12:25 bar, and on 29 Dec the volume history counts the half day but not the holiday', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  const cents = (value: number) => Math.round(value * 100) / 100;
+  const slots = (date: string, count: number, bar: (slot: number) => Omit<Candle, 'fromDate'>) =>
+    Array.from({ length: count }, (_, slot) => ({ fromDate: new Date(Date.parse(`${date}T08:00:00Z`) + slot * 300_000).toISOString(), ...bar(slot) }));
+  const ordinary = () => ({ open: 69.8, high: 69.85, low: 69.75, close: 69.8, volume: 600_000 });
+  try {
+    store.putInstrument('VOD.L', 7078, 'Vodafone Group PLC', '2026-12-21T07:55:00.000Z');
+    for (const date of ['2026-12-21', '2026-12-22', '2026-12-23']) store.putCandles(7078, 'FiveMinutes', slots(date, 102, ordinary), `${date}T16:35:00.000Z`);
+    // 08:00 to 12:25 rising a penny a bar, then the 12:30 closing auction and a 12:35 bar after the close.
+    const halfDay = slots('2026-12-24', 56, slot => {
+      if (slot === 54) return { open: 70.6, high: 70.9, low: 70.55, close: 70.85, volume: 5_000_000 };
+      if (slot === 55) return { open: 70.85, high: 70.95, low: 70.8, close: 70.9, volume: 20_000 };
+      const open = cents(70 + slot * 0.01);
+      return { open, high: cents(open + 0.05), low: cents(open - 0.05), close: open, volume: 400_000 };
+    });
+    store.putCandles(7078, 'FiveMinutes', halfDay, '2026-12-24T12:44:30.000Z');
+    store.putRates([{ instrumentId: 7078, ask: 71.25, bid: 71.15, lastExecution: 71.2, date: '2026-12-24T12:40:00.000Z' }], '2026-12-24T12:40:05.000Z');
+    const halfDaySnapshot = buildSnapshot(store, { symbol: 'VOD.L', market: 'UK' }, new Date('2026-12-24T12:45:00.000Z'));
+    const i = halfDaySnapshot.indicators!;
+    // The 12:25 bar is slot 53: high 70.53 + 0.05. 54 bars of 400,000 from 08:00 to 12:25, 270 minutes.
+    assert.deepEqual([halfDaySnapshot.session, i.sessionOpen, i.sessionHigh, i.sessionLow, i.volumeToday, i.minutesSinceOpen, i.sessionComplete],
+      ['closed', 70, 70.58, 69.95, 21_600_000, 270, true]);
+
+    store.putCandles(7078, 'FiveMinutes', slots('2026-12-28', 102, () => ({ open: 70, high: 70, low: 70, close: 70, volume: 1_000 })), '2026-12-28T16:35:00.000Z');
+    store.putCandles(7078, 'FiveMinutes', slots('2026-12-29', 24, ordinary), '2026-12-29T10:00:20.000Z');
+    const next = buildSnapshot(store, { symbol: 'VOD.L', market: 'UK' }, new Date('2026-12-29T10:00:30.000Z')).indicators!;
+    // Three sessions of 102 bars of 600,000 and the half day's 21,600,000: (3 x 61,200,000 + 21,600,000) / 4.
+    assert.deepEqual([next.volumeDays, next.averageVolume20, next.volumeToday], [4, 51_300_000, 14_400_000]);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('Spec snapshot: a quote stamped well after it was read has a broken time and is not fresh', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));
