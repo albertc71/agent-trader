@@ -20,7 +20,7 @@ import { costsFor, parseAssumptions } from '../src/lab/venues.ts';
 import { createLlmCaller } from '../src/llm/caller.ts';
 import { loadLlmConfig, requireRoutes } from '../src/llm/config.ts';
 import { credentialKeyReader } from '../src/llm/keys.ts';
-import { createEdgar, OtherIssuerForm4Error, SEC_ARCHIVE_HOST, SEC_HOST, SEC_SUBMISSIONS_MAX_BYTES } from '../src/news/edgar.ts';
+import { createEdgar, createSubmissionsGetter, OtherIssuerForm4Error, SEC_ARCHIVE_HOST } from '../src/news/edgar.ts';
 import type { EightKEvent } from '../src/news/eightk.ts';
 import { clusters, DEFAULT_CLUSTER_RULE, purchases, withoutAmended } from '../src/news/form4.ts';
 import type { Form4Filing } from '../src/news/form4.ts';
@@ -84,7 +84,7 @@ switch (command) {
     const days = Number(values.days);
     if (!Number.isInteger(days) || days < 1 || days > 365) throw new Error('--days must be 1 to 365');
     const since = new Date(Date.now() - days * 86_400_000);
-    const edgar = createEdgar({ getJson: createJsonGetter({ hosts: [SEC_HOST], maxBytes: SEC_SUBMISSIONS_MAX_BYTES }), getText: createTextGetter({ hosts: [SEC_ARCHIVE_HOST] }), contactUserAgent: secContact() });
+    const edgar = createEdgar({ getJson: createSubmissionsGetter(), getText: createTextGetter({ hosts: [SEC_ARCHIVE_HOST] }), contactUserAgent: secContact() });
     const filings: Form4Filing[] = [];
     const eightKs: EightKEvent[] = [];
     const failures: string[] = [];

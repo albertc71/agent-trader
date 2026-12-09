@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createEdgar, form4XmlUrl, OtherIssuerForm4Error, parseSubmissions, SEC_HOST, SEC_SUBMISSIONS_MAX_BYTES, SEC_USER_AGENT, SecContactMissingError } from './edgar.ts';
+import { createEdgar, createSubmissionsGetter, form4XmlUrl, OtherIssuerForm4Error, parseSubmissions, SEC_HOST, SEC_USER_AGENT, SecContactMissingError } from './edgar.ts';
 import { createJsonGetter } from './http.ts';
 import { manualClock, scriptedRequest } from '../broker/test-request.ts';
 
@@ -104,7 +104,7 @@ test('Spec Form 4 fetch: the request carries the contact, and a filing naming an
   await assert.rejects(edgar.form4({ ...GME_FILING, form: '8-K' }), /not a Form 4/);
 });
 
-test('Spec filings: a submissions answer as large as the JPMorgan one is read, though the default feed limit refuses it', async () => {
+test('Spec filings: the submissions getter reads an answer as large as the JPMorgan one, which the default feed limit refuses', async () => {
   const recent = apple.filings.recent as Record<string, unknown[]>;
   const repeated = (copies: number) => JSON.stringify({ ...apple, filings: { recent: Object.fromEntries(Object.entries(recent).map(([key, list]) => [key, Array.from({ length: copies }, () => list).flat()])) } });
   const perCopy = repeated(2).length - repeated(1).length;
@@ -113,6 +113,6 @@ test('Spec filings: a submissions answer as large as the JPMorgan one is read, t
   const { request } = scriptedRequest(() => ({ status: 200, body }));
   const url = new URL(`https://${SEC_HOST}/submissions/CIK0000320193.json`);
   await assert.rejects(createJsonGetter({ hosts: [SEC_HOST], request })(url, {}), /larger than 4 MB/);
-  const read = await createJsonGetter({ hosts: [SEC_HOST], request, maxBytes: SEC_SUBMISSIONS_MAX_BYTES })(url, {});
+  const read = await createSubmissionsGetter(request)(url, {});
   assert.equal(parseSubmissions(read, AAPL, '2026-11-25').length, 5 * copies);
 });

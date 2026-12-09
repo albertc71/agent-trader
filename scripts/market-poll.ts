@@ -23,7 +23,7 @@ import { runMarketPoll } from '../src/market/providers.ts';
 import type { PollMode } from '../src/market/providers.ts';
 import { createJsonGetter } from '../src/news/http.ts';
 import { createFinnhub, FINNHUB_HOST } from '../src/news/finnhub.ts';
-import { createEdgar, SEC_HOST } from '../src/news/edgar.ts';
+import { createEdgar, createSubmissionsGetter } from '../src/news/edgar.ts';
 import { WATCHLIST } from '../src/watchlist.ts';
 
 const { values } = parseArgs({ options: { minutes: { type: 'string', default: '5' }, db: { type: 'string', default: 'data/market.sqlite' },
@@ -48,7 +48,7 @@ const make = {
   },
   finnhub: (key: string) => createFinnhub({ getJson: createJsonGetter({ hosts: [FINNHUB_HOST] }), key }),
   edgar: () => {
-    const secGet = createJsonGetter({ hosts: [SEC_HOST] });
+    const secGet = createSubmissionsGetter();
     return createEdgar({ getJson: (url, headers) => { secStarts.push({ at: new Date().toISOString(), path: url.pathname, userAgent: headers['user-agent'] ?? '' }); return secGet(url, headers); } });
   },
 };
