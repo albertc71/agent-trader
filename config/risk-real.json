@@ -1,0 +1,32 @@
+{
+  "quoteMaxAgeSeconds": 60,
+  "buyRatings": ["Buy", "Overweight"],
+  "entryMatchMin": 0.8,
+  "invalidatedMax": 0.3,
+  "newsBlockScore": 0.7,
+  "newsBlockMinutes": 30,
+  "escalateScore": 0.7,
+  "maxEscalationsPerDay": 4,
+  "perStockPct": 25,
+  "grossPct": 100,
+  "maxPositions": 3,
+  "dayLossPausePct": 10,
+  "drawdownHalvePct": 5,
+  "drawdownHaltPct": 10,
+  "leverage": 1,
+  "limitBandPct": 10,
+  "stopLossPct": 2,
+  "takeProfitPct": 4,
+  "maxOrdersPerDay": 20,
+  "aiDailySpendCapUsd": 3,
+  "real": {
+    "maxOrderCents": 5000,
+    "maxOpenCents": 25000,
+    "dayLossPauseCents": 2500,
+    "approvalsRequired": 10,
+    "approvalExpiryMinutes": 10,
+    "maxSpreadPct": 0.5,
+    "maxTotalCostPct": 1,
+    "rejectionsToHalt": 5
+  }
+}

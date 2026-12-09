@@ -108,6 +108,18 @@ export type CloseState =
   | { state: 'rejected' | 'cancelled'; executed: false }
   | { state: 'filled'; positionId: number; remainingUnits: 0 | 1; fill?: Fill };
 
+// What the venue says one buy would cost before it is sent: each charge by the venue's own name for
+// it (such as marketSpread or sdrt), as an amount of money in its currency, never a percentage.
+export interface CostCharge {
+  kind: string;
+  amount: number;
+  currency: string;
+}
+
+export interface CostQuote {
+  charges: CostCharge[];
+}
+
 // Why a position the venue reports closed was closed: at or past its stop loss, at or past its take
 // profit, or neither, as when a person closes it in the venue's own app.
 export type VenueExit = 'stop-loss' | 'take-profit' | 'other';
@@ -182,7 +194,7 @@ export interface VenueCapabilities {
   // The most bars one candles request returns.
   historyBarCap: number;
   // Requests a minute: order writes and eligibility in trading, everything else in data.
-  rateBudgets: { trading: number; data: number };
+  rateBudgets: { trading: number; data: number; costs?: number };
   account: 'paper' | 'real';
 }
 
@@ -253,4 +265,6 @@ export interface BrokerAdapter<Native = number> {
   instruments(ids: readonly Native[]): Promise<Record<string, unknown>[]>;
   rates(ids: readonly Native[]): Promise<Rate<Native>[]>;
   candles(id: Native, interval: CandleInterval, count: number): Promise<CandleReply>;
+  // What the venue says a buy would cost, where it answers that before an order; absent otherwise.
+  quoteCosts?(order: OpenOrder): Promise<CostQuote>;
 }

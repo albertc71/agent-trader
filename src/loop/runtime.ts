@@ -1,11 +1,17 @@
 // Builds the trading service the way npm start and the desktop app both run it: one engine lock per
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { claimStore } from '../environment.ts';
+import type { Environment } from '../environment.ts';
+import { loadRealRiskConfig } from '../real/config.ts';
+import { openRealStore } from '../real/store.ts';
+import { parseCostQuote } from '../broker/adapters/etoro/broker.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { Entry } from '@napi-rs/keyring';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
-import { ETORO_VENUE, etoroInstrumentId, etoroKey } from '../broker/adapters/etoro/venue.ts';
+import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import type { BrokerAdapter } from '../broker/adapter.ts';
 import type { Clock } from '../broker/budget.ts';
@@ -27,15 +33,15 @@ import { openPlannerStore } from '../planner/store.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import { loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
-import { createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../secrets.ts';
+import { checkRealKeys, createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../secrets.ts';
 import { loadLlmConfig } from '../llm/config.ts';
 import { DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
 import { credentialKeyReader } from '../llm/keys.ts';
 
 export class EngineLockedError extends Error {
   readonly holderPid: number | null;
-  constructor(lockPath: string, holderPid: number | null) {
-    super(`Another trading engine already runs on this data folder: ${lockPath} is held by ${holderPid === null ? 'a process whose number could not be read' : `process ${holderPid}`}. Stop it before starting another.`);
+  constructor(lockPath: string, holderPid: number | null, what = 'Another trading engine already runs on this data folder') {
+    super(`${what}: ${lockPath} is held by ${holderPid === null ? 'a process whose number could not be read' : `process ${holderPid}`}. Stop it before starting another.`);
     this.holderPid = holderPid;
   }
 }
@@ -92,7 +98,28 @@ export interface RuntimeOptions {
   // A recorded-answers file (as scripts/start.ts --fixtures takes): no keys are read and nothing is sent.
   fixturesPath?: string;
   log?: (line: string) => void;
+  // The account the engine trades, fixed for its whole run; Demo unless given.
+  environment?: Environment;
+  // Where the one-Real-engine-per-computer lock lives; the user's home folder unless a test moves it.
+  machineLockDir?: string;
 }
+
+export const REAL_LOCK_DIR = join(homedir(), '.agent-trader', 'real-engine');
+
+// One Real engine per computer, whatever folder it is given: a second would share the account's
+// money and the open cap without seeing the first one's orders.
+function acquireMachineLock(machineLockDir: string): EngineLock {
+  mkdirSync(machineLockDir, { recursive: true });
+  try {
+    return acquireEngineLock(machineLockDir);
+  } catch (error) {
+    if (error instanceof EngineLockedError) throw new EngineLockedError(join(machineLockDir, 'engine.lock'), error.holderPid, 'A Real engine already runs on this computer');
+    throw error;
+  }
+}
+
+// The SQLite stores an engine keeps in its data folder, each stamped with its environment.
+const STORES = ['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite'];
 
 // Recorded runs write their stores into the folder they are given, so they must never be pointed at
 // the folder a live run trades from.
@@ -103,22 +130,34 @@ export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixt
 }
 
 export async function createRuntime(options: RuntimeOptions) {
-  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath = DEFAULT_SCHEDULE_CONFIG_PATH, maxOrderCents = null, fixturesPath, log = console.log } = options;
+  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, maxOrderCents = null, fixturesPath, log = console.log, environment = 'demo', machineLockDir = REAL_LOCK_DIR } = options;
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
     throw new Error('--max-order-cents must be a positive integer');
   }
   mkdirSync(dataDir, { recursive: true });
   const lock = acquireEngineLock(dataDir);
+  let machineLock: EngineLock | null;
+  try {
+    machineLock = environment === 'real' ? acquireMachineLock(machineLockDir) : null;
+  } catch (error) {
+    lock.release();
+    throw error;
+  }
   try {
     return await build();
   } catch (error) {
+    machineLock?.release();
     lock.release();
     throw error;
   }
 
   async function build() {
-    const riskConfig = loadRiskConfig(riskConfigPath);
+    // Every store is claimed for this engine's environment before any is opened, so a Real engine
+    // never writes into a Demo folder or a Demo engine into a Real one.
+    for (const name of [...STORES, ...(environment === 'real' ? ['real.sqlite'] : [])]) claimStore(join(dataDir, name), environment);
+    const realConfig = environment === 'real' ? loadRealRiskConfig(riskConfigPath) : null;
+    const riskConfig = realConfig ? realConfig.risk : loadRiskConfig(riskConfigPath);
     const plannerConfig = loadPlannerConfig(plannerConfigPath);
     // A refused config/llm.json stops the start rather than planning on routes nobody checked.
     const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig(llmConfigPath) : undefined;
@@ -136,13 +175,15 @@ export async function createRuntime(options: RuntimeOptions) {
     let plannerStoreRef: PlannerStore | null = null;
 
     if (fixturesPath) {
-      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!);
+      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment);
       ({ broker, finnhub, edgar, jevScreener } = recorded);
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
     } else {
-      const vault = createVault(Entry);
-      broker = createEtoroBroker({ send: createTransport(), vault });
+      // A Real start is refused unless every Real key is stored and none equals a Demo key.
+      if (environment === 'real') checkRealKeys(Entry);
+      const vault = createVault(Entry, environment);
+      broker = createEtoroBroker({ send: createTransport({ environment }), vault, environment });
 
       try {
         const finnhubKey = readFinnhubKey(Entry, process.env);
@@ -181,8 +222,10 @@ export async function createRuntime(options: RuntimeOptions) {
     const jevStore = openJevStore(join(dataDir, 'jev.sqlite'));
     const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'));
     const loopStore = openLoopStore(join(dataDir, 'loop.sqlite'));
+    const realStore = realConfig ? openRealStore(join(dataDir, 'real.sqlite')) : null;
     plannerStoreRef = plannerStore;
     const closeStores = () => {
+      realStore?.close();
       loopStore.close();
       plannerStore.close();
       jevStore.close();
@@ -215,6 +258,7 @@ export async function createRuntime(options: RuntimeOptions) {
         provenance: readProvenance(riskConfigPath, plannerConfigPath),
         clock: customClock,
         runPlanner: customRunPlanner,
+        real: realConfig && realStore ? { limits: realConfig.real, store: realStore } : null,
       });
     } catch (error) {
       closeStores();
@@ -227,6 +271,7 @@ export async function createRuntime(options: RuntimeOptions) {
       broker,
       marketStore,
       lock,
+      environment,
       haltFile: join(dataDir, 'HALT'),
       // Stops the loop, waits for every tick, reconcile and planner call already running, then closes
       // the stores and lets the lock go, in that order, so no write lands after its store closed.
@@ -237,6 +282,7 @@ export async function createRuntime(options: RuntimeOptions) {
             await service.flush();
             closeStores();
           } finally {
+            machineLock?.release();
             lock.release();
           }
         })();
@@ -249,7 +295,7 @@ export async function createRuntime(options: RuntimeOptions) {
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>;
 
 // Recorded eToro, news and Jev answers for a run that sends nothing, read from a --fixtures file.
-function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore) {
+function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment) {
   const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
   const clock: Clock = { now: () => fixedNowMs, sleep: async () => {} };
   // Recorded eToro lookup answers, keyed by order number, go through the same parsers as live ones.
@@ -260,7 +306,15 @@ function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore
   // each instrument by its etoro: key, as the eToro adapter does.
   const keyOf = (item: Record<string, any>) => item.instrument ?? (typeof item.instrumentId === 'number' ? etoroKey(item.instrumentId) : null);
   const broker: BrokerAdapter = {
-    ...ETORO_VENUE,
+    ...etoroVenue(environment),
+    // A recorded costs answer, keyed by symbol, read through the same parser as a live one.
+    ...(environment === 'real' ? {
+      async quoteCosts(order: { symbol: string; instrument: string }) {
+        const instrumentId = etoroInstrumentId(order.instrument as never);
+        if (instrumentId === null) throw new Error('No instrument');
+        return parseCostQuote(fx.costs?.[order.symbol], instrumentId);
+      },
+    } : {}),
     async portfolio() {
       // portfolioDelayMs answers as slowly as a real eToro call can, so a tick can still be running
       // when something else happens, such as a restart.

@@ -6,7 +6,8 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { readRouteSettings, saveRouteSettings, type RouteEdit } from "../../src/loop/route-settings.ts";
-import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
+import { createDashboardServer } from "../../src/loop/dashboard.ts";
+import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 
 type Message = { id: number; name: string; input: unknown };
 
@@ -14,6 +15,7 @@ type Message = { id: number; name: string; input: unknown };
 const { values } = parseArgs({
   args: process.argv.slice(2),
   options: {
+    env: { type: "string" },
     data: { type: "string" },
     "risk-config": { type: "string" },
     "planner-config": { type: "string" },
@@ -23,9 +25,11 @@ const { values } = parseArgs({
     fixtures: { type: "string" },
   },
 });
+const environment = parseEnvironment(values.env);
 const dataDir = values.data!;
 const paths = { plannerConfigPath: values["planner-config"]!, llmConfigPath: values["llm-config"]! };
 const options = {
+  environment,
   dataDir,
   riskConfigPath: values["risk-config"]!,
   ...paths,
@@ -47,11 +51,28 @@ let restarting: Promise<void> | null = null;
 let closingRuntime: Runtime | null = null;
 // HALT pressed while no engine was up; the next engine turns its switch on before its loop starts.
 let haltOnStart = false;
+// The Real engine's first orders are approved on its local dashboard, which checks each answer's
+// Origin, CSRF token and single-use approval token; the panel only links to it.
+let approvals: { url: string; close(): Promise<void> } | null = null;
+
+async function serveApprovals(next: Runtime): Promise<void> {
+  if (environment !== "real") return;
+  const dashboard = createDashboardServer(next.service, { environment });
+  const address = await dashboard.listen(ENVIRONMENT_DEFAULTS.real.port);
+  approvals = { url: address.url, close: () => dashboard.close() };
+}
 
 function boot(): Promise<void> {
   starting ??= (async () => {
     try {
-      runtime = await createRuntime(options);
+      const next = await createRuntime(options);
+      try {
+        await serveApprovals(next);
+      } catch (error) {
+        await next.close();
+        throw error;
+      }
+      runtime = next;
       refused = null;
       startedAt = new Date().toISOString();
       if (haltOnStart) {
@@ -74,7 +95,10 @@ async function shutdown(): Promise<void> {
   await starting;
   closingRuntime = runtime;
   runtime = null;
+  const closingApprovals = approvals;
+  approvals = null;
   try {
+    await closingApprovals?.close();
     await closingRuntime?.close();
   } finally {
     closingRuntime = null;
@@ -94,6 +118,8 @@ async function state() {
     ...service.getState(),
     engine: {
       pid: process.pid,
+      environment,
+      approvalsUrl: approvals?.url ?? null,
       dataDir,
       lockPath: lock.path,
       venue: broker.venue,

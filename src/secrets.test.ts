@@ -2,7 +2,7 @@
 // read and write pairs separate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFinnhubKey, copyTypesafeKey, createVault, readFinnhubKey, readTypesafeKey, storeFinnhubKey, storeKeys, storeTypesafeKey } from './secrets.ts';
+import { checkRealKeys, copyFinnhubKey, copyTypesafeKey, createVault, readFinnhubKey, readTypesafeKey, storeFinnhubKey, storeKeys, storeTypesafeKey } from './secrets.ts';
 
 const NAMES = ['etoro-demo-read-api-key', 'etoro-demo-read-user-key', 'etoro-demo-write-api-key', 'etoro-demo-write-user-key'];
 
@@ -98,4 +98,49 @@ test('Spec TypeSafe key: stored in its own agent-trader entry, read back, and an
   assert.equal(store.get('agent-trader/typesafe-api-key'), 'example-copied-key');
   assert.equal(copyTypesafeKey(Entry, undefined).code, 2);
   assert.equal(copyTypesafeKey(Entry, ' bad').code, 3);
+});
+
+// Intent: the Real engine's goal - Real Read and Write keys get their own Credential Manager entries;
+// start is refused when a Real key equals a Demo key; no environment variable overrides an eToro key.
+const REAL_KEYS = { readApi: 'example-public-key', readUser: 'example-real-read-key', writeApi: 'example-public-key', writeUser: 'example-real-write-key' };
+const REAL_NAMES = ['etoro-real-read-api-key', 'etoro-real-read-user-key', 'etoro-real-write-api-key', 'etoro-real-write-user-key'];
+
+test('Spec Real keys: the Real pairs have their own entries and a Real vault reads only those', async () => {
+  const { Entry, store } = memoryEntries();
+  storeKeys(Entry, KEYS);
+  assert.deepEqual(storeKeys(Entry, REAL_KEYS, 'real'), REAL_NAMES);
+  assert.equal(store.get('agent-trader/etoro-demo-read-user-key'), 'example-demo-read-key');
+  const vault = createVault(Entry, 'real');
+  assert.deepEqual(await vault.read(), { app: 'example-public-key', user: 'example-real-read-key' });
+  assert.deepEqual(await vault.write(), { app: 'example-public-key', user: 'example-real-write-key' });
+  checkRealKeys(Entry);
+});
+
+test('Spec Real keys: a Real private key equal to a Demo private key is refused when stored and when the engine starts', () => {
+  const { Entry, store } = memoryEntries();
+  storeKeys(Entry, KEYS);
+  assert.throws(() => storeKeys(Entry, { ...REAL_KEYS, writeUser: KEYS.writeUser }, 'real'), /equals a Demo/);
+  assert.throws(() => storeKeys(Entry, { ...REAL_KEYS, readUser: KEYS.writeUser }, 'real'), /equals a Demo/);
+  assert.equal(store.has('agent-trader/etoro-real-read-user-key'), false);
+  // Keys put in the entries by another route are refused when the Real engine starts.
+  store.set('agent-trader/etoro-real-read-api-key', 'example-public-key');
+  store.set('agent-trader/etoro-real-read-user-key', KEYS.readUser);
+  store.set('agent-trader/etoro-real-write-api-key', 'example-public-key');
+  store.set('agent-trader/etoro-real-write-user-key', 'example-real-write-key');
+  assert.throws(() => checkRealKeys(Entry), /equals a Demo/);
+  store.delete('agent-trader/etoro-real-write-user-key');
+  assert.throws(() => checkRealKeys(Entry), /etoro-real-write-user-key is missing/);
+});
+
+test('Spec Real keys: an eToro environment variable never takes the place of a stored key', async () => {
+  const { Entry } = memoryEntries();
+  storeKeys(Entry, REAL_KEYS, 'real');
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { ETORO_REAL_READ_PRIVATE_KEY: 'example-variable-key', ETORO_REAL_WRITE_PRIVATE_KEY: 'example-variable-key-2', ETORO_DEMO_READ_KEY: 'example-variable-key-3' });
+    assert.deepEqual(await createVault(Entry, 'real').read(), { app: 'example-public-key', user: 'example-real-read-key' });
+    await assert.rejects(createVault(Entry, 'demo').read(), /etoro-demo-read-api-key is missing/);
+  } finally {
+    for (const key of ['ETORO_REAL_READ_PRIVATE_KEY', 'ETORO_REAL_WRITE_PRIVATE_KEY', 'ETORO_DEMO_READ_KEY']) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
+  }
 });

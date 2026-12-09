@@ -1,19 +1,23 @@
 // Starts agent-trader as one foreground service on 127.0.0.1: scheduler, eToro and news pollers,
 // Jev lane, planner, strategy rules, sizer, risk engine, broker adapter, SQLite journal, minute
 // reconciliation, and the local dashboard. Nothing starts at sign-in or runs in the background.
+// --env picks the account for the whole run: demo, the default, or real, which keeps its own data
+// folder (data-real), port (3001), risk config (config/risk-real.json) and eToro keys.
 import { parseArgs } from 'node:util';
 import { createDashboardServer } from '../src/loop/dashboard.ts';
 import { assertFixturesDataDir, createRuntime, EngineLockedError } from '../src/loop/runtime.ts';
 import { DEFAULT_LLM_CONFIG_PATH } from '../src/llm/config.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH } from '../src/planner/config.ts';
 import { DEFAULT_CONFIG_PATH } from '../src/risk/config.ts';
-import { DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
+import { DEFAULT_REAL_CONFIG_PATH } from '../src/real/config.ts';
+import { ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, parseEnvironment } from '../src/environment.ts';
 
 const { values } = parseArgs({
   options: {
-    data: { type: 'string', default: 'data' },
-    port: { type: 'string', default: process.env.PORT ?? '3000' },
-    'risk-config': { type: 'string', default: DEFAULT_CONFIG_PATH },
+    env: { type: 'string' },
+    data: { type: 'string' },
+    port: { type: 'string' },
+    'risk-config': { type: 'string' },
     'planner-config': { type: 'string', default: DEFAULT_PLANNER_CONFIG_PATH },
     'schedule-config': { type: 'string', default: DEFAULT_SCHEDULE_CONFIG_PATH },
     'max-order-cents': { type: 'string' },
@@ -21,34 +25,41 @@ const { values } = parseArgs({
   },
 });
 
-const port = Number(values.port);
+const environment = parseEnvironment(values.env);
+const defaults = ENVIRONMENT_DEFAULTS[environment];
+
+// PORT moves only the Demo engine, as it always has, so a Real engine never takes the Demo port by
+// an environment variable left set.
+const port = Number(values.port ?? (environment === 'demo' ? process.env.PORT : undefined) ?? defaults.port);
 if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error('--port must be an integer from 0 to 65535');
 }
 
-const dataDir = values.data;
-assertFixturesDataDir(dataDir, 'data', values.fixtures);
+const dataDir = values.data ?? defaults.dataDir;
+assertFixturesDataDir(dataDir, defaults.dataDir, values.fixtures);
 
-// Takes data/engine.lock first: a second engine on the same data folder, such as the desktop app's,
-// is refused here, naming the process that holds it.
+// Takes the data folder's engine.lock first, and for Real the computer's one Real lock: a second
+// engine on the same folder, such as the desktop app's, or a second Real engine anywhere, is refused
+// here, naming the process that holds it.
 const runtime = await createRuntime({
+  environment,
   dataDir,
-  riskConfigPath: values['risk-config'],
+  riskConfigPath: values['risk-config'] ?? (environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : DEFAULT_CONFIG_PATH),
   plannerConfigPath: values['planner-config'],
   llmConfigPath: DEFAULT_LLM_CONFIG_PATH,
   scheduleConfigPath: values['schedule-config'],
   maxOrderCents: values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null,
   fixturesPath: values.fixtures,
 }).catch((error: unknown) => {
-  if (!(error instanceof EngineLockedError)) throw error;
+  if (!(error instanceof EngineLockedError) && !(error instanceof EnvironmentMismatchError)) throw error;
   console.error(error.message);
   process.exit(1);
 });
 const { service } = runtime;
 
-const dashboard = createDashboardServer(service);
+const dashboard = createDashboardServer(service, { environment });
 const address = await dashboard.listen(port);
-console.log(`agent-trader dashboard listening on ${address.url}`);
+console.log(`agent-trader ${defaults.label} dashboard listening on ${address.url}`);
 console.log(`Kill switch off code for this run: ${dashboard.offCode}`);
 
 let stopping = false;

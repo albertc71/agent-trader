@@ -12,6 +12,8 @@ declare global {
 
 export type EngineInfo = {
   pid: number
+  environment: "demo" | "real"
+  approvalsUrl: string | null
   dataDir: string
   lockPath: string
   venue: string

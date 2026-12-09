@@ -577,8 +577,34 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return (db.prepare('SELECT * FROM intents ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?').all(limit) as Record<string, any>[]).map(toIntent);
   }
 
+  // The positions this journal's own opens filled into, each with the instrument its order named.
+  // These, and nothing else in the account, are the positions an engine opened itself.
+  function ownedPositions(): { intentId: string; positionId: number; instrument: InstrumentKey }[] {
+    const rows = db.prepare("SELECT * FROM intents WHERE kind = 'open' AND position_id IS NOT NULL ORDER BY created_at, id").all() as Record<string, any>[];
+    return rows.map(toIntent).flatMap(intent => {
+      const instrument = intentInstrument(intent.payload);
+      return instrument === null || intent.positionId === null ? [] : [{ intentId: intent.id, positionId: intent.positionId, instrument }];
+    });
+  }
+
+  // Opens created at or after since, newest first.
+  function opensSince(since: string, limit = 100): Intent[] {
+    return (db.prepare("SELECT * FROM intents WHERE kind = 'open' AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?").all(since, limit) as Record<string, any>[]).map(toIntent);
+  }
+
+  // Every open this journal holds, whatever its state.
+  const openCount = () => (db.prepare("SELECT COUNT(*) AS n FROM intents WHERE kind = 'open'").get() as { n: number }).n;
+
+  // The realized result in US cents of every close the journal recorded, its own fills and the
+  // venue's closes alike; a fill whose result could not be worked out adds nothing.
+  function realizedPnlCents(): number {
+    const own = (db.prepare("SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n FROM fills WHERE kind = 'close'").get() as { n: number }).n;
+    const venue = (db.prepare('SELECT COALESCE(SUM(realized_pnl_cents), 0) AS n FROM venue_closes').get() as { n: number }).n;
+    return own + venue;
+  }
+
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills,
-    awaitingCloseRecord, tradeHistory, openedAt, operatorResolve, operatorActions, events, close: () => db.close() };
+    awaitingCloseRecord, operatorResolve, operatorActions, events, ownedPositions, opensSince, openCount, realizedPnlCents, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;

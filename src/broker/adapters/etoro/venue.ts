@@ -1,6 +1,7 @@
 // What eToro offers as this adapter drives it, and what a round trip costs there.
 import { instrumentKey, parseInstrumentKey } from '../../adapter.ts';
 import type { BrokerAdapter, InstrumentKey, VenueCapabilities, VenueCostModel } from '../../adapter.ts';
+import type { Environment } from '../../../environment.ts';
 import { DEFAULT_LIMITS } from './transport.ts';
 
 export const ETORO = 'etoro';
@@ -28,9 +29,12 @@ export const ETORO_CAPABILITIES: VenueCapabilities = Object.freeze({
   // Measured on Demo: one candles request returns at most 1,000 bars.
   historyBarCap: 1000,
   rateBudgets: Object.freeze({ ...DEFAULT_LIMITS }),
-  // Every route on the allowlist in routes.ts is a Demo route.
+  // The Demo engine's allowlist in routes.ts holds Demo routes only.
   account: 'paper',
 });
+
+// The Real engine's venue: the same orders, sent on the Real account's routes.
+export const ETORO_REAL_CAPABILITIES: VenueCapabilities = Object.freeze({ ...ETORO_CAPABILITIES, account: 'real' });
 
 // For a UK-resident account, as this app's is: no commission on real, unleveraged shares, and the
 // UK's 0.50% stamp duty reserve tax on London buys. No financing is charged on unleveraged shares.
@@ -47,3 +51,7 @@ export const ETORO_COSTS: VenueCostModel = Object.freeze({
 export const ETORO_VENUE: Pick<BrokerAdapter, 'venue' | 'capabilities' | 'costs' | 'key' | 'native'> = Object.freeze({
   venue: ETORO, capabilities: ETORO_CAPABILITIES, costs: ETORO_COSTS, key: etoroKey, native: etoroInstrumentId,
 });
+
+export function etoroVenue(environment: Environment): typeof ETORO_VENUE {
+  return environment === 'real' ? Object.freeze({ ...ETORO_VENUE, capabilities: ETORO_REAL_CAPABILITIES }) : ETORO_VENUE;
+}

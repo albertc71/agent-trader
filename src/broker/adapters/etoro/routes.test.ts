@@ -3,14 +3,14 @@
 // account's routes, is refused before it can reach the network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { budgetFor, routes } from './routes.ts';
+import { budgetFor, routes, routesFor } from './routes.ts';
 import type { Request } from './routes.ts';
 
 test('Spec allow-list: each route builder produces an allowed request in its budget', () => {
   const built = [routes.portfolio(), routes.eligibility(), routes.open(), routes.openLookup(13902598), routes.cancel(13902598),
     routes.close(3384520391), routes.closeLookup(13904638), routes.editPosition(3384520391), routes.tradeHistory('2026-12-03', 1, 100),
     routes.search('VOD.L', ['instrumentId', 'internalSymbolFull']), routes.instruments([1001, 2045]), routes.rates([1001]), routes.candles(1001, 'OneDay', 5)];
-  assert.deepEqual(built.map(budgetFor), ['data', 'trading', 'trading', 'data', 'trading', 'trading', 'data', 'data', 'data', 'data', 'data', 'data', 'data']);
+  assert.deepEqual(built.map(request => budgetFor(request)), ['data', 'trading', 'trading', 'data', 'trading', 'trading', 'data', 'data', 'data', 'data', 'data', 'data', 'data']);
 });
 
 // Seeded generator: mulberry32.
@@ -93,4 +93,14 @@ test('Formal verification (property, seed 20261205, 5000 cases): only spec route
     assert.equal(budgetFor(request), broken ? null : budget, `${request.method} ${request.path} ${JSON.stringify(request.query)}`);
   }
   assert.ok(refused > 1000 && refused < 4000);
+});
+
+// Intent: the Real engine's goal - Real routes from eToro's documentation, each in its budget; the
+// costs route has its own budget of 20 a minute, apart from orders.
+test('Spec Real allow-list: each Real route builder produces a request the Real engine allows in its budget', () => {
+  const real = routesFor('real');
+  const built = [real.portfolio(), real.eligibility(), real.costs!(), real.open(), real.openLookup(13902598), real.cancel(13902598),
+    real.close(3384520391), real.closeLookup(13904638), real.editPosition(3384520391), real.tradeHistory('2026-12-03', 1, 100)];
+  assert.deepEqual(built.map(request => budgetFor(request, 'real')), ['data', 'trading', 'costs', 'trading', 'data', 'trading', 'trading', 'data', 'data', 'data']);
+  assert.deepEqual(built.map(request => budgetFor(request, 'demo')), built.map(() => null));
 });
