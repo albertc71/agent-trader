@@ -1,7 +1,7 @@
 import type { Instrument, OpenState } from '../broker/adapter.ts';
 import type { Market } from '../watchlist.ts';
-import { localTime, REGULAR_SESSION } from './indicators.ts';
-import { tradingHours } from './calendar.ts';
+import { localTime } from './indicators.ts';
+import { REGULAR_SESSION, tradingHours } from './calendar.ts';
 import type { MarketStore, SessionFlag } from './store.ts';
 import type { SessionState } from './buckets.ts';
 

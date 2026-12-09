@@ -32,7 +32,9 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // 5: the session is open only inside the exchange's regular weekday hours, decided there by eToro's
 //    isCurrentlyTradable instead of isOpen and isExchangeOpen.
 // 6: a US session is closed on New York's holidays and from 13:00 New York on its early closes.
-export const SNAPSHOT_RULES = 6;
+// 7: intraday figures and volume history use each day's own hours: a US session's bars end at 13:00
+//    New York on its early closes, and a day the exchange does not open has no session.
+export const SNAPSHOT_RULES = 7;
 
 export interface TaggedItem {
   headline: string;

@@ -1,5 +1,6 @@
 import type { Candle } from '../broker/adapter.ts';
 import { latestAtr } from '../lab/indicators.ts';
+import { REGULAR_SESSION, tradingHours } from './calendar.ts';
 import type { Market } from '../watchlist.ts';
 import type { Observation, StoredCandle } from './store.ts';
 
@@ -8,17 +9,14 @@ import type { Observation, StoredCandle } from './store.ts';
 // Daily bars are dated by eToro at midnight UTC of their session, so a daily bar dated today is the
 // session in progress and every earlier bar is complete. eToro's US 5-minute bars run almost round
 // the clock (extended hours), while the open, the gap and volume mean the exchange's regular session,
-// so intraday figures use only 5-minute bars inside each exchange's regular hours, in its own time
-// zone. eToro's US daily volumes repeat across days and disagree with the 5-minute bars (read on
-// 5 Dec 2026), so volume is measured from regular-session 5-minute bars, which the store keeps
-// collecting; until it holds MIN_VOLUME_DAYS earlier sessions, the ratio is unknown, and the bucket for
-// Jev stays unknown until it holds VOLUME_DAYS.
+// so intraday figures use only 5-minute bars inside each exchange's hours for that day (calendar.ts),
+// in its own time zone: on an NYSE early close the session ends at 13:00 New York and counts as a
+// whole session of those hours, and a day the exchange does not open has no session. eToro's US daily
+// volumes repeat across days and disagree with the 5-minute bars (read on 5 Dec 2026), so volume is
+// measured from regular-session 5-minute bars, which the store keeps collecting; until it holds
+// MIN_VOLUME_DAYS earlier sessions, the ratio is unknown, and the bucket for Jev stays unknown until it
+// holds VOLUME_DAYS.
 
-export const REGULAR_SESSION: Readonly<Record<Market, { zone: string; open: number; close: number }>> = Object.freeze({
-  // Minutes after local midnight: Nasdaq and NYSE 09:30-16:00 New York, LSE 08:00-16:30 London.
-  US: { zone: 'America/New_York', open: 9 * 60 + 30, close: 16 * 60 },
-  UK: { zone: 'Europe/London', open: 8 * 60, close: 16 * 60 + 30 },
-});
 export const VOLUME_DAYS = 20;
 export const MIN_VOLUME_DAYS = 3;
 
@@ -69,6 +67,8 @@ const BAR_MS = 5 * 60_000;
 // a weekend move to Monday and Tuesday, so Friday's bar precedes Wednesday's session. One more day
 // is slack.
 const MAX_PRIOR_GAP_DAYS = 6;
+// A day the exchange does not open is an empty session: no minute falls inside it and no slot ends.
+const NO_SESSION = Object.freeze({ open: 0, close: 0 });
 const day = (value: string) => new Date(value).toISOString().slice(0, 10);
 const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
 const sum = (candles: readonly Candle[]) => candles.reduce((total, candle) => total + candle.volume!, 0);
@@ -92,9 +92,11 @@ function lastMean(values: readonly (number | null)[], count: number): number | n
 }
 
 export function computeIndicators({ market, daily, fiveMinute, quote, observations = [], now }: IndicatorInput): Indicators {
-  const hours = REGULAR_SESSION[market];
-  const local = localTime(now, hours.zone);
+  const { zone } = REGULAR_SESSION[market];
+  const hoursOn = (date: string) => tradingHours(market, date) ?? NO_SESSION;
+  const local = localTime(now, zone);
   const today = local.date;
+  const hours = hoursOn(today);
   const sorted = [...daily].sort((a, b) => Date.parse(a.fromDate) - Date.parse(b.fromDate));
   const current = sorted.length > 0 && day(sorted[sorted.length - 1].fromDate) === today ? sorted[sorted.length - 1] : null;
   // A daily history whose newest finished bar is more than MAX_PRIOR_GAP_DAYS before today has
@@ -105,11 +107,13 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const complete = stale ? [] : finishedBars;
   const prior = complete.length > 0 ? complete[complete.length - 1] : null;
 
-  // Regular-session 5-minute bars, grouped by the exchange's local date, oldest first.
+  // 5-minute bars inside their day's hours, grouped by the exchange's local date, oldest first.
   const sessions = new Map<string, { minute: number; candle: StoredCandle }[]>();
   for (const candle of [...fiveMinute].sort((a, b) => Date.parse(a.fromDate) - Date.parse(b.fromDate))) {
-    const local = localTime(candle.fromDate, hours.zone);
-    if (local.minute < hours.open || local.minute >= hours.close || local.date > today) continue;
+    const local = localTime(candle.fromDate, zone);
+    if (local.date > today) continue;
+    const { open, close } = hoursOn(local.date);
+    if (local.minute < open || local.minute >= close) continue;
     if (!sessions.has(local.date)) sessions.set(local.date, []);
     sessions.get(local.date)!.push({ minute: local.minute, candle });
   }
@@ -120,14 +124,14 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   // for the moment the bar ended or, while it was still forming, the moment its version was asked for; or
   // from today when only a daily bar is in progress. A quote stamped after now is no price.
   const quoteMs = quote && quote.price > 0 ? Date.parse(quote.at) : NaN;
-  const quoteTime = Number.isFinite(quoteMs) && quoteMs <= now.getTime() ? localTime(quote!.at, hours.zone) : null;
+  const quoteTime = Number.isFinite(quoteMs) && quoteMs <= now.getTime() ? localTime(quote!.at, zone) : null;
   const newestBar = intraday.length > 0 ? intraday[intraday.length - 1] : null;
   const closeAt = (bar: StoredCandle) => Math.min(Date.parse(bar.fromDate) + BAR_MS, Date.parse(bar.askedAt));
   const quoteCurrent = quoteTime !== null && (newestBar ? quoteMs >= closeAt(newestBar) : current ? quoteTime.date === today : true);
   const price = quoteCurrent ? quote!.price : newestBar ? newestBar.close : current ? current.close : null;
   const inSession = (at: string) => {
     if (!(Date.parse(at) <= now.getTime())) return false;
-    const time = localTime(at, hours.zone);
+    const time = localTime(at, zone);
     return time.date === today && time.minute >= hours.open && time.minute < hours.close;
   };
   // Trades seen today in regular hours, whichever price was picked as current.
@@ -140,15 +144,15 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const dayMove = price !== null && priorClose !== null ? price - priorClose : null;
 
   // Volume and the gap need every slot of a session: an earlier session counts only with every slot
-  // of its regular hours, and today only with every slot that has ended, each asked for after it ended.
+  // of its hours that day, and today only with every slot that has ended, each asked for after it ended.
   // The oldest day in a 1,000-bar read usually starts part-way through, and a missing bar or one read
   // while still forming would understate the volume or hide a trade back through the prior close.
-  const continuous = (bars: readonly { minute: number; candle: StoredCandle }[]) => bars.every((bar, i) => bar.minute === hours.open + 5 * i &&
+  const continuous = (bars: readonly { minute: number; candle: StoredCandle }[], open: number) => bars.every((bar, i) => bar.minute === open + 5 * i &&
     bar.candle.volume !== null && Date.parse(bar.candle.askedAt) >= Date.parse(bar.candle.fromDate) + BAR_MS);
-  const slots = (hours.close - hours.open) / 5;
-  const elapsed = Math.max(0, Math.min(slots, Math.floor((local.minute - hours.open) / 5)));
+  const slotsOf = ({ open, close }: { open: number; close: number }) => (close - open) / 5;
+  const elapsed = Math.max(0, Math.min(slotsOf(hours), Math.floor((local.minute - hours.open) / 5)));
   const finished = todayBars.filter(bar => bar.minute < hours.open + 5 * elapsed);
-  const sessionComplete = finished.length === elapsed && continuous(finished);
+  const sessionComplete = finished.length === elapsed && continuous(finished, hours.open);
 
   // Only the regular session's opening bar gives the open: the first bar read is not it, and the daily
   // bar's open can be an extended-hours trade.
@@ -161,7 +165,8 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const nowMinute = Math.min(local.minute, hours.close);
   const minutesSinceOpen = intraday.length > 0 ? Math.max(0, nowMinute - hours.open) : null;
 
-  const earlier = [...sessions.entries()].filter(([date, bars]) => date < today && bars.length === slots && continuous(bars)).slice(-VOLUME_DAYS).map(([, bars]) => bars);
+  const earlier = [...sessions.entries()].filter(([date, bars]) => date < today && bars.length === slotsOf(hoursOn(date)) && continuous(bars, hoursOn(date).open))
+    .slice(-VOLUME_DAYS).map(([, bars]) => bars);
   const volumeDays = earlier.length;
   const enough = volumeDays >= MIN_VOLUME_DAYS;
   const volumeToday = intraday.length > 0 && intraday.every(candle => candle.volume !== null) ? sum(intraday) : null;

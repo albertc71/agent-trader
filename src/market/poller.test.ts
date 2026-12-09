@@ -400,17 +400,19 @@ test('Spec polling: with ids kept, snapshots come every 5 minutes and unknown st
   } finally { env.cleanup(); }
 });
 
-// The generated AAPL 5-minute bars: 4 Dec 2026 to noon, and 20 earlier November weekdays copied from its
-// complete 3 Dec session, so a snapshot has the 20 earlier sessions the volume figure needs.
+// The generated AAPL 5-minute bars: 4 Dec 2026 to noon, and its complete 3 Dec session copied onto the 20
+// NYSE trading days of November 2026, so a snapshot has the 20 earlier sessions the volume figure needs.
+// Thanksgiving, 26 Nov, is left out because the exchange is closed; on the early close of 27 Nov only
+// the bars to 13:00 New York count.
 const FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: Record<string, { daily: Candle[]; fiveMinute: Candle[] }> };
-const NOVEMBER_WEEKDAYS = [3, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 30];
+const NOVEMBER_TRADING_DAYS = [2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 23, 24, 25, 27, 30];
 
 test('Spec polling: each scheduled snapshot follows the 5-minute reads of its round, so with 20 earlier sessions stored the volume figure is known every round', async () => {
   const env = setup();
   try {
     const aapl = FIXTURE.cases.AAPL;
     const session = aapl.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-03'));
-    const earlier = NOVEMBER_WEEKDAYS.flatMap(day => session.map(bar => ({ ...bar, fromDate: `2026-11-${String(day).padStart(2, '0')}${bar.fromDate.slice(10)}` })));
+    const earlier = NOVEMBER_TRADING_DAYS.flatMap(day => session.map(bar => ({ ...bar, fromDate: `2026-11-${String(day).padStart(2, '0')}${bar.fromDate.slice(10)}` })));
     const today = aapl.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-04'));
     env.store.putInstrument('AAPL', 1001, 'Apple', '2026-11-01T00:00:00.000Z');
     env.store.putCandles(1001, 'FiveMinutes', earlier, '2026-12-01T00:00:00.000Z');
