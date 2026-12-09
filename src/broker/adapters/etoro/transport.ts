@@ -3,7 +3,7 @@ import https from 'node:https';
 import { randomUUID } from 'node:crypto';
 import { ORIGIN, budgetFor } from './routes.ts';
 import type { Budget, Method, Query } from './routes.ts';
-import { createBudget, noteRequestStart, retryAfterMs, systemClock } from '../../budget.ts';
+import { checkBeforeSend, createBudget, noteRequestStart, retryAfterMs, systemClock } from '../../budget.ts';
 import type { Clock, RequestStart } from '../../budget.ts';
 import { BrokerStatusError, BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
 
@@ -116,6 +116,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
     // caller's journal owns whether an order may be sent again.
     for (let attempt = 0; ; attempt++) {
       await budgets[budget].acquire();
+      checkBeforeSend();
       beforeWrite?.();
       const at = clock.now();
       noteRequestStart(at);

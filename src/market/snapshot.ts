@@ -2,7 +2,7 @@ import { computeIndicators, VOLUME_DAYS } from './indicators.ts';
 import type { Indicators } from './indicators.ts';
 import { ageBucket, ageMinutes, bucketize } from './buckets.ts';
 import type { Buckets, SessionState } from './buckets.ts';
-import { sessionState } from './sessions.ts';
+import { inRegularHours, sessionState } from './sessions.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { observe } from './store.ts';
 import type { MarketStore, SavedSnapshot, StoredCandle } from './store.ts';
@@ -36,7 +36,8 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // 7: intraday figures and volume history use each day's own hours: a US session's bars end at 13:00
 //    New York on its early closes, and no 5-minute bar counts on a day the exchange does not open.
 // 8: a London session is closed on London's holidays and from 12:30 London on its half days, and its
-//    intraday figures and volume history use those hours.
+//    intraday figures and volume history use those hours; a stock with no instrument id yet reads
+//    closed outside its exchange's hours instead of unknown.
 export const SNAPSHOT_RULES = 8;
 
 export interface TaggedItem {
@@ -94,7 +95,11 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   const filings = hasNewsFeed(stock)
     ? store.filings(stock.symbol, at, FILINGS_WINDOW_MS).map(item => tag(`${item.form}${item.description ? `: ${item.description}` : ''}`, 'SEC EDGAR', item.url, item.acceptedAt ?? item.filedOn))
     : UK_NEWS_NOTE;
-  if (instrumentId === null) return { symbol: stock.symbol, market: stock.market, at, instrumentId, session: 'unknown', indicators: null, buckets: null, news, filings };
+  // Without an instrument id no open flag can be read, but the exchange's hours still say when it is shut.
+  if (instrumentId === null) {
+    const session = inRegularHours(stock.market, at) ? 'unknown' : 'closed';
+    return { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators: null, buckets: null, news, filings };
+  }
 
   const rate = store.latestRate(instrumentId, at);
   const quote = rate && !barEnd ? observe(rate) : null;

@@ -211,6 +211,66 @@ test('Spec trading hours: on London\'s 24 Dec half day VOD.L is quoted every 30 
   } finally { half.cleanup(); holiday.cleanup(); }
 });
 
+// eToro's answers on the wire to a quote request held back by a 429 asking for a 60-second wait, and every
+// request sent, with the moment it went and the instrument ids it asked for.
+function heldBy429(env: ReturnType<typeof setup>) {
+  const sent: { at: string; ids: string | null }[] = [];
+  const { request } = scriptedRequest(entry => {
+    sent.push({ at: new Date(env.clock.now()).toISOString(), ids: entry.url.searchParams.get('instrumentIds') });
+    if (sent.length === 1) return { status: 429, headers: { 'retry-after': '60' } };
+    const asked = (entry.url.searchParams.get('instrumentIds') ?? '').split(',').map(Number);
+    return { status: 200, body: JSON.stringify({ rates: asked.map(id => ({ ...RATES[id as 1001 | 7078], date: new Date(env.clock.now()).toISOString() })) }) };
+  });
+  const credentials = { app: 'example-public-key', user: 'example-private-key' };
+  const broker = createEtoroBroker({ send: createTransport({ request, clock: env.clock }), vault: { read: async () => credentials, write: async () => credentials } });
+  return { sent, broker };
+}
+
+async function ratesRound(env: ReturnType<typeof setup>, poller: ReturnType<typeof createPoller>) {
+  const round = poller.pollRates(false);
+  while (env.clock.sleeping === 0) await tick();
+  env.clock.advance(60_000);
+  await round;
+  return (env.store.db.prepare("SELECT target, ok, detail FROM fetch_log WHERE target LIKE 'rates %' ORDER BY seq").all() as Record<string, unknown>[])
+    .map(row => [String(row.target).replace(/ \(.*?\)/g, ''), row.ok, row.detail]);
+}
+
+// Intent: no London quote is asked for after LSE's 12:30 close on a half day, even by a request formed before
+// it. On Thursday 24 Dec 2026 the batch formed at 12:29:30 London is held by a 429 until 12:30:30.
+test('Spec trading hours: a VOD.L quote formed at 12:29:30 on the 24 Dec half day and held by a 429 past 12:30 is not asked for again', { timeout: 10_000 }, async () => {
+  const env = setup('2026-12-24T12:29:30Z', { AAPL: true, 'VOD.L': true });
+  try {
+    const { sent, broker } = heldBy429(env);
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-24T09:00:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: true }, '2026-12-24T12:29:00.000Z');
+    const poller = createPoller({ broker, store: env.store, stocks: [STOCKS[1]], finnhub: null, edgar: null, clock: env.clock });
+    assert.deepEqual(await ratesRound(env, poller), [['rates VOD.L 7078 open', 0, 'Not sent: at the request VOD.L read closed']]);
+    assert.deepEqual(sent, [{ at: '2026-12-24T12:29:30.000Z', ids: '7078' }]);
+    assert.equal(env.store.db.prepare('SELECT COUNT(*) AS n FROM rates').get()!.n, 0);
+  } finally { env.cleanup(); }
+});
+
+// Intent: a stock whose exchange is still open keeps its quote when another in the same batch closes while
+// the batch waits. On Tuesday 22 Dec 2026 the batch formed at 16:29:30 London is held by a 429 past London's
+// 16:30 close; New York is open until 21:00 London.
+test('Spec trading hours: a quote batch held past London\'s close is asked for again without VOD.L, and AAPL is still quoted', { timeout: 10_000 }, async () => {
+  const env = setup('2026-12-22T16:29:30Z', { AAPL: true, 'VOD.L': true });
+  try {
+    const { sent, broker } = heldBy429(env);
+    env.store.putInstrument('AAPL', 1001, 'Apple', '2026-12-22T14:00:00.000Z');
+    env.store.putInstrument('VOD.L', 7078, 'Vodafone', '2026-12-22T09:00:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 1001, isCurrentlyTradable: true }, '2026-12-22T16:29:00.000Z');
+    noteSearchFlag(env.store, { instrumentId: 7078, isCurrentlyTradable: true }, '2026-12-22T16:29:00.000Z');
+    const poller = createPoller({ broker, store: env.store, stocks: STOCKS, finnhub: null, edgar: null, clock: env.clock });
+    assert.deepEqual(await ratesRound(env, poller), [
+      ['rates AAPL 1001 open, VOD.L 7078 open', 0, 'Not sent: at the request VOD.L read closed'],
+      ['rates AAPL 1001 open', 1, '1 quotes'],
+    ]);
+    assert.deepEqual(sent, [{ at: '2026-12-22T16:29:30.000Z', ids: '1001,7078' }, { at: '2026-12-22T16:30:30.000Z', ids: '1001' }]);
+    assert.deepEqual(env.store.db.prepare('SELECT instrument_id FROM rates').all().map(row => row.instrument_id), [1001]);
+  } finally { env.cleanup(); }
+});
+
 test('Spec polling: a failed call is logged and the other stocks are still read', async () => {
   const env = setup();
   try {

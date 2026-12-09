@@ -144,6 +144,18 @@ test('Spec snapshot: a UK stock gets chart figures and the chart-and-plan-only n
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+// Intent: a London stock reads closed whenever LSE is shut, even before eToro has named its instrument; inside
+// the hours nothing yet says whether it trades, so it stays unknown. LSE closes at 12:30 on Thursday 24 Dec
+// 2026 and is shut on Friday 25 Dec; London is on GMT.
+test('Spec snapshot: a London stock with no instrument id yet reads unknown at 12:00 on the 24 Dec half day, and closed from 12:30 and on 25 Dec', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    const session = (at: string) => buildSnapshot(store, { symbol: 'VOD.L', market: 'UK' }, new Date(at)).session;
+    assert.deepEqual(['2026-12-24T12:00:00.000Z', '2026-12-24T12:30:00.000Z', '2026-12-25T10:00:00.000Z'].map(session), ['unknown', 'closed', 'closed']);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('Spec snapshot: a quote stamped well after it was read has a broken time and is not fresh', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));

@@ -7,7 +7,7 @@ import { DEFAULT_CHART_MAX_AGE_MS, placeEarlyExitThroughRiskEngine } from '../je
 import type { JevStore } from '../jev/store.ts';
 import { createPoller } from '../market/poller.ts';
 import { ageBucket, ageMinutes } from '../market/buckets.ts';
-import { noteOrderState, sessionState } from '../market/sessions.ts';
+import { inRegularHours, noteOrderState, sessionState } from '../market/sessions.ts';
 import { buildSnapshot } from '../market/snapshot.ts';
 import type { Snapshot } from '../market/snapshot.ts';
 import { observe } from '../market/store.ts';
@@ -182,6 +182,7 @@ export function createTradingService(options: TradingServiceOptions) {
     config: riskConfig,
     haltFile,
     now: nowDate,
+    inHours: (symbol, at) => inRegularHours(marketOfSymbol(symbol), at.toISOString()),
   });
 
   const spendCap = createSpendCap({
