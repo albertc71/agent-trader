@@ -306,7 +306,12 @@ function render(state) {
     '<tr><td>Day pause / Halve / Halt</td><td class="mono">' + lim.dayLossPausePct + '% / ' + lim.drawdownHalvePct + '% / ' + lim.drawdownHaltPct + '%</td></tr>' +
     '<tr><td>Stop / Target / Leverage</td><td class="mono">' + lim.stopLossPct + '% / ' + lim.takeProfitPct + '% / ' + lim.leverage + 'x</td></tr>' +
     '<tr><td>Max orders / day &amp; AI cap</td><td class="mono">' + lim.maxOrdersPerDay + ' / US$' + lim.aiDailySpendCapUsd + '</td></tr>' +
-    '</tbody></table>';
+    '</tbody></table>' +
+    '<h3>Decision Schedule</h3><p id="schedule-reading">' + esc(state.schedule.reading) + '</p>' +
+    state.schedule.warnings.map(w => '<p class="empty">' + esc(w) + '</p>').join('') +
+    (state.schedule.nextRuns.length === 0 ? '' : '<table><thead><tr><th>Next run (London)</th><th>Markets</th></tr></thead><tbody>' +
+      state.schedule.nextRuns.map(run => '<tr><td class="mono">' + esc(new Date(run.at).toLocaleString('en-GB', { timeZone: 'Europe/London', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })) +
+        '</td><td>' + esc(run.markets.map(m => m === 'UK' ? 'London' : 'US').join(' and ')) + '</td></tr>').join('') + '</tbody></table>');
 }
 
 async function refresh() {

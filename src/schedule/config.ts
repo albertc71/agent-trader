@@ -6,8 +6,7 @@
 // fires, or fires twice within an hour is refused.
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { REGULAR_SESSION } from '../market/indicators.ts';
-import { tradingHours } from '../market/calendar.ts';
+import { REGULAR_SESSION, tradingHours } from '../market/calendar.ts';
 import type { Market } from '../watchlist.ts';
 import { CronError, describeCron, fireTimes, isTimeZone, localizer, parseCron } from './cron.ts';
 import type { LocalMinute } from './cron.ts';

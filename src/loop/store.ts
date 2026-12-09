@@ -32,6 +32,14 @@ CREATE TABLE IF NOT EXISTS submitted_early_exits (
   submitted_at TEXT NOT NULL,
   PRIMARY KEY (london_date, symbol, position_id)
 );
+-- The scheduled decisions taken: one row per stock per schedule fire, so a restart neither decides
+-- a fire again nor decides a stock within an hour of its last decision.
+CREATE TABLE IF NOT EXISTS decisions (
+  symbol TEXT NOT NULL,
+  fire_at TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (symbol, fire_at)
+);
 CREATE TABLE IF NOT EXISTS loop_events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -70,6 +78,8 @@ export function openLoopStore(dbPath: string) {
     WHERE NOT EXISTS (SELECT 1 FROM submitted_early_exits s WHERE s.symbol = p.symbol AND s.position_id = p.position_id)`);
   const dropPendingExitStmt = db.prepare('DELETE FROM pending_early_exits WHERE symbol = ? AND position_id = ?');
   const insertEventStmt = db.prepare('INSERT INTO loop_events (at, kind, symbol, summary, detail) VALUES (?, ?, ?, ?, ?)');
+  const lastDecisionStmt = db.prepare('SELECT fire_at, decided_at FROM decisions WHERE symbol = ? ORDER BY decided_at DESC LIMIT 1');
+  const recordDecisionStmt = db.prepare('INSERT OR IGNORE INTO decisions (symbol, fire_at, decided_at) VALUES (?, ?, ?)');
   const listEventsStmt = db.prepare('SELECT seq, at, kind, symbol, summary, detail FROM loop_events ORDER BY seq DESC LIMIT ?');
 
   return {
@@ -102,6 +112,13 @@ export function openLoopStore(dbPath: string) {
         symbol: r.symbol,
         positionId: r.position_id,
       }));
+    },
+    lastDecision(symbol: string): { fireAt: string; decidedAt: string } | null {
+      const row = lastDecisionStmt.get(symbol) as { fire_at: string; decided_at: string } | undefined;
+      return row ? { fireAt: row.fire_at, decidedAt: row.decided_at } : null;
+    },
+    recordDecision(symbol: string, fireAt: string, decidedAt: string) {
+      recordDecisionStmt.run(symbol, fireAt, decidedAt);
     },
     logEvent(at: string, kind: string, symbol: string | null, summary: string, detail: string | null = null) {
       insertEventStmt.run(at, kind, symbol, summary, detail);

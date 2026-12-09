@@ -5,7 +5,7 @@ import type { Buckets, SessionState } from './buckets.ts';
 import { sessionState } from './sessions.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { observe } from './store.ts';
-import type { MarketStore, SavedSnapshot } from './store.ts';
+import type { MarketStore, SavedSnapshot, StoredCandle } from './store.ts';
 import { hasNewsFeed } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 
@@ -21,6 +21,7 @@ export const FILINGS_WINDOW_MS = 7 * 24 * 60 * 60_000;
 export const FIVE_MINUTE_HISTORY = 6000;
 // Quotes observed over this window before the snapshot can widen today's session low and high.
 const SESSION_QUOTES_MS = 24 * 60 * 60_000;
+const BAR_MS = 5 * 60_000;
 export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // The version of the rules that turn stored rows into a snapshot, saved with each snapshot. Raise it
 // when a change makes the same rows give a different snapshot, so replay tells a snapshot built under
@@ -54,6 +55,8 @@ export interface Snapshot {
   buckets: Buckets | null;
   news: TaggedItem[] | string;
   filings: TaggedItem[] | string;
+  // Set on a decision snapshot priced at a finished 5-minute bar's close: the moment that bar ended.
+  pricedAt?: string;
 }
 
 // Rebuilds a saved snapshot from the rows it saw.
@@ -70,8 +73,14 @@ export function replayOutcome(store: MarketStore, stock: WatchedStock, saved: Sa
   return isDeepStrictEqual(JSON.parse(JSON.stringify(replaySnapshot(store, stock, saved))), saved.data) ? 'same' : 'differs';
 }
 
-export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date): Snapshot {
+// With barEnd, the snapshot is a decision snapshot: its price and indicators stand at the close of
+// the 5-minute bar that ended then, from the rows read by now. Bars after it, quotes and the trades
+// seen after it are left out, so a scheduled decision reads the closed bar, never a tick inside the
+// next one. The session, news and filings are as at now.
+export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date, barEnd?: Date): Snapshot {
   const at = now.toISOString();
+  const pricedAt = barEnd ?? now;
+  const closedBy = (bars: StoredCandle[]) => barEnd ? bars.filter(bar => Date.parse(bar.fromDate) + BAR_MS <= barEnd.getTime()) : bars;
   const instrumentId = store.instrumentId(stock.symbol, at);
   const tag = (headline: string, publisher: string | null, url: string | null, time: string): TaggedItem => {
     const minutes = ageMinutes(time, now);
@@ -86,23 +95,24 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   if (instrumentId === null) return { symbol: stock.symbol, market: stock.market, at, instrumentId, session: 'unknown', indicators: null, buckets: null, news, filings };
 
   const rate = store.latestRate(instrumentId, at);
-  const quote = rate ? observe(rate) : null;
-  const observations = store.observations(instrumentId, at, SESSION_QUOTES_MS);
+  const quote = rate && !barEnd ? observe(rate) : null;
+  const observations = store.observations(instrumentId, at, SESSION_QUOTES_MS).filter(seen => !barEnd || Date.parse(seen.at) < barEnd.getTime());
   const session = sessionState(store, stock.market, instrumentId, at);
   const daily = store.candles(instrumentId, 'OneDay', at, 300);
   let asked = FIVE_MINUTE_HISTORY;
   let fiveMinute = store.candles(instrumentId, 'FiveMinutes', at, asked);
   let got = fiveMinute.length;
-  let indicators = computeIndicators({ market: stock.market, daily, fiveMinute, quote, observations, now });
+  let indicators = computeIndicators({ market: stock.market, daily, fiveMinute: closedBy(fiveMinute), quote, observations, now: pricedAt });
   // A short page means the history has run out. Each page reads only older bars, so no bar is read twice.
   while (indicators.volumeDays < VOLUME_DAYS && got === asked) {
     asked = fiveMinute.length;
     const older = store.candles(instrumentId, 'FiveMinutes', at, asked, fiveMinute[0].fromDate);
     got = older.length;
     fiveMinute = [...older, ...fiveMinute];
-    indicators = computeIndicators({ market: stock.market, daily, fiveMinute, quote, observations, now });
+    indicators = computeIndicators({ market: stock.market, daily, fiveMinute: closedBy(fiveMinute), quote, observations, now: pricedAt });
   }
   const quoteMs = quote ? Date.parse(quote.at) : NaN;
-  const buckets = bucketize({ indicators, session, quoteAgeMs: Number.isFinite(quoteMs) ? Math.max(0, now.getTime() - quoteMs) : null });
-  return { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators, buckets, news, filings };
+  const priceMs = barEnd ? barEnd.getTime() : quoteMs;
+  const buckets = bucketize({ indicators, session, quoteAgeMs: Number.isFinite(priceMs) ? Math.max(0, now.getTime() - priceMs) : null });
+  return { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators, buckets, news, filings, ...(barEnd ? { pricedAt: barEnd.toISOString() } : {}) };
 }

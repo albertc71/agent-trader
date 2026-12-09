@@ -29,6 +29,7 @@ import { loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../secrets.ts';
 import { loadLlmConfig } from '../llm/config.ts';
+import { DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
 import { credentialKeyReader } from '../llm/keys.ts';
 
 export class EngineLockedError extends Error {
@@ -85,6 +86,8 @@ export interface RuntimeOptions {
   riskConfigPath: string;
   plannerConfigPath: string;
   llmConfigPath: string;
+  // config/schedule.json: when buys are decided.
+  scheduleConfigPath?: string;
   maxOrderCents?: number | null;
   // A recorded-answers file (as scripts/start.ts --fixtures takes): no keys are read and nothing is sent.
   fixturesPath?: string;
@@ -100,7 +103,7 @@ export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixt
 }
 
 export async function createRuntime(options: RuntimeOptions) {
-  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, maxOrderCents = null, fixturesPath, log = console.log } = options;
+  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath = DEFAULT_SCHEDULE_CONFIG_PATH, maxOrderCents = null, fixturesPath, log = console.log } = options;
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
     throw new Error('--max-order-cents must be a positive integer');
@@ -119,6 +122,8 @@ export async function createRuntime(options: RuntimeOptions) {
     const plannerConfig = loadPlannerConfig(plannerConfigPath);
     // A refused config/llm.json stops the start rather than planning on routes nobody checked.
     const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig(llmConfigPath) : undefined;
+    // A refused config/schedule.json stops the start too: a schedule the check refuses is never run.
+    const schedule = loadScheduleConfig(scheduleConfigPath);
 
     let broker: BrokerAdapter;
     let finnhub: Finnhub | null = null;
@@ -206,6 +211,7 @@ export async function createRuntime(options: RuntimeOptions) {
         readLlmKey: fixturesPath ? undefined : credentialKeyReader(Entry),
         haltFile: join(dataDir, 'HALT'),
         maxOrderCents,
+        schedule,
         provenance: readProvenance(riskConfigPath, plannerConfigPath),
         clock: customClock,
         runPlanner: customRunPlanner,
