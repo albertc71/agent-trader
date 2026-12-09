@@ -271,7 +271,7 @@ function Risk({ t }: { t: TraderState }) {
           </div>
         </Section>
       </div>
-      <Section title="Limits" description="config/risk.json, read only" testId="limits">
+      <Section title="Limits" description={t.real ? "Active Real configuration, read only" : "config/risk.json, read only"} testId="limits">
         <div className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-xs">
           {rows.map(([name, value]) => <React.Fragment key={name}><span className="text-muted-foreground">{name}</span><Mono>{value}</Mono></React.Fragment>)}
         </div>
