@@ -8,6 +8,7 @@ import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { readRouteSettings, saveRouteSettings, type RouteEdit } from "../../src/loop/route-settings.ts";
 import { createDashboardServer } from "../../src/loop/dashboard.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
+import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
 
 type Message = { id: number; name: string; input: unknown };
 

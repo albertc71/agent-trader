@@ -13,6 +13,7 @@ import { DEFAULT_PLANNER_CONFIG_PATH } from '../src/planner/config.ts';
 import { DEFAULT_CONFIG_PATH } from '../src/risk/config.ts';
 import { DEFAULT_REAL_CONFIG_PATH } from '../src/real/config.ts';
 import { ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, parseEnvironment } from '../src/environment.ts';
+import { DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
 
 const { values } = parseArgs({
   options: {

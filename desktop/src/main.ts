@@ -39,7 +39,7 @@ if (environment === "real") app.setPath("userData", `${app.getPath("userData")}-
 // data as npm start does. Installed, it has no repository: it keeps its own in its user data folder
 // (%APPDATA%\agent-trader), starting from the config files it was built with.
 const home = app.isPackaged ? app.getPath("userData") : path.resolve(import.meta.dirname, "..", "..");
-const CONFIG_FILES = ["risk.json", "risk-real.json", "planner.json", "llm.json"];
+const CONFIG_FILES = ["risk.json", "risk-real.json", "planner.json", "llm.json", "schedule.json"];
 if (app.isPackaged) {
   fs.mkdirSync(path.join(home, "config"), { recursive: true });
   // A file already there is the person's own, edited by hand or by the Models or Schedule screen, and is kept.

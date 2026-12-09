@@ -149,8 +149,8 @@ export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixt
 }
 
 export async function createRuntime(options: RuntimeOptions) {
-  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, maxOrderCents = null, fixturesPath, log = console.log, environment = 'demo',
-    machineLockPort = REAL_LOCK_PORT, armRealOrders = false } = options;
+  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath = DEFAULT_SCHEDULE_CONFIG_PATH, maxOrderCents = null, fixturesPath, log = console.log,
+    environment = 'demo', machineLockPort = REAL_LOCK_PORT, armRealOrders = false } = options;
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
     throw new Error('--max-order-cents must be a positive integer');

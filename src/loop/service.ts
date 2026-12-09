@@ -69,6 +69,8 @@ export interface TradingServiceOptions {
   maxOrderCents?: number | null;
   // Stamped on every order's attribution; unknown when not given.
   provenance?: Provenance;
+  // When buys are decided, from config/schedule.json; every check when not given.
+  schedule?: DecisionSchedule;
   // A Real engine's own limits and record. Without them the engine trades as Demo does, on the whole account.
   // ordersArmed is whether this engine may write orders at all; unarmed, every buy and close is held.
   real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean } | null;
@@ -187,6 +189,7 @@ export function createTradingService(options: TradingServiceOptions) {
     maxOrderCents = null,
     provenance = NO_PROVENANCE,
     real = null,
+    schedule = { mode: 'every-check' } as DecisionSchedule,
   } = options;
   const cron = scheduleCron(schedule);
 
