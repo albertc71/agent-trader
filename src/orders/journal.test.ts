@@ -3,11 +3,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { inspect } from 'node:util';
+import { claimStore } from '../environment.ts';
 import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from './journal.ts';
 import type { Journal, Lookups } from './journal.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
@@ -298,7 +299,7 @@ test("Spec fills: on Real, a full close recorded before its buy's cost was reada
 // Intent: the captain's choice on the split-close review - recover from verified trade history when
 // the bot sold part of a position and eToro sold the rest, without counting any units twice, and keep
 // the hold when the history cannot be matched. The bot closes 0.12 of the recorded 0.25-unit AAPL buy
-// at eToro's recorded close rate; eToro then closes the other 0.13.
+// at eToro's recorded close rate; eToro then closes the other 0.13 later, at the same rate.
 test("Spec fills: on Real, eToro's close of the rest after the bot's partial close is recorded from history only for exactly the units left; Demo keeps waiting", async t => {
   const dir = tempDir(t);
   const partial = structuredClone(recordedCloseLookup);
@@ -312,9 +313,10 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
   };
   // eToro's history row for the whole position, and one for the 0.13 units left: 0.13 x (235.69 - 236.44) = -US$0.0975, -US$0.10 as eToro rounds it.
   const wholeRow = recordedHistoryTrade;
-  const restRow = { ...recordedHistoryTrade, units: 0.13, netProfit: -0.1, investment: 30.74, initialInvestment: 30.74 };
-  async function splitClose(journal: Journal) {
+  const restRow = { ...recordedHistoryTrade, units: 0.13, netProfit: -0.1, investment: 30.74, initialInvestment: 30.74, closeTimestamp: '2026-12-04T02:40:11.204Z' };
+  async function splitClose(journal: Journal, units = 0.12) {
     history = [];
+    partial.positions[0].units = units;
     await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
       { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
     await journal.reconcile(lookups);
@@ -322,18 +324,34 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
     await journal.reconcile(lookups);
   }
 
-  const journal = openJournal(join(dir, 'real.sqlite'), undefined, { recoverOwnBook: true });
+  // The orders list reads each folder's journal as its engine does: a Real folder lists the rest it
+  // waits for, a Demo folder does not.
+  const listed = (folder: string) => {
+    const run = spawnSync(process.execPath, ['scripts/orders.ts', 'list', '--data', folder], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.includes(`position ${RECORDED_POSITION_ID} closed at eToro, close record not yet read from its trade history`);
+  };
+  const realDir = join(dir, 'real');
+  const demoDir = join(dir, 'demo');
+  mkdirSync(realDir);
+  mkdirSync(demoDir);
+  claimStore(join(realDir, 'orders.sqlite'), 'real');
+  const journal = openJournal(join(realDir, 'orders.sqlite'), undefined, { recoverOwnBook: true });
   await splitClose(journal);
+  assert.equal(listed(realDir), true);
   // 0.12 x (235.69 - 236.44) = -US$0.09: the bot's own close.
   assert.deepEqual(journal.fills().map(row => [row.kind, row.units, row.realizedPnlCents]), [['close', 0.12, -9], ['open', 0.25, null]]);
   assert.equal(journal.realizedPnlCents(), null);
   assert.deepEqual(journal.awaitingCloseRecord().map(intent => intent.positionId), [RECORDED_POSITION_ID]);
 
-  // A row naming the whole position would count the bot's 0.12 units twice, so it is not taken.
-  history = [wholeRow];
-  await journal.reconcile(lookups);
-  assert.equal(journal.realizedPnlCents(), null);
-  assert.deepEqual(journal.awaitingCloseRecord().map(intent => intent.positionId), [RECORDED_POSITION_ID]);
+  // A row naming the whole position would count the bot's 0.12 units twice, and a row of 0.13 units at
+  // the moment of the bot's own close cannot be told from that close, so neither is taken.
+  for (const rows of [[wholeRow], [{ ...restRow, closeTimestamp: recordedHistoryTrade.closeTimestamp }], [{ ...restRow, closeTimestamp: 'not a time' }]]) {
+    history = rows;
+    await journal.reconcile(lookups);
+    assert.equal(journal.realizedPnlCents(), null);
+    assert.deepEqual(journal.awaitingCloseRecord().map(intent => intent.positionId), [RECORDED_POSITION_ID]);
+  }
 
   history = [wholeRow, restRow];
   await journal.reconcile(lookups);
@@ -341,15 +359,31 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
   assert.equal(journal.realizedPnlCents(), -19);
   assert.deepEqual([...journal.heldUnits()].map(([id, units]) => [id, Math.round(units! * 1e6) / 1e6]), [[RECORDED_POSITION_ID, 0]]);
   assert.deepEqual(journal.awaitingCloseRecord(), []);
+  assert.equal(listed(realDir), false);
   journal.close();
 
-  const demo = openJournal(join(dir, 'demo.sqlite'));
+  const demo = openJournal(join(demoDir, 'orders.sqlite'));
   await splitClose(demo);
+  assert.equal(listed(demoDir), false);
   history = [restRow];
   await demo.reconcile(lookups);
   assert.equal(demo.realizedPnlCents(), null);
   assert.equal(demo.fills().length, 2);
   demo.close();
+
+  // The bot closes 0.2499995 of the 0.25 units: the 0.0000005 left are real units, not roundoff, so
+  // buys stay paused until eToro's history names them; 0.0000005 x (235.69 - 236.44) rounds to 0.
+  const tiny = openJournal(join(dir, 'tiny.sqlite'), undefined, { recoverOwnBook: true });
+  await splitClose(tiny, 0.2499995);
+  assert.equal(tiny.realizedPnlCents(), null);
+  assert.deepEqual(tiny.awaitingCloseRecord().map(intent => intent.positionId), [RECORDED_POSITION_ID]);
+  assert.ok([...tiny.heldUnits()].every(([, units]) => units! > 1e-7));
+  history = [{ ...restRow, units: 0.0000005, netProfit: 0 }];
+  await tiny.reconcile(lookups);
+  assert.deepEqual(tiny.awaitingCloseRecord(), []);
+  // 0.2499995 x (235.69 - 236.44) = -US$0.1875, -19 cents.
+  assert.equal(tiny.realizedPnlCents(), -19);
+  tiny.close();
 });
 
 test('Spec journal: an intent saved by a run that stopped before the answer is unknown after restart', { timeout: 5_000 }, async t => {
@@ -1159,4 +1193,83 @@ test(`Formal verification (bounded, every order of ${VENUE_DEPTH} events over ${
   };
   await walk([]);
   assert.equal(run, VENUE_STEPS.length ** VENUE_DEPTH);
+});
+
+// Rule, from the captain's choice on the split-close review: on Real, when the bot sold part of a
+// position and eToro sold the rest, the rest is recorded once from eToro's history and no unit is
+// counted twice. Checked over every order of SPLIT_DEPTH events after the bot's own 0.125-unit close of
+// the 0.25-unit buy, then eToro's listing of the rest and a round: eToro's history listing the bot's
+// own close again (a row of the same 0.125 units at that close's moment), eToro closing the rest at
+// its stop, the history listing that close, reconcile rounds and restarts.
+type SplitStep = 'own-row-listed' | 'rest-closes' | 'rest-listed' | 'round' | 'restart';
+const SPLIT_STEPS: SplitStep[] = ['own-row-listed', 'rest-closes', 'rest-listed', 'round', 'restart'];
+const SPLIT_DEPTH = 4;
+
+async function runSplitSequence(path: string, sequence: SplitStep[]) {
+  const label = sequence.join(' > ');
+  const half = (row: Record<string, unknown>, netProfit: number) => ({ ...row, units: 0.125, netProfit, investment: 29.56, initialInvestment: 29.56 });
+  // 0.125 x (235.69 - 236.44) = -US$0.09375, the bot's own close; 0.125 x (231.73 - 236.44) = -US$0.58875 at the stop.
+  const ownRow = half(historyRow(235.69, '2026-12-04T02:21:02.947Z'), -0.0938);
+  const restRow = half(historyRow(231.73, '2026-12-04T14:31:05.112Z'), -0.5888);
+  const partial = structuredClone(recordedCloseLookup);
+  partial.positions[0].units = 0.125;
+  let restClosed = false;
+  let history: unknown[] = [];
+  const lookups: Lookups = {
+    lookupOpen: async expected => {
+      const answer = structuredClone(recordedOpenLookup);
+      answer.positionExecutions[0].state = restClosed ? 'closed' : 'open';
+      return parseOpenLookup(answer, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId });
+    },
+    lookupClose: async orderId => parseCloseLookup(partial, orderId),
+    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: restClosed ? [] : [{ ...HELD, units: 0.125 }] }),
+    closedPositions: async () => parseTradeHistory(history).trades,
+  };
+  let journal = openJournal(path, undefined, { recoverOwnBook: true });
+  const journals = [journal];
+  await placeBuy(journal);
+  await journal.reconcile(lookups);
+  await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
+  await journal.reconcile(lookups);
+  const step = async (event: SplitStep) => {
+    if (event === 'own-row-listed') history = [...history, ownRow];
+    else if (event === 'rest-closes') restClosed = true;
+    else if (event === 'rest-listed') { if (restClosed && !history.includes(restRow)) history = [...history, restRow]; }
+    else if (event === 'restart') { journal = openJournal(path, undefined, { recoverOwnBook: true }); journals.push(journal); }
+    else await journal.reconcile(lookups);
+    const closes = closesOf(journal);
+    const fromHistory = closes.filter(fill => fill.intentId === null);
+    assert.ok(closes.reduce((sum, fill) => sum + fill.units!, 0) <= 0.25 + 1e-9, `more units closed than bought in ${label}`);
+    assert.ok(fromHistory.length <= 1, `two history records in ${label}`);
+    for (const fill of fromHistory) {
+      assert.ok(restClosed, `a history record while eToro still holds the rest in ${label}`);
+      assert.deepEqual([fill.units, fill.price, fill.realizedPnlCents], [0.125, 231.73, -59], label);
+    }
+    const realized = journal.realizedPnlCents();
+    // Before the rest is recorded the closed result is the bot's own close, or unknown once a round saw
+    // eToro no longer hold the rest; after, both closes, each counted once.
+    if (fromHistory.length) assert.equal(realized, -9 - 59, label);
+    else assert.ok(realized === -9 || (restClosed && realized === null), `closed result ${realized} in ${label}`);
+  };
+  for (const event of sequence) await step(event);
+  await step('rest-listed');
+  await step('round');
+  const fromHistory = closesOf(journal).filter(fill => fill.intentId === null);
+  if (restClosed) {
+    assert.equal(fromHistory.length, 1, `eToro's close of the rest not recorded in ${label}`);
+    assert.equal(journal.realizedPnlCents(), -68, label);
+    assert.deepEqual(journal.awaitingCloseRecord(), [], label);
+  } else assert.deepEqual(fromHistory, [], label);
+  for (const item of journals) item.close();
+}
+
+test(`Formal verification (bounded, every order of ${SPLIT_DEPTH} events over ${SPLIT_STEPS.length} on Real, then the history listing and a round): after the bot's partial close, eToro's close of the rest is recorded once and no unit is counted twice`, { timeout: 900_000 }, async t => {
+  const dir = tempDir(t);
+  let run = 0;
+  const walk = async (prefix: SplitStep[]): Promise<void> => {
+    if (prefix.length === SPLIT_DEPTH) { await runSplitSequence(join(dir, `split-${run++}.sqlite`), prefix); return; }
+    for (const event of SPLIT_STEPS) await walk([...prefix, event]);
+  };
+  await walk([]);
+  assert.equal(run, SPLIT_STEPS.length ** SPLIT_DEPTH);
 });

@@ -714,6 +714,19 @@ test('Spec loss: a close recorded while the tick values the book it read, or a p
     assert.match(vanished.service.getState().status.lastError ?? '', /eToro's positions and the journal's fills disagree/, `fill recorded: ${fill}`);
     assert.equal(vanished.service.getState().account.equityCents, null, `fill recorded: ${fill}`);
   }
+
+  // The bot's own close sold 9.9999995 of the 10 units while eToro listed the position; eToro then no
+  // longer lists it. The 0.0000005 units left are real units, not roundoff, so the book stays unvalued.
+  const tiny = await ownBookService(t, [3_384_520_394]);
+  await tiny.journal.submitClose({ close: async () => ({ orderId: 13_960_022 }) }, 3_384_520_394, VOD);
+  await tiny.journal.reconcile({ lookupOpen: async () => ({ state: 'pending' }), closedPositions: async () => [],
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [{ positionId: 3_384_520_394, instrument: VOD, units: 0.0000005, openRate: 68.2, stopLossRate: 64, takeProfitRate: 74, valueCents: 0, symbol: 'VOD.L' }] }),
+    lookupClose: async () => ({ state: 'filled', positionId: 3_384_520_394, remainingUnits: 0.0000005,
+      fill: { price: 60, units: 9.9999995, at: new Date(LONDON_OPEN).toISOString(), conversionRate: PENCE_RATE, feesUsd: 0 } }) } as never);
+  tiny.state.positions = [];
+  await tiny.service.tick();
+  assert.match(tiny.service.getState().status.lastError ?? '', /eToro's positions and the journal's fills disagree/);
+  assert.equal(tiny.service.getState().account.equityCents, null);
 });
 
 test('Spec loss: a closed trade whose result is not known - a close with no readable fill, or an own position eToro closed whose history is not read - leaves the realized result unknown', async t => {

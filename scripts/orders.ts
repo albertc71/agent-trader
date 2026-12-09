@@ -11,13 +11,17 @@
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { storeOwner } from '../src/environment.ts';
 import { openJournal, stuckReason } from '../src/orders/journal.ts';
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   data: { type: 'string', default: 'data' }, reason: { type: 'string' }, operator: { type: 'string' }, confirm: { type: 'boolean', default: false } } });
 const [command, ...rest] = positionals;
 
-const journal = openJournal(join(values.data, 'orders.sqlite'), undefined, { recoverSaved: false });
+// A Real folder's journal lists what its engine waits for, the rest of a split close included.
+const path = join(values.data, 'orders.sqlite');
+const owner = storeOwner(path);
+const journal = openJournal(path, undefined, { recoverSaved: false, recoverOwnBook: owner === 'real' || owner === 'real-recorded' });
 try {
   switch (command) {
     case 'list': {

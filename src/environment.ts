@@ -97,6 +97,18 @@ function stampStore(path: string, owner: StoreOwner): void {
 
 const tableCount = (db: DatabaseSync) => (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").get() as { n: number }).n;
 
+// The owner a store's stamp names, Demo for an unstamped store, or null when there is no file. Reads only.
+export function storeOwner(path: string): string | null {
+  if (!existsSync(path)) return null;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    return stampOf(db) ?? 'demo';
+  } finally {
+    db.close();
+  }
+}
+
 function stampOf(db: DatabaseSync): string | null {
   const hasStamp = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_environment'").get() !== undefined;
   if (!hasStamp) return null;

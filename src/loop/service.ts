@@ -156,6 +156,9 @@ const DEFAULT_TICK_MS = 30_000;
 const DEFAULT_META_REFRESH_MS = 5 * 60_000;
 // eToro reports fractional units as floating point, so held units are compared within this.
 const UNITS_TOLERANCE = 1e-6;
+// Units the journal holds past floating-point roundoff are units held, however few, and are never
+// dropped as rounding when matching eToro's positions.
+const UNITS_ROUNDOFF = 1e-9;
 
 export function createTradingService(options: TradingServiceOptions) {
   const {
@@ -464,7 +467,7 @@ export function createTradingService(options: TradingServiceOptions) {
     if (!real) return null;
     const realized = journal.realizedPnlCents();
     if (realized === null) return null;
-    const held = [...journal.heldUnits()].filter(([, units]) => units === null || units > UNITS_TOLERANCE);
+    const held = [...journal.heldUnits()].filter(([, units]) => units === null || units > UNITS_ROUNDOFF);
     if (held.length !== unitsOf.size || held.some(([positionId, units]) => units === null || !(Math.abs((unitsOf.get(positionId) ?? NaN) - units) <= UNITS_TOLERANCE))) return null;
     let open = 0;
     for (const position of positions) {
