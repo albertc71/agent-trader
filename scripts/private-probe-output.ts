@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 
 interface PrivateOutput {
   write(json: string): Promise<void>;
-  close(): Promise<void>;
+  close(verify?: boolean): Promise<void>;
 }
 
 // FileShare.None keeps the checked file open for the entire read, without following its path again.
@@ -64,9 +64,10 @@ async function openWindowsOutput(path: string): Promise<PrivateOutput> {
       child.stdin.end(json);
       if (await awaitClose() !== 0 || inputFailed) throw new Error('Could not save private result');
     },
-    async close() {
+    async close(verify) {
       if (!child.stdin.writableEnded) child.stdin.end();
-      await awaitClose();
+      const status = await awaitClose();
+      if (verify && (status !== 0 || inputFailed)) throw new Error('Could not close private result');
     },
   };
 }

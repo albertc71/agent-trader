@@ -18,13 +18,15 @@ const preloader = new URL('./real-read-probe-fixture.ts', import.meta.url).href;
 type Report = Awaited<ReturnType<typeof probeRealAccount>>;
 type Trace = { origin: string; path: string; method: string; usedReadPair: boolean; body: unknown; protectedFromRename?: boolean };
 
-interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean; shared?: boolean }
+interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean; shared?: boolean; diagnostics?: boolean; existingDiagnostics?: boolean; outOverride?: 'same' | 'relative' | 'repository' }
 
-function run(scenario: string, { app = true, user = true, extra = [], existing = false, shared = false }: RunOptions = {}) {
+function run(scenario: string, { app = true, user = true, extra = [], existing = false, shared = false, diagnostics = false, existingDiagnostics = false, outOverride }: RunOptions = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'agent-trader-real-probe-'));
   const out = join(folder, 'result.json');
   const tracePath = join(folder, 'trace.jsonl');
+  const diagnosticsPath = join(folder, 'diagnostics.txt');
   try {
+    if (existingDiagnostics) writeFileSync(diagnosticsPath, 'existing diagnostic');
     if (existing) writeFileSync(out, 'existing private result');
     if (shared) {
       const icacls = join(process.env.SystemRoot!, 'System32', 'icacls.exe');
@@ -32,7 +34,9 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
       assert.ifError(grant.error);
       assert.equal(grant.status, 0, grant.stderr);
     }
-    const result = spawnSync(process.execPath, ['--import', preloader, cli, '--out', out, ...extra], {
+    const outputArgument = outOverride === 'same' ? diagnosticsPath : outOverride === 'relative' ? 'result.json' :
+      outOverride === 'repository' ? join(process.cwd(), 'result.json') : out;
+    const result = spawnSync(process.execPath, ['--import', preloader, cli, ...(diagnostics ? [`--diagnostics-out=${diagnosticsPath}`] : []), '--out', outputArgument, ...extra], {
       env: {
         SystemRoot: process.env.SystemRoot,
         ETORO_REAL_READ_PUBLIC_KEY: app ? 'offline-public-read-key' : undefined,
@@ -45,6 +49,7 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
         ETORO_PROBE_FIXTURE_CASE: scenario,
         ETORO_PROBE_FIXTURE_TRACE: tracePath,
         ETORO_PROBE_FIXTURE_OUTPUT: out,
+        ETORO_PROBE_FIXTURE_DIAGNOSTICS: diagnostics ? diagnosticsPath : undefined,
       }, encoding: 'utf8', timeout: 30000,
     });
     if (result.error) throw result.error;
@@ -52,7 +57,8 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
     const file = existsSync(out) ? readFileSync(out, 'utf8') : null;
     const console = `${result.stdout}${result.stderr}`;
     assert.doesNotMatch(`${console}${file ?? ''}`, /PrivateAccountMarker|offline-(?:public|private)-read-key|3384520391|34529121|35156987|13902598|2038\.26|7\.343/);
-    return { exit: result.status, trace, file, console };
+    const diagnostic = existsSync(diagnosticsPath) ? readFileSync(diagnosticsPath, 'utf8') : null;
+    return { exit: result.status, trace, file, console, diagnostic };
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
@@ -135,6 +141,13 @@ test('Real read probe: Windows keeps the ACL-checked result file locked during t
   assert.deepEqual(report(result.file).portfolio, { positionCount: 3 });
 });
 
+// Intent: the trace must remain on the same Windows handle whose ACL was checked.
+test('Real read diagnostics: Windows keeps the checked trace locked during dispatch', { skip: process.platform !== 'win32' }, () => {
+  const result = run('diagnostic-identity', { diagnostics: true });
+  assert.equal(result.trace[0]?.protectedFromRename, true);
+  assert.equal(result.exit, 0, result.console);
+});
+
 // Intent: keep US and London eligibility and US$50 cost estimates, but only the portfolio count.
 test('Real read probe: the private report gives count-only holdings and amount-based estimates for both markets', () => {
   const result = run('success');
@@ -179,4 +192,83 @@ test('Real read probe: ambiguous eligibility and refused or incomplete quotes le
   assert.deepEqual(saved.stocks[8].costs, { error: { reason: 'unavailable-or-incomplete' } });
   assert.equal('status' in saved.stocks[0].costs && saved.stocks[0].costs.status, 'quoted');
   assert.equal('status' in saved.stocks[5].costs && saved.stocks[5].costs.status, 'quoted');
+});
+
+// Intent: the approved offline diagnostics record only acknowledged local starts and fixed stage codes.
+test('Real read diagnostics: bounded offline outcomes record exact stages and counts', () => {
+  const header = 'REAL_READ_DIAGNOSTICS_V1\n';
+  for (const [scenario, expectedCount, exit] of [['success', 12, 0], ['partial', 8, 1], ['portfolio-401', 1, 1], ['portfolio-429', 1, 1]] as const) {
+    const result = run(scenario, { diagnostics: true });
+    assert.equal(result.exit, exit, result.console);
+    assert.equal(result.trace.length, expectedCount);
+    assert.equal(result.diagnostic, header + 'ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\n' +
+      Array.from({ length: expectedCount }, (_, i) => `REQUEST_START ${i + 1}\n`).join('') + `OUTPUT_COMPLETE\nREQUEST_TOTAL ${expectedCount}\n`);
+  }
+  for (let resolved = 0; resolved <= watchlist.length; resolved++) {
+    const result = run(`resolved-${resolved}`, { diagnostics: true });
+    const count = 2 + resolved;
+    assert.equal(result.exit, resolved === watchlist.length ? 0 : 1, result.console);
+    assert.equal(result.trace.length, count);
+    assert.equal(result.diagnostic, header + 'ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\n' +
+      Array.from({ length: count }, (_, i) => `REQUEST_START ${i + 1}\n`).join('') + `OUTPUT_COMPLETE\nREQUEST_TOTAL ${count}\n`);
+  }
+  for (const options of [{ app: false }, { user: false }] as const) {
+    const result = run('success', { ...options, diagnostics: true });
+    assert.equal(result.exit, 2);
+    assert.deepEqual(result.trace, []);
+    assert.equal(result.diagnostic, `${header}ARGS_OK\nREAD_PAIR_UNUSABLE\nREQUEST_TOTAL 0\n`);
+  }
+  for (const outOverride of ['same', 'relative', 'repository'] as const) {
+    const invalid = run('success', { diagnostics: true, outOverride });
+    assert.equal(invalid.exit, 2);
+    assert.deepEqual(invalid.trace, []);
+    assert.equal(invalid.diagnostic, `${header}ARGS_REJECTED\nREQUEST_TOTAL 0\n`);
+  }
+  const help = run('success', { diagnostics: true, extra: ['--help'] });
+  assert.equal(help.exit, 0);
+  assert.deepEqual(help.trace, []);
+  assert.equal(help.diagnostic, `${header}ARGS_HELP\nREQUEST_TOTAL 0\n`);
+  const rejected = run('success', { diagnostics: true, extra: ['--arm-real-orders'] });
+  assert.equal(rejected.exit, 2);
+  assert.deepEqual(rejected.trace, []);
+  assert.equal(rejected.diagnostic, `${header}ARGS_REJECTED\nREQUEST_TOTAL 0\n`);
+  const existing = run('success', { diagnostics: true, existing: true });
+  assert.equal(existing.exit, 2);
+  assert.deepEqual(existing.trace, []);
+  assert.equal(existing.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_REFUSED\nREQUEST_TOTAL 0\n`);
+  if (process.platform === 'win32') {
+    const interruptedTrace = run('trace-fail-after-entry', { diagnostics: true });
+    assert.equal(interruptedTrace.exit, 1);
+    assert.deepEqual(interruptedTrace.trace, []);
+    assert.equal(interruptedTrace.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\n`);
+    const afterFirst = run('trace-fail-after-first', { diagnostics: true });
+    assert.equal(afterFirst.exit, 1);
+    assert.equal(afterFirst.trace.length, 1);
+    assert.equal(afterFirst.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\nREQUEST_START 1\n`);
+    // The independent fixture sees these events; neither unfinished trace declares a final count.
+    const beforeStart = run('interrupt-before-start', { diagnostics: true });
+    assert.equal(beforeStart.exit, 9);
+    assert.deepEqual(beforeStart.trace, []);
+    assert.equal(beforeStart.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\n`);
+    assert.doesNotMatch(beforeStart.diagnostic!, /REQUEST_TOTAL/);
+    const afterStart = run('interrupt-after-start', { diagnostics: true });
+    assert.equal(afterStart.exit, 9);
+    assertTrace(afterStart.trace, [], 1);
+    assert.equal(afterStart.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\nREQUEST_START 1\n`);
+    assert.doesNotMatch(afterStart.diagnostic!, /REQUEST_TOTAL/);
+    for (const scenario of ['result-fail', 'result-close-fail']) {
+      const failedResult = run(scenario, { diagnostics: true });
+      assert.equal(failedResult.exit, 1);
+      assert.equal(failedResult.trace.length, 12);
+      assert.equal(failedResult.diagnostic, header + 'ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\n' +
+        Array.from({ length: 12 }, (_, i) => `REQUEST_START ${i + 1}\n`).join('') + 'OUTPUT_FAILED\nREQUEST_TOTAL 12\n');
+    }
+    const unsafe = run('success', { diagnostics: true, shared: true });
+    assert.equal(unsafe.exit, 1);
+    assert.deepEqual(unsafe.trace, []);
+  }
+  const occupied = run('success', { diagnostics: true, existingDiagnostics: true });
+  assert.equal(occupied.exit, 1);
+  assert.deepEqual(occupied.trace, []);
+  assert.equal(occupied.diagnostic, 'existing diagnostic');
 });
