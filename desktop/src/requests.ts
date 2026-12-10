@@ -1,19 +1,18 @@
+import { createWatchdog, type WatchdogOptions } from '../../src/watchdog/supervisor.ts';
+
 export type Answer = { ok: true; value: unknown } | { ok: false; message: string };
 
-// The engine process as the main process uses it; Electron's utility process is one.
 export interface EngineProcess {
   postMessage(message: { id: number; name: string; input: unknown }): void;
   kill(): boolean | void;
-  on(event: "message", listener: (answer: Answer & { id: number }) => void): unknown;
-  on(event: "exit", listener: (code: number) => void): unknown;
+  on(event: 'message', listener: (answer: unknown) => void): unknown;
+  on(event: 'exit', listener: (code: number) => void): unknown;
 }
 
-// Hands the panel's requests to the engine process and decides when a quit may go ahead, as Packdeck's
-// createRequests does. fork starts the engine; quit is asked for again once the last request a quit
-// waits on has answered.
-export function createRequests(options: { fork: () => EngineProcess; quit: () => void }) {
+export function createRequests(options: { fork: () => EngineProcess; quit: () => void; watchdog: Omit<WatchdogOptions, 'start'> }) {
   let worker: EngineProcess | null = null;
   let quitting = false;
+  let started = false;
   let nextId = 1;
   const pending = new Map<number, (answer: Answer) => void>();
 
@@ -23,41 +22,58 @@ export function createRequests(options: { fork: () => EngineProcess; quit: () =>
     if (quitting && !pending.size) options.quit();
   }
 
-  function start(): EngineProcess {
-    const child = options.fork();
-    child.on("message", (answer) => settle(answer.id, answer));
-    child.on("exit", (code) => {
-      if (worker === child) worker = null;
-      for (const id of [...pending.keys()]) settle(id, { ok: false, message: `The agent-trader engine stopped (exit code ${code}).` });
-    });
-    return child;
-  }
+  const watchdog = createWatchdog({
+    ...options.watchdog,
+    start(onHeartbeat, onExit, onReady) {
+      const child = options.fork();
+      worker = child;
+      let exited = false;
+      const exit = new Promise<void>(resolve => {
+        child.on('exit', code => {
+          exited = true;
+          if (worker === child) worker = null;
+          onExit();
+          for (const id of [...pending.keys()]) settle(id, { ok: false, message: `The agent-trader engine stopped (exit code ${code}).` });
+          resolve();
+        });
+      });
+      child.on('message', value => {
+        const message = value as ({ type?: unknown; id?: unknown } & Partial<Answer>) | null;
+        if (message?.type === 'ready') onReady();
+        else if (message?.type === 'heartbeat') onHeartbeat();
+        else if (typeof message?.id === 'number') settle(message.id, message as Answer);
+      });
+      return { async stop() { if (!exited && child.kill() === false) throw new Error('Could not stop the unresponsive engine'); await exit; } };
+    },
+  });
+  const timer = setInterval(() => { void watchdog.check().catch(error => options.watchdog.log(`Watchdog check failed: ${String(error)}`)); }, 30_000);
+  timer.unref();
 
   return {
+    checkWatchdog(): Promise<void> { return watchdog.check(); },
     request(name: unknown, input: unknown): Promise<Answer> {
-      if (typeof name !== "string") return Promise.resolve({ ok: false, message: "Unknown agent-trader request" });
-      if (quitting) return Promise.resolve({ ok: false, message: "agent-trader is closing." });
+      if (typeof name !== 'string') return Promise.resolve({ ok: false, message: 'Unknown agent-trader request' });
+      if (quitting) return Promise.resolve({ ok: false, message: 'agent-trader is closing.' });
+      if (!started) { started = true; watchdog.start(); }
+      if (!worker) return Promise.resolve({ ok: false, message: 'The agent-trader engine is stopped.' });
       const id = nextId++;
-      const answer = new Promise<Answer>((resolve) => pending.set(id, resolve));
-      worker ??= start();
+      const answer = new Promise<Answer>(resolve => pending.set(id, resolve));
       worker.postMessage({ id, name, input });
       return answer;
     },
-    // Killing the engine mid-order could leave an intent half recorded, so a quit asks a running engine
-    // to stop: its loop stops, every tick, reconcile and planner call already running finishes, the
-    // stores close and data/engine.lock is let go. The quit waits for that answer and for every request
-    // already sent. Answers whether the quit must wait.
     beginQuit(): boolean {
-      if (!quitting && worker) {
-        const id = nextId++;
-        pending.set(id, () => undefined);
-        worker.postMessage({ id, name: "trader.stop", input: {} });
+      if (!quitting) {
+        quitting = true;
+        clearInterval(timer);
+        watchdog.disarm();
+        if (worker) {
+          const id = nextId++;
+          pending.set(id, () => undefined);
+          worker.postMessage({ id, name: 'trader.stop', input: {} });
+        }
       }
-      quitting = true;
       return pending.size > 0;
     },
-    stop(): void {
-      worker?.kill();
-    },
+    stop(): void { void watchdog.stop().catch(error => options.watchdog.log(`Watchdog stop failed: ${String(error)}`)); },
   };
 }

@@ -11,6 +11,7 @@ import { createDashboardServer } from "../../src/loop/dashboard.ts";
 import { waitAtRestartGate } from "./restart-gate.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
+import { inRegularHours } from "../../src/market/sessions.ts";
 
 type Message = { id: number; name: string; input: unknown };
 
@@ -262,7 +263,19 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   },
 };
 
-void boot();
+void boot().then(() => { if (runtime) process.parentPort.postMessage({ type: "ready" }); });
+let lastReportedTick: string | null = null;
+const heartbeat = setInterval(() => {
+  if (!runtime) return;
+  const now = new Date().toISOString();
+  const tick = runtime.service.getState().status.lastTickAt;
+  const inSession = inRegularHours("UK", now) || inRegularHours("US", now);
+  if (!inSession || (tick !== null && tick !== lastReportedTick)) {
+    lastReportedTick = tick;
+    process.parentPort.postMessage({ type: "heartbeat" });
+  }
+}, 30_000);
+heartbeat.unref();
 
 // Requests are awaited so a slow tick does not hold the others, such as HALT.
 process.parentPort.on("message", async ({ data }: { data: Message }) => {
