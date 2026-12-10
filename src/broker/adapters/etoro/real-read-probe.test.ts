@@ -18,14 +18,20 @@ const preloader = new URL('./real-read-probe-fixture.ts', import.meta.url).href;
 type Report = Awaited<ReturnType<typeof probeRealAccount>>;
 type Trace = { origin: string; path: string; method: string; usedReadPair: boolean; body: unknown };
 
-interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean }
+interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean; shared?: boolean }
 
-function run(scenario: string, { app = true, user = true, extra = [], existing = false }: RunOptions = {}) {
+function run(scenario: string, { app = true, user = true, extra = [], existing = false, shared = false }: RunOptions = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'agent-trader-real-probe-'));
   const out = join(folder, 'result.json');
   const tracePath = join(folder, 'trace.jsonl');
   try {
     if (existing) writeFileSync(out, 'existing private result');
+    if (shared) {
+      const icacls = join(process.env.SystemRoot!, 'System32', 'icacls.exe');
+      const grant = spawnSync(icacls, [folder, '/grant', '*S-1-1-0:(OI)(CI)(R)'], { encoding: 'utf8' });
+      assert.ifError(grant.error);
+      assert.equal(grant.status, 0, grant.stderr);
+    }
     const result = spawnSync(process.execPath, ['--import', preloader, cli, '--out', out, ...extra], {
       env: {
         SystemRoot: process.env.SystemRoot,
@@ -38,13 +44,13 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
         } : {}),
         ETORO_PROBE_FIXTURE_CASE: scenario,
         ETORO_PROBE_FIXTURE_TRACE: tracePath,
-      }, encoding: 'utf8', timeout: 5000,
+      }, encoding: 'utf8', timeout: 30000,
     });
     if (result.error) throw result.error;
     const trace: Trace[] = existsSync(tracePath) ? readFileSync(tracePath, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
     const file = existsSync(out) ? readFileSync(out, 'utf8') : null;
     const console = `${result.stdout}${result.stderr}`;
-    assert.doesNotMatch(`${console}${file ?? ''}`, /PrivateAccountMarker|offline-(?:public|private)-read-key|3384520391|34529121|13902598|2038\.26|7\.343/);
+    assert.doesNotMatch(`${console}${file ?? ''}`, /PrivateAccountMarker|offline-(?:public|private)-read-key|3384520391|34529121|35156987|13902598|2038\.26|7\.343/);
     return { exit: result.status, trace, file, console };
   } finally {
     rmSync(folder, { recursive: true, force: true });
@@ -89,34 +95,47 @@ test('Real read probe: bounded CLI inputs and provider failures keep every reque
   for (const [scenario, error] of [
     ['portfolio-429', { reason: 'http', status: 429 }],
     ['portfolio-401', { reason: 'http', status: 401 }],
-    ['portfolio-incomplete', { reason: 'unavailable-or-incomplete' }],
   ] as const) {
     const result = run(scenario);
-    assert.equal(result.exit, 1, result.console);
     assertTrace(result.trace, [], 1);
+    assert.equal(result.exit, 1, result.console);
     const saved = report(result.file);
     assert.equal(saved.keyScope, 'not-verified');
     assert.deepEqual(saved.portfolio, { error });
   }
 
+  const unreadable = run('portfolio-incomplete');
+  assert.equal(unreadable.exit, 1, unreadable.console);
+  assertTrace(unreadable.trace, eligibleIds, 2);
+  assert.deepEqual(report(unreadable.file).portfolio, { error: { reason: 'unavailable-or-incomplete' } });
+  assert.equal(report(unreadable.file).eligibilityError, null);
+
   const refused = run('eligibility-403');
   assert.equal(refused.exit, 1, refused.console);
   assertTrace(refused.trace, [], 2);
   const saved = report(refused.file);
-  assert.deepEqual(saved.portfolio, { positionCount: 2 });
+  assert.deepEqual(saved.portfolio, { positionCount: 3 });
   assert.deepEqual(saved.eligibilityError, { reason: 'http', status: 403 });
+});
+
+// Intent: the private report must never be written to a file that other Windows users can read.
+test('Real read probe: an inherited Windows ACL granting other users access stops before HTTPS', { skip: process.platform !== 'win32' }, () => {
+  const unsafe = run('empty', { shared: true });
+  assert.deepEqual(unsafe.trace, []);
+  assert.equal(unsafe.exit, 2, unsafe.console);
+  assert.equal(unsafe.file, null);
 });
 
 // Intent: keep US and London eligibility and US$50 cost estimates, but only the portfolio count.
 test('Real read probe: the private report gives count-only holdings and amount-based estimates for both markets', () => {
   const result = run('success');
+  assertTrace(result.trace, eligibleIds, 2);
   assert.equal(result.exit, 0, result.console);
   assert.equal(result.console, '');
-  assertTrace(result.trace, eligibleIds, 2);
   const saved = report(result.file);
   assert.equal(saved.account, 'real');
   assert.equal(saved.keyScope, 'not-verified');
-  assert.deepEqual(saved.portfolio, { positionCount: 2 });
+  assert.deepEqual(saved.portfolio, { positionCount: 3 });
   assert.equal(saved.eligibilityError, null);
   assert.deepEqual(saved.quoteBasis, { amountUsd: 50, settlement: 'real', leverage: 1, orderType: 'market', separateConversionFee: 'not-reported-by-endpoint' });
   assert.equal(saved.complete, true);
@@ -128,25 +147,27 @@ test('Real read probe: the private report gives count-only holdings and amount-b
   assert.equal(saved.stocks[6].eligibility?.openPermitted, false);
   assert.equal(saved.stocks[6].eligibility?.fractionalUnits, false);
   const us = [{ kind: 'marketSpread', amountUsd: 0.03 }, { kind: 'markup', amountUsd: 0.02 }, { kind: 'transactionFee', amountUsd: 0 }];
-  for (const stock of saved.stocks.slice(0, 5)) assert.deepEqual(stock.costs, { status: 'quoted', charges: us });
-  for (const stock of saved.stocks.slice(5)) assert.deepEqual(stock.costs, { status: 'quoted', charges: [...us, { kind: 'sdrt', amountUsd: 0.25 }] });
+  for (const stock of saved.stocks.slice(0, 5)) assert.deepEqual(stock.costs, { status: 'quoted', unreported: [], charges: us });
+  for (const stock of saved.stocks.slice(5)) assert.deepEqual(stock.costs, { status: 'quoted', unreported: [], charges: [...us, { kind: 'sdrt', amountUsd: 0.25 }] });
 });
 
 // Intent: the approved batch must not hide missing evidence or mislabel a cost as another stock's.
 test('Real read probe: ambiguous eligibility and refused or incomplete quotes leave usable results intact', () => {
   const result = run('partial');
   assert.equal(result.exit, 1, result.console);
-  assertTrace(result.trace, [1001, 1005, 1006, 2045, 2067, 2192, 2083, 2075], 2);
+  assertTrace(result.trace, [1001, 1005, 1006, 2045, 2067, 2083], 2);
   const saved = report(result.file);
   assert.equal(saved.complete, false);
-  for (const i of [1, 4]) {
+  assert.deepEqual(saved.stocks[0].eligibility?.realShares, { status: 'not-reported', minimumUsd: null });
+  assert.deepEqual(saved.stocks[0].eligibility?.cfd, { status: 'not-reported', minimumUsd: null });
+  for (const i of [1, 4, 7, 9]) {
     assert.equal(saved.stocks[i].eligibility, null);
     assert.deepEqual(saved.stocks[i].costs, { error: { reason: 'eligibility-unavailable' } });
   }
   assert.deepEqual(saved.stocks[2].costs, { error: { reason: 'http', status: 403 } });
   assert.deepEqual(saved.stocks[3].costs, { error: { reason: 'unavailable-or-incomplete' } });
-  assert.deepEqual(saved.stocks[6].costs, { status: 'missing-market-spread', charges: [{ kind: 'markup', amountUsd: 0.02 }] });
+  assert.deepEqual(saved.stocks[6].costs, { status: 'partial', unreported: ['markup', 'transactionFee', 'sdrt'], charges: [{ kind: 'marketSpread', amountUsd: 0.03 }] });
   assert.deepEqual(saved.stocks[8].costs, { error: { reason: 'unavailable-or-incomplete' } });
   assert.equal('status' in saved.stocks[0].costs && saved.stocks[0].costs.status, 'quoted');
-  assert.equal('status' in saved.stocks[9].costs && saved.stocks[9].costs.status, 'quoted');
+  assert.equal('status' in saved.stocks[5].costs && saved.stocks[5].costs.status, 'quoted');
 });

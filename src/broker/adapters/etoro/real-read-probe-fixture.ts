@@ -23,11 +23,11 @@ https.request = scriptedRequest(({ url, method, headers, body }) => {
   const ok = (value: unknown) => ({ status: 200, body: JSON.stringify(value) });
   const refused = (status: number) => ({ status, body: JSON.stringify({ errorCode: PRIVATE_MARKER, message: STAND_IN_READ.user }) });
   if (method === 'GET' && url.pathname === '/api/v1/trading/info/real/pnl') {
-    if (scenario === 'portfolio-429') return refused(429);
+    if (scenario === 'portfolio-429') return { ...refused(429), headers: { 'retry-after': '0' } };
     if (scenario === 'portfolio-401') return refused(401);
-    if (scenario === 'portfolio-incomplete') return ok({ clientPortfolio: { credit: 2038.26 } });
-    const positions = scenario === 'empty' ? [] : [{ positionID: 3384520391, instrumentID: 1005, units: 7.343, note: PRIVATE_MARKER }, { instrumentID: 2273 }];
-    return ok({ clientPortfolio: { credit: 2038.26, positions, orders: [{ orderID: 13902598 }], mirrors: [{ positions: [{ positionID: 34529121 }] }] } });
+    const positions = scenario === 'empty' ? [] : [{ positionID: 3384520391, instrumentID: 1005, units: 7.343, note: PRIVATE_MARKER }, { positionID: 34529121, instrumentID: 2273 }];
+    const mirrors = scenario === 'empty' ? [] : [{ positions: [{ positionId: 34529121 }, scenario === 'portfolio-incomplete' ? { instrumentID: 2471 } : { positionID: 35156987 }] }];
+    return ok({ clientPortfolio: { credit: 2038.26, positions, orders: [{ orderID: 13902598 }], mirrors } });
   }
   if (method === 'POST' && url.pathname === '/api/v2/trading/info/eligibility') {
     if (scenario === 'eligibility-403') return refused(403);
@@ -35,11 +35,13 @@ https.request = scriptedRequest(({ url, method, headers, body }) => {
       symbol, instrumentId, allowOpenPosition: symbol !== 'BARC.L', requiresW8Ben: symbol.endsWith('.L') ? null : true,
       minPositionExposure: 10, maxUnitsPerOrder: 2_000, unitsQuantityType: symbol === 'BARC.L' ? 'WholeUnits' : 'FractionalUnits',
       leverageConfigs: [
-        { direction: 'Long', settlementType: 'REAL', leverageValues: [1], isPotential: false, minPositionAmount: symbol === 'VOD.L' ? 20 : 5 },
+        { direction: 'Long', settlementType: 'REAL', leverageValues: scenario === 'partial' && symbol === 'AAPL' ? ['1'] : [1],
+          isPotential: false, minPositionAmount: symbol === 'VOD.L' ? 20 : 5 },
         { direction: 'Long', settlementType: 'CFD', leverageValues: [1, 2], isPotential: true, minPositionAmount: 25 },
       ],
     }));
     if (scenario === 'partial') {
+      eligibilities[9] = { ...eligibilities[9], instrumentId: eligibilities[7].instrumentId };
       eligibilities.push({ ...eligibilities[1], instrumentId: 1010 });
       eligibilities.splice(4, 1);
     }
@@ -49,7 +51,7 @@ https.request = scriptedRequest(({ url, method, headers, body }) => {
     const { instrumentId } = JSON.parse(body);
     if (scenario === 'partial' && instrumentId === 1005) return refused(403);
     if (scenario === 'partial' && instrumentId === 1006) return ok({ instrumentId: 1001, costs: [] });
-    if (scenario === 'partial' && instrumentId === 2067) return ok({ instrumentId, costs: [{ costType: 'markup', value: 0.02, currency: 'USD' }] });
+    if (scenario === 'partial' && instrumentId === 2067) return ok({ instrumentId, costs: [{ costType: 'marketSpread', value: 0.03, currency: 'USD' }] });
     if (scenario === 'partial' && instrumentId === 2083) return ok({ instrumentId, symbol: 'VOD.L', costs: [] });
     return ok({ instrumentId, costs: [
       { costType: 'marketSpread', value: 0.03, currency: 'USD' },
