@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { claimStore } from './environment.ts';
 import { readOps } from './ops/readings.ts';
 import { parseOpsConfig } from './ops/monitor.ts';
 import { openMarketStore } from './market/store.ts';
+import { openRiskStore } from './risk/store.ts';
 
 test('Approved offline paper plan: legacy command boundaries refuse recorded IBKR stores', () => {
   const root = mkdtempSync(join(tmpdir(), 'ibkr-command-'));
@@ -57,15 +58,42 @@ test('Approved offline paper plan: unreadable unused stores do not block legacy 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('Approved offline paper plan: later Ops readings report a newly stamped foreign store', () => {
+test('Approved offline paper plan: later Ops readings refuse a newly stamped foreign store', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-ops-'));
   try {
     const config = parseOpsConfig(JSON.parse(readFileSync('config/ops.json', 'utf8')));
     assert.equal(readOps(dir, config, new Date('2026-12-09T15:00:00Z')).length, 0);
     claimStore(join(dir, 'market.sqlite'), 'ibkr-recorded');
-    const failures = readOps(dir, config, new Date('2026-12-09T15:01:00Z'));
-    assert.ok(failures.some(failure => failure.check === 'unreadable' && failure.detail.includes('recorded IBKR engine')));
+    assert.throws(() => readOps(dir, config, new Date('2026-12-09T15:01:00Z')), /recorded IBKR engine/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Approved offline paper plan: foreign Ops stores cannot advance watchdog state or change risk', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ibkr-ops-tick-'));
+  try {
+    for (const file of ['market.sqlite', 'loop.sqlite', 'orders.sqlite']) for (const existingRisk of [false, true]) {
+      const dir = join(root, `${file}-${existingRisk}`);
+      mkdirSync(dir);
+      claimStore(join(dir, file), 'ibkr-recorded');
+      const riskPath = join(dir, 'risk.sqlite');
+      if (existingRisk) {
+        const risk = openRiskStore(riskPath);
+        risk.set('killSwitch', { on: false, by: 'operator', at: '2026-12-09T15:00:00.000Z' });
+        risk.close();
+      }
+      const beforeRisk = existingRisk ? readFileSync(riskPath) : null;
+      const statePath = join(dir, 'ops-state.json');
+      const state = JSON.stringify({ lastAt: '2026-12-09T15:00:00.000Z', streaks: { unreadable: 2 } });
+      writeFileSync(statePath, state);
+      const result = spawnSync(process.execPath, ['scripts/ops.ts', 'check', '--data', dir], { encoding: 'utf8', env: { SystemRoot: process.env.SystemRoot ?? '' } });
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /recorded IBKR engine/);
+      assert.equal(readFileSync(statePath, 'utf8'), state);
+      if (beforeRisk) assert.deepEqual(readFileSync(riskPath), beforeRisk);
+      else assert.equal(existsSync(riskPath), false);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('Approved offline paper plan: either first store initialization prevents the other owner', () => {

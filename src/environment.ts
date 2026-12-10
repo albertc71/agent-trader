@@ -31,6 +31,7 @@ export function parseEnvironment(value: unknown): Environment {
 }
 
 export class EnvironmentMismatchError extends Error {}
+export class ForeignStoreOwnerError extends EnvironmentMismatchError {}
 
 // The engine a store belongs to, including isolated recorded-answer runs.
 export type StoreOwner = Environment | 'real-recorded' | 'ibkr-recorded';
@@ -111,7 +112,7 @@ export function storeOwner(path: string): string | null {
 
 export function assertLegacyStore(db: DatabaseSync, path: string): void {
   const owner = stampOf(db);
-  if (owner === 'ibkr-recorded') throw new EnvironmentMismatchError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
+  if (owner === 'ibkr-recorded') throw new ForeignStoreOwnerError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
   if (owner !== null && owner !== 'real' && owner !== 'real-recorded') throw new EnvironmentMismatchError(`${path} has an unreadable store owner`);
 }
 
