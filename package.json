@@ -39,6 +39,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
     "@napi-rs/keyring": "2.1.2",
+    "@stoqey/ib": "1.6.15",
     "@typesafe-ai/sdk": "^0.7.0"
   },
   "devDependencies": {

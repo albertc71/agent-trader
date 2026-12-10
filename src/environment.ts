@@ -32,16 +32,13 @@ export function parseEnvironment(value: unknown): Environment {
 
 export class EnvironmentMismatchError extends Error {}
 
-// The engine a store belongs to: Demo, Real trading the account, or Real on recorded answers.
-export type StoreOwner = Environment | 'real-recorded';
-const OWNER_LABELS: Record<string, string> = { demo: 'Demo', real: 'Real', 'real-recorded': 'recorded Real' };
+// The engine a store belongs to, including isolated recorded-answer runs.
+export type StoreOwner = Environment | 'real-recorded' | 'ibkr-recorded';
+const OWNER_LABELS: Record<string, string> = { demo: 'Demo', real: 'Real', 'real-recorded': 'recorded Real', 'ibkr-recorded': 'recorded IBKR' };
 
-// A Real engine's SQLite stores carry a one-row stamp naming their owner, so a Demo engine never
-// trades on a Real engine's journal or risk state, the other way round, and a live Real engine never
-// counts the simulated orders of a recorded Real run as its own. A Demo store carries no stamp: every
-// store written before Real existed is Demo, and leaving them unstamped keeps a running Demo folder
-// exactly as it was. So a Demo engine refuses a stamped store, and a Real engine refuses a store
-// that holds tables without its own stamp; a missing or empty file becomes the Real engine's.
+// Non-Demo stores carry a one-row owner stamp so separate engines cannot share a journal or risk
+// state. Older Demo stores have no stamp, so an unstamped nonempty store is always treated as Demo.
+// A missing or empty store can be stamped for its owner.
 //
 // Every file is checked, reading only, before any is stamped: a folder with one refused store is
 // left exactly as it was found.
@@ -54,7 +51,7 @@ export function claimStore(path: string, owner: StoreOwner): void {
   claimStores([path], owner);
 }
 
-// Throws when the store belongs to another owner; true when a Real store still needs its stamp.
+// Throws when the store belongs to another owner; true when a non-Demo store needs its stamp.
 function checkStore(path: string, owner: StoreOwner): boolean {
   if (!existsSync(path)) return owner !== 'demo';
   const db = new DatabaseSync(path, { readOnly: true });
@@ -83,7 +80,7 @@ function stampStore(path: string, owner: StoreOwner): void {
       const stamped = stampOf(db);
       if (stamped === null) {
         if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
-        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded')))");
+        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded')))");
         db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
       } else if (stamped !== owner) {
         throw mismatch(path, stamped, owner);
