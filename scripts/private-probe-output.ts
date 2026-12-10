@@ -2,39 +2,25 @@ import { spawn } from 'node:child_process';
 import { closeSync, fstatSync, openSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { checkPrivateParent, windowsCheckedClose, windowsCheckedOpen } from './private-probe-privacy.ts';
 
 interface PrivateOutput {
   write(json: string): Promise<void>;
   close(): Promise<void>;
 }
 
-// FileShare.None keeps the checked file open for the entire read, without following its path again.
-const writeWindowsResult = `
-  $ErrorActionPreference = 'Stop'
-  $file = [IO.File]::Open($env:AGENT_TRADER_PROBE_OUTPUT, 'CreateNew', 'ReadWrite', 'None')
-  try {
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $acl = $file.GetAccessControl()
-    $sidType = [Security.Principal.SecurityIdentifier]
-    if ($acl.GetOwner($sidType).Value -ne $sid) { exit 1 }
-    $allowed = @($sid, 'S-1-5-18', 'S-1-5-32-544')
-    foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
-      if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $allowed) { exit 1 }
-    }
+const writeWindowsResult = `${windowsCheckedOpen}
     [Console]::WriteLine('ready')
     [Console]::Out.Flush()
     [Console]::OpenStandardInput().CopyTo($file)
-  } finally {
-    $file.Dispose()
-  }
-`;
+${windowsCheckedClose}`;
 
-async function openWindowsOutput(path: string): Promise<PrivateOutput> {
+async function openWindowsOutput(path: string, privateParent: boolean): Promise<PrivateOutput> {
   const systemRoot = process.env.SystemRoot;
   if (!systemRoot) throw new Error('Windows ACL check unavailable');
   const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const child = spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', writeWindowsResult], {
-    env: { SystemRoot: systemRoot, AGENT_TRADER_PROBE_OUTPUT: resolve(path) }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    env: { SystemRoot: systemRoot, AGENT_TRADER_PROBE_OUTPUT: resolve(path), AGENT_TRADER_PROBE_PRIVATE_PARENT: privateParent ? '1' : '0' }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
   });
   const exit = new Promise<number | null>(done => {
     child.once('error', () => done(null));
@@ -71,8 +57,9 @@ async function openWindowsOutput(path: string): Promise<PrivateOutput> {
   };
 }
 
-export async function openPrivateOutput(path: string): Promise<PrivateOutput> {
-  if (process.platform === 'win32') return openWindowsOutput(path);
+export async function openPrivateOutput(path: string, privateParent = false): Promise<PrivateOutput> {
+  if (process.platform === 'win32') return openWindowsOutput(path, privateParent);
+  if (privateParent) checkPrivateParent(path);
   const file = openSync(path, 'wx', 0o600);
   try {
     const { mode, uid } = fstatSync(file);

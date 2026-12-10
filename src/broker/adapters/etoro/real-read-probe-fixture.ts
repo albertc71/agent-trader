@@ -1,4 +1,7 @@
 import https from 'node:https';
+import childProcess from 'node:child_process';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
+import { Transform } from 'node:stream';
 import { appendFileSync, renameSync, writeFileSync } from 'node:fs';
 import { scriptedRequest } from '../../test-request.ts';
 
@@ -15,10 +18,87 @@ const instruments: readonly (readonly [string, number])[] = [
 const trace = process.env.ETORO_PROBE_FIXTURE_TRACE;
 if (!trace) throw new Error('The offline probe fixture requires a trace path');
 const scenario = process.env.ETORO_PROBE_FIXTURE_CASE;
-https.request = scriptedRequest(({ url, method, headers, body }) => {
+const factoryTrace = process.env.ETORO_PROBE_FIXTURE_FACTORY;
+if (!factoryTrace) throw new Error('The offline probe fixture requires a factory trace');
+registerHooks({ resolve(specifier, context, nextResolve) {
+  if (specifier === '@napi-rs/keyring') {
+    appendFileSync(factoryTrace, 'KEYSTORE\n');
+    throw new Error('Credential store forbidden in the offline fixture');
+  }
+  return nextResolve(specifier, context);
+} });
+let startAcknowledged = scenario !== 'ack-barrier';
+let traceInput: ReturnType<typeof childProcess.spawn>['stdin'];
+let traceWriter: childProcess.ChildProcess | undefined;
+let resultWriter: childProcess.ChildProcess | undefined;
+function interrupt() {
+  const children = [traceWriter, resultWriter].filter((child): child is childProcess.ChildProcess => child !== undefined);
+  const closed = children.map(child => new Promise<void>(done => {
+    if (child.exitCode !== null || child.signalCode !== null) done();
+    else { child.once('close', () => done()); child.kill(); }
+  }));
+  void Promise.all(closed).then(() => process.exit(9));
+}
+if (scenario === 'trace-fail-after-entry' || scenario === 'trace-fail-after-first' || scenario === 'result-fail' || scenario === 'result-close-fail' || scenario === 'interrupt-before-start' || scenario === 'interrupt-after-start' || scenario === 'ack-barrier' || scenario === 'chain-order') {
+  const spawn = childProcess.spawn;
+  function wrappedSpawn(command: string, args: readonly string[], options: childProcess.SpawnOptions): childProcess.ChildProcess {
+    let actualArgs = scenario === 'result-close-fail' ? args.map(value => value.includes('CopyTo($file)')
+      ? value.replace('$file.Dispose()', '$file.Dispose(); exit 1') : value) : args;
+    if (scenario === 'chain-order') {
+      const target = process.env.ETORO_PROBE_FIXTURE_CHAIN;
+      if (!target) throw new Error('Missing directory-chain observation path');
+      const escaped = target.replaceAll("'", "''");
+      actualArgs = actualArgs.map(value => {
+        if (!value.includes('$file = [IO.File]::Open')) return value;
+        const kind = value.includes('$file.Flush($true)') ? 'TRACE' : 'RESULT';
+        const record = (event: string) => `[IO.File]::AppendAllText('${escaped}', '${kind}|' + ${event} + "\u000a"); `;
+        return value.replace('$acl = $directory.GetAccessControl()', `${record('$directory.FullName')}$acl = $directory.GetAccessControl()`)
+          .replace('AssertPrivate ($parent.GetAccessControl())', `${record("'PRIVATE'")}AssertPrivate ($parent.GetAccessControl())`)
+          .replace('$file = [IO.File]::Open', `${record("'OPEN'")}$file = [IO.File]::Open`);
+      });
+    }
+    const child = spawn(command, actualArgs, options);
+    if (args?.some(value => value.includes('CopyTo($file)'))) resultWriter = child;
+    if (args?.some(value => value.includes('$file.Flush($true)'))) {
+      traceInput = child.stdin;
+      traceWriter = child;
+      if ((scenario === 'interrupt-before-start' || scenario === 'trace-fail-after-entry' || scenario === 'ack-barrier') && child.stdout) {
+        // Hold the probe-entry acknowledgement so no request can race the interruption.
+        let acknowledgements = 0;
+        let pending = '';
+        const barrier = new Transform({
+          transform(chunk, _encoding, callback) {
+            pending += String(chunk);
+            let end: number;
+            while ((end = pending.indexOf('\n')) !== -1) {
+              const line = pending.slice(0, end + 1);
+              pending = pending.slice(end + 1);
+              acknowledgements++;
+              if (acknowledgements === 6 && scenario !== 'ack-barrier') {
+                if (scenario === 'interrupt-before-start') interrupt();
+                else child.kill();
+              } else if (acknowledgements === 7 && scenario === 'ack-barrier') {
+                setImmediate(() => { startAcknowledged = true; this.push(line); });
+              } else this.push(line);
+            }
+            callback();
+          },
+        });
+        child.stdout.pipe(barrier);
+        Object.defineProperty(child, 'stdout', { value: barrier });
+      }
+    }
+    return child;
+  }
+  Object.defineProperty(childProcess, 'spawn', { value: wrappedSpawn, configurable: true, writable: true });
+  syncBuiltinESMExports();
+}
+const scripted = scriptedRequest(({ url, method, headers, body }) => {
+  if (scenario === 'trace-fail-after-first') traceInput?.destroy();
+  if (scenario === 'result-fail') resultWriter?.kill();
   let protectedFromRename: boolean | undefined;
-  if (scenario === 'output-identity' && method === 'GET' && url.pathname === '/api/v1/trading/info/real/pnl') {
-    const output = process.env.ETORO_PROBE_FIXTURE_OUTPUT;
+  if ((scenario === 'output-identity' || scenario === 'diagnostic-identity') && method === 'GET' && url.pathname === '/api/v1/trading/info/real/pnl') {
+    const output = scenario === 'diagnostic-identity' ? process.env.ETORO_PROBE_FIXTURE_DIAGNOSTICS : process.env.ETORO_PROBE_FIXTURE_OUTPUT;
     if (!output) throw new Error('Missing offline fixture output path');
     try {
       renameSync(output, `${output}.moved`);
@@ -32,6 +112,7 @@ https.request = scriptedRequest(({ url, method, headers, body }) => {
     origin: url.origin, path: url.pathname + url.search, method, body: body ? JSON.parse(body) : null,
     usedReadPair: headers['x-api-key'] === STAND_IN_READ.app && headers['x-user-key'] === STAND_IN_READ.user, protectedFromRename,
   })}\n`);
+  if (scenario === 'interrupt-after-start') interrupt();
   const ok = (value: unknown) => ({ status: 200, body: JSON.stringify(value) });
   const refused = (status: number) => ({ status, body: JSON.stringify({ errorCode: PRIVATE_MARKER, message: STAND_IN_READ.user }) });
   if (method === 'GET' && url.pathname === '/api/v1/trading/info/real/pnl') {
@@ -52,6 +133,8 @@ https.request = scriptedRequest(({ url, method, headers, body }) => {
         { direction: 'Long', settlementType: 'CFD', leverageValues: [1, 2], isPotential: true, minPositionAmount: 25 },
       ],
     }));
+    const resolved = /^resolved-(\d+)$/.exec(scenario ?? '');
+    if (resolved) eligibilities.splice(Number(resolved[1]));
     if (scenario === 'partial') {
       eligibilities[9] = { ...eligibilities[9], instrumentId: eligibilities[7].instrumentId };
       eligibilities.push({ ...eligibilities[1], instrumentId: 1010 });
@@ -73,4 +156,9 @@ https.request = scriptedRequest(({ url, method, headers, body }) => {
     ], extra: PRIVATE_MARKER });
   }
   return refused(404);
-}).request;
+});
+Object.defineProperty(https, 'request', { value: (...args: unknown[]) => {
+  if (process.env.ETORO_REAL_READ_PUBLIC_KEY !== undefined || process.env.ETORO_REAL_READ_PRIVATE_KEY !== undefined) appendFileSync(factoryTrace, 'READ_ENV_RETAINED\n');
+  appendFileSync(factoryTrace, `FACTORY ${startAcknowledged ? 'ACKED' : 'UNACKED'}\n`);
+  return Reflect.apply(scripted.request, https, args);
+}, configurable: true, writable: true });

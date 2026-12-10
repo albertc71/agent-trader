@@ -53,6 +53,7 @@ interface TransportOptions {
   // costs may be left out: it takes eToro's 20 a minute.
   limits?: { trading: number; data: number; costs?: number };
   onRequestStart?: (start: RequestStart) => void;
+  onProbeRequestStart?: () => Promise<void>;
   // The account this transport may reach: a request on any other account's route is refused here,
   // before the network.
   environment?: Environment;
@@ -62,7 +63,7 @@ interface TransportOptions {
   retryGetOnRateLimit?: boolean;
 }
 
-export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart, environment = 'demo', realOrdersArmed = false, retryGetOnRateLimit = true }: TransportOptions = {}): Send {
+export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart, onProbeRequestStart, environment = 'demo', realOrdersArmed = false, retryGetOnRateLimit = true }: TransportOptions = {}): Send {
   const budgets = { trading: createBudget(limits.trading, clock), data: createBudget(limits.data, clock), costs: createBudget(limits.costs ?? DEFAULT_LIMITS.costs, clock) };
 
   function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, budget: Budget): Promise<unknown> {
@@ -131,6 +132,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
       const at = clock.now();
       noteRequestStart(at);
       onRequestStart?.({ method, path: url.pathname, attempt: attempt + 1, at });
+      if (onProbeRequestStart) await onProbeRequestStart();
       try {
         return await once(url, method, headers, payload, budget);
       } catch (error) {

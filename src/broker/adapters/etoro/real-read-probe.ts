@@ -107,9 +107,10 @@ async function checked<T>(read: () => Promise<T>): Promise<{ value: T } | typeof
   }
 }
 
-export async function probeRealAccount(credentials: Credentials) {
+export async function probeRealAccount(credentials: Credentials, onProbeRequestStart?: () => Promise<void>, onProbeEnter?: () => Promise<void>) {
+  if (onProbeEnter) await onProbeEnter();
   // The one-time probe does not retry. Neither the route selection nor arming is a CLI option.
-  const send = createTransport({ environment: 'real', retryGetOnRateLimit: false });
+  const send = createTransport({ environment: 'real', retryGetOnRateLimit: false, onProbeRequestStart });
   const response = await checked(() => send({ ...real.portfolio(), credentials }));
   const portfolio = 'value' in response ? portfolioCount(response.value) ?? incomplete : response;
   const eligibility = 'value' in response
