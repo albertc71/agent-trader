@@ -6,6 +6,7 @@
 // schedule is checked before it is saved: one that cannot be read, never fires, or fires twice within
 // an hour is refused.
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REGULAR_SESSION, tradingHours } from '../market/calendar.ts';
 import type { Market } from '../watchlist.ts';
@@ -13,6 +14,7 @@ import { CronError, describeCron, fireTimes, isTimeZone, localizer, parseCron } 
 import type { Cron, LocalMinute } from './cron.ts';
 
 export const DEFAULT_SCHEDULE_CONFIG_PATH = fileURLToPath(new URL('../../config/schedule.json', import.meta.url));
+export const DEFAULT_REAL_SCHEDULE_CONFIG_PATH = fileURLToPath(new URL('../../config/schedule-real.json', import.meta.url));
 
 // 'market' reads the cron in each stock's own exchange time: London time for London stocks, New York
 // time for US stocks. Any other value is an IANA time zone that applies to every stock.
@@ -75,7 +77,7 @@ export function parseScheduleConfig(value: unknown): DecisionSchedule {
 export function loadScheduleConfig(path = DEFAULT_SCHEDULE_CONFIG_PATH, now = new Date()): DecisionSchedule {
   const schedule = parseScheduleConfig(JSON.parse(readFileSync(path, 'utf8')));
   const review = checkSchedule(schedule, now);
-  if (review.errors.length > 0) throw new RangeError(`config/schedule.json is refused: ${review.errors.join(' ')}`);
+  if (review.errors.length > 0) throw new RangeError(`${basename(path)} is refused: ${review.errors.join(' ')}`);
   return schedule;
 }
 

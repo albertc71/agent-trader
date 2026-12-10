@@ -1,15 +1,16 @@
 // eToro's HTTP transport: it sends only routes on the allowlist in routes.ts, with an eToro key pair.
 import https from 'node:https';
 import { randomUUID } from 'node:crypto';
-import { ORIGIN, budgetFor } from './routes.ts';
+import { ORIGIN, budgetFor, isRealOrderWrite } from './routes.ts';
 import type { Budget, Method, Query } from './routes.ts';
+import type { Environment } from '../../../environment.ts';
 import { checkBeforeSend, createBudget, noteRequestStart, retryAfterMs, systemClock } from '../../budget.ts';
 import type { Clock, RequestStart } from '../../budget.ts';
 import { BrokerStatusError, BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
 
 export const DEADLINE_MS = 10_000;
 export const MAX_BODY_BYTES = 1_048_576;
-export const DEFAULT_LIMITS: Record<Budget, number> = { trading: 20, data: 60 };
+export const DEFAULT_LIMITS: Record<Budget, number> = { trading: 20, data: 60, costs: 20 };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface Credentials {
@@ -49,12 +50,19 @@ interface TransportOptions {
   request?: RequestFn;
   clock?: Clock;
   deadlineMs?: number;
-  limits?: Record<Budget, number>;
+  // costs may be left out: it takes eToro's 20 a minute.
+  limits?: { trading: number; data: number; costs?: number };
   onRequestStart?: (start: RequestStart) => void;
+  // The account this transport may reach: a request on any other account's route is refused here,
+  // before the network.
+  environment?: Environment;
+  // A Real transport places, cancels, closes and edits no order unless it was started armed for
+  // the pilot; until then only reads and the costs check reach the Real account.
+  realOrdersArmed?: boolean;
 }
 
-export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart }: TransportOptions = {}): Send {
-  const budgets = { trading: createBudget(limits.trading, clock), data: createBudget(limits.data, clock) };
+export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart, environment = 'demo', realOrdersArmed = false }: TransportOptions = {}): Send {
+  const budgets = { trading: createBudget(limits.trading, clock), data: createBudget(limits.data, clock), costs: createBudget(limits.costs ?? DEFAULT_LIMITS.costs, clock) };
 
   function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, budget: Budget): Promise<unknown> {
     return new Promise((resolve, reject) => {
@@ -102,8 +110,9 @@ export function createTransport({ request = https.request, clock = systemClock, 
   }
 
   return async function send({ method, path, query, body, credentials, requestId = randomUUID(), beforeWrite }: SendInput): Promise<unknown> {
-    const budget = budgetFor({ method, path, query });
+    const budget = budgetFor({ method, path, query }, environment);
     if (!budget) throw new NotSentError('eToro route not allowed');
+    if (environment === 'real' && !realOrdersArmed && isRealOrderWrite({ method, path })) throw new NotSentError('Real order writes are not armed');
     if (!credentials || typeof credentials.app !== 'string' || !credentials.app ||
         typeof credentials.user !== 'string' || !credentials.user) throw new NotSentError('eToro credentials unavailable');
     if (typeof requestId !== 'string' || !UUID.test(requestId)) throw new NotSentError('Invalid request id');

@@ -12,6 +12,9 @@ declare global {
 
 export type EngineInfo = {
   pid: number
+  environment: "demo" | "real"
+  approvalsUrl: string | null
+  realOrdersArmed: boolean
   dataDir: string
   lockPath: string
   venue: string
@@ -23,7 +26,7 @@ export type EngineInfo = {
 export type TraderState = DashboardState & { engine: EngineInfo }
 export type Routes = RouteSettings & { changed?: string[] }
 // The schedule file as saved; error says why it cannot be read or would be refused.
-export type ScheduleFile = { presets: Preset[]; schedule: DecisionSchedule | null; error: string | null; review: ScheduleReview | null }
+export type ScheduleFile = { file: string; presets: Preset[]; schedule: DecisionSchedule | null; error: string | null; review: ScheduleReview | null }
 export type ChartData = {
   symbol: string
   bars: Array<{ time: string; open: number; high: number; low: number; close: number }>

@@ -6,14 +6,41 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { app, BrowserWindow, ipcMain, nativeTheme, session, utilityProcess } from "electron";
 import { createRequests, type EngineProcess } from "./requests.ts";
+import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
+
+// npm run desktop -- --data <folder> points the engine elsewhere, as npm start's own options do, and
+// --env real starts a Real engine instead of the Demo one, which places no order unless
+// --arm-real-orders is also given. Relative paths are read from the folder npm was run in. Electron and Chromium switches are left alone.
+const { values } = parseArgs({
+  args: process.argv.slice(1),
+  strict: false,
+  allowPositionals: true,
+  options: {
+    env: { type: "string" },
+    data: { type: "string" },
+    "risk-config": { type: "string" },
+    "planner-config": { type: "string" },
+    "llm-config": { type: "string" },
+    "schedule-config": { type: "string" },
+    "max-order-cents": { type: "string" },
+    fixtures: { type: "string" },
+    "arm-real-orders": { type: "boolean" },
+  },
+});
+const environment = parseEnvironment(values.env);
+const defaults = ENVIRONMENT_DEFAULTS[environment];
+// A Real app keeps its own Electron profile, so its single-instance lock lets it run beside the Demo
+// app, and a second Real app is still refused.
+if (environment === "real") app.setPath("userData", `${app.getPath("userData")}-real`);
+
 // Run from the repository, dist sits in desktop inside it, and the app reads the repository's config and
 // data as npm start does. Installed, it has no repository: it keeps its own in its user data folder
 // (%APPDATA%\agent-trader), starting from the config files it was built with.
 const home = app.isPackaged ? app.getPath("userData") : path.resolve(import.meta.dirname, "..", "..");
-const CONFIG_FILES = ["risk.json", "planner.json", "llm.json", "schedule.json"];
+const CONFIG_FILES = ["risk.json", "risk-real.json", "planner.json", "llm.json", "schedule.json", "schedule-real.json"];
 if (app.isPackaged) {
   fs.mkdirSync(path.join(home, "config"), { recursive: true });
   // A file already there is the person's own, edited by hand or by the Models or Schedule screen, and is kept.
@@ -26,37 +53,24 @@ if (app.isPackaged) {
   }
 }
 
-// npm run desktop -- --data <folder> points the engine elsewhere, as npm start's own options do.
-// Relative paths are read from the folder npm was run in. Electron and Chromium switches are left alone.
-const { values } = parseArgs({
-  args: process.argv.slice(1),
-  strict: false,
-  allowPositionals: true,
-  options: {
-    data: { type: "string" },
-    "risk-config": { type: "string" },
-    "planner-config": { type: "string" },
-    "llm-config": { type: "string" },
-    "schedule-config": { type: "string" },
-    "max-order-cents": { type: "string" },
-    fixtures: { type: "string" },
-  },
-});
 const from = process.env.INIT_CWD ?? process.cwd();
 const given = (name: keyof typeof values, fallback: string) => path.resolve(from, typeof values[name] === "string" ? values[name] : fallback);
+const liveData = path.join(home, defaults.dataDir);
 const engineArgs = [
-  "--data", given("data", path.join(home, "data")),
-  "--risk-config", given("risk-config", path.join(home, "config", "risk.json")),
+  "--env", environment,
+  "--data", given("data", liveData),
+  "--risk-config", given("risk-config", path.join(home, defaults.riskConfig)),
   "--planner-config", given("planner-config", path.join(home, "config", "planner.json")),
   "--llm-config", given("llm-config", path.join(home, "config", "llm.json")),
-  "--schedule-config", given("schedule-config", path.join(home, "config", "schedule.json")),
+  "--schedule-config", given("schedule-config", path.join(home, defaults.scheduleConfig)),
   // A bare --max-order-cents parses as true here; it goes through too, so the engine refuses it as npm start does.
   ...(values["max-order-cents"] !== undefined ? ["--max-order-cents", String(values["max-order-cents"])] : []),
   ...(typeof values.fixtures === "string" ? ["--fixtures", given("fixtures", "")] : []),
+  ...(values["arm-real-orders"] === true ? ["--arm-real-orders"] : []),
 ];
 // Recorded runs write their stores into the folder they are given, so they never use the live one.
-if (typeof values.fixtures === "string" && engineArgs[1] === path.join(home, "data")) {
-  console.error(`--fixtures requires an explicit --data folder other than ${path.join(home, "data")}`);
+if (typeof values.fixtures === "string" && engineArgs[3] === liveData) {
+  console.error(`--fixtures requires an explicit --data folder other than ${liveData}`);
   process.exit(1);
 }
 
@@ -86,7 +100,7 @@ function createWindow(): void {
     minHeight: 560,
     // The panel's own window colour, so the window shows no other colour before the page paints.
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
-    title: "agent-trader",
+    title: environment === "real" ? "agent-trader Real" : "agent-trader",
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(import.meta.dirname, "preload.cjs"),

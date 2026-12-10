@@ -89,7 +89,8 @@ export function PanelSidebar() {
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Engine</Cap>
         {trader ? (
           <>
-            <FooterRow tone={s!.running ? "ok" : "warn"} name={trader.engine.recorded ? "Recorded" : trader.engine.venue} value={s!.running ? `pid ${trader.engine.pid}` : "stopped"} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}`} />
+            <FooterRow tone={s!.running ? "ok" : "warn"} name={`${trader.engine.recorded ? "Recorded" : trader.engine.venue} ${trader.engine.environment === "real" ? (trader.engine.realOrdersArmed ? "Real" : "Real, orders held") : "Demo"}`} value={s!.running ? `pid ${trader.engine.pid}` : "stopped"} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}${trader.engine.approvalsUrl ? `; approve the first orders at ${trader.engine.approvalsUrl}` : ""}`} />
+            {trader.engine.approvalsUrl && trader.real && trader.real.approvals.length > 0 && <FooterRow tone="warn" name="Approvals" value={`${trader.real.approvals.length} waiting at ${trader.engine.approvalsUrl}`} />}
             <FooterRow tone="off" name="Last tick" value={time(s!.lastTickAt)} />
           </>
         ) : (

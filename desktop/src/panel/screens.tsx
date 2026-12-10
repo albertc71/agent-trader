@@ -249,7 +249,7 @@ function Risk({ t }: { t: TraderState }) {
   const l = t.limits
   const rows: Array<[string, string]> = [
     ["Per stock / gross / positions", `${l.perStockPct}% / ${l.grossPct}% / ${l.maxPositions}`],
-    ["Day pause / halve / halt", `${l.dayLossPausePct}% / ${l.drawdownHalvePct}% / ${l.drawdownHaltPct}%`],
+    ["Day pause / halve / halt", `${t.real ? usd(t.real.limits.dayLossPauseCents) : `${l.dayLossPausePct}%`} / ${l.drawdownHalvePct}% / ${l.drawdownHaltPct}%`],
     ["Stop / target / leverage", `${l.stopLossPct}% / ${l.takeProfitPct}% / ${l.leverage}x`],
     ["Orders a day / AI cap", `${l.maxOrdersPerDay} / US$${l.aiDailySpendCapUsd}`],
     ["Quote age / limit band", `${l.quoteMaxAgeSeconds} s / ${l.limitBandPct}%`],
@@ -271,7 +271,7 @@ function Risk({ t }: { t: TraderState }) {
           </div>
         </Section>
       </div>
-      <Section title="Limits" description="config/risk.json, read only" testId="limits">
+      <Section title="Limits" description={t.real ? "Active Real configuration, read only" : "config/risk.json, read only"} testId="limits">
         <div className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-xs">
           {rows.map(([name, value]) => <React.Fragment key={name}><span className="text-muted-foreground">{name}</span><Mono>{value}</Mono></React.Fragment>)}
         </div>

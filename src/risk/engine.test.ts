@@ -394,6 +394,31 @@ test('Spec churn brakes: a flatten close and a drawdown forced close pass the br
   assert.deepEqual(broker.sent, ['close 3384520392', 'close 3384520393']);
 });
 
+// Intent: the captain's churn brakes count only orders that may have been sent. A flatten close or a
+// drawdown forced close refused before it was written, such as one still waiting for a person's
+// approval on a Real engine, holds no stock, and neither counts toward the day's orders.
+test('Spec churn brakes: a flatten close and a forced close refused before they were sent hold no stock', async t => {
+  const { engine, store, dir, keep } = engineFor(t);
+  const journal = keep(openJournal(join(dir, 'journal.sqlite')));
+  const opened = { submitClose: journal.submitClose, openedAt: () => null };
+  const broker = recordingBroker();
+  const waiting = async () => 'Waiting for approval on the dashboard';
+  engine.setFlatten(true, 'the dashboard');
+  assert.equal((await engine.placeClose(opened, broker, heldPosition(0), OPEN_MARKET(2001), 'flatten', waiting)).approved, false);
+  engine.setFlatten(false, 'the dashboard');
+  // With nothing sent, the stock's ordinary close passes the one-order-an-hour brake.
+  assert.equal(engine.checkClose(heldPosition(0), OPEN_MARKET(2001)).approved, true);
+  // Equity read 10% under its peak halts buys; the halt's close is refused before it is written.
+  engine.markEquity({ ...account(), at: '2026-12-04T14:59:40Z', equityCents: 10_000_000 });
+  engine.markEquity({ ...account(), at: '2026-12-04T14:59:50Z', equityCents: 9_000_000 });
+  assert.equal((await engine.placeClose(opened, broker, heldPosition(1), OPEN_MARKET(2002), 'ordinary', waiting)).approved, false);
+  assert.deepEqual(store.events(10).filter(event => event.kind === 'approve').map(event => [event.symbol, event.limit]),
+    [['S1', 'forced close not sent'], ['S0', 'close'], ['S0', 'flatten close not sent']]);
+  assert.deepEqual(store.approvedOrders('S1', '2026-12-04T00:00:00Z'), []);
+  assert.equal(store.ordersApprovedOn('2026-12-04'), 1);
+  assert.deepEqual(broker.sent, []);
+});
+
 // Intent: the Phase 0 brief - FLATTEN blocks buys, cancels resting orders through a guarded
 // placeCancel and closes open positions, beside the kill switch rather than replacing it.
 test('Spec flatten: buys are blocked at gate 1, and a flatten state that cannot be read blocks them too', t => {

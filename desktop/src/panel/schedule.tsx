@@ -75,7 +75,7 @@ export function Schedule({ t }: { t: TraderState }) {
       const answer = await request("trader.schedule.save", draft)
       load(answer)
       setSaved(true)
-      set({ busy: null, notice: "Saved schedule.json. Restart the engine to use it." })
+      set({ busy: null, notice: `Saved ${answer.file}. Restart the engine to use it.` })
     } catch (error) {
       set({ busy: null, error: error instanceof Error ? error.message : String(error) })
     }
@@ -95,7 +95,7 @@ export function Schedule({ t }: { t: TraderState }) {
         }
       >
         <div className="flex flex-col gap-3">
-          {file.error ? <Alert variant="destructive"><AlertDescription>The saved schedule.json cannot be used: {file.error}</AlertDescription></Alert> : null}
+          {file.error ? <Alert variant="destructive"><AlertDescription>The saved {file.file} cannot be used: {file.error}</AlertDescription></Alert> : null}
           <div className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2">
             <label htmlFor="schedule-preset" className="text-xs text-muted-foreground">Preset</label>
             <NativeSelect id="schedule-preset" size="sm" value={preset} onChange={(event) => pickPreset(event.target.value)}>

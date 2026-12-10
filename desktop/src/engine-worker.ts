@@ -6,6 +6,8 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { readRouteSettings, saveRouteSettings, type RouteEdit } from "../../src/loop/route-settings.ts";
+import { createDashboardServer } from "../../src/loop/dashboard.ts";
+import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
 
 type Message = { id: number; name: string; input: unknown };
@@ -14,6 +16,7 @@ type Message = { id: number; name: string; input: unknown };
 const { values } = parseArgs({
   args: process.argv.slice(2),
   options: {
+    env: { type: "string" },
     data: { type: "string" },
     "risk-config": { type: "string" },
     "planner-config": { type: "string" },
@@ -21,11 +24,14 @@ const { values } = parseArgs({
     "schedule-config": { type: "string" },
     "max-order-cents": { type: "string" },
     fixtures: { type: "string" },
+    "arm-real-orders": { type: "boolean" },
   },
 });
+const environment = parseEnvironment(values.env);
 const dataDir = values.data!;
 const paths = { plannerConfigPath: values["planner-config"]!, llmConfigPath: values["llm-config"]! };
 const options = {
+  environment,
   dataDir,
   riskConfigPath: values["risk-config"]!,
   ...paths,
@@ -33,6 +39,7 @@ const options = {
   // Any given value goes through, an empty one included, so createRuntime refuses what npm start refuses.
   maxOrderCents: values["max-order-cents"] !== undefined ? Number(values["max-order-cents"]) : null,
   fixturesPath: values.fixtures,
+  armRealOrders: values["arm-real-orders"] === true,
   log: (line: string) => console.log(line),
 };
 
@@ -47,11 +54,28 @@ let restarting: Promise<void> | null = null;
 let closingRuntime: Runtime | null = null;
 // HALT pressed while no engine was up; the next engine turns its switch on before its loop starts.
 let haltOnStart = false;
+// The Real engine's first orders are approved on its local dashboard, which checks each answer's
+// Origin, CSRF token and single-use approval token; the panel only links to it.
+let approvals: { url: string; close(): Promise<void> } | null = null;
+
+async function serveApprovals(next: Runtime): Promise<void> {
+  if (environment !== "real") return;
+  const dashboard = createDashboardServer(next.service, { environment });
+  const address = await dashboard.listen(ENVIRONMENT_DEFAULTS.real.port);
+  approvals = { url: address.url, close: () => dashboard.close() };
+}
 
 function boot(): Promise<void> {
   starting ??= (async () => {
     try {
-      runtime = await createRuntime(options);
+      const next = await createRuntime(options);
+      try {
+        await serveApprovals(next);
+      } catch (error) {
+        await next.close();
+        throw error;
+      }
+      runtime = next;
       refused = null;
       startedAt = new Date().toISOString();
       if (haltOnStart) {
@@ -74,7 +98,10 @@ async function shutdown(): Promise<void> {
   await starting;
   closingRuntime = runtime;
   runtime = null;
+  const closingApprovals = approvals;
+  approvals = null;
   try {
+    await closingApprovals?.close();
     await closingRuntime?.close();
   } finally {
     closingRuntime = null;
@@ -94,10 +121,14 @@ async function state() {
     ...service.getState(),
     engine: {
       pid: process.pid,
+      environment,
+      approvalsUrl: approvals?.url ?? null,
       dataDir,
       lockPath: lock.path,
       venue: broker.venue,
       recorded: Boolean(options.fixturesPath),
+      // The service's own arming, so the panel shows what the engine does, recorded or live.
+      realOrdersArmed: service.getState().real?.ordersArmed === true,
       startedAt,
       haltFile: existsSync(path.join(dataDir, "HALT")),
     },
@@ -154,7 +185,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   // check: reading, next runs, warnings, and errors for a file the engine would refuse.
   "trader.schedule"() {
     const saved = readScheduleFile(options.scheduleConfigPath);
-    return { presets: PRESETS, ...saved, review: saved.schedule ? checkSchedule(saved.schedule, new Date()) : null };
+    return { file: path.basename(options.scheduleConfigPath), presets: PRESETS, ...saved, review: saved.schedule ? checkSchedule(saved.schedule, new Date()) : null };
   },
   // Checks a schedule being edited without saving it.
   "trader.schedule.check"(input) {
@@ -167,7 +198,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   // Saves only a schedule the check accepts; it applies when the engine starts again.
   "trader.schedule.save"(input) {
     const saved = saveScheduleConfig(options.scheduleConfigPath, input);
-    return { presets: PRESETS, schedule: saved.schedule, error: null, review: saved.review };
+    return { file: path.basename(options.scheduleConfigPath), presets: PRESETS, schedule: saved.schedule, error: null, review: saved.review };
   },
   // A saved route applies when the engine starts again: the loop stops, its work in flight finishes,
   // the stores close and the lock is let go before the new engine takes it.

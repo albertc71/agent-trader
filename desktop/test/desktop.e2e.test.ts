@@ -162,8 +162,21 @@ async function waitFor(what: string, ms: number, done: Promise<void>): Promise<v
   }
 }
 
-async function launch(t: import("node:test").TestContext, root: string, args: string[]): Promise<App> {
-  const [exe, app] = packaged ? [packaged, []] : [createRequire(import.meta.url)("electron") as string, [desktop]];
+// The built app run from a copy in a scratch folder, so the repository it would otherwise take as its
+// home, and the config files there it falls back to, stay out of reach; it loads its packages from
+// the desktop folder's own through a junction.
+function scratchApp(root: string): { app: string; home: string } {
+  const home = path.join(root, "app");
+  const app = path.join(home, "desktop");
+  fs.mkdirSync(app, { recursive: true });
+  fs.cpSync(path.join(desktop, "dist"), path.join(app, "dist"), { recursive: true });
+  fs.copyFileSync(path.join(desktop, "package.json"), path.join(app, "package.json"));
+  fs.symlinkSync(path.join(desktop, "node_modules"), path.join(app, "node_modules"), "junction");
+  return { app, home };
+}
+
+async function launch(t: import("node:test").TestContext, root: string, args: string[], appFolder = desktop): Promise<App> {
+  const [exe, app] = packaged ? [packaged, []] : [createRequire(import.meta.url)("electron") as string, [appFolder]];
   const port = await freePort();
   // Its own Electron profile keeps the app's single-instance lock away from an agent-trader already open,
   // and keeps an installed app's own config and data folder in the scratch folder.
@@ -529,6 +542,47 @@ test("desktop window drives every screen and control through its own engine", { 
 
 // Intent: the approved plan's isolation of the window: only its own panel files load, nothing outside
 // loads or opens, and only the panel's own top frame reaches the engine.
+// Intent: the captain's ask that the decision schedule is twice a day by default and the user's to change,
+// with the Demo keeping its own cadence. A Real window reads and saves the schedule file it is given,
+// named here as the app would never name it itself, and leaves the Demo's file alone.
+test("a Real window reads and saves the schedule file it is given and leaves the Demo's file alone", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-real-schedule-"));
+  const run = recordedRun(root);
+  fs.copyFileSync(path.join(repo, "config", "risk-real.json"), path.join(run.config, "risk-real.json"));
+  const given = path.join(run.config, "schedule-real-given.json");
+  fs.copyFileSync(path.join(repo, "config", "schedule-real.json"), given);
+  const demoFile = path.join(run.config, "schedule.json");
+  const demoBefore = fs.readFileSync(demoFile, "utf8");
+  // Run from a scratch copy: an app that ignored the given file would fall back to this one, which the
+  // copy's home does not have, never to the repository's own.
+  const { app, home } = scratchApp(root);
+  const fallback = path.join(home, "config", "schedule-real.json");
+  const { page } = await launch(t, root, [
+    "--env", "real",
+    "--data", path.join(root, "data-real"),
+    "--risk-config", path.join(run.config, "risk-real.json"),
+    "--planner-config", path.join(run.config, "planner.json"),
+    "--llm-config", path.join(run.config, "llm.json"),
+    "--schedule-config", given,
+    "--fixtures", run.fixturesPath,
+  ], app);
+  await screen(page, "Schedule");
+  await page.locator("[data-testid=schedule-reading]").waitFor();
+  assert.match(await page.locator("[data-testid=schedule-running]").innerText(), /^At 11:00 and 15:00, Monday to Friday/);
+  assert.equal(await page.locator("#schedule-preset").inputValue(), "twice-daily");
+  await page.fill("#schedule-cron", "30 14 * * 1-5");
+  await page.waitForFunction(() => document.querySelector("[data-testid=schedule-error]") === null && (document.querySelector("[data-testid=schedule-reading]")?.textContent ?? "").startsWith("At 14:30, Monday to Friday"));
+  await page.click("#schedule-save");
+  await idle(page);
+  assert.equal(await page.locator("#notice").innerText(), "Saved schedule-real-given.json. Restart the engine to use it.");
+  assert.deepEqual(JSON.parse(fs.readFileSync(given, "utf8")), { mode: "cron", cron: "30 14 * * 1-5", timeZone: "market" });
+  assert.equal(fs.readFileSync(demoFile, "utf8"), demoBefore);
+  assert.equal(fs.existsSync(fallback), false);
+  await page.click("#schedule-restart");
+  await idle(page);
+  await page.waitForFunction(() => (document.querySelector("[data-testid=schedule-running]")?.textContent ?? "").startsWith("At 14:30, Monday to Friday"), undefined, { timeout: 30_000 });
+});
+
 test("the window loads only its own panel and only the panel reaches the engine", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);

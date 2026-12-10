@@ -18,9 +18,10 @@ const READ = { app: 'example-public-key', user: 'example-demo-read-key' };
 const WRITE = { app: 'example-public-key', user: 'example-demo-write-key' };
 const REQUEST_ID = '9558c3ac-554e-4474-a30d-179c8131c3a9';
 
-function brokerAnswering(answer: (input: SendInput) => unknown) {
+function brokerAnswering(answer: (input: SendInput) => unknown, environment: 'demo' | 'real' = 'demo') {
   const calls: SendInput[] = [];
   const broker = createEtoroBroker({
+    environment,
     vault: { read: async () => READ, write: async () => WRITE },
     send: async input => { calls.push(input); return answer(input); },
   });
@@ -63,7 +64,8 @@ test('Practice-desk lesson: a filled buy is confirmed whether its settlement is 
 });
 
 test('Spec status ids: open lookup states by status id', async () => {
-  const cases: [number, string][] = [[1, 'pending'], [2, 'pending'], [6, 'pending'], [11, 'pending'], [5, 'partial'], [4, 'rejected'], [7, 'cancelled'], [8, 'cancelled'], [99, 'unknown']];
+  // 12 is PendingTriggeredRate in eToro's Real order lookups.
+  const cases: [number, string][] = [[1, 'pending'], [2, 'pending'], [6, 'pending'], [11, 'pending'], [12, 'pending'], [5, 'partial'], [4, 'rejected'], [7, 'cancelled'], [8, 'cancelled'], [99, 'unknown']];
   for (const [id, state] of cases) {
     const { broker } = brokerAnswering(() => ({ orderId: 13902598, status: { id }, positionExecutions: [] }));
     // Only status 11 (waiting for the market) says the exchange is closed, so only it marks a pending lookup.
@@ -105,7 +107,7 @@ test('Spec lookups: an open is looked up by its order number', async () => {
 });
 
 test('Spec status ids: close lookup states by status id', async () => {
-  const cases: [number, string][] = [[1, 'pending'], [11, 'pending'], [5, 'partial'], [4, 'rejected'], [7, 'cancelled'], [8, 'cancelled'], [9, 'terminal-partial'], [10, 'terminal-partial'], [99, 'unknown']];
+  const cases: [number, string][] = [[1, 'pending'], [11, 'pending'], [12, 'pending'], [5, 'partial'], [4, 'rejected'], [7, 'cancelled'], [8, 'cancelled'], [9, 'terminal-partial'], [10, 'terminal-partial'], [99, 'unknown']];
   for (const [statusID, state] of cases) {
     const { broker } = brokerAnswering(() => ({ orderID: 13904638, statusID, positions: [] }));
     assert.equal((await broker.lookupClose(13904638)).state, state, `status ${statusID}`);
@@ -231,6 +233,16 @@ test('Spec eligibility: a stock that takes no limit orders cannot be opened and 
   assert.equal(aapl.canOpen, false);
   assert.equal(aapl.allowOpenPosition, true);
   assert.equal(aapl.allowEntryOrders, false);
+});
+
+// Intent: a Real engine buys only in the regular session, and allowEntryOrders is eToro's flag for
+// sending an open order while the market is closed, so a Real engine does not require it.
+test('Spec eligibility: on the Real account a stock open in its session can be bought with allowEntryOrders false', async () => {
+  const { broker } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [{ ...liveAapl, allowEntryOrders: false }] }), 'real');
+  const [aapl] = await broker.eligibility(['AAPL']);
+  assert.deepEqual([aapl.canOpen, aapl.allowEntryOrders], [true, false]);
+  const { broker: closedToOpens } = brokerAnswering(() => ({ currency: 'usd', eligibilities: [{ ...liveAapl, allowEntryOrders: false, allowOpenPosition: false }] }), 'real');
+  assert.equal((await closedToOpens.eligibility(['AAPL']))[0].canOpen, false);
 });
 
 test('Practice-desk lesson: two eligible leverage configurations leave the stock closed to new orders', async () => {
@@ -394,4 +406,64 @@ test('Spec venue closes: the Demo history is read on the Read key from minDate, 
   const { broker: long, calls: longCalls } = brokerAnswering(input => page(3653860000 + 100 * Number(input.query!.page), 100));
   assert.equal((await long.closedPositions('2026-12-03')).length, 1000);
   assert.equal(longCalls.length, 10);
+});
+
+// Intent: the Real engine's goal - fix the close lookup inside eToro's 10-second portfolio cache. A
+// position closed moments ago can still be listed; that reads as the close still pending, and only
+// a position listed well after the close's execution has units left.
+test('Spec close lookup: a filled close whose position is still listed reads pending within the portfolio cache, then units left', async () => {
+  const occurred = '2026-12-05T15:07:54.088Z';
+  let nowMs = Date.parse(occurred) + 9_000;
+  const calls: SendInput[] = [];
+  const broker = createEtoroBroker({ vault: { read: async () => READ, write: async () => WRITE }, now: () => nowMs,
+    send: async input => { calls.push(input); return input.path.endsWith('/pnl')
+      ? { clientPortfolio: { credit: 99930.14, ordersForOpen: [], orders: [], positions: [{ positionID: 3384520391, instrumentID: 1001 }] } }
+      : { orderID: 13904638, statusID: 3, positions: [{ positionID: 3384520391, units: 0.25, rate: 240.7, occurred }] }; } });
+  assert.deepEqual(await broker.lookupClose(13904638), { state: 'pending' });
+  nowMs = Date.parse(occurred) + 16_000;
+  assert.deepEqual(await broker.lookupClose(13904638), { state: 'filled', positionId: 3384520391, remainingUnits: 1 });
+});
+
+// Intent: the Real engine's goal - Real routes from eToro's documentation; the Real close body
+// spells InstrumentId where Demo's spells InstrumentID.
+test('Spec Real routes: a Real broker opens, closes and looks up on the Real routes, with the Real close body', async () => {
+  const calls: SendInput[] = [];
+  const broker = createEtoroBroker({ vault: { read: async () => READ, write: async () => WRITE }, environment: 'real',
+    send: async input => { calls.push(input); return input.path.includes('market-close-orders') ? { orderForClose: { orderID: 13904638 } } : { orderId: 13902598 }; } });
+  await broker.open(AAPL_OPEN, REQUEST_ID);
+  await broker.close(3384520391, 'etoro:1001', REQUEST_ID);
+  await broker.lookupOpen(AAPL_ORDER);
+  assert.deepEqual(calls.map(call => `${call.method} ${call.path}`), ['POST /api/v2/trading/execution/orders',
+    'POST /api/v1/trading/execution/market-close-orders/positions/3384520391', 'GET /api/v2/trading/info/orders:lookup']);
+  assert.deepEqual(calls[1].body, { InstrumentId: 1001 });
+  assert.equal(broker.capabilities.account, 'real');
+});
+
+// Intent: the Real engine's goal - ask eToro's costs endpoint before each buy. Its answer lists each
+// charge as money in a currency, as eToro's documentation shows.
+test('Spec costs: a Real broker asks the costs route for the buy it would send and reads each charge as money', async () => {
+  const calls: SendInput[] = [];
+  const broker = createEtoroBroker({ vault: { read: async () => READ, write: async () => WRITE }, environment: 'real',
+    send: async input => { calls.push(input); return { instrumentId: 1001, costs: [{ costType: 'marketSpread', value: 0.09, currency: 'USD' }, { costType: 'markup', value: 0, currency: 'USD' }] }; } });
+  assert.deepEqual(await broker.quoteCosts!(AAPL_OPEN), { charges: [{ kind: 'marketSpread', amount: 0.09, currency: 'USD' }, { kind: 'markup', amount: 0, currency: 'USD' }] });
+  assert.equal(calls[0].path, '/api/v2/trading/info/costs');
+  assert.deepEqual(calls[0].credentials, READ);
+  assert.deepEqual(calls[0].body, { action: 'open', transaction: 'buy', instrumentId: 1001, settlementType: 'real', orderType: 'limitIOC', leverage: 1,
+    units: 0.25, orderCurrency: 'usd', limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 });
+  // A Demo broker asks no costs: eToro lists no Demo costs route.
+  assert.equal(createEtoroBroker({ vault: { read: async () => READ, write: async () => WRITE }, send: async () => ({}) }).quoteCosts, undefined);
+});
+
+// Intent: the Real engine's goal - read both mirrorId spellings, and a holding the Real engine cannot
+// read never stops it.
+test('Spec Real portfolio: copy-trading holds spelled mirrorID or mirrorId are left out of cash, and an unreadable holding is skipped', async () => {
+  const answer = { clientPortfolio: { credit: 250.5, orders: [], ordersForOpen: [{ mirrorID: 0, amount: 40, orderID: 13902598 }, { mirrorID: 7, amount: 500 }, { mirrorId: 9, amount: 300 }],
+    positions: [{ positionID: 3384520391, instrumentID: 1001, units: 0.2 }, { instrumentID: 1004, units: 1 }] } };
+  const real = createEtoroBroker({ vault: { read: async () => READ, write: async () => WRITE }, environment: 'real', send: async () => answer });
+  const read = await real.portfolio();
+  assert.equal(read.cashCents, 21_050);
+  assert.deepEqual(read.positions.map(position => position.positionId), [3384520391]);
+  // A Demo read still refuses the unreadable holding, as it did before.
+  const demo = createEtoroBroker({ vault: { read: async () => READ, write: async () => WRITE }, send: async () => answer });
+  await assert.rejects(demo.portfolio(), /Incomplete position/);
 });

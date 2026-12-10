@@ -19,7 +19,9 @@ export function FlattenDialog() {
         <DialogHeader>
           <DialogTitle>Flatten everything?</DialogTitle>
           <DialogDescription>
-            Flatten cancels the app's resting orders and closes {positions === 1 ? "the 1 open position" : `all ${positions} open positions`} on {trader.engine.venue}. Buys stay blocked until you resume.
+            {trader.engine.environment === "real"
+              ? <>Flatten cancels this engine's resting orders and closes {positions === 1 ? "the 1 position it opened" : `the ${positions} positions it opened`} on {trader.engine.venue}; positions opened any other way stay. {trader.engine.realOrdersArmed ? "While its first orders need approval, each close waits for yours on the Real dashboard." : "This engine was started without arming its orders, so nothing is sent."} Buys stay blocked until you resume.</>
+              : <>Flatten cancels the app's resting orders and closes {positions === 1 ? "the 1 open position" : `all ${positions} open positions`} on {trader.engine.venue}. Buys stay blocked until you resume.</>}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

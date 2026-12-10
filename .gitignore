@@ -1,5 +1,6 @@
 node_modules/
 data/
+data-real/
 *.sqlite
 *.sqlite-*
 .research-worktree

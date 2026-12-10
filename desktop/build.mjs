@@ -64,6 +64,6 @@ await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/prelo
 // The installed app has no repository to read config from; main.ts copies these into its own folder on
 // first start.
 fs.mkdirSync(path.join(dist, "config"), { recursive: true });
-for (const file of ["risk.json", "planner.json", "llm.json", "schedule.json"]) fs.copyFileSync(path.join(root, "..", "config", file), path.join(dist, "config", file));
+for (const file of ["risk.json", "risk-real.json", "planner.json", "llm.json", "schedule.json", "schedule-real.json"]) fs.copyFileSync(path.join(root, "..", "config", file), path.join(dist, "config", file));
 await buildUi(path.join(root, "src/panel/panel.tsx"), path.join(dist, "panel"));
 fs.copyFileSync(path.join(root, "src/panel/panel.html"), path.join(dist, "panel", "panel.html"));

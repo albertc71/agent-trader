@@ -1,11 +1,17 @@
 // Builds the trading service the way npm start and the desktop app both run it: one engine lock per
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
+import { claimStores } from '../environment.ts';
+import type { Environment } from '../environment.ts';
+import { loadRealRiskConfig } from '../real/config.ts';
+import { openRealStore } from '../real/store.ts';
+import { parseCostQuote } from '../broker/adapters/etoro/broker.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { Entry } from '@napi-rs/keyring';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
-import { ETORO_VENUE, etoroInstrumentId, etoroKey } from '../broker/adapters/etoro/venue.ts';
+import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import type { BrokerAdapter } from '../broker/adapter.ts';
 import type { Clock } from '../broker/budget.ts';
@@ -27,15 +33,15 @@ import { openPlannerStore } from '../planner/store.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import { loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
-import { createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../secrets.ts';
+import { checkRealKeys, createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../secrets.ts';
 import { loadLlmConfig } from '../llm/config.ts';
-import { DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
+import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
 import { credentialKeyReader } from '../llm/keys.ts';
 
 export class EngineLockedError extends Error {
   readonly holderPid: number | null;
-  constructor(lockPath: string, holderPid: number | null) {
-    super(`Another trading engine already runs on this data folder: ${lockPath} is held by ${holderPid === null ? 'a process whose number could not be read' : `process ${holderPid}`}. Stop it before starting another.`);
+  constructor(lockPath: string, holderPid: number | null, what = 'Another trading engine already runs on this data folder') {
+    super(`${what}: ${lockPath} is held by ${holderPid === null ? 'a process whose number could not be read' : `process ${holderPid}`}. Stop it before starting another.`);
     this.holderPid = holderPid;
   }
 }
@@ -86,44 +92,99 @@ export interface RuntimeOptions {
   riskConfigPath: string;
   plannerConfigPath: string;
   llmConfigPath: string;
-  // config/schedule.json: when buys are decided.
+  // When buys are decided: config/schedule.json for Demo and config/schedule-real.json for Real when not given.
   scheduleConfigPath?: string;
   maxOrderCents?: number | null;
   // A recorded-answers file (as scripts/start.ts --fixtures takes): no keys are read and nothing is sent.
   fixturesPath?: string;
   log?: (line: string) => void;
+  // The account the engine trades, fixed for its whole run; Demo unless given.
+  environment?: Environment;
+  // The local port that holds the one-Real-engine-per-computer lock; REAL_LOCK_PORT unless a test moves it.
+  machineLockPort?: number;
+  // A Real engine places, cancels, closes and edits no order unless it is started armed for the pilot.
+  armRealOrders?: boolean;
 }
+
+export const REAL_LOCK_PORT = 47301;
+
+// One Real engine per computer, whatever folder or Windows account starts it: a second would share
+// the account's money and the open cap without seeing the first one's orders. The lock is a listening
+// socket on a fixed local port, one namespace for every account on the computer, which the operating
+// system frees when its holder exits, crashes included. Nothing is served on it.
+async function acquireMachineLock(port: number): Promise<EngineLock> {
+  const server = createServer(socket => socket.destroy());
+  try {
+    await new Promise<void>((done, fail) => {
+      server.once('error', fail);
+      server.listen({ port, host: '127.0.0.1', exclusive: true }, () => done());
+    });
+  } catch (error) {
+    server.close();
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'EADDRINUSE' || code === 'EACCES') throw new EngineLockedError(`127.0.0.1:${port}`, null, 'A Real engine already runs on this computer, or another program holds its lock port');
+    throw error;
+  }
+  server.unref();
+  let held = true;
+  return { path: `127.0.0.1:${port}`, release() { if (held) { held = false; server.close(); } } };
+}
+
+// The SQLite stores an engine keeps in its data folder, each stamped with its environment.
+const STORES = ['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite'];
 
 // Recorded runs write their stores into the folder they are given, so they must never be pointed at
 // the folder a live run trades from.
+// A fixtures path that was given but names nothing would read as no fixtures at all and start the
+// live engine, so it is refused wherever a launcher passes one.
+function assertFixturesPathNamed(fixturesPath: string | undefined): void {
+  if (fixturesPath !== undefined && fixturesPath.trim() === '') throw new Error('--fixtures needs the path of a recorded answers file');
+}
+
 export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixturesPath: string | undefined): void {
+  assertFixturesPathNamed(fixturesPath);
   if (fixturesPath && resolve(dataDir) === resolve(liveDataDir)) {
     throw new Error('--fixtures requires an explicit --data folder other than "data"');
   }
 }
 
 export async function createRuntime(options: RuntimeOptions) {
-  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath = DEFAULT_SCHEDULE_CONFIG_PATH, maxOrderCents = null, fixturesPath, log = console.log } = options;
+  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath, maxOrderCents = null, fixturesPath, log = console.log,
+    environment = 'demo', machineLockPort = REAL_LOCK_PORT, armRealOrders = false } = options;
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
     throw new Error('--max-order-cents must be a positive integer');
   }
+  assertFixturesPathNamed(fixturesPath);
   mkdirSync(dataDir, { recursive: true });
   const lock = acquireEngineLock(dataDir);
+  let machineLock: EngineLock | null;
+  try {
+    machineLock = environment === 'real' ? await acquireMachineLock(machineLockPort) : null;
+  } catch (error) {
+    lock.release();
+    throw error;
+  }
   try {
     return await build();
   } catch (error) {
+    machineLock?.release();
     lock.release();
     throw error;
   }
 
   async function build() {
-    const riskConfig = loadRiskConfig(riskConfigPath);
+    // Every store is claimed for this engine before any is opened, so a Real engine never writes into
+    // a Demo folder, a Demo engine into a Real one, or a live Real engine into a recorded Real run's.
+    const owner = environment === 'real' && fixturesPath ? 'real-recorded' : environment;
+    claimStores([...STORES, ...(environment === 'real' ? ['real.sqlite'] : [])].map(name => join(dataDir, name)), owner);
+    const realConfig = environment === 'real' ? loadRealRiskConfig(riskConfigPath) : null;
+    const riskConfig = realConfig ? realConfig.risk : loadRiskConfig(riskConfigPath);
     const plannerConfig = loadPlannerConfig(plannerConfigPath);
     // A refused config/llm.json stops the start rather than planning on routes nobody checked.
     const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig(llmConfigPath) : undefined;
-    // A refused config/schedule.json stops the start too: a schedule the check refuses is never run.
-    const schedule = loadScheduleConfig(scheduleConfigPath);
+    // A refused schedule file stops the start too: a schedule the check refuses is never run.
+    const schedule = loadScheduleConfig(scheduleConfigPath ?? (environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH));
 
     let broker: BrokerAdapter;
     let finnhub: Finnhub | null = null;
@@ -136,13 +197,15 @@ export async function createRuntime(options: RuntimeOptions) {
     let plannerStoreRef: PlannerStore | null = null;
 
     if (fixturesPath) {
-      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!);
+      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment);
       ({ broker, finnhub, edgar, jevScreener } = recorded);
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
     } else {
-      const vault = createVault(Entry);
-      broker = createEtoroBroker({ send: createTransport(), vault });
+      // A Real start is refused unless every Real key is stored and none equals a Demo key.
+      if (environment === 'real') checkRealKeys(Entry);
+      const vault = createVault(Entry, environment);
+      broker = createEtoroBroker({ send: createTransport({ environment, realOrdersArmed: armRealOrders }), vault, environment });
 
       try {
         const finnhubKey = readFinnhubKey(Entry, process.env);
@@ -177,12 +240,14 @@ export async function createRuntime(options: RuntimeOptions) {
 
     const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'));
     const marketStore = openMarketStore(join(dataDir, 'market.sqlite'));
-    const journal = openJournal(join(dataDir, 'orders.sqlite'));
+    const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { recoverOwnBook: environment === 'real' });
     const jevStore = openJevStore(join(dataDir, 'jev.sqlite'));
     const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'));
     const loopStore = openLoopStore(join(dataDir, 'loop.sqlite'));
+    const realStore = realConfig ? openRealStore(join(dataDir, 'real.sqlite')) : null;
     plannerStoreRef = plannerStore;
     const closeStores = () => {
+      realStore?.close();
       loopStore.close();
       plannerStore.close();
       jevStore.close();
@@ -215,6 +280,9 @@ export async function createRuntime(options: RuntimeOptions) {
         provenance: readProvenance(riskConfigPath, plannerConfigPath),
         clock: customClock,
         runPlanner: customRunPlanner,
+        // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
+        // can be shown on recorded answers exactly as a live start would keep it.
+        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders } : null,
       });
     } catch (error) {
       closeStores();
@@ -227,6 +295,7 @@ export async function createRuntime(options: RuntimeOptions) {
       broker,
       marketStore,
       lock,
+      environment,
       haltFile: join(dataDir, 'HALT'),
       // Stops the loop, waits for every tick, reconcile and planner call already running, then closes
       // the stores and lets the lock go, in that order, so no write lands after its store closed.
@@ -237,6 +306,7 @@ export async function createRuntime(options: RuntimeOptions) {
             await service.flush();
             closeStores();
           } finally {
+            machineLock?.release();
             lock.release();
           }
         })();
@@ -249,7 +319,7 @@ export async function createRuntime(options: RuntimeOptions) {
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>;
 
 // Recorded eToro, news and Jev answers for a run that sends nothing, read from a --fixtures file.
-function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore) {
+export function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment) {
   const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
   const clock: Clock = { now: () => fixedNowMs, sleep: async () => {} };
   // Recorded eToro lookup answers, keyed by order number, go through the same parsers as live ones.
@@ -260,7 +330,15 @@ function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore
   // each instrument by its etoro: key, as the eToro adapter does.
   const keyOf = (item: Record<string, any>) => item.instrument ?? (typeof item.instrumentId === 'number' ? etoroKey(item.instrumentId) : null);
   const broker: BrokerAdapter = {
-    ...ETORO_VENUE,
+    ...etoroVenue(environment),
+    // A recorded costs answer, keyed by symbol, read through the same parser as a live one.
+    ...(environment === 'real' ? {
+      async quoteCosts(order: { symbol: string; instrument: string }) {
+        const instrumentId = etoroInstrumentId(order.instrument as never);
+        if (instrumentId === null) throw new Error('No instrument');
+        return parseCostQuote(fx.costs?.[order.symbol], instrumentId);
+      },
+    } : {}),
     async portfolio() {
       // portfolioDelayMs answers as slowly as a real eToro call can, so a tick can still be running
       // when something else happens, such as a restart.
@@ -321,12 +399,13 @@ function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore
       return { model: result.model ?? 'jev-fixture', answers, usage: { input_tokens: result.inputTokens ?? null, output_tokens: result.outputTokens ?? null } };
     },
   } as any });
-  const runPlanner = fx.plan
-    ? async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }) => {
-      const p = { ...fx.plan, market: opts.market, trigger: opts.trigger };
-      plannerStore().savePlan(p);
-      return p;
-    }
-    : undefined;
+  // Recorded answers with no plan fail the planning run here: falling back to the live planner would
+  // call a model provider from a run that must reach nothing outside this computer.
+  const runPlanner = async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }) => {
+    if (!fx.plan) throw new Error('The recorded answers hold no plan');
+    const p = { ...fx.plan, market: opts.market, trigger: opts.trigger };
+    plannerStore().savePlan(p);
+    return p;
+  };
   return { broker, finnhub, edgar, jevScreener, clock, runPlanner };
 }

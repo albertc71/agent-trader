@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { DashboardState } from './service.ts';
+import type { Environment } from '../environment.ts';
 
 export interface DashboardController {
   getState(): DashboardState;
@@ -10,6 +11,8 @@ export interface DashboardController {
   tick(): Promise<void>;
   // Keeps a refused dashboard write, such as a wrong off code, where the operator will see it.
   noteDashboardRefusal?(action: string, detail: string): void;
+  // A person's answer to a Real buy's approval request; absent on a Demo engine.
+  decideApproval?(id: number, token: string, approve: boolean, by?: string): { ok: true } | { ok: false; reason: string };
 }
 
 const DASHBOARD_HTML = `<!DOCTYPE html>
@@ -131,6 +134,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
   </section>
 
+  <section class="card" id="real-section" hidden>
+    <h2>Real orders waiting for your approval</h2>
+    <p class="sub" id="real-line"></p>
+    <div id="approvals-container"></div>
+    <h3>eToro's quoted costs</h3>
+    <div id="costs-container"></div>
+  </section>
+
   <section class="card">
     <h2>Today's Plan (<span id="plan-day">--</span>)</h2>
     <div class="two-col" id="plans-container"></div>
@@ -220,7 +231,12 @@ function render(state) {
   fb.dataset.nextOn = fl.on ? 'false' : 'true';
   const haltLines = [];
   if (ks.on) haltLines.push('Kill switch: ' + ks.reasons.join('; '));
-  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, resting orders cancelled, positions closed');
+  // A Real engine shows only what flatten asks for: its cancels and closes may be held, waiting for
+  // approval or for a session, so the line never says they happened.
+  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, ' + (state.real
+    ? 'cancels of this engine\\'s resting orders and closes of the positions it opened requested' + (!state.real.ordersArmed ? '; orders are not armed, so none is sent'
+      : state.real.approvalsLeft > 0 ? '; each close waits for your approval below and for its market\\'s regular session' : '; each close waits for its market\\'s regular session')
+    : 'resting orders cancelled, positions closed'));
   if (!fl.readable) haltLines.push('Flatten state cannot be read: buys blocked');
   if (state.aiPausedFor) haltLines.push('Planner and Jev paused: ' + state.aiPausedFor);
   document.getElementById('halt-line').textContent = haltLines.join(' | ');
@@ -299,11 +315,13 @@ function render(state) {
         esc(ev.symbol ?? '--') + '</td><td>' + esc(ev.summary) + '</td></tr>').join('') +
       '</tbody></table>';
 
+  renderReal(state.real);
+
   const lim = state.limits;
   document.getElementById('limits-container').innerHTML =
     '<h3>Risk Config</h3><table><tbody>' +
     '<tr><td>Per-stock / Gross / Max positions</td><td class="mono">' + lim.perStockPct + '% / ' + lim.grossPct + '% / ' + lim.maxPositions + '</td></tr>' +
-    '<tr><td>Day pause / Halve / Halt</td><td class="mono">' + lim.dayLossPausePct + '% / ' + lim.drawdownHalvePct + '% / ' + lim.drawdownHaltPct + '%</td></tr>' +
+    '<tr><td>Day pause / Halve / Halt</td><td class="mono">' + (state.real ? usd(state.real.limits.dayLossPauseCents) : lim.dayLossPausePct + '%') + ' / ' + lim.drawdownHalvePct + '% / ' + lim.drawdownHaltPct + '%</td></tr>' +
     '<tr><td>Stop / Target / Leverage</td><td class="mono">' + lim.stopLossPct + '% / ' + lim.takeProfitPct + '% / ' + lim.leverage + 'x</td></tr>' +
     '<tr><td>Max orders / day &amp; AI cap</td><td class="mono">' + lim.maxOrdersPerDay + ' / US$' + lim.aiDailySpendCapUsd + '</td></tr>' +
     '</tbody></table>' +
@@ -313,6 +331,50 @@ function render(state) {
       state.schedule.nextRuns.map(run => '<tr><td class="mono">' + esc(new Date(run.at).toLocaleString('en-GB', { timeZone: 'Europe/London', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })) +
         '</td><td>' + esc(run.markets.map(m => m === 'UK' ? 'London' : 'US').join(' and ')) + '</td></tr>').join('') + '</tbody></table>');
 }
+
+let realEngine = false;
+
+function renderReal(real) {
+  const section = document.getElementById('real-section');
+  realEngine = !!real;
+  section.hidden = !real;
+  if (!real) return;
+  const lim = real.limits;
+  document.getElementById('real-line').textContent = (real.ordersArmed ? '' : 'Orders are held: this engine was started without --arm-real-orders and sends nothing. ') +
+    'You approve each of the first ' + lim.approvalsRequired + ' real orders, buys and closes; ' + real.approvalsLeft +
+    ' left. A request expires after ' + lim.approvalExpiryMinutes + ' minutes. Caps: ' + usd(lim.maxOrderCents) + ' an order, ' + usd(lim.maxOpenCents) +
+    ' open, ' + usd(lim.dayLossPauseCents) + ' day loss pauses buys. eToro rejections in a row: ' + real.rejectionStreak + ' of ' + lim.rejectionsToHalt + '.';
+  document.getElementById('approvals-container').innerHTML = real.approvals.length === 0
+    ? '<p class="empty">No order is waiting for approval.</p>'
+    : '<table><thead><tr><th>Order</th><th>Symbol</th><th>Value</th><th>Units</th><th>Limit</th><th>Expires</th><th></th></tr></thead><tbody>' +
+      real.approvals.map(a => '<tr><td>' + (a.kind === 'close' ? 'Close position ' + a.positionId : 'Buy') + '</td><td class="mono">' + esc(a.symbol) + '</td><td>' + usd(a.costCents) + '</td><td>' + (a.units ?? '--') + '</td><td>' + (a.limitRate ?? '--') +
+        '</td><td class="mono">' + shortTime(a.expiresAt) + '</td><td>' + (a.state === 'approved' ? '<span class="pill ok">approved, sending after a fresh check</span>'
+        : a.token ? '<button class="ok" data-approve="' + a.id + '" data-token="' + esc(a.token) + '">Approve</button> <button data-decline="' + a.id + '" data-token="' + esc(a.token) + '">Decline</button>'
+        : '<span class="pill warn">asked before a restart; waits to expire</span>') + '</td></tr>').join('') + '</tbody></table>';
+  document.getElementById('costs-container').innerHTML = real.costQuotes.length === 0
+    ? '<p class="empty">No costs asked yet.</p>'
+    : '<table><thead><tr><th>Time</th><th>Symbol</th><th>Buy</th><th>Spread</th><th>All costs</th><th>Verdict</th></tr></thead><tbody>' +
+      real.costQuotes.slice(0, 10).map(c => '<tr><td class="mono">' + shortTime(c.at) + '</td><td class="mono">' + esc(c.symbol) + '</td><td>' + usd(c.costCents) + '</td><td>' +
+        (c.spreadBps == null ? '--' : (c.spreadBps / 100).toFixed(2) + '%') + '</td><td>' + (c.totalBps == null ? '--' : (c.totalBps / 100).toFixed(2) + '%') + '</td><td>' + esc(c.verdict) + '</td></tr>').join('') +
+      '</tbody></table>';
+}
+
+async function answerApproval(id, token, approve) {
+  if (approve && !window.confirm('Send this real-money order once it passes every check again?')) return;
+  const res = await fetch('/api/approvals', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF_TOKEN },
+    body: JSON.stringify({ id: Number(id), token, approve }),
+  });
+  if (!res.ok) window.alert((await res.json()).error);
+  await refresh();
+}
+
+document.getElementById('approvals-container').addEventListener('click', (e) => {
+  const target = e.target;
+  if (target.dataset.approve) answerApproval(target.dataset.approve, target.dataset.token, true);
+  else if (target.dataset.decline) answerApproval(target.dataset.decline, target.dataset.token, false);
+});
 
 async function refresh() {
   const res = await fetch('/api/state');
@@ -338,7 +400,9 @@ async function toggle(path, on) {
 document.getElementById('kill-btn').addEventListener('click', (e) => toggle('/api/kill-switch', e.currentTarget.dataset.nextOn === 'true'));
 document.getElementById('flatten-btn').addEventListener('click', (e) => {
   const on = e.currentTarget.dataset.nextOn === 'true';
-  if (on && !window.confirm('Flatten cancels the app\\'s resting orders and closes every open position. Continue?')) return;
+  if (on && !window.confirm(realEngine
+    ? 'Flatten cancels this engine\\'s resting orders and closes the positions it opened; positions you opened yourself stay. While its first orders need approval, each close waits for yours. Continue?'
+    : 'Flatten cancels the app\\'s resting orders and closes every open position on the Demo account. Continue?')) return;
   toggle('/api/flatten', on);
 });
 
@@ -374,13 +438,18 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
 // The CSRF token is in the page, so any script that can read the page can send it. Turning the kill
 // switch or flatten off also needs the off code, which only the console that started the app shows;
 // turning either on needs no code, so stopping trading is never harder than resuming it.
-export function createDashboardServer(controller: DashboardController, options: { offCode?: string } = {}) {
+//
+// Approving a Real buy also needs the request's own single-use token, which only the page that shows
+// the request holds, and an Origin header naming this dashboard: a request with no Origin, which
+// the other writes accept from tools such as curl, is refused for an approval.
+export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment } = {}) {
   const csrfToken = randomBytes(24).toString('hex');
   const offCode = options.offCode ?? randomBytes(5).toString('hex');
   const digest = (text: string) => createHash('sha256').update(text).digest();
   const offCodeDigest = digest(offCode);
   const offCodeMatches = (given: unknown) => typeof given === 'string' && timingSafeEqual(digest(given), offCodeDigest);
-  const htmlWithToken = DASHBOARD_HTML.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
+  const page = options.environment === 'real' ? DASHBOARD_HTML.replaceAll('Demo', 'Real') : DASHBOARD_HTML;
+  const htmlWithToken = page.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
   let boundPort: number | null = null;
 
   function isAllowedHost(hostHeader: string | undefined): boolean {
@@ -433,6 +502,30 @@ export function createDashboardServer(controller: DashboardController, options: 
         const reason = typeof body.reason === 'string' ? body.reason : 'dashboard';
         if (url === '/api/flatten') controller.setFlatten(body.on, reason);
         else controller.setKillSwitch(body.on, reason);
+        sendJson(res, 200, controller.getState());
+        return;
+      }
+      if (req.method === 'POST' && url === '/api/approvals') {
+        // Only this dashboard's own page, on its own port, answers approvals: no other origin, and no
+        // request without one, even where the other routes let a bare 127.0.0.1 through.
+        if (boundPort === null || req.headers.origin !== `http://127.0.0.1:${boundPort}`) {
+          sendJson(res, 403, { error: 'Approving an order needs this dashboard page' });
+          return;
+        }
+        if (!controller.decideApproval) {
+          sendJson(res, 404, { error: 'This engine takes no approvals' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!Number.isSafeInteger(body.id) || typeof body.token !== 'string' || typeof body.approve !== 'boolean') {
+          sendJson(res, 400, { error: 'Expected id, token and approve' });
+          return;
+        }
+        const result = controller.decideApproval(body.id as number, body.token, body.approve, 'dashboard');
+        if (!result.ok) {
+          sendJson(res, 409, { error: result.reason });
+          return;
+        }
         sendJson(res, 200, controller.getState());
         return;
       }

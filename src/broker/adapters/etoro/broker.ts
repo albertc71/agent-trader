@@ -1,10 +1,11 @@
-// The eToro Demo adapter: it reads eToro's answers into the broker-neutral shapes of adapter.ts and
-// sends orders only through the routes in routes.ts, reads with the Read key pair and orders with
-// the Write pair.
-import { routes } from './routes.ts';
+// The eToro adapter: it reads eToro's answers into the broker-neutral shapes of adapter.ts and
+// sends orders only through its account's routes in routes.ts, reads with the Read key pair and
+// orders with the Write pair.
+import { routesFor } from './routes.ts';
 import type { Credentials, Send } from './transport.ts';
-import { ETORO_VENUE, etoroInstrumentId, etoroKey } from './venue.ts';
-import type { BrokerAdapter, CandleInterval, CandleReply, ClosedPosition, CloseState, Eligibility, Fill, HeldOrder, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate, VenueExit } from '../../adapter.ts';
+import { etoroInstrumentId, etoroKey, etoroVenue } from './venue.ts';
+import type { BrokerAdapter, CandleInterval, CandleReply, ClosedPosition, CloseState, CostQuote, Eligibility, Fill, HeldOrder, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate, VenueExit } from '../../adapter.ts';
+import type { Environment } from '../../../environment.ts';
 import { BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
 import { decimalCents } from '../../../money.ts';
 
@@ -23,7 +24,9 @@ const positiveNumber = (value: unknown): value is number => typeof value === 'nu
 const record = (value: unknown): Record<string, any> | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null;
 
 // Order status ids from eToro's order lookups.
-const PENDING = [1, 2, 6, 11];
+// 12 is PendingTriggeredRate in eToro's Real order lookup: its trigger rate was reached and the
+// order is still being worked, so it is pending, never a reason to send it again.
+const PENDING = [1, 2, 6, 11, 12];
 const FILLED = 3;
 const PARTIAL = 5;
 const REJECTED = 4;
@@ -38,6 +41,8 @@ const unconfirmed = (reason: string) => new BrokerUnconfirmedError(reason, 'eTor
 // live Demo portfolio spell it positionID.
 const holdingId = (position: Record<string, any>) => position.positionID !== undefined ? position.positionID : position.positionId;
 const instrumentOf = (value: Record<string, any>) => value.instrumentID !== undefined ? value.instrumentID : value.instrumentId;
+// eToro's portfolio schema spells the copy-trading id mirrorID and its examples mirrorId.
+const mirrorOf = (value: Record<string, any>) => value.mirrorID !== undefined ? value.mirrorID : value.mirrorId;
 const optionalRate = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : null;
 
 // eToro spells an order's number orderID in its portfolio schema and orderId in order answers.
@@ -54,9 +59,10 @@ function availableCash(portfolio: Record<string, any>): { cashCents: number; hel
     if (orderId !== null) heldOrders.push({ orderId, cents });
   };
   for (const order of portfolio.ordersForOpen) {
-    if (!record(order) || !Number.isSafeInteger(order.mirrorId) || order.mirrorId < 0) throw new TypeError('Incomplete order');
-    // A mirrorId other than 0 belongs to a copy-trading allocation, whose money is already set aside.
-    if (order.mirrorId === 0) hold(order);
+    const mirrorId = record(order) ? mirrorOf(order) : undefined;
+    if (!Number.isSafeInteger(mirrorId) || (mirrorId as number) < 0) throw new TypeError('Incomplete order');
+    // A mirror id other than 0 belongs to a copy-trading allocation, whose money is already set aside.
+    if (mirrorId === 0) hold(order);
   }
   for (const order of portfolio.orders) {
     if (!record(order)) throw new TypeError('Incomplete order');
@@ -66,10 +72,14 @@ function availableCash(portfolio: Record<string, any>): { cashCents: number; hel
   return { cashCents: result, heldOrders };
 }
 
-export function parsePortfolio(response: unknown): Portfolio {
+// A Real account can hold what this app never opened, such as positions the person opened by hand.
+// The Real engine trades only positions its journal recorded by number, so a holding it cannot read
+// is none of its own and is left out instead of stopping every tick; a Demo read refuses it as before.
+export function parsePortfolio(response: unknown, environment: Environment = 'demo'): Portfolio {
   const portfolio = record(record(response)?.clientPortfolio);
   if (!portfolio || !Array.isArray(portfolio.positions)) throw new TypeError('Incomplete portfolio');
-  const positions = portfolio.positions.map((item: unknown) => {
+  const readable = environment === 'real' ? portfolio.positions.filter((item: unknown) => positiveInt(record(item) && holdingId(record(item)!))) : portfolio.positions;
+  const positions = readable.map((item: unknown) => {
     const position = record(item);
     if (!position) throw new TypeError('Incomplete position');
     const positionId = holdingId(position);
@@ -82,7 +92,10 @@ export function parsePortfolio(response: unknown): Portfolio {
   return { ...availableCash(portfolio), positions };
 }
 
-function parseEligibility(symbol: string, item: Record<string, any> | null): Eligibility {
+// allowEntryOrders is eToro's flag for whether an open order may be sent while the market is closed.
+// A Demo engine keeps requiring it, as it always has; a Real engine buys only in the regular session,
+// so the flag says nothing about whether it may buy and is not required there.
+function parseEligibility(symbol: string, item: Record<string, any> | null, environment: Environment = 'demo'): Eligibility {
   const none: Eligibility = { symbol, instrument: null, canOpen: false, canClose: false, allowOpenPosition: false, allowEntryOrders: false,
     fractionalUnits: false, maxUnits: null, minimumCents: null, allowedOrderQuantityType: null, unitsQuantityType: null };
   if (!item || !positiveInt(item.instrumentId)) return none;
@@ -98,7 +111,7 @@ function parseEligibility(symbol: string, item: Record<string, any> | null): Eli
   return {
     symbol,
     instrument: etoroKey(item.instrumentId),
-    canOpen: item.allowOpenPosition === true && item.allowEntryOrders === true && unitOrders && positiveNumber(item.maxUnitsPerOrder) && minimum !== null,
+    canOpen: item.allowOpenPosition === true && (environment === 'real' || item.allowEntryOrders === true) && unitOrders && positiveNumber(item.maxUnitsPerOrder) && minimum !== null,
     canClose: item.allowClosePosition === true,
     allowOpenPosition: item.allowOpenPosition === true,
     allowEntryOrders: item.allowEntryOrders === true,
@@ -215,10 +228,41 @@ export function venueExit(closeRate: number, stopLossRate: number | null, takePr
 export const HISTORY_PAGE_SIZE = 100;
 export const HISTORY_MAX_PAGES = 10;
 
-export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault }): BrokerAdapter<number> {
-  // Orders use only the Demo Write pair. A failure to read it happens before anything is sent.
+// eToro keeps a portfolio answer for 10 seconds, so a position closed moments ago can still be
+// listed. Within this long of a close's execution a listed position reads as the close still
+// pending, not as units left; after it, a listed position is units left.
+export const PORTFOLIO_CACHE_GRACE_MS = 15_000;
+
+// The charge kinds eToro's costs answer names, all in money of their stated currency.
+const COST_KINDS = ['markup', 'marketSpread', 'transactionFee', 'overnightFee', 'overWeekendFee', 'sdrt'];
+
+export function parseCostQuote(answer: unknown, instrumentId: number): CostQuote {
+  const response = record(answer);
+  if (!response || response.instrumentId !== instrumentId || !Array.isArray(response.costs)) throw new TypeError('Incomplete costs');
+  const charges = response.costs.map((item: unknown) => {
+    const cost = record(item);
+    if (!cost || typeof cost.costType !== 'string' || !COST_KINDS.includes(cost.costType) ||
+        typeof cost.value !== 'number' || !Number.isFinite(cost.value) || cost.value < 0 ||
+        typeof cost.currency !== 'string' || !cost.currency) throw new TypeError('Incomplete costs');
+    return { kind: cost.costType, amount: cost.value, currency: cost.currency };
+  });
+  return { charges };
+}
+
+interface BrokerOptions {
+  send: Send;
+  vault: Vault;
+  // The account this broker's routes reach; the transport behind send must be built for the same one.
+  environment?: Environment;
+  now?: () => number;
+}
+
+export function createEtoroBroker({ send, vault, environment = 'demo', now = Date.now }: BrokerOptions): BrokerAdapter<number> {
+  const routes = routesFor(environment);
+  const label = environment === 'real' ? 'Real' : 'Demo';
+  // Orders use only this account's Write pair. A failure to read it happens before anything is sent.
   async function writeCredentials(): Promise<Credentials> {
-    try { return await vault.write(); } catch { throw new NotSentError('Demo write credentials unavailable'); }
+    try { return await vault.write(); } catch { throw new NotSentError(`${label} write credentials unavailable`); }
   }
 
   // An order for an instrument of another venue is refused before any key is read or anything sent.
@@ -229,7 +273,7 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
   }
 
   async function portfolio(): Promise<Portfolio> {
-    return parsePortfolio(await send({ ...routes.portfolio(), credentials: await vault.read() }));
+    return parsePortfolio(await send({ ...routes.portfolio(), credentials: await vault.read() }), environment);
   }
 
   async function eligibility(symbols: readonly string[]): Promise<Eligibility[]> {
@@ -239,7 +283,7 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     // A symbol missing from the answer, or answered twice, is not eligible.
     return symbols.map(symbol => {
       const matches = result.eligibilities.filter((item: unknown) => lower(record(item)?.symbol) === symbol.toLowerCase());
-      return parseEligibility(symbol, matches.length === 1 ? record(matches[0]) : null);
+      return parseEligibility(symbol, matches.length === 1 ? record(matches[0]) : null, environment);
     });
   }
 
@@ -269,7 +313,9 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     if (!positiveInt(positionId)) throw new NotSentError('Invalid close');
     const instrumentId = ownId(instrument);
     const credentials = await writeCredentials();
-    const response = record(await send({ ...routes.close(positionId), credentials, requestId, beforeWrite, body: { InstrumentID: instrumentId } }));
+    // eToro's Demo close takes InstrumentID and its Real close InstrumentId.
+    const body = environment === 'real' ? { InstrumentId: instrumentId } : { InstrumentID: instrumentId };
+    const response = record(await send({ ...routes.close(positionId), credentials, requestId, beforeWrite, body }));
     const orderId = record(response?.orderForClose)?.orderID;
     if (!positiveInt(orderId)) throw unconfirmed('close accepted without an order number');
     return { orderId };
@@ -277,10 +323,26 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
 
   async function lookupClose(orderId: number): Promise<CloseState> {
     const credentials = await vault.read();
-    const parsed = parseCloseLookup(await send({ ...routes.closeLookup(orderId), credentials }), orderId);
+    const answer = await send({ ...routes.closeLookup(orderId), credentials });
+    const parsed = parseCloseLookup(answer, orderId);
     if (parsed.state !== 'filled') return parsed;
     const remains = (await portfolio()).positions.some(position => position.positionId === parsed.positionId);
-    return { ...parsed, remainingUnits: remains ? 1 : 0 };
+    if (!remains) return { ...parsed, remainingUnits: 0 };
+    // A filled answer always carries its execution time; parseCloseLookup checked it.
+    const executed = Date.parse(record(record(answer)!.positions[0])!.occurred);
+    if (now() - executed < PORTFOLIO_CACHE_GRACE_MS) return { state: 'pending' };
+    return { ...parsed, remainingUnits: 1 };
+  }
+
+  async function quoteCosts(order: OpenOrder): Promise<CostQuote> {
+    if (!routes.costs) throw new NotSentError(`${label} costs are not asked`);
+    if (!order || !positiveNumber(order.units) || !positiveNumber(order.limitRate) || !positiveNumber(order.stopLossRate) ||
+        !positiveNumber(order.takeProfitRate)) throw new NotSentError('Invalid costs request');
+    const instrumentId = ownId(order.instrument);
+    return parseCostQuote(await send({ ...routes.costs(), credentials: await vault.read(), body: {
+      action: 'open', transaction: 'buy', instrumentId, settlementType: 'real', orderType: 'limitIOC', leverage: 1,
+      units: order.units, orderCurrency: 'usd', limitRate: order.limitRate, stopLossRate: order.stopLossRate, takeProfitRate: order.takeProfitRate,
+    } }), instrumentId);
   }
 
   async function closedPositions(since: string): Promise<ClosedPosition[]> {
@@ -352,6 +414,6 @@ export function createEtoroBroker({ send, vault }: { send: Send; vault: Vault })
     return { bars: readable, rejected: group.candles.length - readable.length };
   }
 
-  return Object.freeze({ ...ETORO_VENUE,
-    portfolio, eligibility, open, lookupOpen, close, lookupClose, closedPositions, cancel, editStops, search, instruments, rates, candles });
+  const methods = { portfolio, eligibility, open, lookupOpen, close, lookupClose, closedPositions, cancel, editStops, search, instruments, rates, candles };
+  return Object.freeze(routes.costs ? { ...etoroVenue(environment), ...methods, quoteCosts } : { ...etoroVenue(environment), ...methods });
 }

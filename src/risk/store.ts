@@ -138,11 +138,12 @@ export function openRiskStore(path: string) {
   const approvedOrders = (symbol: string, since: string) => (db.prepare(`SELECT at, limit_name FROM risk_events WHERE kind = 'approve' AND symbol = ? AND at >= ?
     AND limit_name IN ('buy', 'close', 'forced close', 'flatten close') ORDER BY at DESC, seq DESC`).all(symbol, since) as { at: string; limit_name: string }[])
     .map(row => ({ at: row.at, kind: row.limit_name === 'buy' ? 'buy' as const : 'close' as const }));
-  // An approved order shown never to have been sent gives its day's slot back: its row stays in the
-  // journal, renamed so it no longer counts.
+  // An approved order shown never to have been sent gives its day's slot back, and no longer counts
+  // toward the churn brakes: its row stays in the journal, renamed so it no longer counts. A forced or
+  // flatten close holds no day's slot, but is renamed the same way for the brakes.
   function releaseApproval(seq: number) {
     transaction(() => {
-      db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close')").run(seq);
+      db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close', 'forced close', 'flatten close')").run(seq);
       db.prepare('DELETE FROM buy_reservations WHERE approval = ?').run(seq);
     });
   }

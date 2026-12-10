@@ -38,9 +38,14 @@ export function decisionGate(params: {
   const lastMs = last ? Date.parse(last.decidedAt) : NaN;
   if (last && !(now.getTime() - lastMs >= DECISION_MIN_GAP_MS)) return { decide: false, fireAt, waiting: `decided at ${last.decidedAt}, under an hour ago` };
   if (!decidesAt(market, fire)) return { decide: false, fireAt, waiting: null };
-  const barEnd = new Date(Math.floor(fire / BAR_MS) * BAR_MS);
+  const barEnd = decisionBarEnd(fire);
   if (!barFinished(barEnd)) return { decide: false, fireAt, waiting: `the 5-minute bar ending ${barEnd.toISOString()} is not read finished yet` };
   return { decide: true, fireAt, barEnd };
+}
+
+// The end of the 5-minute bar a fire's decision is made on: the bar the fire falls on.
+export function decisionBarEnd(fire: number): Date {
+  return new Date(Math.floor(fire / BAR_MS) * BAR_MS);
 }
 
 // Whether the store holds the bar ending at barEnd in its finished version: asked for after it ended.

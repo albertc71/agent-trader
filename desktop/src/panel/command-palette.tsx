@@ -49,7 +49,7 @@ function CommandPaletteDialog() {
   const items: PaletteItem[] = []
   if (trader && !trader.killSwitch.on) items.push({ id: "halt", title: "HALT", subtitle: "Stop every new order, closes included", badge: "Control", icon: icon(OctagonXIcon), run: () => { close(); actions.halt() } })
   if (trader && ui.busy === null) {
-    if (!trader.killSwitch.on && !trader.flatten.on) items.push({ id: "flatten", title: "Flatten", subtitle: "Cancel resting orders and close every position", badge: "Control", icon: icon(TrendingDownIcon), run: () => set({ paletteOpen: false, flattenOpen: true, error: null }) })
+    if (!trader.killSwitch.on && !trader.flatten.on) items.push({ id: "flatten", title: "Flatten", subtitle: trader.engine.environment === "real" ? "Cancel this engine's resting orders and close the positions it opened" : "Cancel resting orders and close every Demo position", badge: "Control", icon: icon(TrendingDownIcon), run: () => set({ paletteOpen: false, flattenOpen: true, error: null }) })
     if (stopped(trader)) items.push({ id: "resume", title: "Resume", subtitle: "Turn HALT and Flatten off after typing RESUME", badge: "Control", icon: icon(PlayIcon), run: () => set({ paletteOpen: false, resumeOpen: true, error: null }) })
     items.push({ id: "tick", title: "Run tick", subtitle: "Run one loop tick now", badge: "Control", icon: icon(PlayIcon), run: () => { close(); actions.tick() } })
     items.push({ id: "restart", title: "Restart engine", subtitle: "Stop the engine and start it with the saved settings", badge: "Control", icon: icon(RotateCcwIcon), run: () => { close(); actions.restart() } })
