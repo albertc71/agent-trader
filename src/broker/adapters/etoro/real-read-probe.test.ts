@@ -18,22 +18,25 @@ const preloader = new URL('./real-read-probe-fixture.ts', import.meta.url).href;
 type Report = Awaited<ReturnType<typeof probeRealAccount>>;
 type Trace = { origin: string; path: string; method: string; usedReadPair: boolean; body: unknown; protectedFromRename?: boolean };
 
-interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean; shared?: boolean; diagnostics?: boolean; existingDiagnostics?: boolean; outOverride?: 'same' | 'relative' | 'repository'; unsafeResultParent?: boolean; unsafeTraceParent?: boolean }
+interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean; shared?: boolean; diagnostics?: boolean; existingDiagnostics?: boolean; outOverride?: 'same' | 'relative' | 'repository'; unsafeResultParent?: boolean; unsafeTraceParent?: boolean; unsafeAncestor?: 'trace' | 'result' }
 
-function run(scenario: string, { app = true, user = true, extra = [], existing = false, shared = false, diagnostics = false, existingDiagnostics = false, outOverride, unsafeResultParent = false, unsafeTraceParent = false }: RunOptions = {}) {
+function run(scenario: string, { app = true, user = true, extra = [], existing = false, shared = false, diagnostics = false, existingDiagnostics = false, outOverride, unsafeResultParent = false, unsafeTraceParent = false, unsafeAncestor }: RunOptions = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'agent-trader-real-probe-'));
-  const resultFolder = unsafeResultParent ? join(folder, 'unsafe-result') : folder;
+  const ancestor = join(folder, 'unsafe-ancestor');
+  const child = join(ancestor, 'private');
+  const resultFolder = unsafeAncestor === 'result' ? child : unsafeResultParent ? join(folder, 'unsafe-result') : folder;
   const out = join(resultFolder, 'result.json');
   const tracePath = join(folder, 'trace.jsonl');
   const factoryPath = join(folder, 'factory.txt');
-  const diagnosticsPath = join(folder, 'diagnostics.txt');
+  const diagnosticsPath = join(unsafeAncestor === 'trace' ? child : folder, 'diagnostics.txt');
   try {
     if (unsafeResultParent) mkdirSync(resultFolder);
+    if (unsafeAncestor) mkdirSync(child, { recursive: true });
     if (existingDiagnostics) writeFileSync(diagnosticsPath, 'existing diagnostic');
     if (existing) writeFileSync(out, 'existing private result');
-    if (shared || unsafeResultParent || unsafeTraceParent) {
+    if (shared || unsafeResultParent || unsafeTraceParent || unsafeAncestor) {
       const icacls = join(process.env.SystemRoot!, 'System32', 'icacls.exe');
-      const grant = spawnSync(icacls, [unsafeResultParent ? resultFolder : folder, '/grant', shared ? '*S-1-1-0:(OI)(CI)(R)' : '*S-1-1-0:(W)'], { encoding: 'utf8' });
+      const grant = spawnSync(icacls, [unsafeAncestor ? ancestor : unsafeResultParent ? resultFolder : folder, '/grant', shared ? '*S-1-1-0:(OI)(CI)(R)' : unsafeAncestor ? '*S-1-1-0:(DC)' : '*S-1-1-0:(W)'], { encoding: 'utf8' });
       assert.ifError(grant.error);
       assert.equal(grant.status, 0, grant.stderr);
     }
@@ -85,7 +88,7 @@ function assertTrace(trace: Trace[], instrumentIds: number[], steps: number) {
 
 function observedTotal(trace: string | null): number | null {
   if (!trace || !trace.endsWith('\n')) return null;
-  const lines = trace.trimEnd().split('\n');
+  const lines = trace.slice(0, -1).split('\n');
   if (lines.shift() !== 'REAL_READ_DIAGNOSTICS_V1') return null;
   const total = /^REQUEST_TOTAL (0|[1-9]\d*)$/.exec(lines.pop() ?? '');
   if (!total || Number(total[1]) > watchlist.length + 2) return null;
@@ -229,6 +232,26 @@ test('Real read diagnostics: request factory waits for the start acknowledgement
   assertTrace(held.trace, eligibleIds, 2);
 });
 
+// Intent: extra bytes cannot turn a malformed trace into a trustworthy zero.
+test('Real read diagnostics: malformed terminal bytes leave the total unknown', () => {
+  const result = run('success', { diagnostics: true, app: false });
+  assert.equal(observedTotal(result.diagnostic), 0);
+  assert.equal(observedTotal(`${result.diagnostic}\n`), null);
+  assert.equal(observedTotal(result.diagnostic!.replace('REQUEST_TOTAL 0\n', 'REQUEST_TOTAL 0 \n')), null);
+});
+
+// Intent: neither private file may be placed below an ancestor that other users can replace.
+test('Real read diagnostics: unsafe Windows ancestors refuse either private file', { skip: process.platform !== 'win32' }, () => {
+  const unsafeTrace = run('success', { diagnostics: true, unsafeAncestor: 'trace' });
+  assert.equal(unsafeTrace.exit, 1);
+  assert.equal(unsafeTrace.factory, '');
+  assert.equal(unsafeTrace.diagnostic, null);
+  const unsafeResult = run('success', { diagnostics: true, unsafeAncestor: 'result' });
+  assert.equal(unsafeResult.exit, 2);
+  assert.equal(unsafeResult.factory, '');
+  assert.equal(unsafeResult.diagnostic, 'REAL_READ_DIAGNOSTICS_V1\nARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_REFUSED\nREQUEST_TOTAL 0\n');
+});
+
 // Intent: the approved offline diagnostics record only acknowledged local starts and fixed stage codes.
 test('Real read diagnostics: bounded offline outcomes record exact stages and counts', () => {
   const header = 'REAL_READ_DIAGNOSTICS_V1\n';
@@ -265,6 +288,7 @@ test('Real read diagnostics: bounded offline outcomes record exact stages and co
     assert.equal(result.exit, 2);
     assert.deepEqual(result.trace, []);
     assert.equal(result.diagnostic, `${header}ARGS_OK\nREAD_PAIR_UNUSABLE\nREQUEST_TOTAL 0\n`);
+    assert.equal(observedTotal(result.diagnostic), 0);
   }
   for (const outOverride of ['same', 'relative', 'repository'] as const) {
     const invalid = run('success', { diagnostics: true, outOverride });
@@ -322,6 +346,7 @@ test('Real read diagnostics: bounded offline outcomes record exact stages and co
     assert.deepEqual(unsafeResult.trace, []);
     assert.equal(unsafeResult.factory, '');
     assert.equal(unsafeResult.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_REFUSED\nREQUEST_TOTAL 0\n`);
+
   }
   const occupied = run('success', { diagnostics: true, existingDiagnostics: true });
   assert.equal(occupied.exit, 1);
