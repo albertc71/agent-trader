@@ -1,5 +1,5 @@
 diff --git a/node_modules/@electron/asar/lib/crawlfs.js b/node_modules/@electron/asar/lib/crawlfs.js
-index bc614ab..1e2ef9a 100644
+index bc614ab..b32e3f4 100644
 --- a/node_modules/@electron/asar/lib/crawlfs.js
 +++ b/node_modules/@electron/asar/lib/crawlfs.js
 @@ -28,11 +28,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
@@ -15,14 +15,16 @@ index bc614ab..1e2ef9a 100644
  async function determineFileType(filename) {
      const stat = await wrapped_fs_1.default.lstat(filename);
      if (stat.isFile()) {
-@@ -48,7 +47,9 @@ async function determineFileType(filename) {
+@@ -48,7 +47,11 @@ async function determineFileType(filename) {
  }
  async function crawl(dir, options) {
      const metadata = {};
 -    const crawled = await glob(dir, options);
 +    // glob 14 treats backslashes as escapes, so Windows paths need POSIX separators.
 +    const pattern = dir.split(path.sep).join(path.posix.sep);
-+    const crawled = await glob(pattern, options);
++    // Preserve glob 7's case-sensitive default unless callers request nocase matching.
++    const globOptions = { ...options, nocase: options.nocase === undefined ? false : options.nocase };
++    const crawled = await glob(pattern, globOptions);
      const results = await Promise.all(crawled.map(async (filename) => [filename, await determineFileType(filename)]));
      const links = [];
      const filenames = results

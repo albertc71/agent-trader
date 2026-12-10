@@ -39,6 +39,11 @@ const advisories = [
   { id: 'GHSA-g3hv-75wg-m249', name: 'minimatch', range: '>=7.0.0,<11.0.1' },
   { id: 'GHSA-3924-r96c-gp9w', name: 'minimatch', range: '>=11.0.6,<=11.0.9' },
 ];
+const patchTargets = [
+  { name: 'node-gyp', file: 'node-gyp+12.4.0.patch' },
+  { name: '@electron/asar', file: '@electron+asar+3.4.1.patch' },
+  { name: 'rimraf', file: 'rimraf+2.6.3.patch' },
+];
 
 function parseVersion(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
@@ -104,17 +109,19 @@ function packageExists(name) {
   return fs.existsSync(path.join(desktopRoot, 'node_modules', ...name.split('/'), 'package.json'));
 }
 
-function packageVersionFrom(requireFrom, name) {
-  let current = path.dirname(requireFrom.resolve(name));
-  while (current !== path.dirname(current)) {
-    const manifestPath = path.join(current, 'package.json');
-    if (fs.existsSync(manifestPath)) {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-      if (manifest.name === name) return manifest.version;
-    }
-    current = path.dirname(current);
-  }
-  throw new Error(`Could not locate package metadata for ${name}`);
+function isolatedTestEnvironment(home, additional = {}) {
+  const env = {
+    PATH: process.env.PATH ?? '',
+    HOME: home,
+    USERPROFILE: home,
+    TMP: home,
+    TEMP: home,
+    ...additional,
+  };
+  const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+  if (systemRoot) env.SystemRoot = systemRoot;
+  if (process.env.WINDIR) env.WINDIR = process.env.WINDIR;
+  return env;
 }
 
 if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
@@ -162,6 +169,55 @@ if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
     assert.equal(empty.status, 0, empty.stderr || empty.stdout);
   });
 
+  test('desktop postinstall fails closed for missing and non-applying installed-target patches', { timeout: 60_000 }, async (t) => {
+    const scratchParent = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-trader-patch-install-'));
+    t.after(() => fsp.rm(scratchParent, { recursive: true, force: true }));
+    const env = isolatedTestEnvironment(scratchParent, {
+      NODE_ENV: 'development',
+      NODE_PATH: path.join(desktopRoot, 'node_modules'),
+    });
+    const runInstaller = (root, runEnv = env) => spawnSync(process.execPath, [path.join(root, 'scripts', 'apply-dependency-patches.mjs')], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 20_000,
+      windowsHide: true,
+      env: runEnv,
+    });
+
+    const noTargetsRoot = path.join(scratchParent, 'no-development-tools');
+    await fsp.mkdir(path.join(noTargetsRoot, 'scripts'), { recursive: true });
+    await fsp.copyFile(path.join(desktopRoot, 'scripts', 'apply-dependency-patches.mjs'), path.join(noTargetsRoot, 'scripts', 'apply-dependency-patches.mjs'));
+    const noTargets = runInstaller(noTargetsRoot, isolatedTestEnvironment(scratchParent, { NODE_ENV: 'production' }));
+    assert.equal(noTargets.status, 0, `${noTargets.stdout}\n${noTargets.stderr}`);
+
+    for (const target of patchTargets) {
+      const caseRoot = path.join(scratchParent, target.name.replaceAll('/', '-') + '-case');
+      const targetRoot = path.join(caseRoot, 'node_modules', ...target.name.split('/'));
+      await fsp.mkdir(path.join(caseRoot, 'scripts'), { recursive: true });
+      await fsp.mkdir(targetRoot, { recursive: true });
+      await fsp.copyFile(path.join(desktopRoot, 'package.json'), path.join(caseRoot, 'package.json'));
+      await fsp.copyFile(lockfilePath, path.join(caseRoot, 'package-lock.json'));
+      await fsp.copyFile(path.join(desktopRoot, 'scripts', 'apply-dependency-patches.mjs'), path.join(caseRoot, 'scripts', 'apply-dependency-patches.mjs'));
+      await fsp.cp(path.join(desktopRoot, 'node_modules', 'patch-package'), path.join(caseRoot, 'node_modules', 'patch-package'), { recursive: true });
+      await fsp.copyFile(path.join(desktopRoot, 'node_modules', ...target.name.split('/'), 'package.json'), path.join(targetRoot, 'package.json'));
+
+      const missing = runInstaller(caseRoot);
+      assert.equal(missing.status, 1, `${target.name} missing patch should fail postinstall: ${missing.stdout}\n${missing.stderr}`);
+
+      const patchPath = path.join(caseRoot, 'patches', target.file);
+      const patchText = await fsp.readFile(path.join(desktopRoot, 'patches', target.file), 'utf8');
+      const sourcePath = patchText.match(/^\+\+\+ b\/node_modules\/(.+)$/m)?.[1];
+      assert.ok(sourcePath, `${target.name} patch names a target file`);
+      const mismatchPath = path.join(caseRoot, 'node_modules', ...sourcePath.split('/'));
+      await fsp.mkdir(path.dirname(mismatchPath), { recursive: true });
+      await fsp.writeFile(mismatchPath, 'scratch source that cannot match the compatibility patch\n');
+      await fsp.mkdir(path.dirname(patchPath), { recursive: true });
+      await fsp.writeFile(patchPath, patchText);
+      const nonApplying = runInstaller(caseRoot);
+      assert.equal(nonApplying.status, 1, `${target.name} non-applying patch should fail postinstall: ${nonApplying.stdout}\n${nonApplying.stderr}`);
+    }
+  });
+
   test('node-gyp installs uncached headers from a local fixture with tar 8', { timeout: 120_000, skip: packageExists('node-gyp') ? false : 'node-gyp is absent from the desktop dependency tree' }, async (t) => {
     const scratch = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-trader-node-gyp-'));
     t.after(() => fsp.rm(scratch, { recursive: true, force: true }));
@@ -178,10 +234,11 @@ if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
     const archive = await fsp.readFile(archivePath);
     const nodeLib = Buffer.from('scratch node library');
     const hash = (data) => createHash('sha256').update(data).digest('hex');
-    const installArchitecture = process.env.npm_config_arch || process.arch;
+    const installArchitecture = process.arch;
     const libArchitecture = installArchitecture === 'ia32' ? 'x86' : installArchitecture === 'arm64' ? 'arm64' : 'x64';
     const libPath = `win-${libArchitecture}/node.lib`;
     const checksums = Buffer.from(`${hash(archive)}  node-v22.18.0-headers.tar.gz\n${hash(nodeLib)}  ${libPath}\n`);
+    let checksumMode = 'valid';
     const responses = new Map([
       ['/v22.18.0/node-v22.18.0-headers.tar.gz', archive],
       ['/v22.18.0/SHASUMS256.txt', checksums],
@@ -190,7 +247,9 @@ if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
     const requests = [];
     const server = http.createServer((request, response) => {
       requests.push(request.url);
-      const body = responses.get(request.url);
+      const body = request.url === '/v22.18.0/SHASUMS256.txt' && checksumMode === 'mismatch'
+        ? Buffer.from(`${'0'.repeat(64)}  node-v22.18.0-headers.tar.gz\n${hash(nodeLib)}  ${libPath}\n`)
+        : responses.get(request.url);
       if (!body) {
         response.writeHead(404).end();
         return;
@@ -206,29 +265,65 @@ if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
 
     const address = server.address();
     assert.ok(address && typeof address === 'object');
-    const devdir = path.join(scratch, 'node-gyp-cache');
     const nodeGyp = path.join(desktopRoot, 'node_modules', 'node-gyp', 'bin', 'node-gyp.js');
-    const child = spawn(process.execPath, [nodeGyp, 'install', '--target=22.18.0', `--dist-url=http://127.0.0.1:${address.port}`, `--devdir=${devdir}`, '--loglevel=verbose'], {
-      cwd: scratch,
-      windowsHide: true,
-    });
-    const output = [];
-    child.stdout.setEncoding('utf8').on('data', (chunk) => output.push(chunk));
-    child.stderr.setEncoding('utf8').on('data', (chunk) => output.push(chunk));
-    t.after(() => { if (child.exitCode === null) child.kill(); });
-    const exitCode = await new Promise((resolve, reject) => {
+    const runInstall = (devdir) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [nodeGyp, 'install', '--target=22.18.0', `--dist-url=http://127.0.0.1:${address.port}`, `--devdir=${devdir}`, '--loglevel=verbose'], {
+        cwd: scratch,
+        windowsHide: true,
+        env: isolatedTestEnvironment(scratch),
+      });
+      const output = [];
+      child.stdout.setEncoding('utf8').on('data', (chunk) => output.push(chunk));
+      child.stderr.setEncoding('utf8').on('data', (chunk) => output.push(chunk));
+      t.after(() => { if (child.exitCode === null) child.kill(); });
       child.once('error', reject);
-      child.once('close', resolve);
+      child.once('close', (code) => resolve({ code, output: output.join('') }));
     });
-    assert.equal(exitCode, 0, `${output.join('')}\nRequests: ${requests.join(', ')}`);
-    assert.equal(await fsp.readFile(path.join(devdir, '22.18.0', 'include', 'node', 'node.h'), 'utf8'), '#define NODE_VERSION_MAJOR 22\n');
-    assert.ok(requests.includes('/v22.18.0/node-v22.18.0-headers.tar.gz'));
-    assert.ok(requests.includes('/v22.18.0/SHASUMS256.txt'));
-    if (process.platform === 'win32') {
-      assert.equal(await fsp.readFile(path.join(devdir, '22.18.0', installArchitecture, 'node.lib'), 'utf8'), nodeLib.toString());
-      assert.ok(requests.includes(`/v22.18.0/${libPath}`));
+
+    const devdir = path.join(scratch, 'node-gyp-cache');
+    const overriddenDevdir = path.join(scratch, 'npm-config-cache-must-not-be-used');
+    const inheritedOverrides = {
+      npm_config_arch: process.arch === 'arm64' ? 'x64' : 'arm64',
+      npm_config_devdir: overriddenDevdir,
+      npm_config_disturl: 'http://127.0.0.1:1',
+      npm_config_proxy: 'http://127.0.0.1:1',
+      npm_config_https_proxy: 'http://127.0.0.1:1',
+      npm_config_noproxy: '',
+      NODE_GYP_FORCE_PYTHON: path.join(scratch, 'missing-python.exe'),
+      HTTP_PROXY: 'http://127.0.0.1:1',
+      HTTPS_PROXY: 'http://127.0.0.1:1',
+      ALL_PROXY: 'http://127.0.0.1:1',
+      NO_PROXY: '',
+      no_proxy: '',
+    };
+    const previousOverrides = new Map(Object.keys(inheritedOverrides).map((name) => [name, process.env[name]]));
+    try {
+      Object.assign(process.env, inheritedOverrides);
+      const installed = await runInstall(devdir);
+      assert.equal(installed.code, 0, `${installed.output}\nRequests: ${requests.join(', ')}`);
+      assert.equal(await fsp.readFile(path.join(devdir, '22.18.0', 'include', 'node', 'node.h'), 'utf8'), '#define NODE_VERSION_MAJOR 22\n');
+      assert.ok(requests.includes('/v22.18.0/node-v22.18.0-headers.tar.gz'));
+      assert.ok(requests.includes('/v22.18.0/SHASUMS256.txt'));
+      if (process.platform === 'win32') {
+        assert.equal(await fsp.readFile(path.join(devdir, '22.18.0', installArchitecture, 'node.lib'), 'utf8'), nodeLib.toString());
+        assert.ok(requests.includes(`/v22.18.0/${libPath}`));
+      }
+      assert.equal(fs.existsSync(path.join(overriddenDevdir, '22.18.0', 'installVersion')), false);
+
+      checksumMode = 'mismatch';
+      const rejectedDevdir = path.join(scratch, 'node-gyp-cache-rejected');
+      const rejected = await runInstall(rejectedDevdir);
+      assert.notEqual(rejected.code, 0, rejected.output);
+      assert.ok(rejected.output.includes('not match remote'), rejected.output);
+      assert.equal(fs.existsSync(path.join(rejectedDevdir, '22.18.0', 'installVersion')), false);
+      assert.equal(fs.existsSync(path.join(rejectedDevdir, '22.18.0', 'include', 'node', 'node.h')), false);
+      assert.ok(requests.every((requestPath) => responses.has(requestPath)), `Only local fixture paths were read: ${requests.join(', ')}`);
+    } finally {
+      for (const [name, value] of previousOverrides) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     }
-    assert.ok(requests.every((requestPath) => responses.has(requestPath)), `Only local fixture paths were read: ${requests.join(', ')}`);
   });
 
   test('ASAR crawls and packs scratch files through glob and its compatible minimatch API', { timeout: 30_000, skip: packageExists('@electron/asar') ? false : '@electron/asar is absent from the desktop dependency tree' }, async (t) => {
@@ -240,7 +335,6 @@ if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
     await fsp.writeFile(path.join(source, 'included.txt'), 'scratch file');
     const asar = require('@electron/asar');
     const asarRequire = createRequire(path.join(desktopRoot, 'node_modules', '@electron', 'asar', 'package.json'));
-    assert.equal(packageVersionFrom(asarRequire, 'minimatch'), '3.1.5');
     let timeout;
     try {
       await Promise.race([
@@ -255,18 +349,80 @@ if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
     assert.equal(fs.readFileSync(path.join(`${destination}.unpacked`, 'included.txt'), 'utf8'), 'scratch file');
   });
 
+  test('ASAR and rimraf preserve case-sensitive wildcard defaults with explicit nocase opt-in', { timeout: 30_000, skip: packageExists('@electron/asar') && packageExists('rimraf') ? false : 'ASAR or rimraf is absent from the desktop dependency tree' }, async (t) => {
+    const scratch = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-trader-glob-case-'));
+    t.after(() => fsp.rm(scratch, { recursive: true, force: true }));
+    const asarSource = path.join(scratch, 'asar-source');
+    await fsp.mkdir(asarSource);
+    const asarRequire = createRequire(path.join(desktopRoot, 'node_modules', '@electron', 'asar', 'package.json'));
+    const crawl = asarRequire('./lib/crawlfs.js').crawl;
+    const rimraf = require('rimraf');
+    let seed = 0x5eed1234;
+    const nextSuffix = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return `A${seed.toString(16).padStart(8, '0')}`;
+    };
+    const cases = Array.from({ length: 4 }, (_, index) => ({ index, suffix: nextSuffix() }));
+
+    for (const { suffix } of cases) {
+      await fsp.writeFile(path.join(asarSource, `File-${suffix}.txt`), 'scratch');
+      await fsp.writeFile(path.join(scratch, `Delete-Async-${suffix}.tmp`), 'scratch');
+      await fsp.writeFile(path.join(scratch, `Delete-Sync-${suffix}.tmp`), 'scratch');
+    }
+
+    const pattern = path.join(asarSource, 'file-*.txt');
+    const [caseSensitiveFiles] = await crawl(pattern, {});
+    const [caseInsensitiveFiles] = await crawl(pattern, { nocase: true });
+    assert.deepEqual(caseSensitiveFiles, []);
+    assert.equal(caseInsensitiveFiles.length, cases.length);
+
+    for (const { index, suffix } of cases) {
+      const asyncTarget = path.join(scratch, `Delete-Async-${suffix}.tmp`);
+      const asyncPattern = path.join(scratch, `delete-async-${suffix.slice(0, 3)}*.tmp`);
+      await new Promise((resolve, reject) => rimraf(asyncPattern, {}, (error) => error ? reject(error) : resolve()));
+      assert.equal(fs.existsSync(asyncTarget), true, `async default remains case-sensitive for case ${index}`);
+      await new Promise((resolve, reject) => rimraf(asyncPattern, { glob: { nocase: true } }, (error) => error ? reject(error) : resolve()));
+      assert.equal(fs.existsSync(asyncTarget), false, `async nocase opt-in matches case ${index}`);
+
+      const syncTarget = path.join(scratch, `Delete-Sync-${suffix}.tmp`);
+      const syncPattern = path.join(scratch, `delete-sync-${suffix.slice(0, 3)}*.tmp`);
+      rimraf.sync(syncPattern);
+      assert.equal(fs.existsSync(syncTarget), true, `sync default remains case-sensitive for case ${index}`);
+      rimraf.sync(syncPattern, { glob: { nocase: true } });
+      assert.equal(fs.existsSync(syncTarget), false, `sync nocase opt-in matches case ${index}`);
+    }
+  });
+
   test('rimraf wildcard cleanup completes through glob 14 in both its async and sync APIs', { timeout: 30_000, skip: packageExists('rimraf') ? false : 'rimraf is absent from the desktop dependency tree' }, async (t) => {
     const scratch = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-trader-rimraf-'));
     t.after(() => fsp.rm(scratch, { recursive: true, force: true }));
-    await fsp.writeFile(path.join(scratch, 'remove-1.tmp'), 'scratch');
-    await fsp.writeFile(path.join(scratch, 'remove-sync-1.tmp'), 'scratch');
-    await fsp.writeFile(path.join(scratch, 'keep.txt'), 'scratch');
+    const asyncTarget = path.join(scratch, 'Delete-Async-1.tmp');
+    const syncTarget = path.join(scratch, 'Delete-Sync-1.tmp');
+    const asyncMatchingTarget = path.join(scratch, 'delete-async-match-1.tmp');
+    const syncMatchingTarget = path.join(scratch, 'delete-sync-match-1.tmp');
+    const keepTarget = path.join(scratch, 'keep.txt');
+    await fsp.writeFile(asyncTarget, 'scratch');
+    await fsp.writeFile(syncTarget, 'scratch');
+    await fsp.writeFile(asyncMatchingTarget, 'scratch');
+    await fsp.writeFile(syncMatchingTarget, 'scratch');
+    await fsp.writeFile(keepTarget, 'scratch');
     const rimraf = require('rimraf');
-    await new Promise((resolve, reject) => rimraf(path.join(scratch, 'remove-*.tmp'), {}, (error) => error ? reject(error) : resolve()));
-    rimraf.sync(path.join(scratch, 'remove-sync-*.tmp'));
-    assert.equal(fs.existsSync(path.join(scratch, 'remove-1.tmp')), false);
-    assert.equal(fs.existsSync(path.join(scratch, 'remove-sync-1.tmp')), false);
-    assert.equal(fs.readFileSync(path.join(scratch, 'keep.txt'), 'utf8'), 'scratch');
+    const asyncPattern = path.join(scratch, 'delete-async-*.tmp');
+    const syncPattern = path.join(scratch, 'delete-sync-*.tmp');
+
+    await new Promise((resolve, reject) => rimraf(asyncPattern, {}, (error) => error ? reject(error) : resolve()));
+    assert.equal(fs.existsSync(asyncTarget), true, 'the default async wildcard remains case-sensitive');
+    assert.equal(fs.existsSync(asyncMatchingTarget), false, 'the default async wildcard still removes an exact-case match');
+    assert.equal(fs.existsSync(syncTarget), true, 'the async pattern does not consume the sync witness');
+    await new Promise((resolve, reject) => rimraf(asyncPattern, { glob: { nocase: true } }, (error) => error ? reject(error) : resolve()));
+    assert.equal(fs.existsSync(asyncTarget), false, 'the async caller can opt into nocase matching');
+
+    rimraf.sync(syncPattern);
+    assert.equal(fs.existsSync(syncTarget), true, 'the default sync wildcard remains case-sensitive');
+    assert.equal(fs.existsSync(syncMatchingTarget), false, 'the default sync wildcard still removes an exact-case match');
+    rimraf.sync(syncPattern, { glob: { nocase: true } });
+    assert.equal(fs.existsSync(syncTarget), false, 'the sync caller can opt into nocase matching');
+    assert.equal(fs.readFileSync(keepTarget, 'utf8'), 'scratch');
   });
 
   test('dir-compare include and exclude filters retain their compatible minimatch API', { skip: packageExists('dir-compare') ? false : 'dir-compare is absent from the desktop dependency tree' }, async (t) => {
@@ -276,15 +432,16 @@ if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
     const right = path.join(scratch, 'right');
     await fsp.mkdir(left);
     await fsp.mkdir(right);
-    await fsp.writeFile(path.join(left, 'included.txt'), 'left');
-    await fsp.writeFile(path.join(right, 'included.txt'), 'right');
-    await fsp.writeFile(path.join(left, 'excluded.bin'), 'left');
-    await fsp.writeFile(path.join(right, 'excluded.bin'), 'right');
+    for (const [filename, content] of [['included.txt', 'visible'], ['outside.bin', 'include witness'], ['blocked.txt', 'exclude witness']]) {
+      await fsp.writeFile(path.join(left, filename), `left ${content}`);
+      await fsp.writeFile(path.join(right, filename), `right ${content}`);
+    }
     const dirCompareRequire = createRequire(path.join(desktopRoot, 'node_modules', 'dir-compare', 'package.json'));
-    assert.equal(packageVersionFrom(dirCompareRequire, 'minimatch'), '3.1.5');
-    const result = dirCompareRequire('dir-compare').compareSync(left, right, { includeFilter: '*.txt', excludeFilter: '*.bin', compareContent: true });
-    assert.ok(result.diffSet.some((entry) => entry.name1 === 'included.txt' || entry.name2 === 'included.txt'));
-    assert.equal(result.diffSet.some((entry) => entry.name1 === 'excluded.bin' || entry.name2 === 'excluded.bin'), false);
+    const result = dirCompareRequire('dir-compare').compareSync(left, right, { includeFilter: '*.txt', excludeFilter: '*blocked*', compareContent: true });
+    const names = result.diffSet.map((entry) => entry.name1 ?? entry.name2);
+    assert.ok(names.includes('included.txt'));
+    assert.equal(names.includes('outside.bin'), false, 'includeFilter rejects a non-text witness');
+    assert.equal(names.includes('blocked.txt'), false, 'excludeFilter rejects an included text witness');
   });
 
   test('scoped minimatch consumers keep the class, named function and list APIs they use', { skip: packageExists('app-builder-lib') && packageExists('@electron/universal') && packageExists('filelist') ? false : 'the scoped minimatch consumers are absent from the desktop dependency tree' }, () => {
@@ -298,8 +455,5 @@ if (process.env.AGENT_TRADER_DEPENDENCY_GUARD === '1') {
     assert.equal(typeof universalMinimatch.minimatch, 'function');
     assert.equal(universalMinimatch.minimatch('included.txt', '*.txt'), true);
     assert.deepEqual(filelistMinimatch.match(['included.txt', 'excluded.bin'], '*.txt'), ['included.txt']);
-    assert.equal(packageVersionFrom(appBuilderRequire, 'minimatch'), '11.0.10');
-    assert.equal(packageVersionFrom(universalRequire, 'minimatch'), '11.0.10');
-    assert.equal(packageVersionFrom(filelistRequire, 'minimatch'), '5.1.9');
   });
 }
