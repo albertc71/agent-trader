@@ -33,7 +33,7 @@ npm run desktop           # the desktop app
 ## Safety
 
 - **Demo by default.** An engine trades the account it starts with and never another. Without `--env real` it is the Demo engine, which may call only the Demo account's routes listed in `src/broker/adapters/etoro/routes.ts`; its transport refuses every other route, every Real-money route included, before anything reaches the network. A Real engine's transport likewise refuses every Demo route. See Real engine below.
-- **Keys stay on your computer.** The eToro keys are read from Windows Credential Manager alone. The Finnhub, TypeSafe and Anthropic keys come from Credential Manager too, unless `FINNHUB_API_KEY`, `TYPESAFE_API_KEY` or `ANTHROPIC_API_KEY` is set for a run.
+- **Keys stay on your computer.** The engines read eToro keys from Windows Credential Manager alone. The Finnhub, TypeSafe and Anthropic keys come from Credential Manager too, unless `FINNHUB_API_KEY`, `TYPESAFE_API_KEY` or `ANTHROPIC_API_KEY` is set for a run.
 - **Not financial advice.** This is experimental software, provided as is under the MIT licence, with no warranty. Nothing it shows or does is a recommendation to buy or sell anything.
 
 ## What is in the repository
@@ -59,6 +59,10 @@ The adapter reads eToro keys from Windows Credential Manager under the service `
 The Real account's pairs have entries of their own: `etoro-real-read-api-key`, `etoro-real-read-user-key`, `etoro-real-write-api-key` and `etoro-real-write-user-key`. `npm run keys:store -- --env real` writes them from `ETORO_REAL_READ_PUBLIC_KEY`, `ETORO_REAL_READ_PRIVATE_KEY`, `ETORO_REAL_WRITE_PUBLIC_KEY` and `ETORO_REAL_WRITE_PRIVATE_KEY`. It refuses a Real value equal to a stored Demo value, and a Real engine refuses to start on such keys. No environment variable overrides an eToro key at run time; those variables are read only by the store command.
 
 `npm run probe:demo` is a read-only check on the Demo account: the portfolio, eligibility for the watchlist, and market data for AAPL and VOD.L. It sends no order. Set `PROBE_OUT` to a folder to keep the parsed answers as JSON. A step eToro refuses is printed and kept as its HTTP status and eToro's error code alone, such as `HTTP 401 Unauthorized`.
+
+`npm run probe:real-read -- --out <new private JSON file>` is a separate, one-time Real account probe. Run it only with the account holder's permission and use a secure launcher to provide `ETORO_REAL_READ_PUBLIC_KEY` and `ETORO_REAL_READ_PRIVATE_KEY` to the process. Do not put values on the command line or in a file. The probe does not start the engine, use Credential Manager, need a Write key, or send an order. It does not try the key on Demo or verify the key's scope. Keep the output in a private directory outside version control (or in the ignored `data-real/` directory); the command won't overwrite an existing file.
+
+The result includes only the number of rows in the Real portfolio's open `positions` array, not positions in separate copy allocations, cash or holding details. For the US and London watchlist it reports eligibility, including the minimums for unleveraged long Real shares and CFDs where listed, fractional units and whether the instrument requires W-8BEN, not whether a form has been filed. It asks eToro's [what-if costs endpoint](https://api-portal.etoro.com/api-reference/trading--real/get-what-if-trading-cost-breakdown) about a US$50 unleveraged market buy of Real shares for each watchlist instrument resolved by eligibility. It reports the costs eToro returns in USD, including spread, markup, fees and stamp duty when listed. Markup may include a conversion charge; the endpoint does not itemize it separately. An omitted cost is not a measured zero. This is a market-buy estimate, not a fill or a quote for the engine's limit order. Exit code `1` means a read or quote was incomplete; check the JSON for usable results. Exit code `2` means the probe did not start.
 
 ## Broker adapter
 
