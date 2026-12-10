@@ -10,6 +10,7 @@
   "main": "dist/main.mjs",
   "scripts": {
     "build": "node build.mjs",
+    "test:dependencies": "node --test test/dependency-alerts.test.mjs",
     "desktop": "node build.mjs && electron .",
     "dist": "node build.mjs && electron-builder --win --publish never",
     "icons": "node scripts/generate-icons.mjs",
@@ -39,6 +40,11 @@
   },
   "dependencies": {
     "@napi-rs/keyring": "2.1.2"
+  },
+  "overrides": {
+    "glob": "14.0.6",
+    "minimatch": "11.0.10",
+    "tar": "8.0.2"
   },
   "build": {
     "appId": "dev.agent-trader.desktop",
