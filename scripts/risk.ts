@@ -23,6 +23,7 @@ import { londonDate, openRiskStore } from '../src/risk/store.ts';
 import { createRiskEngine } from '../src/risk/engine.ts';
 import { createSpendCap } from '../src/risk/spend.ts';
 import { openJournal } from '../src/orders/journal.ts';
+import { refuseRecordedIbkrStores } from '../src/environment.ts';
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   data: { type: 'string', default: 'data' }, config: { type: 'string', default: DEFAULT_CONFIG_PATH }, now: { type: 'string' } } });
@@ -30,6 +31,7 @@ const [command, ...rest] = positionals;
 const now = values.now ? () => new Date(values.now!) : () => new Date();
 if (values.now && !Number.isFinite(now().getTime())) throw new RangeError('--now must be an ISO time');
 
+refuseRecordedIbkrStores([join(values.data, 'risk.sqlite'), join(values.data, 'orders.sqlite')]);
 const config = loadRiskConfig(values.config);
 mkdirSync(values.data, { recursive: true });
 const store = openRiskStore(join(values.data, 'risk.sqlite'));

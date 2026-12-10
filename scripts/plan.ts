@@ -36,6 +36,7 @@ import { PLAN_CLIS } from '../src/planner/subscription-clis.ts';
 import { openPlannerStore } from '../src/planner/store.ts';
 import { runSessionPlan } from '../src/planner/agents.ts';
 import { DEFAULT_LLM_CONFIG_PATH, loadLlmConfig } from '../src/llm/config.ts';
+import { refuseRecordedIbkrStores } from '../src/environment.ts';
 import { credentialKeyReader } from '../src/llm/keys.ts';
 import { admitEscalation, dueScheduledMarkets } from '../src/planner/scheduler.ts';
 import type { PlanTrigger } from '../src/planner/schema.ts';
@@ -61,6 +62,7 @@ const { values, positionals } = parseArgs({
 });
 
 const [command = 'status'] = positionals;
+refuseRecordedIbkrStores(['risk.sqlite', 'market.sqlite', 'planner.sqlite'].map(name => join(values.data, name)).concat(values['market-db'] ? [values['market-db']] : []));
 const now = values.now ? () => new Date(values.now!) : () => new Date();
 if (values.now && !Number.isFinite(now().getTime())) throw new RangeError('--now must be an ISO time');
 

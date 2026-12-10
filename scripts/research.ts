@@ -28,6 +28,7 @@ import { createJsonGetter, createTextGetter } from '../src/news/http.ts';
 import { loadRiskConfig } from '../src/risk/config.ts';
 import { createSpendCap } from '../src/risk/spend.ts';
 import { openRiskStore } from '../src/risk/store.ts';
+import { refuseRecordedIbkrStores } from '../src/environment.ts';
 import { runBudget } from '../src/research/budget.ts';
 import { buildEvidence } from '../src/research/evidence.ts';
 import { assertIsolated } from '../src/research/isolation.ts';
@@ -42,6 +43,7 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   dataset: { type: 'string' }, 'budget-usd': { type: 'string', default: '1' }, 'spend-ledger': { type: 'string' }, seed: { type: 'string' }, assume: { type: 'string', multiple: true, default: [] },
   journal: { type: 'string', default: 'journal' }, runs: { type: 'string', default: join('research', 'runs') }, data: { type: 'string', default: 'data' } } });
 const [command] = positionals;
+if (command === 'run' && values['spend-ledger']) refuseRecordedIbkrStores([values['spend-ledger']]);
 
 process.on('uncaughtException', error => {
   console.error(`research: ${error instanceof Error ? error.message : String(error)}`);
@@ -112,6 +114,9 @@ switch (command) {
     if (!values.dataset) throw new Error('Name the lab --dataset');
     const budgetUsd = Number(values['budget-usd']);
     if (!(budgetUsd > 0 && budgetUsd <= 3)) throw new Error('--budget-usd must be above 0 and at most the US$3 daily cap');
+    const ledger = values['spend-ledger'] ?? (commonDir ? join(dirname(commonDir), 'data', 'risk.sqlite') : null);
+    if (!ledger) throw new Error('Name the daily --spend-ledger');
+    refuseRecordedIbkrStores([ledger]);
     const signals = JSON.parse(readFileSync(values.signals as string, 'utf8'));
     const universe = parseUniverse(JSON.parse(readFileSync(values.universe as string, 'utf8')));
     const costs = costsFor(universe.venue);
@@ -120,9 +125,6 @@ switch (command) {
     const evidence = buildEvidence({ clusters: signals.clusters, eightKs: signals.eightKs, journal, dataset: {
       digest: dataset.digest, firstDate: dataset.manifest.firstDate, lastDate: dataset.manifest.lastDate, stocks: dataset.securities.length,
       delisted: dataset.securities.filter(s => s.delisted).length, survivorshipFree: dataset.manifest.survivorshipFree } });
-    // The research run spends from the same daily ledger as the trading planner, in the main checkout.
-    const ledger = values['spend-ledger'] ?? (commonDir ? join(dirname(commonDir), 'data', 'risk.sqlite') : null);
-    if (!ledger) throw new Error('Name the daily --spend-ledger');
     const riskStore = openRiskStore(ledger);
     try {
       const day = createSpendCap({ config: loadRiskConfig(), store: riskStore });

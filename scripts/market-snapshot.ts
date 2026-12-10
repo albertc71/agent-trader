@@ -8,8 +8,10 @@ import { parseArgs } from 'node:util';
 import { openMarketStore } from '../src/market/store.ts';
 import { buildSnapshot, replayOutcome } from '../src/market/snapshot.ts';
 import { WATCHLIST } from '../src/watchlist.ts';
+import { refuseRecordedIbkrStores } from '../src/environment.ts';
 
 const { values } = parseArgs({ options: { db: { type: 'string', default: 'data/market.sqlite' }, at: { type: 'string' }, through: { type: 'string' }, replay: { type: 'boolean', default: false } } });
+refuseRecordedIbkrStores([values.db]);
 const store = openMarketStore(values.db);
 
 if (values.replay) {

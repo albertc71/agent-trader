@@ -25,6 +25,7 @@ import { createJsonGetter } from '../src/news/http.ts';
 import { createFinnhub, FINNHUB_HOST } from '../src/news/finnhub.ts';
 import { createEdgar, createSubmissionsGetter } from '../src/news/edgar.ts';
 import { WATCHLIST } from '../src/watchlist.ts';
+import { refuseRecordedIbkrStores } from '../src/environment.ts';
 
 const { values } = parseArgs({ options: { minutes: { type: 'string', default: '5' }, db: { type: 'string', default: 'data/market.sqlite' },
   'broker-only': { type: 'boolean', default: false }, 'sec-only': { type: 'boolean', default: false }, 'news-only': { type: 'boolean', default: false } } });
@@ -34,6 +35,7 @@ const chosen = (['broker-only', 'sec-only', 'news-only'] as const).filter(flag =
 if (chosen.length > 1) throw new Error(`Choose one of --broker-only, --sec-only and --news-only, not ${chosen.join(' and ')}`);
 const mode: PollMode = chosen[0] ?? 'all';
 
+refuseRecordedIbkrStores([values.db]);
 mkdirSync(dirname(values.db), { recursive: true });
 const store = openMarketStore(values.db);
 const brokerStarts: (RequestStart & { call: number | null })[] = [];

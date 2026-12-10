@@ -109,6 +109,12 @@ export function storeOwner(path: string): string | null {
   }
 }
 
+export function refuseRecordedIbkrStores(paths: readonly string[]): void {
+  for (const path of paths) {
+    if (storeOwner(path) === 'ibkr-recorded') throw new EnvironmentMismatchError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
+  }
+}
+
 function stampOf(db: DatabaseSync): string | null {
   const hasStamp = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_environment'").get() !== undefined;
   if (!hasStamp) return null;
