@@ -15,7 +15,7 @@ export interface RecordedAccountRead {
   positions: RecordedPosition[];
 }
 
-type RecordedEvent =
+export type RecordedEvent =
   | { type: 'managedAccounts'; accountsList: string }
   | { type: 'accountSummary'; reqId: number; account: string; tag: string; value: string; currency: string }
   | { type: 'accountSummaryEnd'; reqId: number }
