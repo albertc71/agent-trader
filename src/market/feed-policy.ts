@@ -49,7 +49,7 @@ export function setFeedPolicy(dataDir: string, source: FeedPolicy['source']): Fe
     try {
       writeFileSync(temp, JSON.stringify(next), { encoding: 'utf8', flag: 'wx', flush: true });
       renameSync(temp, join(dataDir, FILE));
-      if (completedPurge) rmSync(marker);
+      if (completedPurge) renameSync(marker, join(dataDir, 'feed-account-purged'));
     } finally { rmSync(temp, { force: true }); }
     return next;
   } finally { lock.release(); }

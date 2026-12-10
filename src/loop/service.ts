@@ -719,7 +719,7 @@ export function createTradingService(options: TradingServiceOptions) {
       if (!hasNewsFeed(stock)) continue;
       const items = marketStore.news(stock.symbol, at, 24 * 60 * 60_000);
       for (const item of items) {
-        if (loopStore.isNewsScreened(item.id, stock.symbol)) continue;
+        if (loopStore.isNewsScreened(item.id, stock.symbol, options.feedPolicy?.generation)) continue;
         try {
           await screenOneItem({
             feedStock: stock,
@@ -728,7 +728,7 @@ export function createTradingService(options: TradingServiceOptions) {
             publisher: item.publisher,
             source: item.source,
             publishedAt: item.publishedAt,
-            markScreened: () => loopStore.markNewsScreened(item.id, stock.symbol, at),
+            markScreened: () => loopStore.markNewsScreened(item.id, stock.symbol, at, options.feedPolicy?.generation),
           });
         } catch (error) {
           loopStore.logEvent(at, 'error', stock.symbol, 'Jev news screen failed', error instanceof Error ? error.message : 'unknown');
@@ -737,7 +737,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
       const filings = marketStore.filings(stock.symbol, at, 7 * 24 * 60 * 60_000);
       for (const filing of filings) {
-        if (loopStore.isFilingScreened(filing.accession, stock.symbol)) continue;
+        if (loopStore.isFilingScreened(filing.accession, stock.symbol, options.feedPolicy?.generation)) continue;
         try {
           await screenOneItem({
             feedStock: stock,
@@ -746,7 +746,7 @@ export function createTradingService(options: TradingServiceOptions) {
             publisher: 'SEC EDGAR',
             source: 'sec-edgar',
             publishedAt: filing.acceptedAt ?? `${filing.filedOn}T00:00:00.000Z`,
-            markScreened: () => loopStore.markFilingScreened(filing.accession, stock.symbol, at),
+            markScreened: () => loopStore.markFilingScreened(filing.accession, stock.symbol, at, options.feedPolicy?.generation),
           });
         } catch (error) {
           loopStore.logEvent(at, 'error', stock.symbol, 'Jev filing screen failed', error instanceof Error ? error.message : 'unknown');
@@ -877,6 +877,16 @@ export function createTradingService(options: TradingServiceOptions) {
     };
   }
 
+  function resumableFeedApproval(symbol: string, now: Date, generation: string, planId: string) {
+    const last = loopStore.lastDecision(symbol);
+    const instrumentId = marketStore.instrumentId(symbol);
+    const age = last ? now.getTime() - Date.parse(last.fireAt) : NaN;
+    if (!real || !last || instrumentId === null || age < 0 || age >= DECISION_WINDOW_MS || !Number.isFinite(age)) return null;
+    const open = real.store.openFor(now, { kind: 'buy', instrument: broker.key(instrumentId) });
+    const admitted = boundApproval(open, buyApprovalDecision({ source: 'tiingo', generation }, last.fireAt, planId));
+    return admitted?.state === 'approved' ? { id: admitted.id, fireAt: last.fireAt, barEnd: decisionBarEnd(Date.parse(last.fireAt)) } : null;
+  }
+
   async function screenFeedWithJev(plan: SessionPlan | null, planSeq: number | null, account: AccountInputs) {
     const context = options.feedHistory ?? options.feedPlanning;
     const screens = options.feedScreens;
@@ -897,8 +907,10 @@ export function createTradingService(options: TradingServiceOptions) {
       if (schedule.mode === 'cron' && cron) {
         const gate = decisionGate({ schedule, cron, market: 'US', now, last: loopStore.lastDecision(stock.symbol),
           barFinished: end => buildFeedSnapshot(context.store, stock.symbol, now, end, true).ready });
-        chartDue = gate.decide;
+        const resumed = !gate.decide && plan ? resumableFeedApproval(stock.symbol, now, generation, planId) : null;
+        chartDue = gate.decide || !!resumed;
         if (gate.decide) barEnd = gate.barEnd;
+        else if (resumed) barEnd = resumed.barEnd;
       }
       const snapshot = buildFeedSnapshot(context.store, stock.symbol, now, barEnd, schedule.mode === 'cron', marketStore);
       const filings = eligiblePublicFilings(snapshot, stock.cik);
@@ -981,12 +993,10 @@ export function createTradingService(options: TradingServiceOptions) {
           barEnd = gate.barEnd;
           fireAt = gate.fireAt;
         } else {
-          const open = real && last ? real.store.openFor(now, { kind: 'buy', instrument }) : null;
-          const admitted = last ? boundApproval(open, decisionKey(last.fireAt)) : null;
-          const age = last ? now.getTime() - Date.parse(last.fireAt) : NaN;
-          if (!last || admitted?.state !== 'approved' || age < 0 || age >= DECISION_WINDOW_MS) continue;
-          fireAt = last.fireAt;
-          barEnd = decisionBarEnd(Date.parse(fireAt));
+          const admitted = resumableFeedApproval(stock.symbol, now, generation, planId);
+          if (!admitted) continue;
+          fireAt = admitted.fireAt;
+          barEnd = admitted.barEnd;
           resumedApproval = admitted.id;
         }
       }

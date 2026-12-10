@@ -100,7 +100,7 @@ if (feedPolicy.source === 'tiingo') {
         hasPlan = !!feedPlans.latestFeedPlanEntry(londonDate(now()), feedPolicy.generation, symbols, now().toISOString(), 'scheduled');
       } finally { feedPlans.close(); }
     }
-    console.log(JSON.stringify({ source: 'tiingo', mode: config.mode, hasPlan, usDue: !hasPlan && feedPlanningDue(config, now()), ukDue: false }));
+    console.log(JSON.stringify({ source: 'tiingo', mode: config.mode, hasPlan, usDue: !registry.isDisabled() && !hasPlan && feedPlanningDue(config, now()), ukDue: false }));
   } else if (command === 'run' || command === 'show') {
     if (market !== 'us') throw new Error('Licensed feed planning supports US stocks only');
     if (values['market-db']) throw new Error('Licensed feed planning does not read a broker market database');
@@ -119,7 +119,7 @@ if (feedPolicy.source === 'tiingo') {
           plan = feedPlans.latestFeedPlanEntry(sessionDay, current.generation, [], now().toISOString())?.plan ?? null;
           if (!plan) { console.log('No source-matched US plan is saved.'); }
         } else {
-          if (trigger === 'scheduled' && (!feedPlanningDue(config, now()) || feedPlans.latestFeedPlanEntry(sessionDay, current.generation, WATCHLIST.filter(stock => stock.market === 'US').map(stock => stock.symbol), now().toISOString(), 'scheduled'))) {
+          if (trigger === 'scheduled' && (values.symbol || !feedPlanningDue(config, now()) || feedPlans.latestFeedPlanEntry(sessionDay, current.generation, WATCHLIST.filter(stock => stock.market === 'US').map(stock => stock.symbol), now().toISOString(), 'scheduled'))) {
             throw new Error('Scheduled licensed US planning is not due');
           }
           const stocks = WATCHLIST.filter(stock => stock.market === 'US' && (!values.symbol || stock.symbol === values.symbol));

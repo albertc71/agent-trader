@@ -330,8 +330,14 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
       assert.ok(approval?.token, JSON.stringify(realService.getState()));
       assert.ok(approval.costCents <= realConfig.real.maxOrderCents);
       assert.equal(realService.decideApproval(approval.id, approval.token, true).ok, true);
-      await realService.tick();
+      const resumedAt = '2026-12-07T14:42:00.000Z';
+      serviceNow = new Date(resumedAt); rateTime = resumedAt;
+      feed.putPrice({ symbol: 'ACME', source: 'tiingo', at: resumedAt, price: 103 }, resumedAt);
+      feed.markDatasetRead('ACME', 'five-minute-bars', resumedAt, true);
+      feed.putNews('ACME', [{ id: 'generated-1', source: 'tiingo', headline: 'Generated company announcement', description: 'Generated summary', publishedAt: at }], resumedAt);
+      await realService.tick(); await realService.flush(); await realService.tick();
       assert.equal(sentOrders, 0);
+      assert.ok(realStore.costQuotes()[0], JSON.stringify(realService.getState()));
       assert.match(realStore.costQuotes()[0].verdict, /no market spread/);
       spreadAvailable = true;
       await realService.tick();

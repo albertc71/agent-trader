@@ -48,8 +48,17 @@ export function setDeploymentBinding(dataDir: string, provider: Provider, accoun
     const records = readRecords(root);
     const record = makeDeploymentBindingRecord(provider, accountType, key, accountEvidence);
     if (provider === 'tiingo') {
+      const previous = records.tiingo;
       const policy = readFeedPolicy(root);
       if (policy.source !== 'tiingo' || !policy.generation) throw new FeedClearanceError('Select Tiingo before recording storage entitlement');
+      const marker = resolve(root, 'feed-account-purged');
+      let purged = false;
+      try { purged = lstatSync(marker).isFile() && readFileSync(marker, 'utf8') === 'Feed purge completed.\n'; }
+      catch { /* Missing or unreadable marker does not establish a purge. */ }
+      if (previous && previous.accountEvidence !== accountEvidence && !purged) {
+        throw new FeedClearanceError('A different Tiingo account requires a completed local purge');
+      }
+      if (purged) rmSync(marker);
       record.generation = policy.generation;
     }
     records[provider] = record;

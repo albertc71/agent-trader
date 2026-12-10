@@ -69,7 +69,7 @@ export function openFeedCopyRegistry(dataDir: string) {
 
   function knownEngineFiles(): Set<string> {
     return new Set([
-      REGISTRY, DISABLED, 'feed-policy.json', 'feed-deployment-bindings.json', 'engine.lock', 'engine.lock.pid', 'engine.lock-journal', 'HALT',
+      REGISTRY, DISABLED, 'feed-account-purged', 'feed-policy.json', 'feed-deployment-bindings.json', 'engine.lock', 'engine.lock.pid', 'engine.lock-journal', 'HALT',
       ...['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite', 'real.sqlite']
         .flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => name + suffix)),
     ].map(name => process.platform === 'win32' ? name.toLowerCase() : name));

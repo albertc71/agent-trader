@@ -27,10 +27,19 @@ test('approved licensed-feed plan: showing a tag-only plan refuses an unsigned f
         marketProvenance: { source: 'tiingo', generation: policy.generation!, datasets: ['daily-bars', 'five-minute-bars', 'latest-price', 'company-news'], products: TIINGO_PRODUCTS },
         usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 } });
     } finally { plans.close(); }
-    const run = spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, 'scripts/plan.ts', 'show', '--data', dir, '--now', '2026-12-07T14:35:00.000Z'], { encoding: 'utf8' });
-    rmSync(loader, { force: true });
-    assert.equal(run.status, 0, run.stderr);
-    assert.match(run.stdout, /No source-matched US plan is saved/);
-    assert.equal(registry.list().some(path => path.startsWith('output/plan-')), false);
+    const invoke = (args: string[]) => spawnSync(process.execPath, ['--permission', '--allow-fs-read=*', '--allow-fs-write=*', '--allow-addons', '--import', pathToFileURL(loader).href, 'scripts/plan.ts', ...args, '--data', dir, '--now', '2026-12-07T14:05:00.000Z'], { encoding: 'utf8' });
+    try {
+      const run = invoke(['show']);
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stdout, /No source-matched US plan is saved/);
+      assert.equal(registry.list().some(path => path.startsWith('output/plan-')), false);
+      const partial = invoke(['run', '--trigger', 'scheduled', '--symbol', 'AAPL']);
+      assert.notEqual(partial.status, 0);
+      assert.match(partial.stderr, /Scheduled licensed US planning is not due/);
+      registry.purge();
+      const status = invoke(['status']);
+      assert.equal(status.status, 0, status.stderr);
+      assert.equal(JSON.parse(status.stdout).usDue, false);
+    } finally { rmSync(loader, { force: true }); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
