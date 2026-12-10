@@ -33,8 +33,8 @@ function orderKey(clientId: number, orderId: number): string {
 }
 
 // This offline projection does not authorize a sale: the caller must supply journal-backed bindings
-// and separately establish account identity, execution completeness and protection state.
-export function projectRecordedLots(account: string, bindings: readonly RecordedOrderBinding[], executions: readonly RecordedExecution[]): RecordedLot[] {
+// and durable execution baselines, and establish account identity, completeness and protection state.
+export function projectRecordedLots(account: string, bindings: readonly RecordedOrderBinding[], executions: readonly RecordedExecution[], trustedExecutions: readonly RecordedExecution[]): RecordedLot[] {
   if (!account || account.trim() !== account || account.includes(',')) throw new Error('Invalid recorded account');
   const orders = new Map<string, RecordedOrderBinding>();
   const permanentOrders = new Set<number>();
@@ -49,6 +49,17 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
     orders.set(key, binding);
     permanentOrders.add(binding.permId);
   }
+  const signatureOf = (execution: RecordedExecution) => JSON.stringify([execution.account, execution.clientId, execution.orderId, execution.permId, execution.contractId, execution.side, execution.shares]);
+  const trusted = new Map<string, string>();
+  const trustedFamilies = new Map<string, string>();
+  for (const execution of trustedExecutions) {
+    const signature = signatureOf(execution);
+    const family = /^(.+)\.(\d+)$/.exec(execution.execId);
+    if (!family || (trusted.has(execution.execId) && trusted.get(execution.execId) !== signature) ||
+        (trustedFamilies.has(family[1]) && trustedFamilies.get(family[1]) !== execution.execId)) throw new Error('Conflicting trusted execution');
+    trusted.set(execution.execId, signature);
+    trustedFamilies.set(family[1], execution.execId);
+  }
   const seen = new Map<string, string>();
   const families = new Map<string, string>();
   for (const execution of executions) {
@@ -60,7 +71,7 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
         (execution.side !== 'BOT' && execution.side !== 'SLD') ||
         !Number.isSafeInteger(execution.shares) || execution.shares <= 0 ||
         (binding && (execution.permId !== binding.permId || execution.contractId !== binding.contractId || execution.side !== binding.side))) throw new Error('Invalid recorded execution');
-    const signature = JSON.stringify([key, execution.permId, execution.contractId, execution.side, execution.shares]);
+    const signature = signatureOf(execution);
     const previous = seen.get(execution.execId);
     if (previous !== undefined) {
       if (previous !== signature) throw new Error('Conflicting recorded execution');
@@ -69,7 +80,11 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
     if (families.has(family[1])) throw new Error('Recorded execution correction needs reconciliation');
     seen.set(execution.execId, signature);
     families.set(family[1], execution.execId);
-    if (!binding) continue;
+    if (!binding) {
+      if (permanentOrders.has(execution.permId)) throw new Error('Recorded permanent order identity conflict');
+      continue;
+    }
+    if (trusted.get(execution.execId) !== signature) throw new Error('Recorded execution lacks trusted baseline');
     const lot = lots.get(binding.lotId)!;
     if (binding.side === 'BOT') lot.bought += execution.shares;
     else lot.sold += execution.shares;
