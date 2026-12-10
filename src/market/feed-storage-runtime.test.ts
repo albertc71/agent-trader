@@ -1,4 +1,5 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
+import https from 'node:https';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -9,6 +10,13 @@ import { setFeedPolicy } from './feed-policy.ts';
 import { openFeedCopyRegistry } from './feed-copy-registry.ts';
 import { setDeploymentBinding } from './deployment-binding-store.ts';
 
+let tiingoRequests = 0;
+const originalRequest = https.request;
+https.request = ((url: URL | string) => {
+  if (String(url).startsWith('https://api.tiingo.com/')) tiingoRequests++;
+  throw new Error('Network disabled in storage runtime test');
+}) as typeof https.request;
+after(() => { https.request = originalRequest; });
 const standIn = 'export class Entry { getPassword() { return "generated-key"; } }';
 const brokerStandIn = `import * as real from ${JSON.stringify(pathToFileURL(resolve('src/broker/adapters/etoro/broker.ts')).href)}; export const { parseCostQuote, parseCloseLookup, parseOpenLookup, parseTradeHistory } = real; export function createEtoroBroker(options) { return Object.freeze({ ...real.createEtoroBroker(options), portfolio: async () => ({ cashCents: 100000, positions: [], heldOrders: [] }), closedPositions: async () => [] }); }`;
 const hooks = registerHooks({
@@ -37,9 +45,7 @@ test('approved licensed feed: a valid-looking key without recorded storage right
 test('approved account-bound storage: absent or mismatched rights leave polling stopped and broker protection active', async () => {
   const root = mkdtempSync(join(tmpdir(), 'feed-rights-boundary-'));
   const dir = join(root, 'engine');
-  const originalFetch = globalThis.fetch;
-  let requests = 0;
-  globalThis.fetch = async () => { requests++; throw new Error('Unexpected generated feed request'); };
+  tiingoRequests = 0;
   const start = () => createRuntime({ dataDir: dir, riskConfigPath: 'config/risk.json', plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json', log: () => {} });
   try {
     setFeedPolicy(dir, 'tiingo');
@@ -49,7 +55,7 @@ test('approved account-bound storage: absent or mismatched rights leave polling 
       await missing.service.tick();
       assert.equal(missing.service.getState().flatten.on, true);
       assert.ok(missing.service.getState().status.lastTickAt);
-      assert.equal(requests, 0);
+      assert.equal(tiingoRequests, 0);
       assert.equal(existsSync(join(dir, 'feed-data', 'feed.sqlite')), false);
     } finally { await missing.close(); }
     setDeploymentBinding(dir, 'tiingo', 'power', 'old-generated-key', 'old account evidence');
@@ -61,7 +67,7 @@ test('approved account-bound storage: absent or mismatched rights leave polling 
     try {
       await mismatched.service.tick();
       assert.equal(mismatched.service.getState().flatten.on, true);
-      assert.equal(requests, 0);
+      assert.equal(tiingoRequests, 0);
       assert.equal(existsSync(join(dir, 'feed-data', 'feed.sqlite')), false);
       assert.equal(readFileSync(oldCopy, 'utf8'), 'old account generated data');
     } finally { await mismatched.close(); }
@@ -70,9 +76,16 @@ test('approved account-bound storage: absent or mismatched rights leave polling 
     setDeploymentBinding(dir, 'tiingo', 'power', 'generated-key', 'replacement account evidence');
     assert.equal(existsSync(oldCopy), false);
     const replacement = await start();
-    try { assert.equal(existsSync(oldCopy), false); assert.equal(existsSync(join(dir, 'feed-data', 'feed.sqlite')), true); }
+    try {
+      assert.equal(existsSync(oldCopy), false);
+      assert.equal(existsSync(join(dir, 'feed-data', 'feed.sqlite')), true);
+      replacement.service.setFlatten(false, 'generated test');
+      await replacement.service.tick();
+      await replacement.service.flush();
+      assert.ok(tiingoRequests > 0);
+    }
     finally { await replacement.close(); }
-  } finally { globalThis.fetch = originalFetch; rmSync(root, { recursive: true, force: true }); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('captain choice: restart keeps an interrupted or completed purge disabled until explicit reactivation', async () => {
