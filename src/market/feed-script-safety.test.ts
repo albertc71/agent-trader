@@ -13,7 +13,7 @@ test('approved licensed-feed plan: switched command-line model paths refuse befo
     for (const [script, args] of [['scripts/plan.ts', ['run', '--data', dir]], ['scripts/jev-calibrate.ts', ['--data', dir, '--fixture', 'other.json']], ['scripts/jev-calibrate.ts', [`--data=${dir}`, '--fixture=other.json']]] as const) {
       const run = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
       assert.notEqual(run.status, 0);
-      assert.match(run.stderr, /Licensed feed (?:data is incomplete or stale|calibration accepts only the built-in generated fixture)/);
+      assert.match(run.stderr, /(?:Tiingo durable storage entitlement is not recorded|Licensed feed calibration accepts only the built-in generated fixture)/);
       assert.doesNotMatch(run.stderr, /API key missing/);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }

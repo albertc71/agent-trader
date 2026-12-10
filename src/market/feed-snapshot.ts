@@ -89,7 +89,7 @@ export function buildFeedSnapshot(store: TiingoStore, symbol: string, now: Date,
     Number.isFinite(decisionReadAge) && decisionReadAge >= 0 && decisionReadAge < DECISION_WINDOW_MS && indicators.sessionComplete;
   const filings = publicStore?.filings(symbol, asOf, FILINGS_WINDOW_MS).map(item => {
     const minutes = ageMinutes(item.acceptedAt ?? item.filedOn, now);
-    return { headline: `${item.form}${item.description ? `: ${item.description}` : ''}`, publisher: 'SEC EDGAR', url: item.url, ageMinutes: minutes, age: ageBucket(minutes), accession: item.accession, cik: item.cik, acceptedAt: item.acceptedAt, observedAt: item.firstSeenAt, description: item.description };
+    return { headline: `${symbol} SEC ${item.form}${item.description ? `: ${item.description}` : ''}`, publisher: 'SEC EDGAR', url: item.url, ageMinutes: minutes, age: ageBucket(minutes), accession: item.accession, cik: item.cik, acceptedAt: item.acceptedAt, filedOn: item.filedOn, observedAt: item.firstSeenAt, description: item.description };
   }) ?? [];
   const snapshot = {
     symbol, market: 'US' as const, at: asOf, pricedAt: barEnd.toISOString(),
@@ -100,4 +100,11 @@ export function buildFeedSnapshot(store: TiingoStore, symbol: string, now: Date,
   freezeTree(snapshot);
   snapshots.add(snapshot);
   return snapshot;
+}
+
+export function eligiblePublicFilings(snapshot: ReturnType<typeof buildFeedSnapshot>, expectedCik: number | null | undefined) {
+  if (!Number.isSafeInteger(expectedCik)) return [];
+  const now = Date.parse(snapshot.at);
+  return snapshot.filings.filter(item => item.cik === expectedCik && Number.isFinite(Date.parse(item.acceptedAt ?? `${item.filedOn}T00:00:00.000Z`)) && Date.parse(item.acceptedAt ?? `${item.filedOn}T00:00:00.000Z`) <= now)
+    .map(item => ({ id: `sec:${item.accession}`, headline: item.headline, description: item.description, publishedAt: item.acceptedAt ?? `${item.filedOn}T00:00:00.000Z`, observedAt: item.observedAt, accession: item.accession }));
 }

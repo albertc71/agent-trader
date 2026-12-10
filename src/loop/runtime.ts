@@ -1,6 +1,6 @@
 // Builds the trading service the way npm start and the desktop app both run it: one engine lock per
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { claimStores } from '../environment.ts';
@@ -27,10 +27,11 @@ import { readFeedPolicy } from '../market/feed-policy.ts';
 import { openFeedPlanReceipts } from '../market/feed-plan-receipts.ts';
 import { createTiingo, readTiingoKey } from '../market/tiingo.ts';
 import { openFeedCopyRegistry } from '../market/feed-copy-registry.ts';
+import { requireFeedStorageEntitlement } from '../market/feed-storage-entitlement.ts';
 import { openRegisteredTiingoStore } from '../market/tiingo-store.ts';
 import { createFeedScheduler } from '../market/feed-scheduler.ts';
 import { openRegisteredFeedScreenStore } from '../market/feed-screen-store.ts';
-import { readDeploymentBinding } from '../market/deployment-binding-store.ts';
+import { readDeploymentBinding, hasTiingoStorageBinding } from '../market/deployment-binding-store.ts';
 import { TIINGO_PRODUCTS } from '../market/clearance.ts';
 import type { FeedDataset } from '../market/clearance.ts';
 import { WATCHLIST } from '../watchlist.ts';
@@ -220,8 +221,8 @@ export async function createRuntime(options: RuntimeOptions) {
     const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'));
     const marketStore = openMarketStore(join(dataDir, 'market.sqlite'));
     const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { recoverOwnBook: environment === 'real' });
-    const jevStore = openJevStore(join(dataDir, 'jev.sqlite'));
-    const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'));
+    const jevStore = openJevStore(join(dataDir, 'jev.sqlite'), feedPolicy.source === 'legacy' ? feedPolicy.generation : null);
+    const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'), undefined, feedPolicy.source === 'legacy' ? feedPolicy.generation : null);
     const loopStore = openLoopStore(join(dataDir, 'loop.sqlite'));
     const realStore = realConfig ? openRealStore(join(dataDir, 'real.sqlite')) : null;
     let feedStore: ReturnType<typeof openRegisteredTiingoStore> | null = null;
@@ -234,13 +235,14 @@ export async function createRuntime(options: RuntimeOptions) {
         const registry = openFeedCopyRegistry(dataDir);
         const disabled = registry.isDisabled();
         let key: string | null = null;
-        if (!disabled) {
+        if (!disabled && hasTiingoStorageBinding(dataDir)) {
           try { key = readTiingoKey(Entry); } catch { log('Tiingo key is unavailable; licensed feed polling is skipped.'); }
         }
         if (!disabled) {
+          requireFeedStorageEntitlement(dataDir, key);
+          if (!key) throw new Error('Tiingo key is not configured');
           feedStore = openRegisteredTiingoStore(registry);
-          if (key) feedScheduler = createFeedScheduler({ feed: createTiingo({ key }), store: feedStore, stocks: WATCHLIST });
-          else log('Tiingo key is not configured; licensed feed polling is unavailable.');
+          feedScheduler = createFeedScheduler({ feed: createTiingo({ key }), store: feedStore, stocks: WATCHLIST });
           if (jevScreener) feedScreens = openRegisteredFeedScreenStore(registry);
           feedPlanStore = openPlannerStore(registry.registerSqlite('planner.sqlite'), openFeedPlanReceipts(registry));
           if (anthropicApiKey) {

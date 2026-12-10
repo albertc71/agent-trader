@@ -31,6 +31,13 @@ test('approved licensed-feed plan: purge registered generated copies without del
     assert.deepEqual(registry.inventory().find(entry => entry.name === 'unregistered.txt'), { name: 'unregistered.txt', registered: false });
     registry.registerExisting('unregistered.txt');
     assert.equal(registry.inventory().find(entry => entry.name === 'unregistered.txt')?.registered, true);
+    const outsideBackup = join(dir, 'archive-copy');
+    writeFileSync(outsideBackup, 'generated backup');
+    assert.deepEqual(registry.inventory().find(entry => entry.name === '../archive-copy'), { name: '../archive-copy', registered: false });
+    assert.throws(() => registry.purge(), /possible unregistered backup/);
+    assert.equal(readFileSync(outsideBackup, 'utf8'), 'generated backup');
+    assert.equal(existsSync(db), true);
+    rmSync(outsideBackup);
     registry.purge();
     assert.equal(existsSync(unregistered), false);
     for (const path of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`, planner, output, backup]) assert.equal(existsSync(path), false);

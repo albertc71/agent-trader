@@ -18,7 +18,7 @@ test('approved licensed-feed plan: a buy whose feed evidence changes while crede
     write: async () => { fresh = false; return { app: 'example-public-key', user: 'example-demo-write-key' }; },
   };
   const broker = createEtoroBroker({ send: createTransport({ request }), vault });
-  const placed = await engine.placeBuy(journal, broker, AAPL_BUY, inputs(), () => fresh);
+  const placed = await engine.placeBuy(journal, broker, AAPL_BUY, inputs(), undefined, () => fresh);
   assert.equal(placed.verdict.approved, true);
   assert.equal(placed.intent?.state, 'refused');
   assert.equal(placed.intent?.detail, 'Licensed feed evidence changed before the order write');

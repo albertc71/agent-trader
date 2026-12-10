@@ -24,5 +24,10 @@ test('approved licensed-feed plan: a switch generation never reuses a legacy or 
     const seq = store.savePlan({ ...base, marketProvenance: { source: 'tiingo', generation: 'new-generation', datasets: ['daily-bars', 'five-minute-bars', 'latest-price', 'company-news'], products: TIINGO_PRODUCTS } });
     store.savePlan(base);
     assert.equal(store.latestFeedPlanEntry(base.date, 'new-generation')?.seq, seq);
+    assert.equal(store.latestFeedPlanEntry(base.date, 'new-generation', [], undefined, 'scheduled'), null);
+    const scheduled = store.savePlan({ ...base, trigger: 'scheduled', marketProvenance: { source: 'tiingo', generation: 'new-generation', datasets: ['daily-bars', 'five-minute-bars', 'latest-price', 'company-news'], products: TIINGO_PRODUCTS } });
+    store.savePlan({ ...base, marketProvenance: { source: 'tiingo', generation: 'new-generation', datasets: ['daily-bars', 'five-minute-bars', 'latest-price', 'company-news'], products: TIINGO_PRODUCTS } });
+    assert.equal(store.latestFeedPlanEntry(base.date, 'new-generation', [], undefined, 'scheduled')?.seq, scheduled);
+    assert.equal(store.latestFeedPlanEntry(base.date, 'new-generation', ['ACME'], undefined, 'scheduled'), null);
   } finally { store.close(); }
 });

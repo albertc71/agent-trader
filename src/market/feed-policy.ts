@@ -7,6 +7,12 @@ export type FeedPolicy = { source: 'legacy' | 'tiingo'; generation: string | nul
 const FILE = 'feed-policy.json';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+export function buyApprovalDecision(policy: FeedPolicy, decision: string, planId?: string): string {
+  if (policy.source === 'legacy') return policy.generation ? `legacy:${policy.generation}:${decision}` : decision;
+  if (!policy.generation || !planId) throw new Error('A licensed buy approval needs its feed generation and plan');
+  return `feed:${policy.generation}:${planId}:${decision}`;
+}
+
 export function readFeedPolicy(dataDir: string): FeedPolicy {
   let raw: string;
   try { raw = readFileSync(join(dataDir, FILE), 'utf8'); }

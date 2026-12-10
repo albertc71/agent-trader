@@ -70,9 +70,10 @@ export function feedFilingInput(snapshot: FeedSnapshot, source: SessionPlan | un
     planId = source.planId;
   } else throw new Error('Public filing requires a current verified thesis');
   const item = snapshot.filings.find(filing => filing.accession === accession && filing.cik === expectedCik);
-  const age = item?.acceptedAt ? Date.parse(snapshot.at) - Date.parse(item.acceptedAt) : NaN;
-  if (!item?.description || !Number.isFinite(age) || age < 0) throw new Error('Public filing has no current accepted disclosure');
-  const minutes = ageMinutes(item.acceptedAt!, new Date(snapshot.at));
+  const publishedAt = item ? item.acceptedAt ?? `${item.filedOn}T00:00:00.000Z` : '';
+  const age = Date.parse(snapshot.at) - Date.parse(publishedAt);
+  if (!item || !Number.isFinite(age) || age < 0) throw new Error('Public filing has no current disclosure');
+  const minutes = ageMinutes(publishedAt, new Date(snapshot.at));
   const input: NewsScreenInput = {
     item: { headline: item.headline, summary: item.description, publisher: 'SEC EDGAR', source: 'sec', ageMinutes: minutes, ageBucket: ageBucket(minutes) },
     watchlist: [snapshot.symbol], theses: { [snapshot.symbol]: thesis },

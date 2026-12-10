@@ -6,9 +6,10 @@ export interface DeploymentBindingRecord {
   accountType: string;
   credentialSha256: string;
   accountEvidence: string;
+  generation?: string;
 }
 
-export interface BoundDeployment { readonly provider: string; readonly accountType: string; readonly accountEvidence: string }
+export interface BoundDeployment { readonly provider: string; readonly accountType: string; readonly accountEvidence: string; readonly generation?: string }
 const bindings = new WeakMap<object, Buffer>();
 
 function digest(key: string): Buffer {
@@ -29,7 +30,7 @@ export function verifyDeploymentBinding(record: DeploymentBindingRecord, key: st
   const expected = Buffer.from(record.credentialSha256, 'hex');
   const actual = digest(key);
   if (!timingSafeEqual(expected, actual)) throw new FeedClearanceError('Deployment credential does not match its account binding');
-  const binding = Object.freeze({ provider: record.provider, accountType: record.accountType, accountEvidence: record.accountEvidence });
+  const binding = Object.freeze({ provider: record.provider, accountType: record.accountType, accountEvidence: record.accountEvidence, ...(record.generation ? { generation: record.generation } : {}) });
   bindings.set(binding, actual);
   return binding;
 }

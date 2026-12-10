@@ -51,13 +51,16 @@ CREATE TABLE IF NOT EXISTS chart_screens (
   cost_micros INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chart_screens_by_symbol_at ON chart_screens (symbol, screened_at);
+CREATE TABLE IF NOT EXISTS legacy_screen_fences (generation TEXT PRIMARY KEY, last_news INTEGER NOT NULL, last_chart INTEGER NOT NULL);
 `;
 
-export function openJevStore(dbPath: string) {
+export function openJevStore(dbPath: string, legacyGeneration?: string | null) {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  if (legacyGeneration) db.prepare('INSERT OR IGNORE INTO legacy_screen_fences SELECT ?, (SELECT COALESCE(MAX(id), 0) FROM news_screens), (SELECT COALESCE(MAX(id), 0) FROM chart_screens)').run(legacyGeneration);
+  const fence = legacyGeneration ? db.prepare('SELECT last_news, last_chart FROM legacy_screen_fences WHERE generation = ?').get(legacyGeneration) as { last_news: number; last_chart: number } : { last_news: 0, last_chart: 0 };
 
   const countEscalationsStmt = db.prepare(
     'SELECT COUNT(*) AS count FROM news_screens WHERE london_date = ? AND requested_replan = 1',
@@ -84,13 +87,13 @@ export function openJevStore(dbPath: string) {
   const recentNewsStmt = db.prepare(`
     SELECT screened_at, contradicts, promo
     FROM news_screens
-    WHERE symbol = ? AND screened_at >= ?
+    WHERE symbol = ? AND screened_at >= ? AND id > ?
     ORDER BY screened_at DESC
   `);
   const latestChartStmt = db.prepare(`
     SELECT screened_at, entry_match, invalidated
     FROM chart_screens
-    WHERE symbol = ?
+    WHERE symbol = ? AND id > ?
     ORDER BY id DESC
     LIMIT 1
   `);
@@ -173,7 +176,7 @@ export function openJevStore(dbPath: string) {
 
   function recentNewsForRiskEngine(symbol: string, now: Date, windowMinutes: number): NewsItem[] {
     const cutoff = new Date(now.getTime() - windowMinutes * 60_000).toISOString();
-    const rows = recentNewsStmt.all(symbol, cutoff) as {
+    const rows = recentNewsStmt.all(symbol, cutoff, fence.last_news) as {
       screened_at: string;
       contradicts: number;
       promo: number;
@@ -192,7 +195,7 @@ export function openJevStore(dbPath: string) {
     now: Date,
     maxAgeMs = DEFAULT_CHART_MAX_AGE_MS,
   ): { screenedAt: string; entryMatch: number; invalidated: number } | null {
-    const row = latestChartStmt.get(symbol) as {
+    const row = latestChartStmt.get(symbol, fence.last_chart) as {
       screened_at: string;
       entry_match: number;
       invalidated: number;
@@ -215,9 +218,10 @@ export function openJevStore(dbPath: string) {
              material, direction, contradicts, promo, escalate,
              blocked_buy, proposed_exit, requested_replan, cost_micros, headline
       FROM news_screens
+      WHERE id > ?
       ORDER BY id DESC
       LIMIT ?
-    `).all(limit) as Record<string, any>[]).map(row => ({
+    `).all(fence.last_news, limit) as Record<string, any>[]).map(row => ({
       id: row.id as number,
       screenedAt: row.screened_at as string,
       londonDate: row.london_date as string,
@@ -241,9 +245,10 @@ export function openJevStore(dbPath: string) {
     return (db.prepare(`
       SELECT id, screened_at, london_date, symbol, entry_match, invalidated, cost_micros
       FROM chart_screens
+      WHERE id > ?
       ORDER BY id DESC
       LIMIT ?
-    `).all(limit) as Record<string, any>[]).map(row => ({
+    `).all(fence.last_chart, limit) as Record<string, any>[]).map(row => ({
       id: row.id as number,
       screenedAt: row.screened_at as string,
       londonDate: row.london_date as string,

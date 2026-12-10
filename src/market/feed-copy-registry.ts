@@ -67,6 +67,25 @@ export function openFeedCopyRegistry(dataDir: string) {
     return path;
   }
 
+  function knownEngineFiles(): Set<string> {
+    return new Set([
+      REGISTRY, DISABLED, 'feed-policy.json', 'feed-deployment-bindings.json', 'engine.lock', 'engine.lock.pid', 'engine.lock-journal', 'HALT',
+      ...['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite', 'real.sqlite']
+        .flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => name + suffix)),
+    ].map(name => process.platform === 'win32' ? name.toLowerCase() : name));
+  }
+
+  function outsideFeed(): string[] {
+    const known = knownEngineFiles();
+    return readdirSync(root).filter(entry => {
+      const path = resolve(root, entry);
+      if (path === folder) return false;
+      const stat = lstatSync(path);
+      const name = process.platform === 'win32' ? entry.toLowerCase() : entry;
+      return !stat.isFile() || !known.has(name);
+    });
+  }
+
   function inventory(): { name: string; registered: boolean }[] {
     const key = (name: string) => process.platform === 'win32' ? name.toLowerCase() : name;
     const names = new Set(list().map(key));
@@ -84,6 +103,7 @@ export function openFeedCopyRegistry(dataDir: string) {
       }
     };
     scan(folder);
+    for (const name of outsideFeed()) found.push({ name: `../${name}`, registered: false });
     return found.sort((a, b) => a.name.localeCompare(b.name));
   }
 
@@ -126,6 +146,7 @@ export function openFeedCopyRegistry(dataDir: string) {
         }
       };
       scan(folder);
+      if (outsideFeed().length) throw new Error('Engine directory contains a possible unregistered backup or unknown file');
       for (const path of paths) {
         try {
           if (!lstatSync(path).isFile()) throw new Error('Registered feed copy is not a file');

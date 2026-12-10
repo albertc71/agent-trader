@@ -19,7 +19,9 @@ import { openFeedPlanReceipts } from '../src/market/feed-plan-receipts.ts';
 import { openRegisteredTiingoStore } from '../src/market/tiingo-store.ts';
 import { buildFeedSnapshot } from '../src/market/feed-snapshot.ts';
 import { feedPlanningDue } from '../src/market/feed-plan-schedule.ts';
-import { readDeploymentBinding } from '../src/market/deployment-binding-store.ts';
+import { readDeploymentBinding, hasTiingoStorageBinding } from '../src/market/deployment-binding-store.ts';
+import { requireFeedStorageEntitlement } from '../src/market/feed-storage-entitlement.ts';
+import { readTiingoKey } from '../src/market/tiingo.ts';
 import { TIINGO_PRODUCTS } from '../src/market/clearance.ts';
 import type { FeedDataset } from '../src/market/clearance.ts';
 import { acquireEngineLock } from '../src/loop/engine-lock.ts';
@@ -86,6 +88,8 @@ const lock = acquireEngineLock(values.data);
 try {
 const feedPolicy = readFeedPolicy(values.data);
 if (feedPolicy.source === 'tiingo') {
+  if (!hasTiingoStorageBinding(values.data)) throw new Error('Tiingo durable storage entitlement is not recorded');
+  requireFeedStorageEntitlement(values.data, readTiingoKey(Entry));
   if (command === 'status' || command === 'schedule') {
     const registry = openFeedCopyRegistry(values.data);
     let hasPlan = false;
@@ -93,7 +97,7 @@ if (feedPolicy.source === 'tiingo') {
       const feedPlans = openPlannerStore(registry.registerSqlite('planner.sqlite'), openFeedPlanReceipts(registry));
       try {
         const symbols = WATCHLIST.filter(stock => stock.market === 'US').map(stock => stock.symbol);
-        hasPlan = !!feedPlans.latestFeedPlanEntry(londonDate(now()), feedPolicy.generation, symbols, now().toISOString());
+        hasPlan = !!feedPlans.latestFeedPlanEntry(londonDate(now()), feedPolicy.generation, symbols, now().toISOString(), 'scheduled');
       } finally { feedPlans.close(); }
     }
     console.log(JSON.stringify({ source: 'tiingo', mode: config.mode, hasPlan, usDue: !hasPlan && feedPlanningDue(config, now()), ukDue: false }));
@@ -115,7 +119,7 @@ if (feedPolicy.source === 'tiingo') {
           plan = feedPlans.latestFeedPlanEntry(sessionDay, current.generation, [], now().toISOString())?.plan ?? null;
           if (!plan) { console.log('No source-matched US plan is saved.'); }
         } else {
-          if (trigger === 'scheduled' && (!feedPlanningDue(config, now()) || feedPlans.latestFeedPlanEntry(sessionDay, current.generation, [], now().toISOString())?.plan.trigger === 'scheduled')) {
+          if (trigger === 'scheduled' && (!feedPlanningDue(config, now()) || feedPlans.latestFeedPlanEntry(sessionDay, current.generation, WATCHLIST.filter(stock => stock.market === 'US').map(stock => stock.symbol), now().toISOString(), 'scheduled'))) {
             throw new Error('Scheduled licensed US planning is not due');
           }
           const stocks = WATCHLIST.filter(stock => stock.market === 'US' && (!values.symbol || stock.symbol === values.symbol));
@@ -151,7 +155,7 @@ if (feedPolicy.source === 'tiingo') {
     }
   } else throw new Error(`Unknown plan command: ${command}`);
 } else {
-const plannerStore = openPlannerStore(join(values.data, 'planner.sqlite'));
+const plannerStore = openPlannerStore(join(values.data, 'planner.sqlite'), undefined, feedPolicy.generation);
 const marketDbPath = values['market-db'] ?? join(values.data, 'market.sqlite');
 
 try {

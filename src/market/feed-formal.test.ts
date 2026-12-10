@@ -13,6 +13,10 @@ import { buildFeedSnapshot } from './feed-snapshot.ts';
 import { openTiingoStore } from './tiingo-store.ts';
 import { tradingHours } from './calendar.ts';
 import { makeDeploymentBindingRecord, verifyDeploymentBinding } from './deployment-binding.ts';
+import { buyApprovalDecision } from './feed-policy.ts';
+import { openRealStore } from '../real/store.ts';
+import { boundApproval } from '../real/guard.ts';
+import { etoroKey } from '../broker/adapters/etoro/venue.ts';
 
 test('approved licensed-feed plan: bounded clearance check requires every deployment and product field', () => {
   const destination: Deployment = { provider: 'example', endpoint: 'https://example.invalid/v1', accountType: 'personal', accountEvidence: 'Generated account proof', model: 'generated-model' };
@@ -80,6 +84,29 @@ test('approved licensed-feed plan: bounded broker-snapshot inputs never reach a 
   assert.equal(cases, 36);
   assert.equal(sends, 0);
   } finally { feed.close(); }
+});
+
+test('approved source switch: bounded Real buy approvals cannot cross a source, generation, plan or scheduled decision', () => {
+  const generations = ['9cbb2df2-f5e0-419c-b313-56d8c479b091', '8916222f-7125-4db1-9d2c-1dd70e1fe1cb'];
+  const plans = ['67a578de-2f3c-4c50-92f5-34c06e4c99c1', 'f66d21af-b8ba-410d-a064-39b60a97eb2c'];
+  const fires = ['every-check', '2026-12-07T14:35:00.000Z'];
+  const decisions = fires.flatMap(fire => [buyApprovalDecision({ source: 'legacy', generation: null }, fire),
+    ...generations.map(generation => buyApprovalDecision({ source: 'legacy', generation }, fire)),
+    ...generations.flatMap(generation => plans.map(plan => buyApprovalDecision({ source: 'tiingo', generation }, fire, plan)))]);
+  const now = new Date('2026-12-07T14:35:10.000Z');
+  for (const [index, decision] of decisions.entries()) {
+    const store = openRealStore(':memory:');
+    try {
+      const made = store.request(now, 600_000, { kind: 'buy', symbol: 'ACME', instrument: etoroKey(987654321), costCents: 4000, units: 0.3, limitRate: 103.2, decision });
+      assert.ok(made);
+      assert.equal(store.decide(now, made.approval.id, made.token, true, 'dashboard').ok, true);
+      const approval = store.get(made.approval.id);
+      for (const [other, target] of decisions.entries()) assert.equal(boundApproval(approval, target) !== null, index === other);
+    } finally { store.close(); }
+  }
+  assert.equal(decisions.length, 14);
+  assert.throws(() => buyApprovalDecision({ source: 'tiingo', generation: null }, fires[0], plans[0]));
+  assert.throws(() => buyApprovalDecision({ source: 'tiingo', generation: generations[0] }, fires[0]));
 });
 
 test('approved licensed-feed plan: bounded purge removes every registered file combination without touching risk state', () => {

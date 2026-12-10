@@ -56,6 +56,10 @@ function openStore(path: string, effectMac: (data: string) => string | null) {
   const key = (...parts: (string | number)[]) => JSON.stringify(parts);
   const revision = (item: { id: string; headline: string; description: string | null; publishedAt: string }) =>
     createHash('sha256').update(JSON.stringify([item.id, item.headline, item.description, item.publishedAt])).digest('hex');
+  const exitKey = (digest: string, symbol: string, positionId: number) => {
+    const old = db.prepare('SELECT symbol, position_id FROM news_exit_work WHERE revision = ?').get(digest) as { symbol: string; position_id: number } | undefined;
+    return old?.symbol === symbol && old.position_id === positionId ? digest : createHash('sha256').update(JSON.stringify([digest, symbol, positionId])).digest('hex');
+  };
   return {
     news(generation: string, planId: string, planSeq: number, symbol: string, id: string, observedAt: string): { screenedAt: string; result: NewsScreenResult } | null {
       const row = getNews.get(generation, planId, planSeq, symbol, id, observedAt) as { screened_at: string; result: string } | undefined;
@@ -104,15 +108,16 @@ function openStore(path: string, effectMac: (data: string) => string | null) {
       const payload = JSON.stringify([digest, symbol, positionId, 0]);
       const mac = effectMac(payload);
       if (!mac) return false;
-      db.prepare('INSERT OR IGNORE INTO news_exit_work VALUES (?, ?, ?, ?, 0)').run(digest, symbol, positionId, mac);
-      const row = db.prepare('SELECT symbol, position_id, mac, queued FROM news_exit_work WHERE revision = ?').get(digest) as { symbol: string; position_id: number; mac: string; queued: number } | undefined;
+      const workKey = exitKey(digest, symbol, positionId);
+      db.prepare('INSERT OR IGNORE INTO news_exit_work VALUES (?, ?, ?, ?, 0)').run(workKey, symbol, positionId, mac);
+      const row = db.prepare('SELECT symbol, position_id, mac, queued FROM news_exit_work WHERE revision = ?').get(workKey) as { symbol: string; position_id: number; mac: string; queued: number } | undefined;
       return !!row && row.queued === 0 && row.symbol === symbol && row.position_id === positionId && row.mac === mac;
     },
     completeNewsExit(item: { id: string; headline: string; description: string | null; publishedAt: string }, symbol: string, positionId: number): void {
       const digest = revision(item);
       const mac = effectMac(JSON.stringify([digest, symbol, positionId, 1]));
       if (!mac) throw new Error('Feed exit work cannot be authenticated');
-      db.prepare('UPDATE news_exit_work SET queued = 1, mac = ? WHERE revision = ? AND symbol = ? AND position_id = ? AND queued = 0').run(mac, digest, symbol, positionId);
+      db.prepare('UPDATE news_exit_work SET queued = 1, mac = ? WHERE revision = ? AND symbol = ? AND position_id = ? AND queued = 0').run(mac, exitKey(digest, symbol, positionId), symbol, positionId);
     },
     claimNewsEffect(effect: 'replan', item: { id: string; headline: string; description: string | null; publishedAt: string }): boolean {
       return Number(db.prepare('INSERT OR IGNORE INTO news_effects VALUES (?, ?)').run(effect, revision(item)).changes) === 1;

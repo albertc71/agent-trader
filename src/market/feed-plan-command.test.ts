@@ -1,18 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setFeedPolicy } from './feed-policy.ts';
 import { openFeedCopyRegistry } from './feed-copy-registry.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { TIINGO_PRODUCTS } from './clearance.ts';
+import { setDeploymentBinding } from './deployment-binding-store.ts';
 
 test('approved licensed-feed plan: showing a tag-only plan refuses an unsigned forged record', () => {
   const dir = mkdtempSync(join(tmpdir(), 'feed-plan-show-'));
   try {
     const policy = setFeedPolicy(dir, 'tiingo');
+    setDeploymentBinding(dir, 'tiingo', 'power', 'generated-key', 'generated storage evidence');
+    const loader = join(tmpdir(), `feed-keyring-${process.pid}-${Date.now()}.mjs`);
+    const standIn = 'export class Entry { getPassword() { return "generated-key"; } }';
+    writeFileSync(loader, `import { registerHooks } from 'node:module';\nregisterHooks({ resolve(specifier, context, next) { if (specifier === '@napi-rs/keyring') return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(standIn))}, shortCircuit: true }; return next(specifier, context); } });\n`);
     const registry = openFeedCopyRegistry(dir);
     const plans = openPlannerStore(registry.registerSqlite('planner.sqlite'));
     try {
@@ -21,7 +27,8 @@ test('approved licensed-feed plan: showing a tag-only plan refuses an unsigned f
         marketProvenance: { source: 'tiingo', generation: policy.generation!, datasets: ['daily-bars', 'five-minute-bars', 'latest-price', 'company-news'], products: TIINGO_PRODUCTS },
         usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 } });
     } finally { plans.close(); }
-    const run = spawnSync(process.execPath, ['scripts/plan.ts', 'show', '--data', dir, '--now', '2026-12-07T14:35:00.000Z'], { encoding: 'utf8' });
+    const run = spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, 'scripts/plan.ts', 'show', '--data', dir, '--now', '2026-12-07T14:35:00.000Z'], { encoding: 'utf8' });
+    rmSync(loader, { force: true });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /No source-matched US plan is saved/);
     assert.equal(registry.list().some(path => path.startsWith('output/plan-')), false);

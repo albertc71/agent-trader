@@ -16,9 +16,10 @@ import { buildSnapshot } from '../market/snapshot.ts';
 import type { Snapshot } from '../market/snapshot.ts';
 import { observe } from '../market/store.ts';
 import type { MarketStore } from '../market/store.ts';
+import { buyApprovalDecision } from '../market/feed-policy.ts';
 import type { FeedPolicy } from '../market/feed-policy.ts';
 import type { createFeedScheduler } from '../market/feed-scheduler.ts';
-import { buildFeedSnapshot } from '../market/feed-snapshot.ts';
+import { buildFeedSnapshot, eligiblePublicFilings } from '../market/feed-snapshot.ts';
 import type { openTiingoStore } from '../market/tiingo-store.ts';
 import { TIINGO_PRODUCTS } from '../market/clearance.ts';
 import type { FeedDataset } from '../market/clearance.ts';
@@ -233,7 +234,9 @@ export function createTradingService(options: TradingServiceOptions) {
   const buyTaxBps = real ? { uk: taxOf('uk'), us: taxOf('us') } : { uk: 0, us: 0 };
 
   const riskEngine = createRiskEngine({
-    store: riskStore,
+    store: options.feedPolicy?.source === 'tiingo' ? { ...riskStore, logEvent: (at, event) => riskStore.logEvent(at,
+      event.kind === 'block' && (event.gate === 4 || event.gate === 5)
+        ? { ...event, limit: 'Licensed model condition not met', detail: null } : event) } : riskStore,
     config: riskConfig,
     haltFile,
     now: nowDate,
@@ -252,16 +255,6 @@ export function createTradingService(options: TradingServiceOptions) {
   const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed }) : null;
   // Approval tokens live only in this process and on the dashboard page; the store keeps their hashes.
   const approvalTokens = new Map<number, string>();
-  const feedRiskEngine = createRiskEngine({
-    store: { ...riskStore, logEvent: (at, event) => riskStore.logEvent(at,
-      event.kind === 'block' && (event.gate === 4 || event.gate === 5)
-        ? { ...event, limit: 'Licensed model condition not met', detail: null } : event) },
-    config: riskConfig,
-    haltFile,
-    now: nowDate,
-    inHours: (symbol, at) => inRegularHours(marketOfSymbol(symbol), at.toISOString()),
-  });
-
   const spendCap = createSpendCap({
     store: riskStore,
     config: riskConfig,
@@ -821,7 +814,7 @@ export function createTradingService(options: TradingServiceOptions) {
   function requestApproval(proposal: Parameters<typeof riskEngine.previewBuy>[1], inputs: Parameters<typeof riskEngine.previewBuy>[2], at: string, decision: string) {
     const verdict = riskEngine.previewBuy(journal, proposal, inputs);
     if (!verdict.approved) {
-      loopStore.logEvent(at, 'blocked', proposal.symbol, `Blocked at gate ${verdict.gate}: ${verdict.reason}`);
+      loopStore.logEvent(at, 'blocked', proposal.symbol, options.feedPolicy?.source === 'tiingo' ? `Blocked at gate ${verdict.gate}` : `Blocked at gate ${verdict.gate}: ${verdict.reason}`);
       return;
     }
     const opened = real!.store.request(nowDate(), real!.limits.approvalExpiryMinutes * 60_000, {
@@ -908,8 +901,7 @@ export function createTradingService(options: TradingServiceOptions) {
         if (gate.decide) barEnd = gate.barEnd;
       }
       const snapshot = buildFeedSnapshot(context.store, stock.symbol, now, barEnd, schedule.mode === 'cron', marketStore);
-      const filings = snapshot.filings.filter(item => stock.cik !== undefined && item.cik === stock.cik && item.acceptedAt && item.description && Date.parse(item.acceptedAt) <= now.getTime())
-        .map(item => ({ id: `sec:${item.accession}`, headline: item.headline, description: item.description, publishedAt: item.acceptedAt!, observedAt: item.observedAt, accession: item.accession }));
+      const filings = eligiblePublicFilings(snapshot, stock.cik);
       const articles = [...(snapshot.news ?? []).map(item => ({ ...item, accession: null as string | null })), ...filings];
       for (const article of articles) {
         if (plan && feedActivePlan !== plan) return;
@@ -926,7 +918,7 @@ export function createTradingService(options: TradingServiceOptions) {
           const checked = nowDate();
           const current = buildFeedSnapshot(context.store, stock.symbol, checked, new Date(Math.floor(checked.getTime() / 300_000) * 300_000), false, marketStore);
           const currentArticle = article.accession
-            ? current.filings.some(item => item.accession === article.accession && item.cik === stock.cik && item.observedAt === article.observedAt && !!item.acceptedAt && Date.parse(item.acceptedAt) <= checked.getTime())
+            ? eligiblePublicFilings(current, stock.cik).some(item => item.accession === article.accession && item.observedAt === article.observedAt)
             : current.news?.some(item => item.id === article.id && item.observedAt === article.observedAt);
           if (aiPauseReason() || (!plan && (!position || (feedActivePlan && feedActivePlan.marketProvenance?.planId !== thesis?.planId) || !screens.positionThesis(generation, stock.symbol, position.positionId, londonDate(checked)))) || !currentArticle) continue;
           const held = account.positions.find(position => position.symbol === result.ticker);
@@ -964,11 +956,11 @@ export function createTradingService(options: TradingServiceOptions) {
   }
 
   async function placeFeedBuys(now: Date, account: AccountInputs, plan: SessionPlan, planSeq: number) {
-    if (real) return;
     const context = options.feedPlanning;
     const screens = options.feedScreens;
     const generation = options.feedPolicy?.generation;
-    if (!context || !screens || !generation || !(isFeedPlan(plan) || isRestoredFeedPlan(plan)) || !isLicensedJevScreener(jevScreener)) return;
+    const planId = plan.marketProvenance?.planId;
+    if (!context || !screens || !generation || !planId || !(isFeedPlan(plan) || isRestoredFeedPlan(plan)) || !isLicensedJevScreener(jevScreener)) return;
     const openExposure = new Set(journal.openExposure().map(item => intentInstrument(item.payload)).filter((key): key is InstrumentKey => key !== null));
     for (const stock of stocks.filter(item => item.market === 'US')) {
       if (feedActivePlan !== plan) return;
@@ -976,17 +968,29 @@ export function createTradingService(options: TradingServiceOptions) {
       if (instrumentId === null) continue;
       const instrument = broker.key(instrumentId);
       if (account.positions.some(position => position.symbol === stock.symbol || position.instrument === instrument) || openExposure.has(instrument)) continue;
-      if (feedRiskEngine.buyBrakeHold(stock.symbol, instrument, since => journal.tradeHistory(since)) !== null) continue;
+      if (riskEngine.buyBrakeHold(stock.symbol, instrument, since => journal.tradeHistory(since)) !== null) continue;
       let barEnd = new Date(Math.floor(now.getTime() / 300_000) * 300_000);
       let fireAt: string | null = null;
+      let resumedApproval: number | undefined;
+      const decisionKey = (fire: string) => buyApprovalDecision({ source: 'tiingo', generation }, fire, planId);
       if (schedule.mode === 'cron' && cron) {
-        const gate = decisionGate({ schedule, cron, market: 'US', now, last: loopStore.lastDecision(stock.symbol),
+        const last = loopStore.lastDecision(stock.symbol);
+        const gate = decisionGate({ schedule, cron, market: 'US', now, last,
           barFinished: end => buildFeedSnapshot(context.store, stock.symbol, now, end, true).ready });
-        if (!gate.decide) continue;
-        barEnd = gate.barEnd;
-        fireAt = gate.fireAt;
+        if (gate.decide) {
+          barEnd = gate.barEnd;
+          fireAt = gate.fireAt;
+        } else {
+          const open = real && last ? real.store.openFor(now, { kind: 'buy', instrument }) : null;
+          const admitted = last ? boundApproval(open, decisionKey(last.fireAt)) : null;
+          const age = last ? now.getTime() - Date.parse(last.fireAt) : NaN;
+          if (!last || admitted?.state !== 'approved' || age < 0 || age >= DECISION_WINDOW_MS) continue;
+          fireAt = last.fireAt;
+          barEnd = decisionBarEnd(Date.parse(fireAt));
+          resumedApproval = admitted.id;
+        }
       }
-      const evidence = feedBuyEvidence({ store: context.store, screens, plan, planSeq, generation, symbol: stock.symbol, now, barEnd, fixedBar: schedule.mode === 'cron' });
+      const evidence = feedBuyEvidence({ store: context.store, publicStore: marketStore, expectedCik: stock.cik, screens, plan, planSeq, generation, symbol: stock.symbol, now, barEnd, fixedBar: schedule.mode === 'cron' });
       if (!evidence) continue;
       const at = now.toISOString();
       const storedRate = marketStore.latestRate(instrumentId, at);
@@ -1004,16 +1008,29 @@ export function createTradingService(options: TradingServiceOptions) {
         account, stockInputs, riskConfig, now, maxOrderCents });
       if (!decision.propose) continue;
       const selected = JSON.stringify({ buckets: evidence.snapshot.buckets, indicators: evidence.snapshot.indicators, chart: evidence.chart, news: evidence.news });
+      const buyInputs = { account, stock: stockInputs, plan: { date: plan.date, market: plan.market, ratings: plan.ratings } };
+      const approvalDecision = decisionKey(fireAt ?? EVERY_CHECK_DECISION);
       try {
-        const placed = await feedRiskEngine.placeBuy(journal, broker, decision.proposal, {
-          account, stock: stockInputs, plan: { date: plan.date, market: plan.market, ratings: plan.ratings },
-        }, undefined, () => {
+        let approval = resumedApproval;
+        if (real && realGuard!.ordersArmed && approval === undefined) {
+          const open = real.store.openFor(now, { kind: 'buy', instrument });
+          const bound = boundApproval(open, approvalDecision);
+          if (bound?.state === 'approved') approval = bound.id;
+          else if (realGuard!.approvalsNeeded()) {
+            if (open && !bound) real.store.supersede(now, open.id);
+            if (!bound) requestApproval(decision.proposal, buyInputs, at, approvalDecision);
+            continue;
+          }
+        }
+        const placed = await riskEngine.placeBuy(journal, broker, decision.proposal, buyInputs,
+          realGuard ? (order, costCents) => realGuard.beforeSend(order, costCents, approval) : undefined, () => {
           if (feedActivePlan !== plan) return false;
           const checkedAt = nowDate();
           if (fireAt && (checkedAt.getTime() < Date.parse(fireAt) || checkedAt.getTime() - Date.parse(fireAt) >= DECISION_WINDOW_MS)) return false;
-          const fresh = feedBuyEvidence({ store: context.store, screens, plan, planSeq, generation, symbol: stock.symbol, now: checkedAt, barEnd, fixedBar: schedule.mode === 'cron' });
+          const fresh = feedBuyEvidence({ store: context.store, publicStore: marketStore, expectedCik: stock.cik, screens, plan, planSeq, generation, symbol: stock.symbol, now: checkedAt, barEnd, fixedBar: schedule.mode === 'cron' });
           return !!fresh && selected === JSON.stringify({ buckets: fresh.snapshot.buckets, indicators: fresh.snapshot.indicators, chart: fresh.chart, news: fresh.news });
         });
+        checkRejections();
         if (placed.intent) journal.recordAttribution(placed.intent.id, { strategyId: 'licensed-feed', planSeq, ...provenance });
         loopStore.logEvent(nowIso(), placed.verdict.approved ? 'order' : 'blocked', stock.symbol,
           placed.verdict.approved ? `Order ${placed.intent?.state ?? 'submitted'}` : `Blocked at gate ${placed.verdict.gate}`);
@@ -1050,11 +1067,12 @@ export function createTradingService(options: TradingServiceOptions) {
   // new scheduled decision, which the tick records. approval is the approved request a resumed decision
   // was admitted on, which its buy is sent on or not at all.
   function decideThisCheck(now: Date, current: Map<string, Snapshot>): Map<string, { fireAt: string | null; decision: string; approval: number | null; snapshot: Snapshot }> {
+    const bindDecision = (decision: string) => buyApprovalDecision(options.feedPolicy ?? { source: 'legacy', generation: null }, decision);
     const out = new Map<string, { fireAt: string | null; decision: string; approval: number | null; snapshot: Snapshot }>();
     for (const stock of stocks) {
       const snapshot = current.get(stock.symbol);
       if (!snapshot) continue;
-      if (cron === null || schedule.mode !== 'cron') { out.set(stock.symbol, { fireAt: null, decision: EVERY_CHECK_DECISION, approval: null, snapshot }); continue; }
+      if (cron === null || schedule.mode !== 'cron') { out.set(stock.symbol, { fireAt: null, decision: bindDecision(EVERY_CHECK_DECISION), approval: null, snapshot }); continue; }
       const instrumentId = snapshot.instrumentId;
       if (instrumentId === null) continue;
       const gate = decisionGate({ schedule, cron, market: stock.market, now, last: loopStore.lastDecision(stock.symbol),
@@ -1067,9 +1085,9 @@ export function createTradingService(options: TradingServiceOptions) {
         // asked for, an earlier fire or an every-check tick, resumes nothing.
         const last = loopStore.lastDecision(stock.symbol);
         const open = real && last ? real.store.openFor(now, { kind: 'buy', instrument: broker.key(instrumentId) }) : null;
-        const admitted = last ? boundApproval(open, last.fireAt) : null;
+        const admitted = last ? boundApproval(open, bindDecision(last.fireAt)) : null;
         if (last && admitted?.state === 'approved') {
-          out.set(stock.symbol, { fireAt: null, decision: last.fireAt, approval: admitted.id, snapshot: buildSnapshot(marketStore, stock, now, decisionBarEnd(Date.parse(last.fireAt))) });
+          out.set(stock.symbol, { fireAt: null, decision: bindDecision(last.fireAt), approval: admitted.id, snapshot: buildSnapshot(marketStore, stock, now, decisionBarEnd(Date.parse(last.fireAt))) });
           continue;
         }
         const key = `${stock.symbol} ${gate.fireAt}`;
@@ -1079,7 +1097,7 @@ export function createTradingService(options: TradingServiceOptions) {
         }
         continue;
       }
-      out.set(stock.symbol, { fireAt: gate.fireAt, decision: gate.fireAt, approval: null, snapshot: buildSnapshot(marketStore, stock, now, gate.barEnd) });
+      out.set(stock.symbol, { fireAt: gate.fireAt, decision: bindDecision(gate.fireAt), approval: null, snapshot: buildSnapshot(marketStore, stock, now, gate.barEnd) });
     }
     return out;
   }
@@ -1220,7 +1238,7 @@ export function createTradingService(options: TradingServiceOptions) {
         // The stocks whose buy is decided on this check and the snapshot each is decided on: every stock
         // on its current snapshot under every-check, else only those a schedule fire makes due, each on
         // a snapshot priced at the close of the finished 5-minute bar the fire falls on.
-        const decided = feedBlocked ? new Map<string, { fireAt: string | null; snapshot: Snapshot }>() : decideThisCheck(now, snapshotsBySymbol);
+        const decided: ReturnType<typeof decideThisCheck> = feedBlocked ? new Map() : decideThisCheck(now, snapshotsBySymbol);
 
         if (!pausedFor && !feedBlocked) await screenNewsWithJev(account, snapshotsBySymbol);
 
@@ -1262,7 +1280,9 @@ export function createTradingService(options: TradingServiceOptions) {
             if (!feedActivePlan || JSON.stringify(storedFeedPlan.plan) !== JSON.stringify(feedActivePlan)) feedActivePlan = storedFeedPlan.plan;
           } else if (!storedFeedPlan || !feedActivePlan || JSON.stringify(storedFeedPlan.plan) !== JSON.stringify(feedActivePlan)) feedActivePlan = null;
         }
-        if (feedBlocked && !pausedFor && options.feedPlanning && feedActivePlan?.date !== today && !plannerInFlight.has('us')) {
+        const scheduledFeedPlan = feedBlocked && feedHistory && options.feedPolicy?.generation
+          ? feedHistory.plans.latestFeedPlanEntry(today, options.feedPolicy.generation, stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol), now.toISOString(), 'scheduled') : null;
+        if (feedBlocked && !pausedFor && options.feedPlanning && !scheduledFeedPlan && !plannerInFlight.has('us')) {
           if (feedPlanningDue(plannerConfig, now) && now.getTime() - feedPlanAttemptMs >= 300_000) {
             feedPlanAttemptMs = now.getTime();
             schedulePlanForMarket('us', 'scheduled', today);

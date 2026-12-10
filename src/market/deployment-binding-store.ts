@@ -5,9 +5,10 @@ import { acquireEngineLock } from '../loop/engine-lock.ts';
 import { FeedClearanceError } from './clearance.ts';
 import { makeDeploymentBindingRecord, verifyDeploymentBinding } from './deployment-binding.ts';
 import type { BoundDeployment, DeploymentBindingRecord } from './deployment-binding.ts';
+import { readFeedPolicy } from './feed-policy.ts';
 
 const FILE = 'feed-deployment-bindings.json';
-const providers = ['anthropic-api', 'typesafe'] as const;
+const providers = ['anthropic-api', 'typesafe', 'tiingo'] as const;
 type Provider = typeof providers[number];
 
 function readRecords(root: string): Partial<Record<Provider, DeploymentBindingRecord>> {
@@ -25,6 +26,11 @@ function readRecords(root: string): Partial<Record<Provider, DeploymentBindingRe
   }
 }
 
+export function hasTiingoStorageBinding(dataDir: string): boolean {
+  const policy = readFeedPolicy(dataDir);
+  return policy.source === 'tiingo' && !!policy.generation && readRecords(resolve(dataDir)).tiingo?.generation === policy.generation;
+}
+
 export function readDeploymentBinding(dataDir: string, provider: Provider, key: string): BoundDeployment | null {
   const record = readRecords(resolve(dataDir))[provider];
   if (record === undefined) return null;
@@ -34,12 +40,19 @@ export function readDeploymentBinding(dataDir: string, provider: Provider, key: 
 
 export function setDeploymentBinding(dataDir: string, provider: Provider, accountType: string, key: string, accountEvidence: string): void {
   if (!providers.includes(provider)) throw new FeedClearanceError('Unsupported deployment provider');
+  if (provider === 'tiingo' && accountType !== 'power') throw new FeedClearanceError('Tiingo durable storage requires a recorded eligible paid account');
   const root = resolve(dataDir);
   mkdirSync(root, { recursive: true });
   const lock = acquireEngineLock(root);
   try {
     const records = readRecords(root);
-    records[provider] = makeDeploymentBindingRecord(provider, accountType, key, accountEvidence);
+    const record = makeDeploymentBindingRecord(provider, accountType, key, accountEvidence);
+    if (provider === 'tiingo') {
+      const policy = readFeedPolicy(root);
+      if (policy.source !== 'tiingo' || !policy.generation) throw new FeedClearanceError('Select Tiingo before recording storage entitlement');
+      record.generation = policy.generation;
+    }
+    records[provider] = record;
     const temp = resolve(root, `.${FILE}.${randomUUID()}.tmp`);
     try {
       writeFileSync(temp, JSON.stringify(records), { encoding: 'utf8', flag: 'wx' });
