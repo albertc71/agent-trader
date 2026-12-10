@@ -24,6 +24,7 @@ import { createTradingService } from './service.ts';
 import { openLoopStore } from './store.ts';
 import { openMarketStore } from '../market/store.ts';
 import { readFeedPolicy } from '../market/feed-policy.ts';
+import { openFeedPlanReceipts } from '../market/feed-plan-receipts.ts';
 import { createTiingo, readTiingoKey } from '../market/tiingo.ts';
 import { openFeedCopyRegistry } from '../market/feed-copy-registry.ts';
 import { openRegisteredTiingoStore } from '../market/tiingo-store.ts';
@@ -145,7 +146,15 @@ export async function createRuntime(options: RuntimeOptions) {
     claimStores([...STORES, ...(environment === 'real' ? ['real.sqlite'] : [])].map(name => join(dataDir, name)), owner);
     const realConfig = environment === 'real' ? loadRealRiskConfig(riskConfigPath) : null;
     const riskConfig = realConfig ? realConfig.risk : loadRiskConfig(riskConfigPath);
-    const feedPolicy = readFeedPolicy(dataDir);
+    let policyUnreadable = false;
+    const feedPolicy = (() => {
+      try { return readFeedPolicy(dataDir); }
+      catch {
+        policyUnreadable = true;
+        log('Feed policy is unreadable; model calls and new buys are disabled.');
+        return { source: 'tiingo' as const, generation: null };
+      }
+    })();
     const plannerConfig = loadPlannerConfig(plannerConfigPath);
     // A refused config/llm.json stops the start rather than planning on routes nobody checked.
     const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig(llmConfigPath) : undefined;
@@ -184,15 +193,15 @@ export async function createRuntime(options: RuntimeOptions) {
         log('Finnhub key could not be read; US news polling is skipped.');
       }
 
-      if (feedPolicy.source === 'legacy') edgar = createEdgar({ getJson: createSubmissionsGetter() });
+      edgar = createEdgar({ getJson: createSubmissionsGetter() });
 
       try {
         const typesafeKey = readTypesafeKey(Entry, process.env);
-        if (typesafeKey && feedPolicy.source === 'tiingo') {
+        if (typesafeKey && feedPolicy.source === 'tiingo' && !policyUnreadable) {
           const binding = readDeploymentBinding(dataDir, 'typesafe', typesafeKey);
           if (binding) jevScreener = createJevScreener({ client: createJevClient({ apiKey: typesafeKey, licensed: { binding, datasets: Object.keys(TIINGO_PRODUCTS) as FeedDataset[] } }) });
           else log('TypeSafe account binding is not configured; licensed Jev screening is unavailable.');
-        } else if (typesafeKey) {
+        } else if (typesafeKey && feedPolicy.source === 'legacy') {
           jevScreener = createJevScreener({ client: createJevClient({ apiKey: typesafeKey }) });
         } else {
           log('TypeSafe key not configured; Jev fast-lane screening is skipped.');
@@ -220,22 +229,27 @@ export async function createRuntime(options: RuntimeOptions) {
     let feedScreens: ReturnType<typeof openRegisteredFeedScreenStore> | null = null;
     let feedPlanning: Parameters<typeof createTradingService>[0]['feedPlanning'];
     let feedScheduler: ReturnType<typeof createFeedScheduler> | undefined;
-    if (!fixturesPath && feedPolicy.source === 'tiingo') {
+    if (!fixturesPath && feedPolicy.source === 'tiingo' && !policyUnreadable) {
       try {
         const registry = openFeedCopyRegistry(dataDir);
-        const key = registry.isDisabled() ? null : readTiingoKey(Entry);
-        if (key) {
+        const disabled = registry.isDisabled();
+        let key: string | null = null;
+        if (!disabled) {
+          try { key = readTiingoKey(Entry); } catch { log('Tiingo key is unavailable; licensed feed polling is skipped.'); }
+        }
+        if (!disabled) {
           feedStore = openRegisteredTiingoStore(registry);
-          feedScheduler = createFeedScheduler({ feed: createTiingo({ key }), store: feedStore, stocks: WATCHLIST });
+          if (key) feedScheduler = createFeedScheduler({ feed: createTiingo({ key }), store: feedStore, stocks: WATCHLIST });
+          else log('Tiingo key is not configured; licensed feed polling is unavailable.');
           if (jevScreener) feedScreens = openRegisteredFeedScreenStore(registry);
+          feedPlanStore = openPlannerStore(registry.registerSqlite('planner.sqlite'), openFeedPlanReceipts(registry));
           if (anthropicApiKey) {
             const binding = readDeploymentBinding(dataDir, 'anthropic-api', anthropicApiKey);
             if (binding) {
-              feedPlanStore = openPlannerStore(registry.registerSqlite('planner.sqlite'));
               feedPlanning = { store: feedStore, plans: feedPlanStore, binding };
             }
           }
-        } else log(registry.isDisabled() ? 'Licensed feed polling is disabled after purge.' : 'Tiingo key is not configured; licensed feed polling is unavailable.');
+        } else log('Licensed feed polling is disabled after purge.');
       } catch {
         // A feed initialization failure must not stop the broker protection lane.
         try { feedScreens?.close(); } catch { log('Licensed screen store could not be closed.'); }
@@ -288,6 +302,7 @@ export async function createRuntime(options: RuntimeOptions) {
         feedPolicy,
         feedScheduler,
         feedPlanning,
+        feedHistory: feedStore && feedPlanStore ? { store: feedStore, plans: feedPlanStore } : undefined,
         feedScreens: feedScreens ?? undefined,
         clock: customClock,
         runPlanner: customRunPlanner,

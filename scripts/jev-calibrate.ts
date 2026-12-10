@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Entry } from '@napi-rs/keyring';
@@ -7,6 +7,7 @@ import { loadRiskConfig } from '../src/risk/config.ts';
 import { createJevClient, createJevScreener } from '../src/jev/client.ts';
 import { runCalibration } from '../src/jev/calibrate.ts';
 import { readFeedPolicy } from '../src/market/feed-policy.ts';
+import { acquireEngineLock } from '../src/loop/engine-lock.ts';
 import type { CalibrationItem } from '../src/jev/calibrate.ts';
 
 // Sweeps screening thresholds against generated examples; the result is not a real-world calibration.
@@ -18,13 +19,15 @@ interface Fixture {
 }
 
 const { values } = parseArgs({ options: { data: { type: 'string', default: 'data' }, fixture: { type: 'string' }, out: { type: 'string' } } });
+mkdirSync(values.data, { recursive: true });
+const lock = acquireEngineLock(values.data);
+try {
 const feedPolicy = readFeedPolicy(values.data);
 if (feedPolicy.source === 'tiingo' && values.fixture) throw new Error('Licensed feed calibration accepts only the built-in generated fixture');
 
 const key = readTypesafeKey(Entry, process.env);
 if (!key) {
-  console.error('TypeSafe API key missing (set TYPESAFE_API_KEY or run npm run keys:store-typesafe)');
-  process.exit(2);
+  throw new Error('TypeSafe API key missing (set TYPESAFE_API_KEY or run npm run keys:store-typesafe)');
 }
 
 const riskConfig = loadRiskConfig();
@@ -62,3 +65,4 @@ for (const [name, entries] of Object.entries(report.sweep)) {
   const line = entries.map(e => `${e.threshold}:${e.confusion.tp}/${e.confusion.fp}/${e.confusion.tn}/${e.confusion.fn}`).join(' ');
   console.log(`sweep ${name} (tp/fp/tn/fn): ${line}`);
 }
+} finally { lock.release(); }

@@ -107,8 +107,10 @@ export function openFeedCopyRegistry(dataDir: string) {
   function purge(): void {
     const lock = acquireEngineLock(root);
     try {
-      try { writeFileSync(disabled, 'Feed copies disabled after purge.\n', { encoding: 'utf8', flag: 'wx' }); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+      try {
+        if (lstatSync(disabled).isSymbolicLink()) throw new Error('Purge marker cannot be a symbolic link');
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      writeFileSync(disabled, 'Purge in progress.\n', { encoding: 'utf8' });
       const names = list();
       if (lstatSync(folder).isSymbolicLink()) throw new Error('Feed data folder cannot be a symbolic link');
       const paths = names.map(target);
@@ -133,6 +135,7 @@ export function openFeedCopyRegistry(dataDir: string) {
       }
       for (const path of paths) rmSync(path, { force: true });
       save([]);
+      writeFileSync(disabled, 'Feed purge completed.\n', { encoding: 'utf8' });
     } finally { lock.release(); }
   }
 

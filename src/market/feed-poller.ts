@@ -10,6 +10,11 @@ export async function pollFeedStock(feed: Feed, store: FeedStore, stock: TiingoS
   const end = now();
   if (!Number.isFinite(end.getTime())) throw new TypeError('Invalid poll time');
   const since = (days: number) => new Date(end.getTime() - days * 86_400_000);
+  const incrementalSince = (interval: 'daily' | '5min', initialDays: number, overlapMs: number) => {
+    const latest = store.latestBarAt(stock.symbol, interval);
+    const at = latest ? Date.parse(latest) : NaN;
+    return Number.isFinite(at) && at <= end.getTime() ? new Date(Math.max(since(initialDays).getTime(), at - overlapMs)) : since(initialDays);
+  };
   const results: Record<FeedRead, boolean> = { 'daily-bars': false, 'five-minute-bars': false, 'latest-price': false, 'company-news': false };
   const run = async (kind: FeedRead, action: () => Promise<void>) => {
     try {
@@ -22,11 +27,11 @@ export async function pollFeedStock(feed: Feed, store: FeedStore, stock: TiingoS
     }
   };
   if (only.includes('daily-bars')) await run('daily-bars', async () => {
-    const bars = await feed.bars(stock, 'daily', since(500), end);
+    const bars = await feed.bars(stock, 'daily', incrementalSince('daily', 500, 7 * 86_400_000), end);
     store.putBars(bars, now().toISOString());
   });
   if (only.includes('five-minute-bars')) await run('five-minute-bars', async () => {
-    const bars = await feed.bars(stock, '5min', since(50), end);
+    const bars = await feed.bars(stock, '5min', incrementalSince('5min', 50, 2 * 86_400_000), end);
     store.putBars(bars, now().toISOString());
   });
   if (only.includes('latest-price')) await run('latest-price', async () => {

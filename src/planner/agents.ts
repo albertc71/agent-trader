@@ -391,7 +391,7 @@ async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, 
 
 const feedPlans = new WeakSet<object>();
 
-export function isFeedPlan(plan: SessionPlan): boolean { return feedPlans.has(plan); }
+export function isFeedPlan(plan: unknown): plan is SessionPlan { return !!plan && typeof plan === 'object' && feedPlans.has(plan); }
 
 function freezePlan(value: unknown): void {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return;
@@ -411,7 +411,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
     const feed = options.licensedFeed;
     if (market !== 'us' || snapshots.length || jevSignals || typeof feed.generation !== 'string' || !feed.generation.trim() || !feed.snapshots.length ||
         required.some(dataset => !feed.datasets.includes(dataset)) ||
-        feed.snapshots.some(snapshot => !isFeedSnapshot(snapshot) || !snapshot.ready || snapshot.news === null ||
+        feed.snapshots.some(snapshot => !isFeedSnapshot(snapshot) || !snapshot.planningReady || snapshot.news === null ||
           at.getTime() < Date.parse(snapshot.at) || at.getTime() - Date.parse(snapshot.at) >= 60_000)) {
       throw new FeedClearanceError('Licensed planning requires complete, current US feed snapshots');
     }
@@ -422,7 +422,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
         const minutes = Math.max(0, Math.floor((Date.parse(snapshot.at) - Date.parse(item.publishedAt)) / 60_000));
         return { headline: item.headline, publisher: 'Tiingo', url: null, ageMinutes: minutes, age: ageBucket(minutes) };
       }),
-      filings: 'No SEC filings supplied',
+      filings: snapshot.filings.map(({ headline, publisher, url, ageMinutes, age }) => ({ headline, publisher, url, ageMinutes, age })),
       pricedAt: snapshot.pricedAt,
       marketProvenance: { source: 'tiingo', generation: feed.generation, datasets: required, products: { ...TIINGO_PRODUCTS } },
     }));

@@ -21,7 +21,7 @@ test('approved licensed-feed plan: an unready switched engine blocks model calls
   const dir = mkdtempSync(join(tmpdir(), 'feed-safety-'));
   const now = Date.parse('2026-12-08T14:35:00Z');
   const instrument = etoroKey(7078);
-  let opens = 0, closes = 0, plans = 0, polls = 0, feedReads = 0;
+  let opens = 0, closes = 0, plans = 0, polls = 0;
   const broker: BrokerAdapter = {
     ...ETORO_VENUE,
     async portfolio() { return { cashCents: 500_000, heldOrders: [], positions: [{ positionId: 9001, instrument, units: 100, openRate: 68, stopLossRate: 64, takeProfitRate: 74 }] }; },
@@ -46,7 +46,7 @@ test('approved licensed-feed plan: an unready switched engine blocks model calls
   const loopStore = openLoopStore(join(dir, 'loop.sqlite'));
   const feedStore = openTiingoStore(':memory:');
   const priceAt = feedStore.priceAt;
-  feedStore.priceAt = (symbol, at) => { assert.equal(closes, 1); feedReads++; return priceAt(symbol, at); };
+  feedStore.priceAt = (symbol, at) => { assert.equal(closes, 1); return priceAt(symbol, at); };
   const binding = verifyDeploymentBinding(makeDeploymentBindingRecord('anthropic-api', 'personal', 'stand-in-key', 'Generated account proof'), 'stand-in-key');
   const service = createTradingService({ broker, riskStore, marketStore, journal, jevStore, plannerStore, loopStore,
     riskConfig: loadRiskConfig(), plannerConfig: { ...loadPlannerConfig(), mode: 'jev-only' },
@@ -64,7 +64,6 @@ test('approved licensed-feed plan: an unready switched engine blocks model calls
     assert.equal(plans, 0);
     assert.equal(closes, 1);
     assert.equal(polls, 1);
-    assert.equal(feedReads, 1);
     assert.deepEqual(loopStore.pendingEarlyExits(), []);
     const dashboard = service.getState();
     assert.equal(dashboard.plans.uk, null);

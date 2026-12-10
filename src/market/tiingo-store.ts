@@ -45,9 +45,16 @@ function openStore(path: string) {
       if (input.source !== 'tiingo') throw new TypeError('Only Tiingo data may enter this store');
       if (input.bars.length === 0) throw new TypeError('No feed bars');
       const insert = db.prepare('INSERT OR REPLACE INTO bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      const previous = db.prepare('SELECT open, high, low, close, volume, asked_at FROM bars WHERE symbol = ? AND interval = ? AND at = ? AND fetched_at <= ? ORDER BY fetched_at DESC LIMIT 1');
       db.exec('BEGIN');
       try {
-        for (const bar of input.bars) insert.run(input.symbol, input.interval, bar.fromDate, bar.open, bar.high, bar.low, bar.close, bar.volume, input.askedAt, fetchedAt);
+        for (const bar of input.bars) {
+          const old = previous.get(input.symbol, input.interval, bar.fromDate, fetchedAt) as { open: number; high: number; low: number; close: number; volume: number; asked_at: string } | undefined;
+          const wasComplete = input.interval === 'daily' || (old && Date.parse(old.asked_at) >= Date.parse(bar.fromDate) + 300_000);
+          const isComplete = input.interval === 'daily' || Date.parse(input.askedAt) >= Date.parse(bar.fromDate) + 300_000;
+          if (old && old.open === bar.open && old.high === bar.high && old.low === bar.low && old.close === bar.close && old.volume === bar.volume && (wasComplete || !isComplete)) continue;
+          insert.run(input.symbol, input.interval, bar.fromDate, bar.open, bar.high, bar.low, bar.close, bar.volume, input.askedAt, fetchedAt);
+        }
         db.prepare('INSERT OR REPLACE INTO dataset_reads VALUES (?, ?, ?, 1)').run(input.symbol, input.interval === 'daily' ? 'daily-bars' : 'five-minute-bars', fetchedAt);
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -77,10 +84,22 @@ function openStore(path: string) {
     bars(symbol: string, interval: TiingoBars['interval']) {
       return db.prepare("SELECT 'tiingo' AS source, symbol, interval, at, open, high, low, close, volume, asked_at, fetched_at FROM bars WHERE symbol = ? AND interval = ? ORDER BY at, fetched_at").all(symbol, interval);
     },
+    latestBarAt(symbol: string, interval: TiingoBars['interval']): string | null {
+      const row = db.prepare('SELECT MAX(at) AS at FROM bars WHERE symbol = ? AND interval = ?').get(symbol, interval) as { at: string | null };
+      return row.at;
+    },
     snapshotBars(symbol: string, interval: TiingoBars['interval'], asOf: string): StoredCandle[] {
       const now = Date.parse(asOf);
       if (!Number.isFinite(now)) throw new TypeError('Invalid snapshot time');
-      const rows = db.prepare('SELECT at, open, high, low, close, volume, asked_at, fetched_at FROM bars WHERE symbol = ? AND interval = ? AND fetched_at <= ? ORDER BY at, fetched_at').all(symbol, interval, asOf) as Array<{ at: string; open: number; high: number; low: number; close: number; volume: number; asked_at: string; fetched_at: string }>;
+      const since = new Date(now - (interval === 'daily' ? 500 : 50) * 86_400_000).toISOString();
+      const rows = db.prepare(`SELECT at, open, high, low, close, volume, asked_at, fetched_at FROM (
+        SELECT at, open, high, low, close, volume, asked_at, fetched_at,
+          ROW_NUMBER() OVER (PARTITION BY at ORDER BY
+            CASE WHEN interval = 'daily' OR unixepoch(asked_at) >= unixepoch(at) + 300 THEN 1 ELSE 0 END DESC,
+            fetched_at DESC) AS rank
+        FROM bars WHERE symbol = ? AND interval = ? AND at >= ? AND at <= ? AND fetched_at <= ?
+          AND asked_at <= ? AND asked_at <= fetched_at AND julianday(at) IS NOT NULL AND julianday(asked_at) IS NOT NULL AND julianday(fetched_at) IS NOT NULL
+      ) WHERE rank = 1 ORDER BY at`).all(symbol, interval, since, asOf, asOf, asOf) as Array<{ at: string; open: number; high: number; low: number; close: number; volume: number; asked_at: string; fetched_at: string }>;
       const selected = new Map<string, StoredCandle>();
       for (const row of rows) {
         const at = Date.parse(row.at), asked = Date.parse(row.asked_at), fetched = Date.parse(row.fetched_at);

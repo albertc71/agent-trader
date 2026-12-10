@@ -28,17 +28,22 @@ export function setFeedPolicy(dataDir: string, source: FeedPolicy['source']): Fe
   mkdirSync(dataDir, { recursive: true });
   const lock = acquireEngineLock(dataDir);
   try {
+    const marker = join(dataDir, 'feed-purged');
+    let completedPurge = false;
     if (source === 'tiingo') {
-      try { lstatSync(join(dataDir, 'feed-purged')); throw new Error('Feed polling is disabled after purge'); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      try {
+        if (!lstatSync(marker).isFile() || readFileSync(marker, 'utf8') !== 'Feed purge completed.\n') throw new Error('Feed polling is disabled after an incomplete purge');
+        completedPurge = true;
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
     const previous = readFeedPolicy(dataDir);
-    if (previous.source === source) return previous;
+    if (previous.source === source && !completedPurge) return previous;
     const next: FeedPolicy = { source, generation: randomUUID() };
     const temp = join(dataDir, `.${FILE}.${randomUUID()}.tmp`);
     try {
       writeFileSync(temp, JSON.stringify(next), { encoding: 'utf8', flag: 'wx', flush: true });
       renameSync(temp, join(dataDir, FILE));
+      if (completedPurge) rmSync(marker);
     } finally { rmSync(temp, { force: true }); }
     return next;
   } finally { lock.release(); }

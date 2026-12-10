@@ -50,12 +50,24 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
     sessions++;
     for (let minute = hours.open; minute < hours.close; minute += 5) bars.push({ fromDate: new Date(day + (minute + 300) * 60_000).toISOString(), open: 100, high: 102, low: 99, close: 101, volume: 500 });
   }
+  const preOpen = openTiingoStore(':memory:');
+  try {
+    const preAt = '2026-12-07T14:00:00.000Z';
+    preOpen.putBars({ symbol: 'ACME', interval: 'daily', source: 'tiingo', askedAt: preAt, bars: daily }, preAt);
+    preOpen.putBars({ symbol: 'ACME', interval: '5min', source: 'tiingo', askedAt: preAt, bars }, preAt);
+    preOpen.putPrice({ symbol: 'ACME', source: 'tiingo', at: preAt, price: 101 }, preAt);
+    preOpen.putNews('ACME', [], preAt);
+    const preSnapshot = buildFeedSnapshot(preOpen, 'ACME', new Date('2026-12-07T14:00:10.000Z'), new Date(preAt));
+    assert.equal(preSnapshot.planningReady, true);
+    assert.equal(preSnapshot.ready, false);
+  } finally { preOpen.close(); }
   bars.push({ fromDate: '2026-12-07T14:30:00.000Z', open: 100, high: 104, low: 99, close: 103, volume: 500 });
   feed.putBars({ symbol: 'ACME', interval: 'daily', source: 'tiingo', askedAt: at, bars: daily }, at);
   feed.putBars({ symbol: 'ACME', interval: '5min', source: 'tiingo', askedAt: at, bars }, at);
   feed.putPrice({ symbol: 'ACME', source: 'tiingo', at, price: 103 }, at);
   feed.putNews('ACME', [{ id: 'generated-1', source: 'tiingo', headline: 'Generated company announcement', description: 'Generated summary', publishedAt: at }], at);
-  const snapshot = buildFeedSnapshot(feed, 'ACME', now, new Date(at));
+  brokerStore.putFiling({ accession: 'generated-filing', cik: 123456, symbol: 'ACME', form: '8-K', filedOn: '2026-12-07', acceptedAt: at, description: 'Generated public filing', url: 'https://www.sec.gov/example' }, at);
+  const snapshot = buildFeedSnapshot(feed, 'ACME', now, new Date(at), false, brokerStore);
   assert.equal(snapshot.ready, true);
 
   const requests: { url: string; body: string }[] = [];
@@ -99,11 +111,80 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
   const config = { ...loadPlannerConfig(), mode: 'claude-api' as const };
   const licensedFeed = { binding: binding('anthropic-api'), generation: 'generation-a', datasets, snapshots: [snapshot] };
   brokerStore.putInstrument('ACME', 987654321, null, at);
+  brokerStore.putSessionFlag(987654321, true, 'search-tradable', at);
   const brokerSnapshot = buildSnapshot(brokerStore, { symbol: 'ACME', market: 'US' }, now);
   assert.equal(brokerSnapshot.instrumentId, 987654321);
   await assert.rejects(runSessionPlan({ config, market: 'us', trigger: 'manual', snapshots: [brokerSnapshot], store: plans, apiKey: 'generated-key', spendCap: budget, now: () => now, licensedFeed }), /complete, current US feed snapshots/);
   assert.equal(requests.length, 0);
   const plan = await runSessionPlan({ config, market: 'us', trigger: 'manual', snapshots: [], store: plans, apiKey: 'generated-key', spendCap: budget, now: () => now, licensedFeed });
+  const { openFeedCopyRegistry } = await import('./feed-copy-registry.ts');
+  const { openFeedPlanReceipts, isRestoredFeedPlan } = await import('./feed-plan-receipts.ts');
+  const receiptDir = mkdtempSync(join(tmpdir(), 'feed-plan-receipt-'));
+  try {
+    const registry = openFeedCopyRegistry(receiptDir);
+    const path = registry.registerSqlite('planner.sqlite');
+    const signed = openPlannerStore(path, openFeedPlanReceipts(registry));
+    const saved = signed.savePlan(plan);
+    signed.close();
+    const unsigned = openPlannerStore(path);
+    const forgedSeq = unsigned.savePlan({ ...plan, marketView: 'forged' });
+    unsigned.close();
+    const { DatabaseSync } = await import('node:sqlite');
+    const tamper = new DatabaseSync(path);
+    try {
+      tamper.prepare('INSERT INTO feed_plan_receipts SELECT ?, receipt FROM feed_plan_receipts WHERE plan_seq = ?').run(forgedSeq, saved);
+    } finally { tamper.close(); }
+    const reopened = openPlannerStore(path, openFeedPlanReceipts(registry));
+    try {
+      const restored = reopened.latestFeedPlanEntry('2026-12-07', 'generation-a');
+      assert.equal(restored?.seq, saved);
+      assert.equal(restored?.plan.marketView, plan.marketView);
+      assert.equal(isRestoredFeedPlan(restored?.plan), true);
+      assert.equal(reopened.latestFeedPlanEntry('2026-12-07', 'other-generation'), null);
+    } finally { reopened.close(); }
+    const { openRegisteredFeedScreenStore } = await import('./feed-screen-store.ts');
+    const { feedPositionNewsInput, feedFilingInput } = await import('./feed-screen-input.ts');
+    const savedScreens = openRegisteredFeedScreenStore(registry);
+    const newsItem = feed.newsAt('ACME', now.toISOString())[0]!;
+    try {
+      savedScreens.savePositionThesis(plan, saved, 'generation-a', 'ACME', 123);
+      assert.equal(savedScreens.claimNewsEffect('replan', newsItem), true);
+      assert.equal(savedScreens.claimNewsEffect('replan', newsItem), false);
+      assert.equal(savedScreens.claimNewsExit(newsItem, 'ACME', 123), true);
+    } finally { savedScreens.close(); }
+    const restoredScreens = openRegisteredFeedScreenStore(registry);
+    try {
+      const thesis = restoredScreens.positionThesis('generation-a', 'ACME', 123, '2026-12-07');
+      assert.ok(thesis);
+      assert.equal(restoredScreens.positionThesis('generation-a', 'ACME', 124, '2026-12-07'), null);
+      assert.equal(restoredScreens.positionThesis('generation-a', 'ACME', 123, '2026-12-08'), null);
+      assert.equal(restoredScreens.claimNewsEffect('replan', newsItem), false);
+      assert.equal(restoredScreens.claimNewsExit(newsItem, 'ACME', 124), false);
+      assert.equal(restoredScreens.claimNewsExit(newsItem, 'ACME', 123), true);
+      restoredScreens.completeNewsExit(newsItem, 'ACME', 123);
+      assert.equal(restoredScreens.claimNewsExit(newsItem, 'ACME', 123), false);
+      const partial = openTiingoStore(':memory:');
+      try {
+        partial.putNews('ACME', [newsItem], now.toISOString());
+        const snapshot = buildFeedSnapshot(partial, 'ACME', now, new Date('2026-12-07T14:35:00.000Z'));
+        assert.equal(snapshot.ready, false);
+        assert.equal(feedPositionNewsInput(snapshot, thesis, 'generation-a', newsItem.id).theses.ACME, thesis.thesis);
+        assert.throws(() => feedPositionNewsInput(snapshot, { ...thesis }, 'generation-a', newsItem.id));
+        const filingSnapshot = buildFeedSnapshot(partial, 'ACME', now, new Date('2026-12-07T14:35:00.000Z'), false, brokerStore);
+        const filing = feedFilingInput(filingSnapshot, thesis, 'generation-a', 'generated-filing', 123456);
+        assert.equal(filing.item.source, 'sec');
+        assert.equal(filing.theses.ACME, thesis.thesis);
+        assert.throws(() => feedFilingInput(filingSnapshot, thesis, 'generation-a', 'generated-filing', 123457));
+      } finally { partial.close(); }
+    } finally { restoredScreens.close(); }
+    const corrupted = new DatabaseSync(path);
+    try { corrupted.prepare('UPDATE session_plans SET data = ? WHERE seq = ?').run(JSON.stringify({ ...plan, marketView: 'altered' }), saved); }
+    finally { corrupted.close(); }
+    const checked = openPlannerStore(path, openFeedPlanReceipts(registry));
+    try { assert.equal(checked.latestFeedPlanEntry('2026-12-07', 'generation-a'), null); }
+    finally { checked.close(); }
+    registry.purge();
+  } finally { rmSync(receiptDir, { recursive: true, force: true }); }
   const seq = plans.latestFeedPlanEntry('2026-12-07', 'generation-a')!.seq;
   const planId = plan.marketProvenance!.planId!;
   const jev = createJevScreener({ client: createJevClient({ apiKey: 'generated-key', licensed: { binding: binding('typesafe'), datasets } }) });
@@ -123,13 +204,17 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
   const loop = openLoopStore(':memory:');
   const journal = openJournal(':memory:', () => now);
   const dir = mkdtempSync(join(tmpdir(), 'feed-service-'));
-  let sentOrders = 0;
+  let sentOrders = 0, writeAttempts = 0, advanceDuringWrite = false;
   const instrument = etoroKey(987654321);
   const broker: BrokerAdapter = {
     ...ETORO_VENUE,
     async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
     async eligibility(symbols) { return symbols.map(symbol => ({ symbol, instrument, canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true, fractionalUnits: true, maxUnits: 10000, minimumCents: 1000, allowedOrderQuantityType: 'All', unitsQuantityType: 'Fractional' })); },
-    async open(_order, _request, guard) { guard?.(); sentOrders++; return { orderId: 12345 }; },
+    async open(_order, _request, guard) {
+      writeAttempts++;
+      if (advanceDuringWrite) serviceNow = new Date('2026-12-07T14:50:00.000Z');
+      guard?.(); sentOrders++; return { orderId: 12345 };
+    },
     async lookupOpen() { return { state: 'unknown' }; },
     async close() { throw new Error('No position to close'); },
     async lookupClose() { return { state: 'unknown' }; },
@@ -141,22 +226,70 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
     async rates() { return [{ instrumentId: 987654321, ask: 103.2, bid: 103, lastExecution: 103.1, date: at }]; },
     async candles() { return { bars: [], rejected: 0 }; },
   };
+  const preAt = '2026-12-07T14:00:00.000Z';
+  feed.putBars({ symbol: 'ACME', interval: 'daily', source: 'tiingo', askedAt: preAt, bars: daily }, preAt);
+  feed.putBars({ symbol: 'ACME', interval: '5min', source: 'tiingo', askedAt: preAt, bars: bars.slice(0, -1) }, preAt);
+  feed.putPrice({ symbol: 'ACME', source: 'tiingo', at: preAt, price: 101 }, preAt);
+  feed.putNews('ACME', [], preAt);
+  let serviceNow = new Date('2026-12-07T14:00:10.000Z');
   const service = createTradingService({ broker, riskStore: risk, marketStore: brokerStore, journal, jevStore: legacyJev, plannerStore: legacyPlans, loopStore: loop,
-    riskConfig: loadRiskConfig(), plannerConfig: config, finnhub: null, edgar: null, jevScreener: jev, stocks: [{ symbol: 'ACME', market: 'US' }],
-    haltFile: join(dir, 'HALT'), clock: { now: () => now.getTime(), sleep: async () => {} }, anthropicApiKey: 'generated-key',
+    riskConfig: loadRiskConfig(), plannerConfig: config, finnhub: null, edgar: null, jevScreener: jev, stocks: [{ symbol: 'ACME', market: 'US', cik: 123456 }],
+    haltFile: join(dir, 'HALT'), clock: { now: () => serviceNow.getTime(), sleep: async () => {} }, anthropicApiKey: 'generated-key',
     feedPolicy: { source: 'tiingo', generation: 'generation-a' }, feedPlanning: { store: feed, plans, binding: binding('anthropic-api') }, feedScreens: screens });
   try {
     await service.tick();
     await service.flush();
+    serviceNow = now;
     await service.tick();
     await service.flush();
+    brokerStore.putSessionFlag(987654321, false, 'order-status-11', '2026-12-07T14:35:09.000Z');
     await service.tick();
-    assert.equal(sentOrders, 1);
+    assert.equal(sentOrders, 0);
+    brokerStore.putSessionFlag(987654321, true, 'search-tradable', now.toISOString());
+    await service.tick();
+    assert.equal(sentOrders, 1, JSON.stringify(service.getState()));
     assert.equal(journal.recent()[0]?.state, 'accepted');
   } finally {
     await service.stop();
     await service.flush();
     journal.close(); loop.close(); legacyJev.close(); legacyPlans.close(); rmSync(dir, { recursive: true, force: true });
+  }
+
+  const restartDir = mkdtempSync(join(tmpdir(), 'feed-restart-'));
+  const restartRegistry = openFeedCopyRegistry(restartDir);
+  const restartPath = restartRegistry.registerSqlite('planner.sqlite');
+  const restartWriter = openPlannerStore(restartPath, openFeedPlanReceipts(restartRegistry));
+  restartWriter.savePlan(plan);
+  restartWriter.close();
+  const restartPlans = openPlannerStore(restartPath, openFeedPlanReceipts(restartRegistry));
+  const restartScreens = openFeedScreenStore(':memory:');
+  const restartLoop = openLoopStore(':memory:');
+  const restartRisk = openRiskStore(':memory:');
+  const restartJev = openJevStore(':memory:');
+  const restartJournal = openJournal(':memory:', () => serviceNow);
+  sentOrders = 0; writeAttempts = 0; advanceDuringWrite = true; serviceNow = now;
+  const plannerCallsBeforeRestart = requests.filter(request => request.url === 'https://api.anthropic.com/v1/messages').length;
+  const restarted = createTradingService({ broker, riskStore: restartRisk, marketStore: brokerStore, journal: restartJournal, jevStore: restartJev, plannerStore: restartPlans, loopStore: restartLoop,
+    riskConfig: loadRiskConfig(), plannerConfig: config, finnhub: null, edgar: null, jevScreener: jev, stocks: [{ symbol: 'ACME', market: 'US', cik: 123456 }],
+    haltFile: join(restartDir, 'HALT'), clock: { now: () => serviceNow.getTime(), sleep: async () => {} }, anthropicApiKey: 'generated-key',
+    schedule: { mode: 'cron', cron: '35 9 * * 1-5', timeZone: 'market' },
+    feedPolicy: { source: 'tiingo', generation: 'generation-a' }, feedPlanning: { store: feed, plans: restartPlans, binding: binding('anthropic-api') }, feedScreens: restartScreens });
+  try {
+    await restarted.tick();
+    assert.equal(restarted.getState().plans.us?.marketProvenance?.planId, planId);
+    assert.equal(sentOrders, 0);
+    await restarted.flush();
+    assert.ok(restartScreens.news('generation-a', planId, 1, 'ACME', 'generated-1', at), 'news screen after restart');
+    assert.ok(restartScreens.chart('generation-a', planId, 1, 'ACME', at), `chart screen after restart: ${JSON.stringify(restarted.getState().loopEvents)}`);
+    assert.equal(requests.filter(request => request.url === 'https://api.anthropic.com/v1/messages').length, plannerCallsBeforeRestart);
+    await restarted.tick();
+    assert.equal(writeAttempts, 1, JSON.stringify(restarted.getState()));
+    assert.equal(sentOrders, 0);
+  } finally {
+    await restarted.stop(); await restarted.flush();
+    restartJournal.close(); restartLoop.close(); restartRisk.close(); restartJev.close(); restartScreens.close(); restartPlans.close();
+    rmSync(restartDir, { recursive: true, force: true });
+    advanceDuringWrite = false;
   }
 
   assert.equal(feedBuyEvidence({ ...evidence, generation: 'generation-b' }), null);
@@ -169,6 +302,8 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
   screens.saveNews('generation-a', planId, seq, 'ACME', 'generated-1', '2026-12-07T14:35:06.000Z', now.toISOString(), revisedNews);
   assert.ok(feedBuyEvidence(evidence));
   feed.putPrice({ symbol: 'ACME', source: 'tiingo', at: '2026-12-07T14:35:07.000Z', price: 90 }, '2026-12-07T14:35:07.000Z');
+  assert.equal(buildFeedSnapshot(feed, 'ACME', now, new Date(at)).indicators.price, 90);
+  assert.equal(buildFeedSnapshot(feed, 'ACME', now, new Date(at), true).indicators.price, 103);
   feed.putBars({ symbol: 'ACME', interval: '5min', source: 'tiingo', askedAt: '2026-12-07T14:35:07.000Z', bars: [{ fromDate: '2026-12-07T14:30:00.000Z', open: 100, high: 104, low: 89, close: 90, volume: 500 }] }, '2026-12-07T14:35:07.000Z');
   assert.equal(feedBuyEvidence(evidence), null);
   feed.putPrice({ symbol: 'ACME', source: 'tiingo', at: '2026-12-07T14:35:08.000Z', price: 103 }, '2026-12-07T14:35:08.000Z');
@@ -176,8 +311,8 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
   assert.ok(feedBuyEvidence(evidence));
   feed.markDatasetRead('ACME', 'daily-bars', '2026-12-07T14:35:09.000Z', false);
   assert.equal(feedBuyEvidence(evidence), null);
-  assert.ok(requests.some(request => request.url === 'https://api.anthropic.com/v1/messages'));
-  assert.equal(requests.filter(request => request.url === 'https://api.typesafe.ai/v1/systemone').length, 5);
+  assert.ok(requests.some(request => request.url === 'https://api.anthropic.com/v1/messages' && request.body.includes('Generated public filing')));
+  assert.ok(requests.some(request => request.url === 'https://api.typesafe.ai/v1/systemone' && request.body.includes('Generated public filing')));
   failJev = true;
   const beforeFailure = requests.length;
   await assert.rejects(jev.screenNewsItem(feedNewsInput(snapshot, plan, 'generation-a', 'generated-1'), budget), /unavailable/);

@@ -15,6 +15,7 @@ import { openMarketStore } from '../src/market/store.ts';
 import { buildSnapshot } from '../src/market/snapshot.ts';
 import { readFeedPolicy } from '../src/market/feed-policy.ts';
 import { openFeedCopyRegistry } from '../src/market/feed-copy-registry.ts';
+import { openFeedPlanReceipts } from '../src/market/feed-plan-receipts.ts';
 import { openRegisteredTiingoStore } from '../src/market/tiingo-store.ts';
 import { buildFeedSnapshot } from '../src/market/feed-snapshot.ts';
 import { feedPlanningDue } from '../src/market/feed-plan-schedule.ts';
@@ -81,15 +82,25 @@ if (trigger !== 'manual' && trigger !== 'scheduled' && trigger !== 'jev-escalati
 }
 
 mkdirSync(values.data, { recursive: true });
+const lock = acquireEngineLock(values.data);
+try {
 const feedPolicy = readFeedPolicy(values.data);
 if (feedPolicy.source === 'tiingo') {
   if (command === 'status' || command === 'schedule') {
-    console.log(JSON.stringify({ source: 'tiingo', mode: config.mode, usDue: feedPlanningDue(config, now()), ukDue: false }));
+    const registry = openFeedCopyRegistry(values.data);
+    let hasPlan = false;
+    if (!registry.isDisabled() && feedPolicy.generation) {
+      const feedPlans = openPlannerStore(registry.registerSqlite('planner.sqlite'), openFeedPlanReceipts(registry));
+      try {
+        const symbols = WATCHLIST.filter(stock => stock.market === 'US').map(stock => stock.symbol);
+        hasPlan = !!feedPlans.latestFeedPlanEntry(londonDate(now()), feedPolicy.generation, symbols, now().toISOString());
+      } finally { feedPlans.close(); }
+    }
+    console.log(JSON.stringify({ source: 'tiingo', mode: config.mode, hasPlan, usDue: !hasPlan && feedPlanningDue(config, now()), ukDue: false }));
   } else if (command === 'run' || command === 'show') {
     if (market !== 'us') throw new Error('Licensed feed planning supports US stocks only');
     if (values['market-db']) throw new Error('Licensed feed planning does not read a broker market database');
-    const lock = acquireEngineLock(values.data);
-    try {
+    {
       const current = readFeedPolicy(values.data);
       if (current.source !== 'tiingo' || !current.generation || current.generation !== feedPolicy.generation) throw new Error('Feed policy changed; retry after reviewing the current policy');
       const registry = openFeedCopyRegistry(values.data);
@@ -97,22 +108,25 @@ if (feedPolicy.source === 'tiingo') {
       const feed = openRegisteredTiingoStore(registry);
       let feedPlans: ReturnType<typeof openPlannerStore> | null = null;
       try {
-        feedPlans = openPlannerStore(registry.registerSqlite('planner.sqlite'));
+        feedPlans = openPlannerStore(registry.registerSqlite('planner.sqlite'), openFeedPlanReceipts(registry));
         let plan;
         const sessionDay = londonDate(now());
         if (command === 'show') {
-          plan = feedPlans.latestFeedPlanEntry(sessionDay, current.generation)?.plan ?? null;
+          plan = feedPlans.latestFeedPlanEntry(sessionDay, current.generation, [], now().toISOString())?.plan ?? null;
           if (!plan) { console.log('No source-matched US plan is saved.'); }
         } else {
-          if (trigger === 'scheduled' && (!feedPlanningDue(config, now()) || feedPlans.latestFeedPlanEntry(sessionDay, current.generation)?.plan.trigger === 'scheduled')) {
+          if (trigger === 'scheduled' && (!feedPlanningDue(config, now()) || feedPlans.latestFeedPlanEntry(sessionDay, current.generation, [], now().toISOString())?.plan.trigger === 'scheduled')) {
             throw new Error('Scheduled licensed US planning is not due');
           }
           const stocks = WATCHLIST.filter(stock => stock.market === 'US' && (!values.symbol || stock.symbol === values.symbol));
           if (!stocks.length) throw new Error('No watched US stocks matched');
           const at = now();
           const barEnd = new Date(Math.floor(at.getTime() / 300_000) * 300_000);
-          const snapshots = stocks.map(stock => buildFeedSnapshot(feed, stock.symbol, at, barEnd));
-          if (snapshots.some(snapshot => !snapshot.ready)) throw new Error('Licensed feed data is incomplete or stale');
+          const publicStore = openMarketStore(join(values.data, 'market.sqlite'));
+          let snapshots: ReturnType<typeof buildFeedSnapshot>[];
+          try { snapshots = stocks.map(stock => buildFeedSnapshot(feed, stock.symbol, at, barEnd, false, publicStore)); }
+          finally { publicStore.close(); }
+          if (snapshots.some(snapshot => !snapshot.planningReady)) throw new Error('Licensed feed data is incomplete or stale');
           const apiKey = readAnthropicKey(Entry, process.env);
           if (!apiKey) throw new Error('Anthropic credential is not configured');
           const binding = readDeploymentBinding(values.data, 'anthropic-api', apiKey);
@@ -134,7 +148,7 @@ if (feedPolicy.source === 'tiingo') {
           console.log(`Licensed plan saved to registered copy ${name}.`);
         }
       } finally { feedPlans?.close(); feed.close(); }
-    } finally { lock.release(); }
+    }
   } else throw new Error(`Unknown plan command: ${command}`);
 } else {
 const plannerStore = openPlannerStore(join(values.data, 'planner.sqlite'));
@@ -227,3 +241,4 @@ try {
   plannerStore.close();
 }
 }
+} finally { lock.release(); }

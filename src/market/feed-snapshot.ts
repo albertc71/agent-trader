@@ -1,8 +1,10 @@
-import { bucketize } from './buckets.ts';
+import { ageBucket, ageMinutes, bucketize } from './buckets.ts';
 import { feedSession, FEED_PRICE_MAX_AGE_MS } from './feed-session.ts';
 import { tradingHours } from './calendar.ts';
 import { computeIndicators, localTime } from './indicators.ts';
-import type { StoredCandle } from './store.ts';
+import { DECISION_WINDOW_MS } from '../schedule/config.ts';
+import type { MarketStore, StoredCandle } from './store.ts';
+import { FILINGS_WINDOW_MS } from './snapshot.ts';
 import type { openTiingoStore } from './tiingo-store.ts';
 
 const BAR_MS = 5 * 60_000;
@@ -53,7 +55,7 @@ function hasIntradayHistory(bars: readonly StoredCandle[], now: Date): boolean {
   return true;
 }
 
-export function buildFeedSnapshot(store: TiingoStore, symbol: string, now: Date, barEnd: Date) {
+export function buildFeedSnapshot(store: TiingoStore, symbol: string, now: Date, barEnd: Date, fixedBar = false, publicStore?: MarketStore) {
   const nowMs = now.getTime(), endMs = barEnd.getTime();
   if (!Number.isFinite(nowMs) || !Number.isFinite(endMs) || endMs > nowMs) throw new TypeError('Invalid snapshot time');
   const asOf = now.toISOString();
@@ -65,7 +67,7 @@ export function buildFeedSnapshot(store: TiingoStore, symbol: string, now: Date,
   const fiveMinute = store.snapshotBars(symbol, '5min', asOf)
     .filter(bar => Date.parse(bar.fromDate) + BAR_MS <= endMs && Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + BAR_MS);
   const decisionBar = fiveMinute.find(bar => Date.parse(bar.fromDate) + BAR_MS === endMs);
-  const indicators = computeIndicators({ market: 'US', daily, fiveMinute, quote: freshQuote ? { price: freshQuote.price, at: freshQuote.at, traded: true } : null, now: barEnd });
+  const indicators = computeIndicators({ market: 'US', daily, fiveMinute, quote: !fixedBar && freshQuote ? { price: freshQuote.price, at: freshQuote.at, traded: true } : null, now: fixedBar ? barEnd : now });
   const freshRead = (dataset: 'daily-bars' | 'five-minute-bars' | 'latest-price', maxAge: number) => {
     const read = store.latestDatasetRead(symbol, dataset, asOf);
     const age = read ? nowMs - Date.parse(read) : NaN;
@@ -76,17 +78,24 @@ export function buildFeedSnapshot(store: TiingoStore, symbol: string, now: Date,
   const freshNews = Number.isFinite(newsAge) && newsAge >= 0 && newsAge < NEWS_MAX_AGE_MS;
   const news = freshNews ? store.newsAt(symbol, asOf) : null;
   const decisionReadAge = decisionBar ? nowMs - Date.parse(decisionBar.askedAt) : NaN;
-  const ready = session === 'open' && freshQuote !== null && freshNews && decisionBar !== undefined &&
+  const historyReady = freshQuote !== null && freshNews &&
     freshRead('daily-bars', 24 * 60 * 60_000) && freshRead('five-minute-bars', NEWS_MAX_AGE_MS) &&
-    freshRead('latest-price', FEED_PRICE_MAX_AGE_MS) &&
-    Number.isFinite(decisionReadAge) && decisionReadAge >= 0 && decisionReadAge < NEWS_MAX_AGE_MS &&
-    hasDailyHistory(daily, barEnd) && hasIntradayHistory(fiveMinute, barEnd) &&
-    indicators.priorClose !== null && indicators.sessionComplete && indicators.volumeDays >= 20;
+    freshRead('latest-price', FEED_PRICE_MAX_AGE_MS) && hasDailyHistory(daily, barEnd) && hasIntradayHistory(fiveMinute, barEnd) &&
+    indicators.priorClose !== null && indicators.volumeDays >= 20;
+  const local = localTime(now, 'America/New_York');
+  const hours = tradingHours('US', local.date);
+  const planningReady = !!hours && (session === 'open' || local.minute < hours.open) && historyReady;
+  const ready = session === 'open' && historyReady && decisionBar !== undefined &&
+    Number.isFinite(decisionReadAge) && decisionReadAge >= 0 && decisionReadAge < DECISION_WINDOW_MS && indicators.sessionComplete;
+  const filings = publicStore?.filings(symbol, asOf, FILINGS_WINDOW_MS).map(item => {
+    const minutes = ageMinutes(item.acceptedAt ?? item.filedOn, now);
+    return { headline: `${item.form}${item.description ? `: ${item.description}` : ''}`, publisher: 'SEC EDGAR', url: item.url, ageMinutes: minutes, age: ageBucket(minutes), accession: item.accession, cik: item.cik, acceptedAt: item.acceptedAt, observedAt: item.firstSeenAt, description: item.description };
+  }) ?? [];
   const snapshot = {
     symbol, market: 'US' as const, at: asOf, pricedAt: barEnd.toISOString(),
     source: 'tiingo' as const, session, indicators,
     buckets: bucketize({ indicators, session, quoteAgeMs: quoteAge }),
-    news, ready,
+    news, filings, ready, planningReady,
   };
   freezeTree(snapshot);
   snapshots.add(snapshot);

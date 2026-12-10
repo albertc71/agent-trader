@@ -2,6 +2,7 @@ import { CHART_SCREEN_MAX_AGE_MS } from '../risk/engine.ts';
 import type { NewsItem } from '../risk/engine.ts';
 import { londonDate } from '../risk/store.ts';
 import { isFeedPlan } from '../planner/agents.ts';
+import { isRestoredFeedPlan } from './feed-plan-receipts.ts';
 import type { SessionPlan } from '../planner/schema.ts';
 import { TIINGO_PRODUCTS } from './clearance.ts';
 import type { FeedDataset } from './clearance.ts';
@@ -21,13 +22,14 @@ export function feedBuyEvidence(input: {
   symbol: string;
   now: Date;
   barEnd: Date;
+  fixedBar?: boolean;
 }) {
   const { store, screens, plan, planSeq, generation, symbol, now, barEnd } = input;
   const provenance = plan.marketProvenance;
-  if (!isFeedPlan(plan) || plan.market !== 'us' || plan.date !== londonDate(now) || !Number.isSafeInteger(planSeq) || planSeq <= 0 ||
+  if (!(isFeedPlan(plan) || isRestoredFeedPlan(plan)) || plan.market !== 'us' || plan.date !== londonDate(now) || !Number.isSafeInteger(planSeq) || planSeq <= 0 ||
       !generation || provenance?.source !== 'tiingo' || provenance.generation !== generation || !provenance.planId || !plan.stocks[symbol] ||
       !(Object.keys(TIINGO_PRODUCTS) as FeedDataset[]).every(dataset => provenance.datasets.includes(dataset) && provenance.products?.[dataset] === TIINGO_PRODUCTS[dataset])) return null;
-  const snapshot = buildFeedSnapshot(store, symbol, now, barEnd);
+  const snapshot = buildFeedSnapshot(store, symbol, now, barEnd, input.fixedBar);
   if (!snapshot.ready || !snapshot.news) return null;
   const chart = screens.chart(generation, provenance.planId, planSeq, symbol, snapshot.pricedAt);
   const chartTime = chart ? Date.parse(chart.screenedAt) : NaN;
