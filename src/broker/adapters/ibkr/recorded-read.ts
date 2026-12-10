@@ -23,10 +23,10 @@ type RecordedEvent =
   | { type: 'positionEnd' };
 
 // This parser consumes local recordings only; matching an account here does not establish paper identity.
-export function readRecordedAccount(events: readonly RecordedEvent[], expectedAccount: string): RecordedAccountRead {
+export function readRecordedAccount(events: readonly RecordedEvent[], expectedAccount: string, request: { reqId: number; required: readonly { tag: string; currency: string }[] }): RecordedAccountRead {
   if (!expectedAccount || expectedAccount.trim() !== expectedAccount || expectedAccount.includes(',')) throw new Error('Invalid expected account');
+  if (!Number.isSafeInteger(request.reqId) || request.reqId < 0 || request.required.length === 0 || request.required.some(field => !field.tag || !field.currency)) throw new Error('Invalid recorded summary request');
   let accountsConfirmed = false;
-  let summaryRequest: number | null = null;
   let summaryEnded = false;
   let positionsEnded = false;
   const summary: RecordedAccountSummary[] = [];
@@ -41,14 +41,13 @@ export function readRecordedAccount(events: readonly RecordedEvent[], expectedAc
       }
       case 'accountSummary':
         if (!accountsConfirmed || event.account !== expectedAccount || summaryEnded || !Number.isSafeInteger(event.reqId) || event.reqId < 0 ||
-            (summaryRequest !== null && summaryRequest !== event.reqId) || !event.tag || typeof event.value !== 'string' || typeof event.currency !== 'string') {
+            event.reqId !== request.reqId || !event.tag || typeof event.value !== 'string' || typeof event.currency !== 'string') {
           throw new Error('Invalid recorded account summary');
         }
-        summaryRequest = event.reqId;
         summary.push({ tag: event.tag, value: event.value, currency: event.currency });
         break;
       case 'accountSummaryEnd':
-        if (!accountsConfirmed || summaryEnded || summaryRequest === null || event.reqId !== summaryRequest) throw new Error('Invalid recorded summary completion');
+        if (!accountsConfirmed || summaryEnded || event.reqId !== request.reqId) throw new Error('Invalid recorded summary completion');
         summaryEnded = true;
         break;
       case 'position':
@@ -64,6 +63,6 @@ export function readRecordedAccount(events: readonly RecordedEvent[], expectedAc
         throw new Error('Unknown recorded event');
     }
   }
-  if (!accountsConfirmed || !summaryEnded || !positionsEnded) throw new Error('Incomplete recorded account read');
+  if (!accountsConfirmed || !summaryEnded || !positionsEnded || request.required.some(field => summary.filter(row => row.tag === field.tag && row.currency === field.currency).length !== 1)) throw new Error('Incomplete recorded account read');
   return { summary, positions };
 }

@@ -1,0 +1,83 @@
+export interface RecordedOrderBinding {
+  account: string;
+  lotId: string;
+  clientId: number;
+  orderId: number;
+  permId: number;
+  contractId: number;
+  side: 'BOT' | 'SLD';
+}
+
+export interface RecordedExecution {
+  account: string;
+  clientId: number;
+  orderId: number;
+  permId: number;
+  contractId: number;
+  execId: string;
+  side: 'BOT' | 'SLD';
+  shares: number;
+}
+
+export interface RecordedLot {
+  lotId: string;
+  contractId: number;
+  bought: number;
+  sold: number;
+  remaining: number;
+}
+
+function orderKey(clientId: number, orderId: number): string {
+  if (!Number.isSafeInteger(clientId) || clientId < 0 || !Number.isSafeInteger(orderId) || orderId < 0) throw new Error('Invalid recorded order identity');
+  return `${clientId}:${orderId}`;
+}
+
+// This offline projection does not authorize a sale: the caller must supply journal-backed bindings
+// and separately establish account identity, execution completeness and protection state.
+export function projectRecordedLots(account: string, bindings: readonly RecordedOrderBinding[], executions: readonly RecordedExecution[]): RecordedLot[] {
+  if (!account || account.trim() !== account || account.includes(',')) throw new Error('Invalid recorded account');
+  const orders = new Map<string, RecordedOrderBinding>();
+  const permanentOrders = new Set<number>();
+  const lots = new Map<string, RecordedLot>();
+  for (const binding of bindings) {
+    const key = orderKey(binding.clientId, binding.orderId);
+    if (binding.account !== account || !binding.lotId || !Number.isSafeInteger(binding.permId) || binding.permId <= 0 || !Number.isSafeInteger(binding.contractId) || binding.contractId <= 0 ||
+        (binding.side !== 'BOT' && binding.side !== 'SLD') || orders.has(key) || permanentOrders.has(binding.permId)) throw new Error('Invalid recorded order binding');
+    const existing = lots.get(binding.lotId);
+    if (existing && existing.contractId !== binding.contractId) throw new Error('Recorded lot contract mismatch');
+    if (!existing) lots.set(binding.lotId, { lotId: binding.lotId, contractId: binding.contractId, bought: 0, sold: 0, remaining: 0 });
+    orders.set(key, binding);
+    permanentOrders.add(binding.permId);
+  }
+  const seen = new Map<string, string>();
+  const families = new Map<string, string>();
+  for (const execution of executions) {
+    if (execution.account !== account) throw new Error('Recorded execution account mismatch');
+    const key = orderKey(execution.clientId, execution.orderId);
+    const binding = orders.get(key);
+    const family = /^(.+)\.(\d+)$/.exec(execution.execId);
+    if (!family || !Number.isSafeInteger(execution.permId) || execution.permId <= 0 || !Number.isSafeInteger(execution.contractId) || execution.contractId <= 0 ||
+        (execution.side !== 'BOT' && execution.side !== 'SLD') ||
+        !Number.isSafeInteger(execution.shares) || execution.shares <= 0 ||
+        (binding && (execution.permId !== binding.permId || execution.contractId !== binding.contractId || execution.side !== binding.side))) throw new Error('Invalid recorded execution');
+    const signature = JSON.stringify([key, execution.permId, execution.contractId, execution.side, execution.shares]);
+    const previous = seen.get(execution.execId);
+    if (previous !== undefined) {
+      if (previous !== signature) throw new Error('Conflicting recorded execution');
+      continue;
+    }
+    if (families.has(family[1])) throw new Error('Recorded execution correction needs reconciliation');
+    seen.set(execution.execId, signature);
+    families.set(family[1], execution.execId);
+    if (!binding) continue;
+    const lot = lots.get(binding.lotId)!;
+    if (binding.side === 'BOT') lot.bought += execution.shares;
+    else lot.sold += execution.shares;
+    if (!Number.isSafeInteger(lot.bought) || !Number.isSafeInteger(lot.sold)) throw new Error('Recorded lot quantity overflow');
+  }
+  for (const lot of lots.values()) {
+    if (lot.sold > lot.bought) throw new Error('Recorded lot sells exceed buys');
+    lot.remaining = lot.bought - lot.sold;
+  }
+  return [...lots.values()];
+}

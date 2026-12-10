@@ -36,9 +36,9 @@ export class EnvironmentMismatchError extends Error {}
 export type StoreOwner = Environment | 'real-recorded' | 'ibkr-recorded';
 const OWNER_LABELS: Record<string, string> = { demo: 'Demo', real: 'Real', 'real-recorded': 'recorded Real', 'ibkr-recorded': 'recorded IBKR' };
 
-// Non-Demo stores carry a one-row owner stamp so separate engines cannot share a journal or risk
-// state. Older Demo stores have no stamp, so an unstamped nonempty store is always treated as Demo.
-// A missing or empty store can be stamped for its owner.
+// Guarded entry points check a non-Demo store's one-row owner stamp before opening it. Older Demo
+// stores have no stamp, so an unstamped nonempty store is treated as Demo. A missing or empty store
+// can be stamped for its owner; callers must use this guard before opening their stores.
 //
 // Every file is checked, reading only, before any is stamped: a folder with one refused store is
 // left exactly as it was found.
