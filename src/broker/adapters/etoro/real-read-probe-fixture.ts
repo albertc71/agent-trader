@@ -39,11 +39,24 @@ function interrupt() {
   }));
   void Promise.all(closed).then(() => process.exit(9));
 }
-if (scenario === 'trace-fail-after-entry' || scenario === 'trace-fail-after-first' || scenario === 'result-fail' || scenario === 'result-close-fail' || scenario === 'interrupt-before-start' || scenario === 'interrupt-after-start' || scenario === 'ack-barrier') {
+if (scenario === 'trace-fail-after-entry' || scenario === 'trace-fail-after-first' || scenario === 'result-fail' || scenario === 'result-close-fail' || scenario === 'interrupt-before-start' || scenario === 'interrupt-after-start' || scenario === 'ack-barrier' || scenario === 'chain-order') {
   const spawn = childProcess.spawn;
   function wrappedSpawn(command: string, args: readonly string[], options: childProcess.SpawnOptions): childProcess.ChildProcess {
-    const actualArgs = scenario === 'result-close-fail' ? args.map(value => value.includes('CopyTo($file)')
+    let actualArgs = scenario === 'result-close-fail' ? args.map(value => value.includes('CopyTo($file)')
       ? value.replace('$file.Dispose()', '$file.Dispose(); exit 1') : value) : args;
+    if (scenario === 'chain-order') {
+      const target = process.env.ETORO_PROBE_FIXTURE_CHAIN;
+      if (!target) throw new Error('Missing directory-chain observation path');
+      const escaped = target.replaceAll("'", "''");
+      actualArgs = actualArgs.map(value => {
+        if (!value.includes('$file = [IO.File]::Open')) return value;
+        const kind = value.includes('$file.Flush($true)') ? 'TRACE' : 'RESULT';
+        const record = (event: string) => `[IO.File]::AppendAllText('${escaped}', '${kind}|' + ${event} + "\u000a"); `;
+        return value.replace('$acl = $directory.GetAccessControl()', `${record('$directory.FullName')}$acl = $directory.GetAccessControl()`)
+          .replace('AssertPrivate ($parent.GetAccessControl())', `${record("'PRIVATE'")}AssertPrivate ($parent.GetAccessControl())`)
+          .replace('$file = [IO.File]::Open', `${record("'OPEN'")}$file = [IO.File]::Open`);
+      });
+    }
     const child = spawn(command, actualArgs, options);
     if (args?.some(value => value.includes('CopyTo($file)'))) resultWriter = child;
     if (args?.some(value => value.includes('$file.Flush($true)'))) {

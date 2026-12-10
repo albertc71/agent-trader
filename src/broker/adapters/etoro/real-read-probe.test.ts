@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { probeRealAccount } from './real-read-probe.ts';
@@ -28,6 +28,7 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
   const out = join(resultFolder, 'result.json');
   const tracePath = join(folder, 'trace.jsonl');
   const factoryPath = join(folder, 'factory.txt');
+  const chainPath = join(folder, 'chain.txt');
   const diagnosticsPath = join(unsafeAncestor === 'trace' ? child : folder, 'diagnostics.txt');
   try {
     if (unsafeResultParent) mkdirSync(resultFolder);
@@ -55,6 +56,7 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
         ETORO_PROBE_FIXTURE_CASE: scenario,
         ETORO_PROBE_FIXTURE_TRACE: tracePath,
         ETORO_PROBE_FIXTURE_FACTORY: factoryPath,
+        ETORO_PROBE_FIXTURE_CHAIN: chainPath,
         ETORO_PROBE_FIXTURE_OUTPUT: out,
         ETORO_PROBE_FIXTURE_DIAGNOSTICS: diagnostics ? diagnosticsPath : undefined,
       }, encoding: 'utf8', timeout: 30000,
@@ -67,7 +69,10 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
     const diagnostic = existsSync(diagnosticsPath) ? readFileSync(diagnosticsPath, 'utf8') : null;
     const factory = existsSync(factoryPath) ? readFileSync(factoryPath, 'utf8') : '';
     assert.doesNotMatch(factory, /KEYSTORE|READ_ENV_RETAINED/);
-    return { exit: result.status, trace, file, console, diagnostic, factory };
+    const chain = existsSync(chainPath) ? readFileSync(chainPath, 'utf8').trim().split('\n').map(line => line.trim()) : [];
+    const parents = [folder];
+    while (dirname(parents[parents.length - 1]) !== parents[parents.length - 1]) parents.push(dirname(parents[parents.length - 1]));
+    return { exit: result.status, trace, file, console, diagnostic, factory, chain, parents: parents.reverse() };
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
@@ -238,6 +243,14 @@ test('Real read diagnostics: malformed terminal bytes leave the total unknown', 
   assert.equal(observedTotal(result.diagnostic), 0);
   assert.equal(observedTotal(`${result.diagnostic}\n`), null);
   assert.equal(observedTotal(result.diagnostic!.replace('REQUEST_TOTAL 0\n', 'REQUEST_TOTAL 0 \n')), null);
+});
+
+// Intent: each output checks ancestors before checking its immediate parent and opening the file.
+test('Real read diagnostics: Windows checks each directory chain root first', { skip: process.platform !== 'win32' }, () => {
+  const result = run('chain-order', { diagnostics: true });
+  assert.equal(result.exit, 0, result.console);
+  const expected = (kind: string) => [...result.parents.map(path => `${kind}|${path}`), `${kind}|PRIVATE`, `${kind}|OPEN`];
+  assert.deepEqual(result.chain, [...expected('TRACE'), ...expected('RESULT')]);
 });
 
 // Intent: neither private file may be placed below an ancestor that other users can replace.
