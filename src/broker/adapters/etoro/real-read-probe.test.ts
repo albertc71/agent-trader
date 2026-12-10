@@ -16,7 +16,7 @@ const eligibleIds = [1001, 1002, 1005, 1006, 1007, 2045, 2067, 2192, 2083, 2075]
 const cli = fileURLToPath(new URL('../../../../scripts/real-read-probe.ts', import.meta.url));
 const preloader = new URL('./real-read-probe-fixture.ts', import.meta.url).href;
 type Report = Awaited<ReturnType<typeof probeRealAccount>>;
-type Trace = { origin: string; path: string; method: string; usedReadPair: boolean; body: unknown };
+type Trace = { origin: string; path: string; method: string; usedReadPair: boolean; body: unknown; protectedFromRename?: boolean };
 
 interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean; shared?: boolean }
 
@@ -44,6 +44,7 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
         } : {}),
         ETORO_PROBE_FIXTURE_CASE: scenario,
         ETORO_PROBE_FIXTURE_TRACE: tracePath,
+        ETORO_PROBE_FIXTURE_OUTPUT: out,
       }, encoding: 'utf8', timeout: 30000,
     });
     if (result.error) throw result.error;
@@ -123,7 +124,15 @@ test('Real read probe: an inherited Windows ACL granting other users access stop
   const unsafe = run('empty', { shared: true });
   assert.deepEqual(unsafe.trace, []);
   assert.equal(unsafe.exit, 2, unsafe.console);
-  assert.equal(unsafe.file, null);
+  assert.equal(unsafe.file, '');
+});
+
+// Intent: the Windows file checked for privacy must be the same open file receiving the account report.
+test('Real read probe: Windows keeps the ACL-checked result file locked during the read', { skip: process.platform !== 'win32' }, () => {
+  const result = run('output-identity');
+  assert.equal(result.trace[0]?.protectedFromRename, true, 'the stand-in must observe Windows denying the attempted rename');
+  assert.equal(result.exit, 0, result.console);
+  assert.deepEqual(report(result.file).portfolio, { positionCount: 3 });
 });
 
 // Intent: keep US and London eligibility and US$50 cost estimates, but only the portfolio count.
@@ -159,7 +168,7 @@ test('Real read probe: ambiguous eligibility and refused or incomplete quotes le
   const saved = report(result.file);
   assert.equal(saved.complete, false);
   assert.deepEqual(saved.stocks[0].eligibility?.realShares, { status: 'not-reported', minimumUsd: null });
-  assert.deepEqual(saved.stocks[0].eligibility?.cfd, { status: 'not-reported', minimumUsd: null });
+  assert.deepEqual(saved.stocks[0].eligibility?.cfd, { status: 'may-require-questionnaire', minimumUsd: 25 });
   for (const i of [1, 4, 7, 9]) {
     assert.equal(saved.stocks[i].eligibility, null);
     assert.deepEqual(saved.stocks[i].costs, { error: { reason: 'eligibility-unavailable' } });

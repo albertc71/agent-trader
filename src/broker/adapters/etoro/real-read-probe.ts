@@ -42,9 +42,11 @@ function configuration(value: unknown) {
   const settlement = lower(row?.settlementType)?.replaceAll('_', '');
   const direction = lower(row?.direction);
   const leverages = row?.leverageValues;
-  if (!settlement || !['real', 'cfd', 'realfutures', 'margintrade'].includes(settlement) ||
-    (direction !== 'long' && direction !== 'short') || !Array.isArray(leverages) || !leverages.every(positiveId)) return null;
-  return { settlement, direction, leverages, potential: row?.isPotential, amount: positive(row?.minPositionAmount) };
+  if (!settlement || !['real', 'cfd', 'realfutures', 'margintrade'].includes(settlement)) return null;
+  return {
+    settlement, direction, leverages: Array.isArray(leverages) && leverages.every(positiveId) ? leverages : null,
+    potential: row?.isPotential, amount: positive(row?.minPositionAmount),
+  };
 }
 
 function eligibilityFor(rows: readonly unknown[], symbol: string) {
@@ -59,7 +61,9 @@ function eligibilityFor(rows: readonly unknown[], symbol: string) {
   const settlement = (kind: 'real' | 'cfd') => {
     const unknown = { status: 'not-reported', minimumUsd: null };
     if (!known) return unknown;
-    const offers = known.filter(config => config.settlement === kind && config.direction === 'long' && config.leverages.includes(1));
+    const relevant = known.filter(config => config.settlement === kind && config.direction !== 'short');
+    if (relevant.some(config => config.direction !== 'long' || config.leverages === null)) return unknown;
+    const offers = relevant.filter(config => config.leverages?.includes(1));
     if (offers.length === 0) return { status: 'not-listed', minimumUsd: null };
     if (offers.length !== 1) return unknown;
     const { potential, amount } = offers[0];

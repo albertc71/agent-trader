@@ -1,5 +1,5 @@
 import https from 'node:https';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, renameSync, writeFileSync } from 'node:fs';
 import { scriptedRequest } from '../../test-request.ts';
 
 const STAND_IN_READ = { app: 'offline-public-read-key', user: 'offline-private-read-key' };
@@ -16,9 +16,21 @@ const trace = process.env.ETORO_PROBE_FIXTURE_TRACE;
 if (!trace) throw new Error('The offline probe fixture requires a trace path');
 const scenario = process.env.ETORO_PROBE_FIXTURE_CASE;
 https.request = scriptedRequest(({ url, method, headers, body }) => {
+  let protectedFromRename: boolean | undefined;
+  if (scenario === 'output-identity' && method === 'GET' && url.pathname === '/api/v1/trading/info/real/pnl') {
+    const output = process.env.ETORO_PROBE_FIXTURE_OUTPUT;
+    if (!output) throw new Error('Missing offline fixture output path');
+    try {
+      renameSync(output, `${output}.moved`);
+      protectedFromRename = false;
+      writeFileSync(output, 'replacement file', { flag: 'wx' });
+    } catch (error) {
+      if (protectedFromRename !== false) protectedFromRename = ['EACCES', 'EPERM', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '');
+    }
+  }
   appendFileSync(trace, `${JSON.stringify({
     origin: url.origin, path: url.pathname + url.search, method, body: body ? JSON.parse(body) : null,
-    usedReadPair: headers['x-api-key'] === STAND_IN_READ.app && headers['x-user-key'] === STAND_IN_READ.user,
+    usedReadPair: headers['x-api-key'] === STAND_IN_READ.app && headers['x-user-key'] === STAND_IN_READ.user, protectedFromRename,
   })}\n`);
   const ok = (value: unknown) => ({ status: 200, body: JSON.stringify(value) });
   const refused = (status: number) => ({ status, body: JSON.stringify({ errorCode: PRIVATE_MARKER, message: STAND_IN_READ.user }) });
