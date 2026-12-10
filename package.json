@@ -15,6 +15,7 @@
     "desktop": "npm --prefix desktop run desktop --",
     "keys:store": "node scripts/store-keys.ts",
     "probe:demo": "node scripts/demo-probe.ts",
+    "probe:real-read": "node scripts/real-read-probe.ts",
     "probe:universe": "node scripts/universe-probe.ts",
     "risk": "node scripts/risk.ts",
     "orders": "node scripts/orders.ts",

@@ -1,0 +1,55 @@
+import { parseArgs } from 'node:util';
+import { probeRealAccount } from '../src/broker/adapters/etoro/real-read-probe.ts';
+import { usable } from '../src/keystore.ts';
+import { openPrivateOutput } from './private-probe-output.ts';
+
+const usage = 'Usage: npm run probe:real-read -- --out <new private JSON file>';
+
+async function run(): Promise<number> {
+  let values;
+  try {
+    ({ values } = parseArgs({ options: { out: { type: 'string' }, help: { type: 'boolean' } } }));
+  } catch {
+    console.error(usage);
+    return 2;
+  }
+  if (values.help) {
+    console.log(usage);
+    return 0;
+  }
+  if (!values.out) {
+    console.error(usage);
+    return 2;
+  }
+
+  const app = process.env.ETORO_REAL_READ_PUBLIC_KEY;
+  const user = process.env.ETORO_REAL_READ_PRIVATE_KEY;
+  delete process.env.ETORO_REAL_READ_PUBLIC_KEY;
+  delete process.env.ETORO_REAL_READ_PRIVATE_KEY;
+  if (!usable(app) || !usable(user)) {
+    console.error('Supply the Real Read pair through the process environment. No request was sent.');
+    return 2;
+  }
+
+  let output;
+  try {
+    output = await openPrivateOutput(values.out);
+  } catch {
+    console.error('Could not create a new private result file. No request was sent.');
+    return 2;
+  }
+  try {
+    const report = await probeRealAccount({ app, user });
+    await output.write(`${JSON.stringify(report, null, 2)}\n`);
+    return report.complete ? 0 : 1;
+  } finally {
+    await output.close();
+  }
+}
+
+try {
+  process.exitCode = await run();
+} catch {
+  console.error('The Real read probe could not finish. Check the private result file before any rerun.');
+  process.exitCode = 1;
+}

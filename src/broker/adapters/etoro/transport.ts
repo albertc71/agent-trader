@@ -59,9 +59,10 @@ interface TransportOptions {
   // A Real transport places, cancels, closes and edits no order unless it was started armed for
   // the pilot; until then only reads and the costs check reach the Real account.
   realOrdersArmed?: boolean;
+  retryGetOnRateLimit?: boolean;
 }
 
-export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart, environment = 'demo', realOrdersArmed = false }: TransportOptions = {}): Send {
+export function createTransport({ request = https.request, clock = systemClock, deadlineMs = DEADLINE_MS, limits = DEFAULT_LIMITS, onRequestStart, environment = 'demo', realOrdersArmed = false, retryGetOnRateLimit = true }: TransportOptions = {}): Send {
   const budgets = { trading: createBudget(limits.trading, clock), data: createBudget(limits.data, clock), costs: createBudget(limits.costs ?? DEFAULT_LIMITS.costs, clock) };
 
   function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, budget: Budget): Promise<unknown> {
@@ -133,7 +134,7 @@ export function createTransport({ request = https.request, clock = systemClock, 
       try {
         return await once(url, method, headers, payload, budget);
       } catch (error) {
-        if (error instanceof BrokerStatusError && error.status === 429 && method === 'GET' && attempt === 0) continue;
+        if (retryGetOnRateLimit && error instanceof BrokerStatusError && error.status === 429 && method === 'GET' && attempt === 0) continue;
         throw error;
       }
     }
