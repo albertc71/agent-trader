@@ -10,6 +10,7 @@
   "main": "dist/main.mjs",
   "scripts": {
     "build": "node build.mjs",
+    "postinstall": "node scripts/apply-dependency-patches.mjs",
     "test:dependencies": "node --test test/dependency-alerts.test.mjs",
     "desktop": "node build.mjs && electron .",
     "dist": "node build.mjs && electron-builder --win --publish never",
@@ -31,6 +32,7 @@
     "esbuild": "^0.28.2",
     "lightweight-charts": "5.3.0",
     "lucide-react": "^1.87.0",
+    "patch-package": "8.0.1",
     "playwright-core": "^1.57.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -42,8 +44,22 @@
     "@napi-rs/keyring": "2.1.2"
   },
   "overrides": {
+    "@electron/asar": {
+      "minimatch": "3.1.5"
+    },
+    "@electron/universal": {
+      "minimatch": "11.0.10"
+    },
+    "app-builder-lib": {
+      "minimatch": "11.0.10"
+    },
+    "dir-compare": {
+      "minimatch": "3.1.5"
+    },
+    "filelist": {
+      "minimatch": "5.1.9"
+    },
     "glob": "14.0.6",
-    "minimatch": "11.0.10",
     "tar": "8.0.2"
   },
   "build": {
