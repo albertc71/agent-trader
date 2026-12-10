@@ -7,10 +7,10 @@ const PRIVATE_MARKER = 'PrivateAccountMarker';
 
 // AAPL and VOD.L use the shapes exercised by the Demo adapter tests. The other rows extend the
 // documented eligibility example to the ten requested symbols without representing any account.
-const instruments = [
+const instruments: readonly (readonly [string, number])[] = [
   ['AAPL', 1001], ['MSFT', 1002], ['NVDA', 1005], ['AMZN', 1006], ['GOOGL', 1007],
   ['VOD.L', 2045], ['BARC.L', 2067], ['HSBA.L', 2192], ['BP.L', 2083], ['AZN.L', 2075],
-] as const;
+];
 
 const trace = process.env.ETORO_PROBE_FIXTURE_TRACE;
 if (!trace) throw new Error('The offline probe fixture requires a trace path');
