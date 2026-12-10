@@ -90,6 +90,9 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
     else lot.sold += execution.shares;
     if (!Number.isSafeInteger(lot.bought) || !Number.isSafeInteger(lot.sold)) throw new Error('Recorded lot quantity overflow');
   }
+  for (const [execId, signature] of trusted) {
+    if (seen.get(execId) !== signature) throw new Error('Incomplete recorded execution replay');
+  }
   for (const lot of lots.values()) {
     if (lot.sold > lot.bought) throw new Error('Recorded lot sells exceed buys');
     lot.remaining = lot.bought - lot.sold;

@@ -36,6 +36,8 @@ test('Approved offline paper plan: account mismatches, conflicting fills, correc
   assert.throws(() => project('DU123456', bindings, [buy, { ...sell, clientId: 4, orderId: 999 }]), /permanent order identity conflict/);
   assert.throws(() => project('DU123456', bindings, [{ ...buy, execId: '0000e0d5.65a12345.01.02' }]), /trusted baseline/);
   assert.throws(() => projectRecordedLots('DU123456', bindings, [buy], []), /trusted baseline/);
+  assert.throws(() => projectRecordedLots('DU123456', bindings, [buy], [buy, sell]), /Incomplete recorded execution replay/);
+  assert.throws(() => projectRecordedLots('DU123456', bindings, [sell], [buy, sell]), /Incomplete recorded execution replay/);
   assert.throws(() => projectRecordedLots('DU123456', bindings, [buy], [buy, { ...buy, execId: '0000e0d5.65a12345.01.02' }]), /Conflicting trusted execution/);
   assert.throws(() => project('DU123456', bindings, [{ ...buy, side: 'SLD' }]), /Invalid recorded execution/);
 });
