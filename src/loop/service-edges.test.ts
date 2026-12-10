@@ -790,3 +790,31 @@ test('Formal tick moment: a tick decides at a moment that reads every row its ow
   // Most ticks read a quote, so the rule is checked on stores the poll filled, not on empty ones.
   assert.ok(quotedTicks * 2 >= ticks, `${quotedTicks} of ${ticks} ticks read a quote`);
 });
+test('approved reversible feed switch rescreens legacy news and SEC filings at the trading loop', async () => {
+  const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
+  let calls = 0;
+  const jevScreener = createJevScreener({ client: { async systemOne() {
+    calls++;
+    return { model: 'jev-latest', answers: {
+      ticker_forward: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
+      ticker_reversed: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
+      material: { type: 'noul', noul: 0.9 }, direction: { type: 'choice', choice: 'negative', confidence: 0.8, probabilities: {} },
+      contradicts: { type: 'noul', noul: 0.1 }, promo: { type: 'noul', noul: 0.1 }, escalate: { type: 'noul', noul: 0.1 },
+    } as any, usage: { input_tokens: 400, output_tokens: 10 } };
+  } } });
+  const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
+    async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
+  await withService({ nowMs: () => nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+    extra: { jevScreener, feedPolicy: { source: 'legacy', generation: 'new-generation' } } }, async ({ service, loopStore, marketStore }) => {
+    const at = '2026-12-07T14:30:00.000Z';
+    const news = marketStore.putNews({ source: 'finnhub', externalId: 'generated-1', headline: 'Apple cuts production forecast', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at }, 'AAPL', at);
+    marketStore.putFiling({ accession: '0000320193-26-000001', cik: 320193, symbol: 'AAPL', form: '8-K', filedOn: '2026-12-07', acceptedAt: at, description: 'Generated filing', url: 'https://example.com/filing' }, at);
+    loopStore.markNewsScreened(news.id, 'AAPL', at);
+    loopStore.markFilingScreened('0000320193-26-000001', 'AAPL', at);
+    loopStore.addPendingEarlyExit('2026-12-07', 'AAPL', 42, at);
+    await service.tick();
+    assert.equal(calls, 2);
+    assert.equal(loopStore.isNewsScreened(news.id, 'AAPL', 'new-generation'), true);
+    assert.equal(loopStore.isFilingScreened('0000320193-26-000001', 'AAPL', 'new-generation'), true);
+  });
+});

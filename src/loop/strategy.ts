@@ -8,7 +8,7 @@ import type { WatchedStock } from '../watchlist.ts';
 // Evaluates the three-way buy agreement (plan permits, code chart condition holds, Jev go)
 // and sizes proposals as conviction * perStockPct (5%) of equity.
 
-export function evaluateChartCondition(entryCondition: EntryCondition, snapshot: Snapshot | null): boolean {
+export function evaluateChartCondition(entryCondition: EntryCondition, snapshot: Pick<Snapshot, 'buckets' | 'indicators'> | null): boolean {
   const b = snapshot?.buckets;
   const ind = snapshot?.indicators;
   if (!b || !ind) return false;
@@ -65,7 +65,7 @@ export type BuyCandidateDecision =
 export function evaluateBuyCandidate(params: {
   stock: WatchedStock;
   plan: SessionPlan | null;
-  snapshot: Snapshot | null;
+  snapshot: Pick<Snapshot, 'buckets' | 'indicators'> | null;
   chartScreen: ChartScreenSummary | null;
   news: NewsItem[];
   account: AccountInputs;

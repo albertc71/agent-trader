@@ -5,13 +5,26 @@
 //   npm run plan -- run --market us [--mode claude-cli|claude-api|providers|jev-only] [--trigger manual|scheduled|jev-escalation]
 //   npm run plan -- show [--market uk|us]
 //   npm run plan -- schedule
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Entry } from '@napi-rs/keyring';
 import { WATCHLIST } from '../src/watchlist.ts';
 import { openMarketStore } from '../src/market/store.ts';
 import { buildSnapshot } from '../src/market/snapshot.ts';
+import { readFeedPolicy } from '../src/market/feed-policy.ts';
+import { openFeedCopyRegistry } from '../src/market/feed-copy-registry.ts';
+import { openFeedPlanReceipts } from '../src/market/feed-plan-receipts.ts';
+import { openRegisteredTiingoStore } from '../src/market/tiingo-store.ts';
+import { buildFeedSnapshot } from '../src/market/feed-snapshot.ts';
+import { feedPlanningDue } from '../src/market/feed-plan-schedule.ts';
+import { readDeploymentBinding, hasTiingoStorageBinding } from '../src/market/deployment-binding-store.ts';
+import { requireFeedStorageEntitlement } from '../src/market/feed-storage-entitlement.ts';
+import { readTiingoKey } from '../src/market/tiingo.ts';
+import { TIINGO_PRODUCTS } from '../src/market/clearance.ts';
+import type { FeedDataset } from '../src/market/clearance.ts';
+import { acquireEngineLock } from '../src/loop/engine-lock.ts';
 import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../src/risk/config.ts';
 import { londonDate, openRiskStore } from '../src/risk/store.ts';
 import { createSpendCap } from '../src/risk/spend.ts';
@@ -71,7 +84,78 @@ if (trigger !== 'manual' && trigger !== 'scheduled' && trigger !== 'jev-escalati
 }
 
 mkdirSync(values.data, { recursive: true });
-const plannerStore = openPlannerStore(join(values.data, 'planner.sqlite'));
+const lock = acquireEngineLock(values.data);
+try {
+const feedPolicy = readFeedPolicy(values.data);
+if (feedPolicy.source === 'tiingo') {
+  if (!hasTiingoStorageBinding(values.data)) throw new Error('Tiingo durable storage entitlement is not recorded');
+  requireFeedStorageEntitlement(values.data, readTiingoKey(Entry));
+  if (command === 'status' || command === 'schedule') {
+    const registry = openFeedCopyRegistry(values.data);
+    let hasPlan = false;
+    if (!registry.isDisabled() && feedPolicy.generation) {
+      const feedPlans = openPlannerStore(registry.registerSqlite('planner.sqlite'), openFeedPlanReceipts(registry));
+      try {
+        const symbols = WATCHLIST.filter(stock => stock.market === 'US').map(stock => stock.symbol);
+        hasPlan = !!feedPlans.latestFeedPlanEntry(londonDate(now()), feedPolicy.generation, symbols, now().toISOString(), 'scheduled');
+      } finally { feedPlans.close(); }
+    }
+    console.log(JSON.stringify({ source: 'tiingo', mode: config.mode, hasPlan, usDue: !registry.isDisabled() && !hasPlan && feedPlanningDue(config, now()), ukDue: false }));
+  } else if (command === 'run' || command === 'show') {
+    if (market !== 'us') throw new Error('Licensed feed planning supports US stocks only');
+    if (values['market-db']) throw new Error('Licensed feed planning does not read a broker market database');
+    {
+      const current = readFeedPolicy(values.data);
+      if (current.source !== 'tiingo' || !current.generation || current.generation !== feedPolicy.generation) throw new Error('Feed policy changed; retry after reviewing the current policy');
+      const registry = openFeedCopyRegistry(values.data);
+      if (registry.isDisabled()) throw new Error('Licensed feed copies are disabled after purge');
+      const feed = openRegisteredTiingoStore(registry);
+      let feedPlans: ReturnType<typeof openPlannerStore> | null = null;
+      try {
+        feedPlans = openPlannerStore(registry.registerSqlite('planner.sqlite'), openFeedPlanReceipts(registry));
+        let plan;
+        const sessionDay = londonDate(now());
+        if (command === 'show') {
+          plan = feedPlans.latestFeedPlanEntry(sessionDay, current.generation, [], now().toISOString())?.plan ?? null;
+          if (!plan) { console.log('No source-matched US plan is saved.'); }
+        } else {
+          if (trigger === 'scheduled' && (values.symbol || !feedPlanningDue(config, now()) || feedPlans.latestFeedPlanEntry(sessionDay, current.generation, WATCHLIST.filter(stock => stock.market === 'US').map(stock => stock.symbol), now().toISOString(), 'scheduled'))) {
+            throw new Error('Scheduled licensed US planning is not due');
+          }
+          const stocks = WATCHLIST.filter(stock => stock.market === 'US' && (!values.symbol || stock.symbol === values.symbol));
+          if (!stocks.length) throw new Error('No watched US stocks matched');
+          const at = now();
+          const barEnd = new Date(Math.floor(at.getTime() / 300_000) * 300_000);
+          const publicStore = openMarketStore(join(values.data, 'market.sqlite'));
+          let snapshots: ReturnType<typeof buildFeedSnapshot>[];
+          try { snapshots = stocks.map(stock => buildFeedSnapshot(feed, stock.symbol, at, barEnd, false, publicStore)); }
+          finally { publicStore.close(); }
+          if (snapshots.some(snapshot => !snapshot.planningReady)) throw new Error('Licensed feed data is incomplete or stale');
+          const apiKey = readAnthropicKey(Entry, process.env);
+          if (!apiKey) throw new Error('Anthropic credential is not configured');
+          const binding = readDeploymentBinding(values.data, 'anthropic-api', apiKey);
+          if (!binding) throw new Error('Anthropic account binding is not configured');
+          const riskStore = openRiskStore(join(values.data, 'risk.sqlite'));
+          let legacyPlans: ReturnType<typeof openPlannerStore> | null = null;
+          try {
+            legacyPlans = openPlannerStore(join(values.data, 'planner.sqlite'));
+            if (trigger === 'jev-escalation' && !admitEscalation(legacyPlans, riskConfig.maxEscalationsPerDay, at, 'Licensed feed signal').admitted) throw new Error('Jev escalation limit reached');
+            plan = await runSessionPlan({ config, llmConfig: config.mode === 'providers' ? loadLlmConfig(values['llm-config']) : undefined,
+              readLlmKey: credentialKeyReader(Entry), store: feedPlans, market: 'us', trigger, snapshots: [], now, date: sessionDay, apiKey,
+              spendCap: createSpendCap({ config: riskConfig, store: riskStore, now }),
+              licensedFeed: { binding, generation: current.generation, datasets: Object.keys(TIINGO_PRODUCTS) as FeedDataset[], snapshots } });
+          } finally { legacyPlans?.close(); riskStore.close(); }
+        }
+        if (plan) {
+          const name = `output/plan-${randomUUID()}.json`;
+          writeFileSync(registry.register(name), JSON.stringify(plan, null, 2), { encoding: 'utf8', flag: 'wx' });
+          console.log(`Licensed plan saved to registered copy ${name}.`);
+        }
+      } finally { feedPlans?.close(); feed.close(); }
+    }
+  } else throw new Error(`Unknown plan command: ${command}`);
+} else {
+const plannerStore = openPlannerStore(join(values.data, 'planner.sqlite'), undefined, feedPolicy.generation);
 const marketDbPath = values['market-db'] ?? join(values.data, 'market.sqlite');
 
 try {
@@ -160,3 +244,5 @@ try {
 } finally {
   plannerStore.close();
 }
+}
+} finally { lock.release(); }

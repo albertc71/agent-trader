@@ -1,6 +1,6 @@
 import type { JevScreener, NewsScreenInput, NewsScreenResult } from './client.ts';
 
-// Confusion counts and threshold-sweep calibration over recorded real watchlist items.
+// Confusion counts and threshold sweeps for labelled news-screening examples.
 
 export const DEFAULT_SWEEP_THRESHOLDS = [0.5, 0.6, 0.7, 0.8, 0.9] as const;
 

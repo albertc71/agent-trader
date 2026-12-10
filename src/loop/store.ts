@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS screened_filings (
   screened_at TEXT NOT NULL,
   PRIMARY KEY (accession, symbol)
 );
+CREATE TABLE IF NOT EXISTS screened_news_generation (generation TEXT NOT NULL, news_id INTEGER NOT NULL, symbol TEXT NOT NULL, screened_at TEXT NOT NULL, PRIMARY KEY (generation, news_id, symbol));
+CREATE TABLE IF NOT EXISTS screened_filings_generation (generation TEXT NOT NULL, accession TEXT NOT NULL, symbol TEXT NOT NULL, screened_at TEXT NOT NULL, PRIMARY KEY (generation, accession, symbol));
 CREATE TABLE IF NOT EXISTS pending_early_exits (
   london_date TEXT NOT NULL,
   symbol TEXT NOT NULL,
@@ -83,17 +85,19 @@ export function openLoopStore(dbPath: string) {
   const listEventsStmt = db.prepare('SELECT seq, at, kind, symbol, summary, detail FROM loop_events ORDER BY seq DESC LIMIT ?');
 
   return {
-    isNewsScreened(newsId: number, symbol: string): boolean {
-      return Boolean(hasNewsStmt.get(newsId, symbol));
+    isNewsScreened(newsId: number, symbol: string, generation?: string | null): boolean {
+      return generation ? Boolean(db.prepare('SELECT 1 FROM screened_news_generation WHERE generation = ? AND news_id = ? AND symbol = ?').get(generation, newsId, symbol)) : Boolean(hasNewsStmt.get(newsId, symbol));
     },
-    markNewsScreened(newsId: number, symbol: string, at: string) {
-      markNewsStmt.run(newsId, symbol, at);
+    markNewsScreened(newsId: number, symbol: string, at: string, generation?: string | null) {
+      if (generation) db.prepare('INSERT OR IGNORE INTO screened_news_generation VALUES (?, ?, ?, ?)').run(generation, newsId, symbol, at);
+      else markNewsStmt.run(newsId, symbol, at);
     },
-    isFilingScreened(accession: string, symbol: string): boolean {
-      return Boolean(hasFilingStmt.get(accession, symbol));
+    isFilingScreened(accession: string, symbol: string, generation?: string | null): boolean {
+      return generation ? Boolean(db.prepare('SELECT 1 FROM screened_filings_generation WHERE generation = ? AND accession = ? AND symbol = ?').get(generation, accession, symbol)) : Boolean(hasFilingStmt.get(accession, symbol));
     },
-    markFilingScreened(accession: string, symbol: string, at: string) {
-      markFilingStmt.run(accession, symbol, at);
+    markFilingScreened(accession: string, symbol: string, at: string, generation?: string | null) {
+      if (generation) db.prepare('INSERT OR IGNORE INTO screened_filings_generation VALUES (?, ?, ?, ?)').run(generation, accession, symbol, at);
+      else markFilingStmt.run(accession, symbol, at);
     },
     isEarlyExitSubmitted(day: string, symbol: string, positionId: number): boolean {
       return Boolean(hasExitStmt.get(day, symbol, positionId));

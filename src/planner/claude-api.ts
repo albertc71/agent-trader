@@ -2,6 +2,11 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { createSpendCap } from '../risk/spend.ts';
 import { costMicros, registeredRates, worstCaseCallMicros } from '../llm/models.ts';
 import type { ModelRates } from '../llm/models.ts';
+import { clearedFetch } from '../market/cleared-fetch.ts';
+import { isFeedClearanceError } from '../market/clearance.ts';
+import type { FeedDataset } from '../market/clearance.ts';
+import { requireBoundDeployment } from '../market/deployment-binding.ts';
+import type { BoundDeployment } from '../market/deployment-binding.ts';
 
 export type SpendCap = ReturnType<typeof createSpendCap>;
 
@@ -74,6 +79,7 @@ export interface ClaudeApiSendSpec {
   timeoutMs?: number;
   signal?: AbortSignal;
   createClient?: (apiKey: string) => MessagesClient;
+  licensed?: { binding: BoundDeployment; datasets: readonly FeedDataset[] };
 }
 
 export interface ClaudeApiResult {
@@ -93,15 +99,18 @@ export async function sendWithClaudeApi(spec: ClaudeApiSendSpec): Promise<Claude
     throw new ClaudeApiError('Anthropic API key is missing');
   }
   spec.signal?.throwIfAborted();
+  if (spec.licensed && spec.createClient) throw new ClaudeApiError('Licensed Claude cannot use a custom transport');
+  const binding = spec.licensed ? requireBoundDeployment(spec.licensed.binding, 'anthropic-api', spec.apiKey) : undefined;
   const maxMicros = worstCaseMicros(spec.model, spec.system, spec.request, spec.maxOutputTokens, spec.outputSchema);
   const reservation = spec.spendCap.reservePlanningCall(maxMicros, spec.purpose);
   if (!reservation.allowed || reservation.reservationId === null) {
     throw new SpendCapError(reservation.reason ?? 'AI daily spend cap reached');
   }
 
+  const guarded = spec.licensed && binding ? clearedFetch({ provider: 'anthropic-api', accountType: binding.accountType, accountEvidence: binding.accountEvidence, credential: { kind: 'bearer', key: spec.apiKey }, datasets: spec.licensed.datasets }) : undefined;
   const client = spec.createClient
     ? spec.createClient(spec.apiKey)
-    : new Anthropic({ apiKey: spec.apiKey, timeout: spec.timeoutMs ?? 120_000, maxRetries: 0 });
+    : new Anthropic({ apiKey: spec.apiKey, timeout: spec.timeoutMs ?? 120_000, maxRetries: 0, ...(guarded ? { fetch: guarded, logLevel: 'off' as const } : {}) });
 
   let settled = false;
   try {
@@ -157,10 +166,9 @@ export async function sendWithClaudeApi(spec: ClaudeApiSendSpec): Promise<Claude
       },
     };
   } catch (error) {
-    // A 4xx client/auth error (other than 408/429) was refused before billing, so release its reservation;
-    // any other failure leaves the reservation in place so unknown charges still count toward the cap.
+    // A local clearance refusal or a non-retryable 4xx did not incur a charge; unknown outcomes keep their reservation.
     const status = (error as { status?: unknown })?.status;
-    if (!settled && typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    if (!settled && (isFeedClearanceError(error) || (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429))) {
       spec.spendCap.settle(reservation.reservationId, 0);
     }
     throw error;

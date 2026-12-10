@@ -1,6 +1,6 @@
 // Builds the trading service the way npm start and the desktop app both run it: one engine lock per
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { claimStores } from '../environment.ts';
@@ -8,7 +8,8 @@ import type { Environment } from '../environment.ts';
 import { loadRealRiskConfig } from '../real/config.ts';
 import { openRealStore } from '../real/store.ts';
 import { parseCostQuote } from '../broker/adapters/etoro/broker.ts';
-import { DatabaseSync } from 'node:sqlite';
+import { acquireEngineLock, EngineLockedError } from './engine-lock.ts';
+import type { EngineLock } from './engine-lock.ts';
 import { Entry } from '@napi-rs/keyring';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
@@ -22,6 +23,18 @@ import { openJevStore } from '../jev/store.ts';
 import { createTradingService } from './service.ts';
 import { openLoopStore } from './store.ts';
 import { openMarketStore } from '../market/store.ts';
+import { readFeedPolicy } from '../market/feed-policy.ts';
+import { openFeedPlanReceipts } from '../market/feed-plan-receipts.ts';
+import { createTiingo, readTiingoKey } from '../market/tiingo.ts';
+import { openFeedCopyRegistry } from '../market/feed-copy-registry.ts';
+import { requireFeedStorageEntitlement } from '../market/feed-storage-entitlement.ts';
+import { openRegisteredTiingoStore } from '../market/tiingo-store.ts';
+import { createFeedScheduler } from '../market/feed-scheduler.ts';
+import { openRegisteredFeedScreenStore } from '../market/feed-screen-store.ts';
+import { readDeploymentBinding, hasTiingoStorageBinding } from '../market/deployment-binding-store.ts';
+import { TIINGO_PRODUCTS } from '../market/clearance.ts';
+import type { FeedDataset } from '../market/clearance.ts';
+import { WATCHLIST } from '../watchlist.ts';
 import { createEdgar, createSubmissionsGetter } from '../news/edgar.ts';
 import type { Edgar } from '../news/edgar.ts';
 import { createFinnhub, FINNHUB_HOST } from '../news/finnhub.ts';
@@ -38,54 +51,8 @@ import { loadLlmConfig } from '../llm/config.ts';
 import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
 import { credentialKeyReader } from '../llm/keys.ts';
 
-export class EngineLockedError extends Error {
-  readonly holderPid: number | null;
-  constructor(lockPath: string, holderPid: number | null, what = 'Another trading engine already runs on this data folder') {
-    super(`${what}: ${lockPath} is held by ${holderPid === null ? 'a process whose number could not be read' : `process ${holderPid}`}. Stop it before starting another.`);
-    this.holderPid = holderPid;
-  }
-}
-
-export interface EngineLock {
-  path: string;
-  release(): void;
-}
-
-// The lock is an exclusive SQLite transaction kept open on data/engine.lock. The operating system
-// drops the file lock when its holder exits, crashes included, so no lock outlives its engine and no
-// stale lock needs judging. A second taker fails at once (busy timeout 0) rather than waiting.
-// The holder's process number sits beside it in engine.lock.pid, written only while the lock is held
-// and removed before it is let go, so a refusal can name the holder.
-export function acquireEngineLock(dataDir: string, pid = process.pid): EngineLock {
-  const path = join(dataDir, 'engine.lock');
-  const pidPath = `${path}.pid`;
-  const db = new DatabaseSync(path, { timeout: 0 });
-  try {
-    db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;');
-  } catch (error) {
-    db.close();
-    if (!/locked|busy/i.test(error instanceof Error ? error.message : '')) throw error;
-    let holder: number | null = null;
-    try {
-      const text = readFileSync(pidPath, 'utf8').trim();
-      holder = /^\d+$/.test(text) ? Number(text) : null;
-    } catch {
-      holder = null;
-    }
-    throw new EngineLockedError(path, holder);
-  }
-  writeFileSync(pidPath, `${pid}\n`);
-  let held = true;
-  return {
-    path,
-    release() {
-      if (!held) return;
-      held = false;
-      rmSync(pidPath, { force: true });
-      try { db.exec('ROLLBACK'); } finally { db.close(); }
-    },
-  };
-}
+export { acquireEngineLock, EngineLockedError } from './engine-lock.ts';
+export type { EngineLock } from './engine-lock.ts';
 
 export interface RuntimeOptions {
   dataDir: string;
@@ -180,6 +147,15 @@ export async function createRuntime(options: RuntimeOptions) {
     claimStores([...STORES, ...(environment === 'real' ? ['real.sqlite'] : [])].map(name => join(dataDir, name)), owner);
     const realConfig = environment === 'real' ? loadRealRiskConfig(riskConfigPath) : null;
     const riskConfig = realConfig ? realConfig.risk : loadRiskConfig(riskConfigPath);
+    let policyUnreadable = false;
+    const feedPolicy = (() => {
+      try { return readFeedPolicy(dataDir); }
+      catch {
+        policyUnreadable = true;
+        log('Feed policy is unreadable; model calls and new buys are disabled.');
+        return { source: 'tiingo' as const, generation: null };
+      }
+    })();
     const plannerConfig = loadPlannerConfig(plannerConfigPath);
     // A refused config/llm.json stops the start rather than planning on routes nobody checked.
     const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig(llmConfigPath) : undefined;
@@ -208,11 +184,11 @@ export async function createRuntime(options: RuntimeOptions) {
       broker = createEtoroBroker({ send: createTransport({ environment, realOrdersArmed: armRealOrders }), vault, environment });
 
       try {
-        const finnhubKey = readFinnhubKey(Entry, process.env);
+        const finnhubKey = feedPolicy.source === 'legacy' ? readFinnhubKey(Entry, process.env) : null;
         if (finnhubKey) {
           finnhub = createFinnhub({ getJson: createJsonGetter({ hosts: [FINNHUB_HOST] }), key: finnhubKey });
         } else {
-          log('Finnhub key not configured; US news polling is skipped.');
+          log(feedPolicy.source === 'tiingo' ? 'Finnhub polling is disabled under the feed policy.' : 'Finnhub key not configured; US news polling is skipped.');
         }
       } catch {
         log('Finnhub key could not be read; US news polling is skipped.');
@@ -222,13 +198,17 @@ export async function createRuntime(options: RuntimeOptions) {
 
       try {
         const typesafeKey = readTypesafeKey(Entry, process.env);
-        if (typesafeKey) {
+        if (typesafeKey && feedPolicy.source === 'tiingo' && !policyUnreadable) {
+          const binding = readDeploymentBinding(dataDir, 'typesafe', typesafeKey);
+          if (binding) jevScreener = createJevScreener({ client: createJevClient({ apiKey: typesafeKey, licensed: { binding, datasets: Object.keys(TIINGO_PRODUCTS) as FeedDataset[] } }) });
+          else log('TypeSafe account binding is not configured; licensed Jev screening is unavailable.');
+        } else if (typesafeKey && feedPolicy.source === 'legacy') {
           jevScreener = createJevScreener({ client: createJevClient({ apiKey: typesafeKey }) });
         } else {
           log('TypeSafe key not configured; Jev fast-lane screening is skipped.');
         }
       } catch {
-        log('TypeSafe key could not be read; Jev fast-lane screening is skipped.');
+        log(feedPolicy.source === 'tiingo' ? 'Licensed Jev account binding is unavailable.' : 'TypeSafe key could not be read; Jev fast-lane screening is skipped.');
       }
 
       try {
@@ -241,13 +221,56 @@ export async function createRuntime(options: RuntimeOptions) {
     const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'));
     const marketStore = openMarketStore(join(dataDir, 'market.sqlite'));
     const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { recoverOwnBook: environment === 'real' });
-    const jevStore = openJevStore(join(dataDir, 'jev.sqlite'));
-    const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'));
+    const jevStore = openJevStore(join(dataDir, 'jev.sqlite'), feedPolicy.source === 'legacy' ? feedPolicy.generation : null);
+    const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'), undefined, feedPolicy.source === 'legacy' ? feedPolicy.generation : null);
     const loopStore = openLoopStore(join(dataDir, 'loop.sqlite'));
     const realStore = realConfig ? openRealStore(join(dataDir, 'real.sqlite')) : null;
+    let feedStore: ReturnType<typeof openRegisteredTiingoStore> | null = null;
+    let feedPlanStore: PlannerStore | null = null;
+    let feedScreens: ReturnType<typeof openRegisteredFeedScreenStore> | null = null;
+    let feedPlanning: Parameters<typeof createTradingService>[0]['feedPlanning'];
+    let feedScheduler: ReturnType<typeof createFeedScheduler> | undefined;
+    if (!fixturesPath && feedPolicy.source === 'tiingo' && !policyUnreadable) {
+      try {
+        const registry = openFeedCopyRegistry(dataDir);
+        const disabled = registry.isDisabled();
+        let key: string | null = null;
+        if (!disabled && hasTiingoStorageBinding(dataDir)) {
+          try { key = readTiingoKey(Entry); } catch { log('Tiingo key is unavailable; licensed feed polling is skipped.'); }
+        }
+        if (!disabled) {
+          requireFeedStorageEntitlement(dataDir, key);
+          if (!key) throw new Error('Tiingo key is not configured');
+          feedStore = openRegisteredTiingoStore(registry);
+          feedScheduler = createFeedScheduler({ feed: createTiingo({ key }), store: feedStore, stocks: WATCHLIST });
+          if (jevScreener) feedScreens = openRegisteredFeedScreenStore(registry);
+          feedPlanStore = openPlannerStore(registry.registerSqlite('planner.sqlite'), openFeedPlanReceipts(registry));
+          if (anthropicApiKey) {
+            const binding = readDeploymentBinding(dataDir, 'anthropic-api', anthropicApiKey);
+            if (binding) {
+              feedPlanning = { store: feedStore, plans: feedPlanStore, binding };
+            }
+          }
+        } else log('Licensed feed polling is disabled after purge.');
+      } catch {
+        // A feed initialization failure must not stop the broker protection lane.
+        try { feedScreens?.close(); } catch { log('Licensed screen store could not be closed.'); }
+        try { feedPlanStore?.close(); } catch { log('Licensed plan store could not be closed.'); }
+        try { feedStore?.close(); } catch { log('Licensed feed store could not be closed.'); }
+        feedScreens = null;
+        feedPlanStore = null;
+        feedPlanning = undefined;
+        feedScheduler = undefined;
+        feedStore = null;
+        log('Licensed feed polling is unavailable.');
+      }
+    }
     plannerStoreRef = plannerStore;
     const closeStores = () => {
       realStore?.close();
+      feedScreens?.close();
+      feedPlanStore?.close();
+      feedStore?.close();
       loopStore.close();
       plannerStore.close();
       jevStore.close();
@@ -278,6 +301,11 @@ export async function createRuntime(options: RuntimeOptions) {
         maxOrderCents,
         schedule,
         provenance: readProvenance(riskConfigPath, plannerConfigPath),
+        feedPolicy,
+        feedScheduler,
+        feedPlanning,
+        feedHistory: feedStore && feedPlanStore ? { store: feedStore, plans: feedPlanStore } : undefined,
+        feedScreens: feedScreens ?? undefined,
         clock: customClock,
         runPlanner: customRunPlanner,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
