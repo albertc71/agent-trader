@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { initializeLegacyStore } from '../environment.ts';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -64,8 +65,9 @@ export interface LoopEvent {
 export function openLoopStore(dbPath: string) {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-  db.exec(SCHEMA);
+  db.exec('PRAGMA busy_timeout = 5000;');
+  initializeLegacyStore(db, dbPath, SCHEMA);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
 
   const hasNewsStmt = db.prepare('SELECT 1 FROM screened_news WHERE news_id = ? AND symbol = ? LIMIT 1');
   const markNewsStmt = db.prepare('INSERT OR IGNORE INTO screened_news (news_id, symbol, screened_at) VALUES (?, ?, ?)');
