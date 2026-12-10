@@ -40,8 +40,11 @@ test('Approved offline paper plan: the local read command consumes recorded answ
       summary: [{ tag: 'NetLiquidation', value: '10000.00', currency: 'USD' }],
       positions: [{ contractId: 265598, units: 1, averageCost: 200 }],
     });
-    const order = spawnSync(process.execPath, ['scripts/ibkr-recorded-read.ts', '--input', path, '--order'], { encoding: 'utf8' });
-    assert.notEqual(order.status, 0);
+    const order = spawnSync(process.execPath, ['scripts/ibkr-recorded-read.ts', '--input', path, '--order'], { encoding: 'utf8', env: { SystemRoot: process.env.SystemRoot ?? '' } });
+    assert.equal(order.error, undefined);
+    assert.equal(order.signal, null);
+    assert.equal(order.status, 1);
+    assert.match(order.stderr, /ERR_PARSE_ARGS_UNKNOWN_OPTION.*Unknown option '--order'/);
     assert.equal(order.stdout, '');
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -31,3 +31,10 @@ test('Approved offline paper plan: account mismatches and incomplete callbacks f
   assert.throws(() => read([events[0], { ...events[1], tag: 'BuyingPower' }, events[2], events[3], events[4]], 'DU123456'), /Incomplete/);
   assert.throws(() => read([events[0], events[1], events[1], events[2], events[3], events[4]], 'DU123456'), /Incomplete/);
 });
+
+test('Approved offline paper plan: malformed callback and request fields do not become recorded results', () => {
+  const malformed = [events[0], events[1], { ...events[1], tag: 42 }, events[2], events[3], events[4]] as unknown as Parameters<typeof readRecordedAccount>[0];
+  assert.throws(() => read(malformed, 'DU123456'), /Invalid recorded account summary/);
+  assert.throws(() => readRecordedAccount(events, 'DU123456', { ...request, required: [{ tag: 42, currency: 'USD' }] } as unknown as typeof request), /Invalid recorded summary request/);
+  assert.throws(() => read([{ ...events[0], accountsList: 42 }, ...events.slice(1)] as unknown as Parameters<typeof readRecordedAccount>[0], 'DU123456'), /Invalid recorded account list/);
+});
