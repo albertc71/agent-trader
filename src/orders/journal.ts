@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { initializeLegacyStore } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
@@ -223,8 +224,9 @@ type OpenedFill = { price: number; units: number; conversion_rate: number; fees_
 // and the rest of a position eToro closed after the bot's own partial close. Demo does none of it.
 export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean } = {}) {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
-  db.exec(SCHEMA);
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+  initializeLegacyStore(db, path, SCHEMA);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   // Gives pre-key open subjects their eToro key, so a new intent for the same instrument finds them.
   // Payloads stay as they were saved; intentInstrument reads both spellings.
   db.exec('BEGIN IMMEDIATE');

@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { claimStore } from './environment.ts';
+import { readOps } from './ops/readings.ts';
+import { parseOpsConfig } from './ops/monitor.ts';
+import { openMarketStore } from './market/store.ts';
 
 test('Approved offline paper plan: legacy command boundaries refuse recorded IBKR stores', () => {
   const root = mkdtempSync(join(tmpdir(), 'ibkr-command-'));
@@ -12,12 +15,11 @@ test('Approved offline paper plan: legacy command boundaries refuse recorded IBK
     const cases: { file: string; args: (dir: string, db: string) => string[] }[] = [
       { file: 'orders.sqlite', args: dir => ['scripts/orders.ts', 'list', '--data', dir] },
       { file: 'risk.sqlite', args: dir => ['scripts/risk.ts', 'show', '--data', dir] },
-      { file: 'orders.sqlite', args: dir => ['scripts/ops.ts', 'status', '--data', dir] },
       { file: 'market.sqlite', args: (_dir, db) => ['scripts/market-poll.ts', '--db', db, '--broker-only'] },
       { file: 'market.sqlite', args: (_dir, db) => ['scripts/market-snapshot.ts', '--db', db] },
       { file: 'market.sqlite', args: (dir, db) => ['scripts/lab.ts', 'export-market', '--db', db, '--out', join(dir, 'out')] },
       { file: 'orders.sqlite', args: dir => ['scripts/lab.ts', 'parity', 'example', '--dataset', 'missing', '--data', dir] },
-      { file: 'market.sqlite', args: (dir, db) => ['scripts/plan.ts', 'status', '--data', dir, '--market-db', db] },
+      { file: 'market.sqlite', args: (dir, db) => ['scripts/plan.ts', 'run', '--data', dir, '--market-db', db, '--mode', 'jev-only', '--symbol', 'NOT_A_SYMBOL'] },
       { file: 'risk.sqlite', args: (_dir, db) => ['scripts/research.ts', 'run', '--dataset', 'missing', '--spend-ledger', db] },
     ];
     for (const [i, entry] of cases.entries()) {
@@ -34,6 +36,49 @@ test('Approved offline paper plan: legacy command boundaries refuse recorded IBK
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Approved offline paper plan: unreadable unused stores do not block legacy controls', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-controls-'));
+  try {
+    writeFileSync(join(dir, 'orders.sqlite'), 'not a database');
+    writeFileSync(join(dir, 'market.sqlite'), 'not a database');
+    for (const args of [
+      ['scripts/risk.ts', 'switch', 'on', '--data', dir],
+      ['scripts/risk.ts', 'flatten', 'on', '--data', dir],
+      ['scripts/ops.ts', 'status', '--data', dir],
+      ['scripts/plan.ts', 'show', '--data', dir],
+      ['scripts/plan.ts', 'schedule', '--data', dir],
+    ]) {
+      const result = spawnSync(process.execPath, args, { encoding: 'utf8', env: { SystemRoot: process.env.SystemRoot ?? '' } });
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, 0, result.stderr);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Approved offline paper plan: later Ops readings report a newly stamped foreign store', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-ops-'));
+  try {
+    const config = parseOpsConfig(JSON.parse(readFileSync('config/ops.json', 'utf8')));
+    assert.equal(readOps(dir, config, new Date('2026-12-09T15:00:00Z')).length, 0);
+    claimStore(join(dir, 'market.sqlite'), 'ibkr-recorded');
+    const failures = readOps(dir, config, new Date('2026-12-09T15:01:00Z'));
+    assert.ok(failures.some(failure => failure.check === 'unreadable' && failure.detail.includes('recorded IBKR engine')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Approved offline paper plan: either first store initialization prevents the other owner', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-init-'));
+  try {
+    const foreignFirst = join(dir, 'foreign.sqlite');
+    claimStore(foreignFirst, 'ibkr-recorded');
+    assert.throws(() => openMarketStore(foreignFirst), /recorded IBKR engine/);
+    const legacyFirst = join(dir, 'legacy.sqlite');
+    const legacy = openMarketStore(legacyFirst);
+    legacy.close();
+    assert.throws(() => claimStore(legacyFirst, 'ibkr-recorded'), /belongs to a Demo engine/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('Approved offline paper plan: a snapshot command refuses an explicitly named recorded IBKR database', () => {

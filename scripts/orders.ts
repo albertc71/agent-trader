@@ -11,7 +11,7 @@
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { refuseRecordedIbkrStores, storeOwner } from '../src/environment.ts';
+import { storeOwner } from '../src/environment.ts';
 import { openJournal, stuckReason } from '../src/orders/journal.ts';
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
@@ -20,7 +20,6 @@ const [command, ...rest] = positionals;
 
 // A Real folder's journal lists what its engine waits for, the rest of a split close included.
 const path = join(values.data, 'orders.sqlite');
-refuseRecordedIbkrStores([path]);
 const owner = storeOwner(path);
 const journal = openJournal(path, undefined, { recoverSaved: false, recoverOwnBook: owner === 'real' || owner === 'real-recorded' });
 try {

@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { initializeLegacyStore } from '../environment.ts';
 import { createHash } from 'node:crypto';
 import type { Candle, CandleInterval, Rate } from '../broker/adapter.ts';
 
@@ -286,7 +287,9 @@ const INTERVAL_MS: Record<CandleInterval, number> = {
 
 export function openMarketStore(path: string) {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+  initializeLegacyStore(db, path, SCHEMA);
+  db.exec('PRAGMA journal_mode = WAL;');
 
   function transaction<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE');
@@ -294,7 +297,6 @@ export function openMarketStore(path: string) {
   }
 
   transaction(() => {
-    db.exec(SCHEMA);
     const columns = (table: string) => db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; notnull: number }[];
     const has = (table: string, column: string) => columns(table).some(row => row.name === column);
     for (const table of ['rates', 'candles'] as const) {

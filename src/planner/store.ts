@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { initializeLegacyStore } from '../environment.ts';
 import { londonDate } from '../risk/store.ts';
 import { TIINGO_PRODUCTS } from '../market/clearance.ts';
 import type { FeedDataset } from '../market/clearance.ts';
@@ -36,8 +37,9 @@ export interface EscalationAdmission {
 
 export function openPlannerStore(path: string, receipts?: ReturnType<typeof openFeedPlanReceipts>, legacyGeneration?: string | null) {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-  db.exec(SCHEMA);
+  db.exec('PRAGMA busy_timeout = 5000;');
+  initializeLegacyStore(db, path, SCHEMA);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   if (legacyGeneration) db.prepare('INSERT OR IGNORE INTO legacy_plan_fences SELECT ?, COALESCE(MAX(seq), 0) FROM session_plans').run(legacyGeneration);
   const legacyFence = legacyGeneration ? (db.prepare('SELECT last_seq FROM legacy_plan_fences WHERE generation = ?').get(legacyGeneration) as { last_seq: number }).last_seq : 0;
 

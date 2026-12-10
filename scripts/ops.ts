@@ -10,11 +10,9 @@ import { parseArgs } from 'node:util';
 import { applyActions, assess, loadState, parseOpsConfig, saveState } from '../src/ops/monitor.ts';
 import { readOps } from '../src/ops/readings.ts';
 import { openRiskStore } from '../src/risk/store.ts';
-import { refuseRecordedIbkrStores } from '../src/environment.ts';
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   data: { type: 'string', default: 'data' }, config: { type: 'string', default: join('config', 'ops.json') }, every: { type: 'string', default: '60' } } });
-refuseRecordedIbkrStores(['risk.sqlite', 'market.sqlite', 'loop.sqlite', 'orders.sqlite'].map(name => join(values.data, name)));
 const config = parseOpsConfig(JSON.parse(readFileSync(values.config as string, 'utf8')));
 const statePath = join(values.data as string, 'ops-state.json');
 

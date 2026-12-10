@@ -109,6 +109,29 @@ export function storeOwner(path: string): string | null {
   }
 }
 
+export function assertLegacyStore(db: DatabaseSync, path: string): void {
+  const owner = stampOf(db);
+  if (owner === 'ibkr-recorded') throw new EnvironmentMismatchError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
+  if (owner !== null && owner !== 'real' && owner !== 'real-recorded') throw new EnvironmentMismatchError(`${path} has an unreadable store owner`);
+}
+
+export function initializeLegacyStore(db: DatabaseSync, path: string, schema: string): void {
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      assertLegacyStore(db, path);
+      db.exec(schema);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 export function refuseRecordedIbkrStores(paths: readonly string[]): void {
   for (const path of paths) {
     if (storeOwner(path) === 'ibkr-recorded') throw new EnvironmentMismatchError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
