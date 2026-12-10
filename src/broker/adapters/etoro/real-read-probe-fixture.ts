@@ -1,6 +1,6 @@
 import https from 'node:https';
 import childProcess from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { Transform } from 'node:stream';
 import { appendFileSync, renameSync, writeFileSync } from 'node:fs';
 import { scriptedRequest } from '../../test-request.ts';
@@ -18,6 +18,16 @@ const instruments: readonly (readonly [string, number])[] = [
 const trace = process.env.ETORO_PROBE_FIXTURE_TRACE;
 if (!trace) throw new Error('The offline probe fixture requires a trace path');
 const scenario = process.env.ETORO_PROBE_FIXTURE_CASE;
+const factoryTrace = process.env.ETORO_PROBE_FIXTURE_FACTORY;
+if (!factoryTrace) throw new Error('The offline probe fixture requires a factory trace');
+registerHooks({ resolve(specifier, context, nextResolve) {
+  if (specifier === '@napi-rs/keyring') {
+    appendFileSync(factoryTrace, 'KEYSTORE\n');
+    throw new Error('Credential store forbidden in the offline fixture');
+  }
+  return nextResolve(specifier, context);
+} });
+let startAcknowledged = scenario !== 'ack-barrier';
 let traceInput: ReturnType<typeof childProcess.spawn>['stdin'];
 let traceWriter: childProcess.ChildProcess | undefined;
 let resultWriter: childProcess.ChildProcess | undefined;
@@ -29,7 +39,7 @@ function interrupt() {
   }));
   void Promise.all(closed).then(() => process.exit(9));
 }
-if (scenario === 'trace-fail-after-entry' || scenario === 'trace-fail-after-first' || scenario === 'result-fail' || scenario === 'result-close-fail' || scenario === 'interrupt-before-start' || scenario === 'interrupt-after-start') {
+if (scenario === 'trace-fail-after-entry' || scenario === 'trace-fail-after-first' || scenario === 'result-fail' || scenario === 'result-close-fail' || scenario === 'interrupt-before-start' || scenario === 'interrupt-after-start' || scenario === 'ack-barrier') {
   const spawn = childProcess.spawn;
   function wrappedSpawn(command: string, args: readonly string[], options: childProcess.SpawnOptions): childProcess.ChildProcess {
     const actualArgs = scenario === 'result-close-fail' ? args.map(value => value.includes('CopyTo($file)')
@@ -39,7 +49,7 @@ if (scenario === 'trace-fail-after-entry' || scenario === 'trace-fail-after-firs
     if (args?.some(value => value.includes('$file.Flush($true)'))) {
       traceInput = child.stdin;
       traceWriter = child;
-      if ((scenario === 'interrupt-before-start' || scenario === 'trace-fail-after-entry') && child.stdout) {
+      if ((scenario === 'interrupt-before-start' || scenario === 'trace-fail-after-entry' || scenario === 'ack-barrier') && child.stdout) {
         // Hold the probe-entry acknowledgement so no request can race the interruption.
         let acknowledgements = 0;
         let pending = '';
@@ -51,9 +61,11 @@ if (scenario === 'trace-fail-after-entry' || scenario === 'trace-fail-after-firs
               const line = pending.slice(0, end + 1);
               pending = pending.slice(end + 1);
               acknowledgements++;
-              if (acknowledgements === 6) {
+              if (acknowledgements === 6 && scenario !== 'ack-barrier') {
                 if (scenario === 'interrupt-before-start') interrupt();
                 else child.kill();
+              } else if (acknowledgements === 7 && scenario === 'ack-barrier') {
+                setImmediate(() => { startAcknowledged = true; this.push(line); });
               } else this.push(line);
             }
             callback();
@@ -68,7 +80,7 @@ if (scenario === 'trace-fail-after-entry' || scenario === 'trace-fail-after-firs
   Object.defineProperty(childProcess, 'spawn', { value: wrappedSpawn, configurable: true, writable: true });
   syncBuiltinESMExports();
 }
-https.request = scriptedRequest(({ url, method, headers, body }) => {
+const scripted = scriptedRequest(({ url, method, headers, body }) => {
   if (scenario === 'trace-fail-after-first') traceInput?.destroy();
   if (scenario === 'result-fail') resultWriter?.kill();
   let protectedFromRename: boolean | undefined;
@@ -131,4 +143,9 @@ https.request = scriptedRequest(({ url, method, headers, body }) => {
     ], extra: PRIVATE_MARKER });
   }
   return refused(404);
-}).request;
+});
+Object.defineProperty(https, 'request', { value: (...args: unknown[]) => {
+  if (process.env.ETORO_REAL_READ_PUBLIC_KEY !== undefined || process.env.ETORO_REAL_READ_PRIVATE_KEY !== undefined) appendFileSync(factoryTrace, 'READ_ENV_RETAINED\n');
+  appendFileSync(factoryTrace, `FACTORY ${startAcknowledged ? 'ACKED' : 'UNACKED'}\n`);
+  return Reflect.apply(scripted.request, https, args);
+}, configurable: true, writable: true });

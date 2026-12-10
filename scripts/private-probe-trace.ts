@@ -4,6 +4,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { WATCHLIST } from '../src/watchlist.ts';
+import { checkPrivateParent, windowsCheckedClose, windowsCheckedOpen } from './private-probe-privacy.ts';
 
 export type TraceCode = 'ARGS_OK' | 'ARGS_REJECTED' | 'ARGS_HELP' | 'READ_PAIR_PRESENT' | 'READ_PAIR_UNUSABLE' |
   'PRIVATE_OUT_READY' | 'PRIVATE_OUT_REFUSED' | 'PROBE_ENTER' | 'OUTPUT_COMPLETE' | 'OUTPUT_FAILED';
@@ -18,18 +19,7 @@ export function privateProbePath(path: string): string {
   return join(parent, basename(path));
 }
 
-const windowsTrace = `
-$ErrorActionPreference = 'Stop'
-$file = [IO.File]::Open($env:AGENT_TRADER_PROBE_OUTPUT, 'CreateNew', 'ReadWrite', 'None')
-try {
-  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-  $acl = $file.GetAccessControl()
-  $sidType = [Security.Principal.SecurityIdentifier]
-  if ($acl.GetOwner($sidType).Value -ne $sid) { exit 1 }
-  $allowed = @($sid, 'S-1-5-18', 'S-1-5-32-544')
-  foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
-    if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $allowed) { exit 1 }
-  }
+const windowsTrace = `${windowsCheckedOpen}
   [Console]::WriteLine('ready')
   [Console]::Out.Flush()
   while ($null -ne ($line = [Console]::ReadLine())) {
@@ -39,13 +29,13 @@ try {
     [Console]::WriteLine('ok')
     [Console]::Out.Flush()
   }
-} finally { $file.Dispose() }
-`;
+${windowsCheckedClose}`;
 
 interface Sink { line(value: string): Promise<void>; close(): Promise<void> }
 
 async function openSink(path: string): Promise<Sink> {
   if (process.platform !== 'win32') {
+    checkPrivateParent(path);
     const fd = openSync(path, 'wx', 0o600);
     try {
       const stat = fstatSync(fd);
@@ -57,7 +47,7 @@ async function openSink(path: string): Promise<Sink> {
   if (!root) throw new Error('Windows ACL check unavailable');
   const child = spawn(join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', windowsTrace],
-    { env: { SystemRoot: root, AGENT_TRADER_PROBE_OUTPUT: path }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    { env: { SystemRoot: root, AGENT_TRADER_PROBE_OUTPUT: path, AGENT_TRADER_PROBE_PRIVATE_PARENT: '1' }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   let inputFailed = false;
   child.stdin.on('error', () => { inputFailed = true; });
   const exit = new Promise<number | null>(done => { child.once('error', () => done(null)); child.once('close', done); });

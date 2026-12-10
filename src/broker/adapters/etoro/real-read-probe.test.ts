@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -18,19 +18,22 @@ const preloader = new URL('./real-read-probe-fixture.ts', import.meta.url).href;
 type Report = Awaited<ReturnType<typeof probeRealAccount>>;
 type Trace = { origin: string; path: string; method: string; usedReadPair: boolean; body: unknown; protectedFromRename?: boolean };
 
-interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean; shared?: boolean; diagnostics?: boolean; existingDiagnostics?: boolean; outOverride?: 'same' | 'relative' | 'repository' }
+interface RunOptions { app?: boolean; user?: boolean; extra?: string[]; existing?: boolean; shared?: boolean; diagnostics?: boolean; existingDiagnostics?: boolean; outOverride?: 'same' | 'relative' | 'repository'; unsafeResultParent?: boolean; unsafeTraceParent?: boolean }
 
-function run(scenario: string, { app = true, user = true, extra = [], existing = false, shared = false, diagnostics = false, existingDiagnostics = false, outOverride }: RunOptions = {}) {
+function run(scenario: string, { app = true, user = true, extra = [], existing = false, shared = false, diagnostics = false, existingDiagnostics = false, outOverride, unsafeResultParent = false, unsafeTraceParent = false }: RunOptions = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'agent-trader-real-probe-'));
-  const out = join(folder, 'result.json');
+  const resultFolder = unsafeResultParent ? join(folder, 'unsafe-result') : folder;
+  const out = join(resultFolder, 'result.json');
   const tracePath = join(folder, 'trace.jsonl');
+  const factoryPath = join(folder, 'factory.txt');
   const diagnosticsPath = join(folder, 'diagnostics.txt');
   try {
+    if (unsafeResultParent) mkdirSync(resultFolder);
     if (existingDiagnostics) writeFileSync(diagnosticsPath, 'existing diagnostic');
     if (existing) writeFileSync(out, 'existing private result');
-    if (shared) {
+    if (shared || unsafeResultParent || unsafeTraceParent) {
       const icacls = join(process.env.SystemRoot!, 'System32', 'icacls.exe');
-      const grant = spawnSync(icacls, [folder, '/grant', '*S-1-1-0:(OI)(CI)(R)'], { encoding: 'utf8' });
+      const grant = spawnSync(icacls, [unsafeResultParent ? resultFolder : folder, '/grant', shared ? '*S-1-1-0:(OI)(CI)(R)' : '*S-1-1-0:(W)'], { encoding: 'utf8' });
       assert.ifError(grant.error);
       assert.equal(grant.status, 0, grant.stderr);
     }
@@ -48,6 +51,7 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
         } : {}),
         ETORO_PROBE_FIXTURE_CASE: scenario,
         ETORO_PROBE_FIXTURE_TRACE: tracePath,
+        ETORO_PROBE_FIXTURE_FACTORY: factoryPath,
         ETORO_PROBE_FIXTURE_OUTPUT: out,
         ETORO_PROBE_FIXTURE_DIAGNOSTICS: diagnostics ? diagnosticsPath : undefined,
       }, encoding: 'utf8', timeout: 30000,
@@ -58,7 +62,9 @@ function run(scenario: string, { app = true, user = true, extra = [], existing =
     const console = `${result.stdout}${result.stderr}`;
     assert.doesNotMatch(`${console}${file ?? ''}`, /PrivateAccountMarker|offline-(?:public|private)-read-key|3384520391|34529121|35156987|13902598|2038\.26|7\.343/);
     const diagnostic = existsSync(diagnosticsPath) ? readFileSync(diagnosticsPath, 'utf8') : null;
-    return { exit: result.status, trace, file, console, diagnostic };
+    const factory = existsSync(factoryPath) ? readFileSync(factoryPath, 'utf8') : '';
+    assert.doesNotMatch(factory, /KEYSTORE|READ_ENV_RETAINED/);
+    return { exit: result.status, trace, file, console, diagnostic, factory };
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
@@ -75,6 +81,27 @@ function assertTrace(trace: Trace[], instrumentIds: number[], steps: number) {
     instrumentIds.map(instrumentId => read('POST', costs, { action: 'open', transaction: 'buy', instrumentId,
       settlementType: 'real', orderType: 'mkt', leverage: 1, amount: 50, orderCurrency: 'usd' })),
   ));
+}
+
+function observedTotal(trace: string | null): number | null {
+  if (!trace || !trace.endsWith('\n')) return null;
+  const lines = trace.trimEnd().split('\n');
+  if (lines.shift() !== 'REAL_READ_DIAGNOSTICS_V1') return null;
+  const total = /^REQUEST_TOTAL (0|[1-9]\d*)$/.exec(lines.pop() ?? '');
+  if (!total || Number(total[1]) > watchlist.length + 2) return null;
+  const args = lines.shift();
+  if (args === 'ARGS_HELP' || args === 'ARGS_REJECTED') return lines.length === 0 && total[1] === '0' ? 0 : null;
+  if (args !== 'ARGS_OK') return null;
+  const pair = lines.shift();
+  if (pair === 'READ_PAIR_UNUSABLE') return lines.length === 0 && total[1] === '0' ? 0 : null;
+  if (pair !== 'READ_PAIR_PRESENT') return null;
+  const output = lines.shift();
+  if (output === 'PRIVATE_OUT_REFUSED') return lines.length === 0 && total[1] === '0' ? 0 : null;
+  if (output !== 'PRIVATE_OUT_READY' || lines.shift() !== 'PROBE_ENTER') return null;
+  const completion = lines.pop();
+  if (completion !== 'OUTPUT_COMPLETE' && completion !== 'OUTPUT_FAILED') return null;
+  if (lines.length !== Number(total[1])) return null;
+  return lines.every((line, i) => line === `REQUEST_START ${i + 1}`) ? lines.length : null;
 }
 
 // Intent: the Real read may use only its Read pair, with no order, Demo read, or repeated portfolio call.
@@ -194,6 +221,14 @@ test('Real read probe: ambiguous eligibility and refused or incomplete quotes le
   assert.equal('status' in saved.stocks[5].costs && saved.stocks[5].costs.status, 'quoted');
 });
 
+// Intent: dispatch must wait for the trace acknowledgement at the request factory boundary.
+test('Real read diagnostics: request factory waits for the start acknowledgement', { skip: process.platform !== 'win32' }, () => {
+  const held = run('ack-barrier', { diagnostics: true });
+  assert.equal(held.factory, 'FACTORY ACKED\n'.repeat(12));
+  assert.equal(held.exit, 0, held.console);
+  assertTrace(held.trace, eligibleIds, 2);
+});
+
 // Intent: the approved offline diagnostics record only acknowledged local starts and fixed stage codes.
 test('Real read diagnostics: bounded offline outcomes record exact stages and counts', () => {
   const header = 'REAL_READ_DIAGNOSTICS_V1\n';
@@ -201,8 +236,21 @@ test('Real read diagnostics: bounded offline outcomes record exact stages and co
     const result = run(scenario, { diagnostics: true });
     assert.equal(result.exit, exit, result.console);
     assert.equal(result.trace.length, expectedCount);
+    assert.equal(result.factory, 'FACTORY ACKED\n'.repeat(expectedCount));
+    if (scenario === 'success') {
+      assertTrace(result.trace, eligibleIds, 2);
+      assert.equal(result.console, '');
+      assert.equal(report(result.file).complete, true);
+    } else if (scenario === 'partial') {
+      assertTrace(result.trace, [1001, 1005, 1006, 2045, 2067, 2083], 2);
+      assert.equal(report(result.file).complete, false);
+    } else assertTrace(result.trace, [], 1);
     assert.equal(result.diagnostic, header + 'ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\n' +
       Array.from({ length: expectedCount }, (_, i) => `REQUEST_START ${i + 1}\n`).join('') + `OUTPUT_COMPLETE\nREQUEST_TOTAL ${expectedCount}\n`);
+    assert.equal(observedTotal(result.diagnostic), expectedCount);
+    assert.equal(observedTotal(null), null);
+    assert.equal(observedTotal(result.diagnostic!.slice(0, -1)), null);
+    assert.equal(observedTotal(result.diagnostic!.replace(`REQUEST_TOTAL ${expectedCount}`, 'REQUEST_TOTAL 0')), null);
   }
   for (let resolved = 0; resolved <= watchlist.length; resolved++) {
     const result = run(`resolved-${resolved}`, { diagnostics: true });
@@ -251,11 +299,13 @@ test('Real read diagnostics: bounded offline outcomes record exact stages and co
     assert.deepEqual(beforeStart.trace, []);
     assert.equal(beforeStart.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\n`);
     assert.doesNotMatch(beforeStart.diagnostic!, /REQUEST_TOTAL/);
+    assert.equal(observedTotal(beforeStart.diagnostic), null);
     const afterStart = run('interrupt-after-start', { diagnostics: true });
     assert.equal(afterStart.exit, 9);
     assertTrace(afterStart.trace, [], 1);
     assert.equal(afterStart.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\nREQUEST_START 1\n`);
     assert.doesNotMatch(afterStart.diagnostic!, /REQUEST_TOTAL/);
+    assert.equal(observedTotal(afterStart.diagnostic), null);
     for (const scenario of ['result-fail', 'result-close-fail']) {
       const failedResult = run(scenario, { diagnostics: true });
       assert.equal(failedResult.exit, 1);
@@ -263,9 +313,15 @@ test('Real read diagnostics: bounded offline outcomes record exact stages and co
       assert.equal(failedResult.diagnostic, header + 'ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_READY\nPROBE_ENTER\n' +
         Array.from({ length: 12 }, (_, i) => `REQUEST_START ${i + 1}\n`).join('') + 'OUTPUT_FAILED\nREQUEST_TOTAL 12\n');
     }
-    const unsafe = run('success', { diagnostics: true, shared: true });
+    const unsafe = run('success', { diagnostics: true, unsafeTraceParent: true });
     assert.equal(unsafe.exit, 1);
     assert.deepEqual(unsafe.trace, []);
+    assert.equal(unsafe.factory, '');
+    const unsafeResult = run('success', { diagnostics: true, unsafeResultParent: true });
+    assert.equal(unsafeResult.exit, 2);
+    assert.deepEqual(unsafeResult.trace, []);
+    assert.equal(unsafeResult.factory, '');
+    assert.equal(unsafeResult.diagnostic, `${header}ARGS_OK\nREAD_PAIR_PRESENT\nPRIVATE_OUT_REFUSED\nREQUEST_TOTAL 0\n`);
   }
   const occupied = run('success', { diagnostics: true, existingDiagnostics: true });
   assert.equal(occupied.exit, 1);
