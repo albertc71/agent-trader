@@ -1,0 +1,65 @@
+diff --git a/node_modules/rimraf/rimraf.js b/node_modules/rimraf/rimraf.js
+index e80dd10..56e855f 100644
+--- a/node_modules/rimraf/rimraf.js
++++ b/node_modules/rimraf/rimraf.js
+@@ -41,6 +41,19 @@ function defaults (options) {
+   options.glob = options.glob || defaultGlobOpts
+ }
+ 
++function normalizeGlobPattern (pattern) {
++  // glob 14 treats backslashes as escapes, so Windows path separators must be normalized.
++  return pattern.split(path.sep).join(path.posix.sep)
++}
++
++function normalizeGlobOptions (options) {
++  // glob 7 defaults to case-sensitive matching; only explicit nocase changes it.
++  var globOptions = Object.assign({}, options)
++  if (globOptions.nocase === undefined)
++    globOptions.nocase = false
++  return globOptions
++}
++
+ function rimraf (p, options, cb) {
+   if (typeof options === 'function') {
+     cb = options
+@@ -58,15 +71,19 @@ function rimraf (p, options, cb) {
+   var busyTries = 0
+   var errState = null
+   var n = 0
++  var pattern = normalizeGlobPattern(p)
+ 
+-  if (options.disableGlob || !glob.hasMagic(p))
++  if (options.disableGlob || !glob.hasMagic(pattern))
+     return afterGlob(null, [p])
+ 
+   options.lstat(p, function (er, stat) {
+     if (!er)
+       return afterGlob(null, [p])
+ 
+-    glob(p, options.glob, afterGlob)
++    glob.glob(pattern, normalizeGlobOptions(options.glob)).then(
++      function (results) { afterGlob(null, results) },
++      afterGlob
++    )
+   })
+ 
+   function next (er) {
+@@ -269,15 +286,16 @@ function rimrafSync (p, options) {
+   assert.equal(typeof options, 'object', 'rimraf: options should be object')
+ 
+   var results
++  var pattern = normalizeGlobPattern(p)
+ 
+-  if (options.disableGlob || !glob.hasMagic(p)) {
++  if (options.disableGlob || !glob.hasMagic(pattern)) {
+     results = [p]
+   } else {
+     try {
+       options.lstatSync(p)
+       results = [p]
+     } catch (er) {
+-      results = glob.sync(p, options.glob)
++      results = glob.sync(pattern, normalizeGlobOptions(options.glob))
+     }
+   }
+ 
