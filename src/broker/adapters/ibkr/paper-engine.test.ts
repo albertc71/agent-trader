@@ -58,6 +58,9 @@ test('Approved offline paper plan: the engine keeps its own folder, port, stores
   const demoStore = join(dir, 'demo-risk.sqlite');
   openRiskStore(demoStore).close();
   assert.throws(() => openRiskStore(demoStore, 'ibkr-recorded'), /belongs to a Demo engine/);
+  const realRecorded = join(dir, 'real-recorded-risk.sqlite');
+  claimStore(realRecorded, 'real-recorded');
+  assert.throws(() => openRiskStore(realRecorded, 'ibkr-recorded'), /belongs to a recorded Real engine/);
   assert.equal(new DatabaseSync(demoStore, { readOnly: true }).prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'store_environment'").get()!.n, 0);
 });
 
@@ -133,4 +136,21 @@ test('Approved offline paper plan: a filled buy becomes one journal-owned lot, r
   assert.equal(placed.at(-1)!.orders[0].totalQuantity, units);
   assert.ok(sale.orderId > parent.orderId);
   assert.equal(engine.parts.lots.bindings().length, 1);
+});
+
+test('Approved offline paper plan: a trusted execution Gateway later reports differently blocks the lot until a person looks', async t => {
+  const { engine, placed, state, managedAccounts } = engineIn(t, { summary: [{ tag: 'TotalCashValue', value: '99000.00', currency: 'USD' }] });
+  managedAccounts(ACCOUNT);
+  const { proposal, input } = ibkrInputs();
+  await engine.parts.risk.placeBuy(engine.parts.journal, engine.broker, proposal, input);
+  const parent = placed[0].orders[0];
+  const units = parent.totalQuantity;
+  const execution: IbExecution = { execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: units, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' };
+  state.statuses = [{ orderId: parent.orderId, permId: 7100, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 238.5 }];
+  state.executions = [execution];
+  await engine.broker.lookupOpen({ orderId: parent.orderId, instrument: proposal.instrument });
+  await engine.reconcile();
+  state.executions = [{ ...execution, shares: units - 1 }];
+  await assert.rejects(() => engine.broker.portfolio(), /changed since it was trusted/);
+  await assert.rejects(() => engine.reconcile(), /Trusted execution changed/);
 });
