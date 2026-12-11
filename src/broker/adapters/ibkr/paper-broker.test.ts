@@ -22,6 +22,9 @@ const exec = (patch: Partial<IbExecution>): IbExecution => ({ execId: '0000e0d5.
 // A status carries the identity Gateway reports with it; orders 100 and 103 are the buys, any other is a sell.
 const status = (patch: Partial<IbOrderStatus>): IbOrderStatus => ({ orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, clientId: 3, conId: 265598, account: ACCOUNT, action: [100, 103].includes(patch.orderId ?? 100) ? 'BUY' : 'SELL', ...patch });
 
+// A completed order is known by permanent id alone: the pinned decoder reads no order or client id for it.
+const completedRow = (patch: Partial<IbOrderStatus>): IbOrderStatus => { const { clientId: _client, ...rest } = status(patch); return { ...rest, orderId: 0, completed: true }; };
+
 function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified', baseCurrency = 'USD', path = ':memory:') {
   const standIn = createGatewayStandIn({ contracts: [AAPL, VOD], ...script });
   const session = createPaperSession(ACCOUNT);
@@ -63,7 +66,6 @@ test('Approved offline paper plan: no broker call reaches Gateway until this con
   assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), { state: 'pending', waitingForMarket: false });
 });
 
-// Review finding: a request that began on one connection kept going across awaits after a reconnect.
 test('Approved offline paper plan: a request ends when the connection changes between its steps and sends nothing', async () => {
   for (const [name, call] of [
     ['quoteCosts', 'whatIf'], ['portfolio', 'accountSummary'], ['eligibility', 'contractBySymbol'], ['lookupOpen', 'openOrderStatuses'], ['close', 'openOrderStatuses'], ['open', 'priceIncrements'],
@@ -168,7 +170,7 @@ test('Approved offline paper plan: Gateway order states map to terminal, partial
   assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: ibkrKey(4082345) }), { state: 'unknown' });
   set([status({ status: 'Submitted', filled: 0, remaining: 4, action: 'SELL' })], []);
   assert.deepEqual(await ask(), { state: 'unknown' });
-  set([], [exec({})], [status({ status: 'Filled' })]);
+  set([], [exec({})], [completedRow({ status: 'Filled' })]);
   assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100, fill: { price: 238.5, units: 4, at, conversionRate: 1, feesUsd: 1.4 } });
   // An order id nobody here sent is not this engine's, whatever Gateway says of it.
   assert.deepEqual(await t.broker.lookupOpen({ orderId: 555, instrument: order.instrument }), { state: 'unknown' });
@@ -208,6 +210,7 @@ test('Approved offline paper plan: a sale takes only the asked lot of a shared c
   t.state.statuses.push(status({ orderId: sale.orderId, permId: 7200, filled: 4, remaining: 0 }));
   const saleExec = exec({ orderId: sale.orderId, permId: 7200, execId: '0000e0d5.65a12400.01.01', side: 'SLD', shares: 4 });
   t.state.executions = [buyA, buyB, saleExec];
+  t.reconcile();
   assert.deepEqual(await t.broker.lookupClose(sale.orderId), { state: 'filled', positionId: 100, remainingUnits: 0, fill: { price: 238.5, units: 4, at: '2026-12-09T15:00:01.000Z', conversionRate: 1, feesUsd: 1.4 } });
   assert.equal(t.ledger.bindings().find(item => item.orderId === sale.orderId)?.side, 'SLD');
   // Orders and executions that are not this engine's sale are not answered as one.
@@ -400,7 +403,6 @@ async function heldLot() {
   return t;
 }
 
-// Review finding: a status that leaves out part of its identity, or names another client, was taken as ours.
 test('Approved offline paper plan: a status is this engine\'s order only when client, contract, account, side and any bound permanent id all agree', async () => {
   const t = await heldLot();
   const ask = () => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument });
@@ -418,8 +420,8 @@ test('Approved offline paper plan: a status is this engine\'s order only when cl
   t.state.statuses.push(status({}));
   assert.equal((await ask()).state, 'filled');
   // An open order of another client with our number does not hide our completed one.
-  t.state.statuses = [status({ clientId: 9, status: 'Submitted', filled: 0, remaining: 4 })];
-  t.state.completed = [status({})];
+  t.state.statuses = [status({ clientId: 9, permId: 7300, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.completed = [completedRow({})];
   assert.equal((await ask()).state, 'filled');
 });
 
@@ -452,7 +454,6 @@ test('Approved offline paper plan: a sale is not written for a lot whose reserva
   assert.throws(() => t.ledger.reserveSale('lot-100'), /already open/);
 });
 
-// Review finding: a stop reported Filled, whose fill is not yet among the executions, ended the close early.
 test('Approved offline paper plan: a protective order that reports a fill the executions do not show yet stops the sale and frees the lot', async () => {
   let t: ReturnType<typeof build>;
   t = build({ afterCall: call => {
@@ -472,7 +473,6 @@ test('Approved offline paper plan: a protective order that reports a fill the ex
   assert.equal(t.placed.at(-1)!.orders[0].totalQuantity, 2);
 });
 
-// Review finding: a filled buy was reported closed whenever any exit order of the lot was filled by bare id.
 test('Approved offline paper plan: a filled buy is reported closed only when the reconciled lot has nothing left, whether a stop or a sale took it', async () => {
   const t = await heldLot();
   const ask = () => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument });
@@ -486,7 +486,6 @@ test('Approved offline paper plan: a filled buy is reported closed only when the
   assert.equal((await ask()).state, 'filled-closed');
 });
 
-// Review finding: rows with a repeated execution id were dropped before they were compared with the first.
 test('Approved offline paper plan: an execution id reported again with different content is refused, whether first or later in the answer', async () => {
   const t = await heldLot();
   const again = exec({ shares: 3 });
@@ -497,4 +496,32 @@ test('Approved offline paper plan: an execution id reported again with different
   }
   t.state.executions = [exec({}), exec({})];
   assert.equal(t.reconcile(), 0);
+});
+
+test('Approved offline paper plan: a sale cancels nothing until the buy has ended and every protective order is corroborated as ours', async () => {
+  const rows = (patch: (list: IbOrderStatus[]) => IbOrderStatus[]) => patch([status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })]);
+  for (const [name, patch, message] of [
+    ['buy still working', (list: IbOrderStatus[]) => [{ ...list[0], status: 'Submitted' as const, filled: 0, remaining: 4 }, list[1], list[2]], /not confirmed that the buy ended/],
+    ['buy not listed', (list: IbOrderStatus[]) => [list[1], list[2]], /not confirmed that the buy ended/],
+    ['stop listed under another client', (list: IbOrderStatus[]) => [list[0], { ...list[1], clientId: 9 }, list[2]], /not corroborated/],
+    ['target on another contract', (list: IbOrderStatus[]) => [list[0], list[1], { ...list[2], conId: 1 }], /not corroborated/],
+  ] as const) {
+    const t = await heldLot();
+    t.state.statuses = rows(patch);
+    await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), message, name);
+    assert.deepEqual(t.cancelled, [], name);
+    assert.equal(t.placed.length, 1, name);
+  }
+});
+
+test('Approved offline paper plan: one execution id reported with different content is refused as a whole, and an exact repeat counts once', async () => {
+  const t = await heldLot();
+  t.state.executions = [exec({}), exec({})];
+  assert.equal(t.reconcile(), 0);
+  assert.equal((await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument })).state, 'filled');
+  for (const patch of [{ price: 239 }, { at: '2026-12-09T15:00:02Z' }, { commission: 9 }, { shares: 3 }]) {
+    t.state.executions = [exec({}), exec(patch)];
+    assert.throws(() => t.reconcile(), /different content/);
+    await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /different content/);
+  }
 });

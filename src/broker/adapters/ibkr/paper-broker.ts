@@ -4,7 +4,7 @@ import type { IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPric
 import { isGatewayStandIn } from './gateway-stand-in.ts';
 import { IBKR, IBKR_CAPABILITIES, IBKR_COSTS, ibkrContractId, ibkrKey } from './venue.ts';
 import { projectRecordedLots } from './execution-reconciliation.ts';
-import { bindOwnOrders, checkAgainstTrusted, isoExecutionTime, ownIntent, reconcileOwn, statusOf, TERMINAL } from './own-orders.ts';
+import { bindOwnOrders, checkAgainstTrusted, isoExecutionTime, ownIntent, reconcileOwn, statusOf, TERMINAL, validatedExecutions } from './own-orders.ts';
 import type { LotLedger } from './own-orders.ts';
 import type { OwnIntent } from './recorded-stores.ts';
 import type { PaperSession } from './paper-session.ts';
@@ -68,7 +68,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
       accountSummary: tags => read(gateway.accountSummary(tags)),
       openOrderStatuses: () => read(gateway.openOrderStatuses()),
       completedOrders: () => read(gateway.completedOrders()),
-      executions: () => read(gateway.executions()),
+      executions: () => read(gateway.executions().then(validatedExecutions)),
       priceIncrements: conId => read(gateway.priceIncrements(conId)),
       contract: conId => read(gateway.contract(conId)),
       contractBySymbol: symbol => read(gateway.contractBySymbol(symbol)),
@@ -93,8 +93,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
   async function allStatuses(r: Request): Promise<IbOrderStatus[]> {
     const open = await r.g.openOrderStatuses();
     const completed = await r.g.completedOrders();
-    const same = (a: IbOrderStatus, b: IbOrderStatus) => a.orderId === b.orderId && a.clientId === b.clientId;
-    return [...open, ...completed.filter(item => !open.some(other => same(other, item)))];
+    // A completed row repeats an open row of the same order when their permanent ids agree.
+    return [...open, ...completed.filter(item => !open.some(other => other.permId > 0 && other.permId === item.permId))];
   }
 
   // Lots come from the executions this app already trusted, never from a fresh Gateway answer alone:
@@ -172,8 +172,13 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
       case 'PendingSubmit': case 'PreSubmitted': case 'PendingCancel': case 'Submitted':
         return executed > 0 ? { state: 'partial' } : { state: 'pending', waitingForMarket: false };
       case 'Inactive': return executed > 0 ? { state: 'unknown' } : { state: 'rejected', executed: false };
-      case 'Cancelled': case 'ApiCancelled':
-        return executed > 0 ? { state: 'partial-terminal', orderId: expected.orderId, positionId: expected.orderId, ...(fill ? { fill } : {}) } : { state: 'cancelled', executed: false };
+      case 'Cancelled': case 'ApiCancelled': {
+        if (executed === 0) return { state: 'cancelled', executed: false };
+        // A partial buy whose shares were all sold since is closed, not partial.
+        const lot = (await lotsNow(r, statuses).catch(() => undefined))?.lots.find(item => item.lotId === intent.lotId);
+        if (lot && lot.bought > 0 && lot.remaining === 0) return { state: 'filled-closed', positionId: expected.orderId, ...(fill ? { fill } : {}) };
+        return { state: 'partial-terminal', orderId: expected.orderId, positionId: expected.orderId, ...(fill ? { fill } : {}) };
+      }
       case 'Filled': {
         // Closed only when the reconciled lot shows nothing left: an exit that filled in part, or a sale, ends
         // it just as a full stop does, and an exit not yet in the trusted ledger proves nothing.
@@ -209,11 +214,15 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
       // The protective orders go first so a sale and a stop cannot both sell the lot, and the sale waits
       // until Gateway has said each one ended.
       const guards = protective(opened.lotId);
-      for (const guard of guards) { r.check(); await gateway.cancel(guard.orderId); }
+      // Each child and the parent are corroborated before anything is cancelled, and the parent has to have ended.
+      const parentNow = statusOf(ledger, statuses, opened);
+      if (!parentNow || !TERMINAL.includes(parentNow.status)) throw new Error('IBKR has not confirmed that the buy ended');
+      const live = guards.filter(guard => { const status = statusOf(ledger, statuses, guard); if (!status) throw new Error('IBKR protective order is not corroborated'); return !TERMINAL.includes(status.status); });
+      for (const guard of live) { r.check(); await gateway.cancel(guard.orderId); }
       statuses = await allStatuses(r);
       const ended = [opened, ...guards].map(item => ({ item, status: statusOf(ledger, statuses, item) }));
       for (const { item, status } of ended) {
-        if (item.role !== 'open' && (!status || !TERMINAL.includes(status.status))) throw new Error('IBKR has not confirmed that the protective orders ended');
+        if (!status || !TERMINAL.includes(status.status)) throw new Error('IBKR has not confirmed that the protective orders ended');
       }
       // A protective order may have filled meanwhile: trust what Gateway now reports, then size from what is left.
       reconcileOwn(session.account, await r.g.executions(), ledger);
@@ -259,9 +268,12 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
       case 'Filled': {
         const opening = ledger.intents().find(item => item.lotId === intent.lotId && item.role === 'open');
         if (!opening || executed !== intent.units) return { state: 'unknown' };
+        // What is left of the lot comes from the reconciled ledger; a lot that cannot be read leaves it unknown.
+        const lot = (await lotsNow(r, statuses).catch(() => undefined))?.lots.find(item => item.lotId === intent.lotId);
+        if (!lot) return { state: 'unknown' };
         const contract = await r.g.contract(intent.contractId);
         const fill = contract ? fillOf(executions, contract) : undefined;
-        return { state: 'filled', positionId: opening.orderId, remainingUnits: 0, ...(fill ? { fill } : {}) };
+        return { state: 'filled', positionId: opening.orderId, remainingUnits: lot.remaining > 0 ? 1 as const : 0 as const, ...(fill ? { fill } : {}) };
       }
       default: return { state: 'unknown' };
     }
@@ -310,7 +322,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
       const { lots } = await lotsNow(r, statuses);
       // A buy still working holds its limit value, so the cash left is what a new order may spend.
       const heldOrders = ledger.intents()
-        .filter(item => item.role === 'open' && item.limitCents !== undefined && !TERMINAL.includes(statuses.find(status => status.orderId === item.orderId)?.status ?? 'PendingSubmit'))
+        .filter(item => item.role === 'open' && item.limitCents !== undefined && !TERMINAL.includes(statusOf(ledger, statuses, item)?.status ?? 'PendingSubmit'))
         .map(item => ({ orderId: item.orderId, cents: item.limitCents! }));
       const held = heldOrders.reduce((sum, item) => sum + item.cents, 0);
       const positions = lots.filter(lot => lot.remaining > 0).map(lot => {
@@ -333,9 +345,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
     // As far as Gateway's execution window reaches: a lot whose trusted executions are not all in the answer is left out.
     async closedPositions(since: string) {
       const r = begin();
-      const reported = await r.g.executions();
       const statuses = await allStatuses(r);
-      const { lots } = await lotsNow(r, statuses);
+      const { lots, executions: reported } = await lotsNow(r, statuses);
       const out = [];
       for (const lot of lots.filter(item => item.bought > 0 && item.remaining === 0)) {
         const bound = ledger.bindings().filter(item => item.lotId === lot.lotId);

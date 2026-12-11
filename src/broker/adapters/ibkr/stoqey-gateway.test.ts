@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NotSentError } from '../../errors.ts';
-import { assertPaperEndpoint, createPaperGatewayClient, createStoqeyGateway } from './stoqey-gateway.ts';
+import { assertPaperEndpoint, createPaperGatewayClient, createStoqeyGateway, planPlacement } from './stoqey-gateway.ts';
 import type { IbApiLike } from './stoqey-gateway.ts';
 
 const ACCOUNT = 'DU1234567';
@@ -29,8 +29,8 @@ function fakeApi(patch: Partial<IbApiLike> = {}, details: Record<string, unknown
     cancelPositions: () => { sent.push('cancelPositions'); },
     reqAllOpenOrders: () => { sent.push('reqAllOpenOrders'); later(() => { bus.emit('openOrder', 100, { conId: 265598 }, { clientId: 3, account: ACCOUNT, action: 'BUY' }, {}); bus.emit('openOrderEnd'); }); },
     reqCompletedOrders: () => { sent.push('reqCompletedOrders'); later(() => {
-      bus.emit('completedOrder', { conId: 265598 }, { orderId: 101, permId: 7101, clientId: 3, account: ACCOUNT, action: 'SELL', totalQuantity: 4, filledQuantity: 4 }, { status: 'Filled' });
-      bus.emit('completedOrder', { conId: 1 }, { orderId: 102, permId: 7102, clientId: 3, account: 'DU7654321', action: 'SELL', totalQuantity: 4, filledQuantity: 4 }, { status: 'Filled' });
+      bus.emit('completedOrder', { conId: 265598 }, { permId: 7101, account: ACCOUNT, action: 'SELL', totalQuantity: 4, filledQuantity: 4 }, { status: 'Filled' });
+      bus.emit('completedOrder', { conId: 1 }, { permId: 7102, account: 'DU7654321', action: 'SELL', totalQuantity: 4, filledQuantity: 4 }, { status: 'Filled' });
       bus.emit('completedOrdersEnd'); }); },
     reqExecutions: (id) => { sent.push('reqExecutions'); later(() => {
       bus.emit('commissionReport', { execId: '0000e0d5.65a12345.01.01', commission: 1.4, currency: 'USD' });
@@ -51,7 +51,7 @@ function fakeApi(patch: Partial<IbApiLike> = {}, details: Record<string, unknown
 
 async function ready(patch: Partial<IbApiLike> = {}, details: Record<string, unknown> = {}, timeoutMs = 200) {
   const t = fakeApi(patch, details);
-  const gateway = createStoqeyGateway(t.api, { account: ACCOUNT, writes: 'for-checks', timeoutMs });
+  const gateway = createStoqeyGateway(t.api, { account: ACCOUNT, timeoutMs });
   gateway.handshake();
   t.bus.emit('nextValidId', 100);
   await new Promise(resolve => setImmediate(resolve));
@@ -76,17 +76,21 @@ test('Approved offline paper plan: the SDK wrapper turns documented Gateway call
   assert.deepEqual(await gateway.executions(), [{ execId: '0000e0d5.65a12345.01.01', orderId: 100, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 4, price: 238.5, at: '2026-12-09T15:00:01.000Z', commission: 1.4, commissionCurrency: 'USD' }]);
   assert.deepEqual(await gateway.contract(265598), contract);
   assert.deepEqual(await gateway.priceIncrements(265598), [{ lowEdge: 0, increment: 0.01 }]);
-  bare.bus.emit('orderStatus', 100, 'Filled', 4, 0, 238.5, 7100);
-  bare.bus.emit('orderStatus', 101, 'SomethingNew', 0, 4, 0, 7101);
-  assert.deepEqual(await gateway.openOrderStatuses(), [{ orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, conId: 265598, clientId: 3, account: ACCOUNT, action: 'BUY' }]);
-  assert.deepEqual(await gateway.completedOrders(), [{ orderId: 101, permId: 7101, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 0, clientId: 3, conId: 265598, account: ACCOUNT, action: 'SELL' }]);
+  bare.bus.emit('orderStatus', 100, 'Filled', 4, 0, 238.5, 7100, 0, 238.5, 3, '', 0);
+  bare.bus.emit('orderStatus', 101, 'SomethingNew', 0, 4, 0, 7101, 0, 0, 3, '', 0);
+  // Another client's order 100 is a different order: its status never lands on this client's row.
+  bare.bus.emit('orderStatus', 100, 'Cancelled', 0, 4, 0, 7300, 0, 0, 9, '', 0);
+  assert.deepEqual(await gateway.openOrderStatuses(), [
+    { orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, conId: 265598, clientId: 3, account: ACCOUNT, action: 'BUY' },
+    { orderId: 100, permId: 7300, status: 'Cancelled', filled: 0, remaining: 4, avgFillPrice: 0, clientId: 9 },
+  ]);
+  assert.deepEqual(await gateway.completedOrders(), [{ orderId: 0, completed: true, permId: 7101, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 0, conId: 265598, account: ACCOUNT, action: 'SELL' }]);
   assert.equal(bare.sent.filter(item => item === 'cancelPositions').length, 1);
   bare.bus.emit('disconnected');
   await assert.rejects(() => gateway.nextOrderId(), NotSentError);
   assert.equal(await gateway.managedAccounts(), '');
 });
 
-// Review finding: a what-if used the request counter, which can equal a real order id.
 test('Approved offline paper plan: a what-if takes its order id from the same sequence as real orders and answers only to that id', async () => {
   const t = await ready();
   const base = { action: 'BUY' as const, orderType: 'LMT' as const, totalQuantity: 1, lmtPrice: 1, tif: 'IOC' as const, transmit: false, account: ACCOUNT, orderRef: 'w' };
@@ -146,7 +150,7 @@ test('Approved offline paper plan: the tick rule is the one Gateway pairs with t
 test('Approved offline paper plan: nothing is requested until Gateway has named exactly one paper account', async () => {
   for (const list of [undefined, 'U7654321', `${ACCOUNT},DU7654321`, '']) {
     const t = fakeApi();
-    const gateway = createStoqeyGateway(t.api, { account: ACCOUNT, writes: 'for-checks', timeoutMs: 20 });
+    const gateway = createStoqeyGateway(t.api, { account: ACCOUNT, timeoutMs: 20 });
     if (list !== undefined) t.bus.emit('managedAccounts', list);
     for (const call of [() => gateway.accountSummary(['x']), () => gateway.positions(), () => gateway.openOrderStatuses(), () => gateway.completedOrders(), () => gateway.executions(), () => gateway.contract(1), () => gateway.priceIncrements(1), () => gateway.cancel(1), () => gateway.nextOrderId()]) {
       await assert.rejects(call, NotSentError, String(list));
@@ -155,19 +159,42 @@ test('Approved offline paper plan: nothing is requested until Gateway has named 
   }
 });
 
-test('Approved offline paper plan: a placement sends only its last order to transmit, and a silent Gateway is an error not an empty answer', async () => {
-  const t = await ready({}, {}, 20);
+test('Approved offline paper plan: a placement plan needs reserved ids, one transmitting last order and the confirmed account, and consumes its reservation once', () => {
   const base = { action: 'BUY' as const, orderType: 'LMT' as const, totalQuantity: 1, lmtPrice: 1, tif: 'IOC' as const, account: ACCOUNT, orderRef: 'r' };
-  await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: 1, transmit: true }, { ...base, orderId: 2, transmit: true }]), NotSentError);
-  await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: 1, transmit: false }]), NotSentError);
-  await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: 1, transmit: true, account: 'DU7654321' }]), NotSentError);
-  assert.ok(!t.sent.some(item => item.startsWith('placeOrder')));
-  await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: 1, transmit: false }, { ...base, orderId: 2, transmit: true }]), /not reserved/);
-  const first = await t.gateway.nextOrderId();
-  await t.gateway.place(contract, [{ ...base, orderId: first, transmit: false }, { ...base, orderId: first + 1, transmit: true }]);
-  assert.deepEqual(t.sent.filter(item => item.startsWith('placeOrder')), [`placeOrder ${first} LMT false false`, `placeOrder ${first + 1} LMT true false`]);
+  const reserved = new Set([10, 11, 12]);
+  const pair = [{ ...base, orderId: 10, transmit: false }, { ...base, orderId: 11, transmit: true }];
+  assert.throws(() => planPlacement(ACCOUNT, [{ ...base, orderId: 10, transmit: true }, { ...base, orderId: 11, transmit: true }], reserved), NotSentError);
+  assert.throws(() => planPlacement(ACCOUNT, [{ ...base, orderId: 10, transmit: false }], reserved), NotSentError);
+  assert.throws(() => planPlacement(ACCOUNT, [{ ...pair[0], account: 'DU7654321' }, pair[1]], reserved), NotSentError);
+  assert.throws(() => planPlacement(ACCOUNT, [{ ...base, orderId: 99, transmit: false }, { ...base, orderId: 100, transmit: true }], reserved), /not reserved/);
+  assert.throws(() => planPlacement(ACCOUNT, [{ ...base, orderId: 10, transmit: false }, { ...base, orderId: 10, transmit: true }], reserved), NotSentError);
+  assert.deepEqual([...reserved], [10, 11, 12], 'a refused plan consumes nothing');
+  planPlacement(ACCOUNT, pair, reserved);
+  assert.deepEqual([...reserved], [12]);
+  assert.throws(() => planPlacement(ACCOUNT, pair, reserved), /not reserved/);
+});
+
+test('Approved offline paper plan: a silent Gateway is an error not an empty answer', async () => {
   const silent = await ready({ reqAllOpenOrders: () => {} }, {}, 20);
   await assert.rejects(() => silent.gateway.openOrderStatuses(), /timed out/);
+});
+
+test('Approved offline paper plan: nextValidId outside the order range is ignored so order ids never reach request ids', async () => {
+  const t = await ready();
+  for (const bad of [0, -5, 1.5, Number.NaN, 1_000_000_000, 4_000_000_000, 'x']) t.bus.emit('nextValidId', bad);
+  assert.equal(await t.gateway.nextOrderId(), 100);
+});
+
+test('Approved offline paper plan: an account change leaves a market-rule read refused so its late answer cannot serve the next read of that rule', async () => {
+  let asked = 0;
+  const t = await ready({ reqMarketRule: () => { asked += 1; } }, {}, 30);
+  const first = t.gateway.priceIncrements(265598).then(() => 'answered', (error: Error) => error.message);
+  await new Promise(resolve => setImmediate(resolve));
+  t.bus.emit('managedAccounts', ACCOUNT);
+  assert.match(await first, /account list changed/);
+  t.bus.emit('managedAccounts', ACCOUNT);
+  await assert.rejects(() => t.gateway.priceIncrements(265598), /did not finish/);
+  assert.equal(asked, 1);
 });
 
 test('Approved offline paper plan: only a loopback Gateway on a paper port is accepted, before the SDK object exists', () => {
@@ -191,12 +218,18 @@ test('Approved offline paper plan: the pinned @stoqey/ib 1.6.15 has every call a
     const child = fileURLToPath(new URL('./stoqey-sdk-child.ts', import.meta.url));
     const run = spawnSync('node', [child], { cwd: folder, encoding: 'utf8', env: { PATH: process.env.PATH ?? '' } });
     assert.equal(run.status, 0, run.stderr);
-    const seen = JSON.parse(run.stdout) as { connects: number; missingEvents: string[]; missingMethods: string[]; connected: boolean; answers: { managed: string; errorEnds: string }; refused: string; writeRefused: string };
+    const seen = JSON.parse(run.stdout) as { connects: number; missingEvents: string[]; missingMethods: string[]; connected: boolean; answers: { managed: string; errorEnds: string; open: unknown[]; completed: unknown[]; summary: unknown }; refused: string; writeRefused: string };
     assert.deepEqual([seen.connects, seen.connected, seen.missingEvents, seen.missingMethods], [0, false, [], []]);
     assert.equal(seen.answers.managed, ACCOUNT);
     assert.match(seen.answers.errorEnds, /IBKR error 200/);
     assert.match(seen.refused, /not a paper port/);
     assert.match(seen.writeRefused, /orders are off/);
+    // orderStatus carries its client id through the real decoder, and two orders sharing a number stay apart.
+    assert.deepEqual(seen.answers.open, [
+      { orderId: 100, clientId: 3, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, conId: 265598, account: ACCOUNT, action: 'BUY' },
+    ]);
+    assert.deepEqual(seen.answers.completed, [{ orderId: 0, completed: true, permId: 7101, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 0, conId: 265598, account: ACCOUNT, action: 'SELL' }]);
+    assert.deepEqual(seen.answers.summary, { account: ACCOUNT, cashDollars: 2500.5, positions: [{ conId: 265598, units: 4 }], workingOrders: 1, completedOrders: 1, executions: 0 });
   } finally { rmSync(folder, { recursive: true, force: true }); }
 });
 

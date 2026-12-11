@@ -50,21 +50,36 @@ const STATUSES: readonly string[] = ['PendingSubmit', 'PendingCancel', 'PreSubmi
 
 interface Waiter { handle(event: string, args: unknown[]): void; abort(error: Error): void }
 
-// account pins every request to the one paper account the engine expects. writes 'for-checks' lets an offline
-// check observe how a placement would be shaped; the application factory never sets it, so place and cancel
-// refuse at this boundary whatever the engine above does.
-export function createStoqeyGateway(api: IbApiLike, options: { account: string; timeoutMs?: number; writes?: 'refused' | 'for-checks' }): IbGateway & { handshake(): void } {
+// How many order ids one placement takes from the sequence: a parent and its two children.
+const ORDER_ID_STEP = 3;
+// Request ids start here, so no order id the sequence can hold reaches them.
+const REQUEST_ID_BASE = 1_000_000_000;
+
+// Checks the shape of a placement and spends each of its order ids once. Used by the gateway's place just
+// before it refuses, so the shape is tested without any path to the transport.
+export function planPlacement(mine: string, orders: readonly IbOrder[], reserved: Set<number>): void {
+  if (orders.length === 0 || orders[orders.length - 1].transmit !== true || orders.slice(0, -1).some(order => order.transmit)) throw new NotSentError('Only the last order of a placement transmits');
+  if (orders.some(order => order.account !== mine || order.whatIf)) throw new NotSentError('Order does not name the confirmed paper account');
+  if (orders.some(order => !reserved.has(order.orderId)) || new Set(orders.map(order => order.orderId)).size !== orders.length) throw new NotSentError('Order id was not reserved on this connection');
+  for (const order of orders) reserved.delete(order.orderId);
+}
+
+// account pins every request to the one paper account the engine expects. Placement and cancellation refuse
+// here whatever the engine above does: this wrapper has no path that sends either.
+export function createStoqeyGateway(api: IbApiLike, options: { account: string; timeoutMs?: number; reserved?: Set<number> }): IbGateway & { handshake(): void } {
   if (!isPaperAccountId(options.account)) throw new NotSentError('Expected account is not a paper account id');
   const timeoutMs = options.timeoutMs ?? 10_000;
   // Request ids live far above any order id, so one error id cannot belong to both.
-  let reqId = 1_000_000_000;
+  let reqId = REQUEST_ID_BASE;
   let epoch = 0;
-  const reserved = new Set<number>();
+  const reserved = options.reserved ?? new Set<number>();
   const poisoned = new Set<string>();
   let nextValid: number | null = null;
   let accounts = '';
-  let statuses = new Map<number, IbOrderStatus>();
-  const identities = new Map<number, Pick<IbOrderStatus, 'clientId' | 'conId' | 'account' | 'action'>>();
+  // An order is a (client, order number) pair; the number alone is reused across clients.
+  const keyOf = (clientId: number | undefined, orderId: number) => `${clientId}:${orderId}`;
+  let statuses = new Map<string, IbOrderStatus>();
+  const identities = new Map<string, Pick<IbOrderStatus, 'conId' | 'account' | 'action'>>();
   const reports = new Map<string, { commission: number | null; currency: string | null }>();
   const waiting = new Set<Waiter>();
   const disconnectListeners: (() => void)[] = [];
@@ -74,14 +89,18 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   // One path in for every event: the state handler runs first, then waiting requests see it.
   const listen = (event: string, handler: (...args: any[]) => void = () => {}) => api.on(event, (...args: unknown[]) => { handler(...args); emit(event, ...args); });
 
-  listen('nextValidId', (id: number) => { nextValid = nextValid === null ? id : Math.max(nextValid, id); });
-  listen('managedAccounts', (list: string) => { accounts = list; epoch += 1; poisoned.clear(); abortAll('IBKR account list changed during the request'); for (const item of accountListeners) item(list); });
+  // An id outside the order range could reach the request ids, so it is not taken.
+  listen('nextValidId', (id: number) => { if (Number.isSafeInteger(id) && id > 0 && id < REQUEST_ID_BASE - ORDER_ID_STEP) nextValid = nextValid === null ? id : Math.max(nextValid, id); });
+  // Only a disconnect resets the transport; an account change aborts waiting reads but leaves their kinds
+  // refused, since their old streams may still answer.
+  listen('managedAccounts', (list: string) => { accounts = list; epoch += 1; abortAll('IBKR account list changed during the request'); for (const item of accountListeners) item(list); });
   listen('disconnected', () => { nextValid = null; accounts = ''; epoch += 1; poisoned.clear(); reserved.clear(); reports.clear(); statuses = new Map(); identities.clear(); abortAll('IBKR connection ended during the request'); for (const item of disconnectListeners) item(); });
-  listen('orderStatus', (orderId: number, status: string, filled: number, remaining: number, avgFillPrice: number, permId: number) => {
-    if (STATUSES.includes(status)) statuses.set(orderId, { orderId, permId, status: status as IbOrderStatusName, filled, remaining, avgFillPrice });
+  // The pinned decoder gives orderStatus its client id as the ninth argument.
+  listen('orderStatus', (orderId: number, status: string, filled: number, remaining: number, avgFillPrice: number, permId: number, _parentId: number, _lastFill: number, clientId: number) => {
+    if (STATUSES.includes(status) && Number.isSafeInteger(clientId)) statuses.set(keyOf(clientId, orderId), { orderId, clientId, permId, status: status as IbOrderStatusName, filled, remaining, avgFillPrice });
   });
   listen('openOrder', (orderId: number, contract: { conId?: number }, order: { clientId?: number; account?: string; action?: string }) => {
-    identities.set(orderId, { conId: contract?.conId, clientId: order?.clientId, account: order?.account, action: order?.action === 'BUY' || order?.action === 'SELL' ? order.action : undefined });
+    identities.set(keyOf(order?.clientId, orderId), { conId: contract?.conId, account: order?.account, action: order?.action === 'BUY' || order?.action === 'SELL' ? order.action : undefined });
   });
   listen('commissionReport', (report: { execId?: string; commission?: number; currency?: string }) => {
     if (report.execId) reports.set(report.execId, { commission: Number.isFinite(report.commission) ? report.commission! : null, currency: report.currency ?? null });
@@ -127,7 +146,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     const guarded = async () => {
       if (asked !== epoch) throw new NotSentError('IBKR connection changed before the request started');
       if (poisoned.has(kind)) throw new NotSentError('An earlier IBKR read of this kind did not finish on this connection');
-      try { return await work(); } catch (error) { if (error instanceof Error && /timed out/.test(error.message)) poisoned.add(kind); throw error; }
+      try { return await work(); } catch (error) { if (error instanceof Error && /timed out|account list changed/.test(error.message)) poisoned.add(kind); throw error; }
     };
     const next = turn.then(guarded, guarded);
     turn = next.catch(() => {});
@@ -150,11 +169,11 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     lmtPrice: order.lmtPrice, auxPrice: order.auxPrice, tif: order.tif, transmit: order.transmit, account: order.account, orderRef: order.orderRef, whatIf: order.whatIf ?? false,
   });
   const apiContract = (contract: IbContract) => ({ conId: contract.conId, symbol: contract.symbol, currency: contract.currency, exchange: 'SMART', secType: 'STK' });
-  const statusList = (): IbOrderStatus[] => [...statuses.values()].map(status => ({ ...status, ...identities.get(status.orderId) }));
+  const statusList = (): IbOrderStatus[] => [...statuses.entries()].map(([key, status]) => ({ ...status, ...identities.get(key) }));
   // Order ids come from one sequence for every request that names an order, what-if included.
   const takeOrderId = (): number => {
     if (nextValid === null) throw new NotSentError('IBKR order id is not known on this connection');
-    const id = nextValid; nextValid += 3; for (let step = 0; step < 3; step++) reserved.add(id + step); return id;
+    const id = nextValid; nextValid += ORDER_ID_STEP; for (let step = 0; step < ORDER_ID_STEP; step++) reserved.add(id + step); return id;
   };
 
   return {
@@ -175,6 +194,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     },
     async positions() {
       const mine = account();
+      const asked = epoch;
       return serial('positions', async () => {
         try {
           const rows = await gather<{ account: string; conId: number; pos: number; avgCost: number }>(() => api.reqPositions(), (event, args, sink) => {
@@ -182,7 +202,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
             return event === 'positionEnd';
           });
           return rows.filter(row => row.account === mine);
-        } finally { api.cancelPositions(); }
+        } finally { if (asked === epoch) api.cancelPositions(); }
       });
     },
     async openOrderStatuses() {
@@ -197,10 +217,12 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
       return serial('completed', async () => {
         const rows = await gather<IbOrderStatus>(() => api.reqCompletedOrders(true), (event, args, sink) => {
           if (event === 'completedOrder') {
-            const contract = args[0] as { conId: number }, order = args[1] as { orderId: number; permId: number; clientId: number; account: string; action: string; totalQuantity: number; filledQuantity: number }, state = args[2] as { status: string };
+            // The pinned decoder reads no order id or client id for a completed order, so the row is known only
+            // by its permanent id; the broker matches it through the journal's binding.
+            const contract = args[0] as { conId: number }, order = args[1] as { permId: number; account: string; action: string; totalQuantity: number; filledQuantity: number }, state = args[2] as { status: string };
             const filled = Number(order.filledQuantity);
-            if (STATUSES.includes(state.status) && order.account === mine && (order.action === 'BUY' || order.action === 'SELL')) {
-              sink.push({ orderId: order.orderId, permId: order.permId, status: state.status as IbOrderStatusName, filled, remaining: Number(order.totalQuantity) - filled, avgFillPrice: 0, clientId: order.clientId, conId: contract.conId, account: order.account, action: order.action });
+            if (STATUSES.includes(state.status) && order.account === mine && (order.action === 'BUY' || order.action === 'SELL') && order.permId > 0) {
+              sink.push({ orderId: 0, completed: true, permId: order.permId, status: state.status as IbOrderStatusName, filled, remaining: Number(order.totalQuantity) - filled, avgFillPrice: 0, conId: contract.conId, account: order.account, action: order.action });
             }
           }
           return event === 'completedOrdersEnd';
@@ -224,6 +246,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     // The tick rule is the one Gateway pairs with the SMART route the orders use: validExchanges and
     // marketRuleIds are parallel lists, and anything missing, blank or ambiguous is refused.
     async priceIncrements(conId) {
+      const asked = epoch;
       const rows = await details({ conId });
       if (rows.length !== 1) throw new Error('IBKR gave no single contract for the market rule');
       const routes = String(rows[0].validExchanges ?? '').split(',').map((item: string) => item.trim());
@@ -231,10 +254,11 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
       const at = routes.indexOf('SMART');
       if (at < 0 || routes.lastIndexOf('SMART') !== at || routes.length !== rules.length || !/^[0-9]+$/.test(rules[at] ?? '')) throw new Error('IBKR gave no market rule for the SMART route');
       const ruleId = Number(rules[at]);
-      return gather<IbPriceIncrement>(() => api.reqMarketRule(ruleId), (event, args, sink) => {
+      if (asked !== epoch) throw new NotSentError('IBKR connection changed during the request');
+      return serial('marketRule', () => gather<IbPriceIncrement>(() => api.reqMarketRule(ruleId), (event, args, sink) => {
         if (event === 'marketRule' && args[0] === ruleId) for (const item of args[1] as { lowEdge: number; increment: number }[]) sink.push({ lowEdge: item.lowEdge, increment: item.increment });
         return event === 'marketRule' && args[0] === ruleId;
-      });
+      }));
     },
     async contract(conId) { const rows = await details({ conId }); return rows.length === 1 ? contractOf(rows[0]) : null; },
     async contractBySymbol(symbol) { const rows = await details({ symbol, secType: 'STK', currency: 'USD', exchange: 'SMART' }); return rows.length === 1 ? contractOf(rows[0]) : null; },
@@ -254,32 +278,28 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
       return quote;
     },
     async place(contract, orders) {
-      const mine = account();
-      if (options.writes !== 'for-checks') throw new NotSentError('IBKR orders are off at the SDK boundary');
-      if (orders.some(order => !reserved.has(order.orderId))) throw new NotSentError('Order id was not reserved on this connection');
-      if (orders.length === 0 || orders[orders.length - 1].transmit !== true || orders.slice(0, -1).some(order => order.transmit)) throw new NotSentError('Only the last order of a placement transmits');
-      if (orders.some(order => order.account !== mine || order.whatIf)) throw new NotSentError('Order does not name the confirmed paper account');
-      for (const order of orders) api.placeOrder(order.orderId, apiContract(contract), toApiOrder(order));
+      planPlacement(account(), orders, reserved);
+      throw new NotSentError('IBKR orders are off at the SDK boundary');
     },
     async whatIf(contract, order): Promise<IbWhatIf> {
       const mine = account();
       if (order.account !== mine) throw new NotSentError('Order does not name the confirmed paper account');
       const id = takeOrderId();
       let answer: IbWhatIf = { commission: null, commissionCurrency: null };
-      await gather<never>(() => api.placeOrder(id, apiContract(contract), toApiOrder({ ...order, orderId: id, whatIf: true, transmit: false })), (event, args) => {
+      const spare = [id, id + 1, id + 2];
+      try { await gather<never>(() => api.placeOrder(id, apiContract(contract), toApiOrder({ ...order, orderId: id, whatIf: true, transmit: false })), (event, args) => {
         if (event === 'openOrder' && args[0] === id) {
           const state = args[3] as { commission?: number; commissionCurrency?: string };
           answer = { commission: Number.isFinite(state.commission) && state.commission! < 1e300 ? state.commission! : null, commissionCurrency: state.commissionCurrency ?? null };
           return true;
         }
         return false;
-      }, [], [id]);
+      }, [], [id]); } finally { for (const item of spare) reserved.delete(item); }
       return answer;
     },
     async cancel(orderId) {
       account();
-      if (options.writes !== 'for-checks') throw new NotSentError('IBKR orders are off at the SDK boundary');
-      api.cancelOrder(orderId);
+      throw new NotSentError('IBKR orders are off at the SDK boundary');
     },
     onDisconnect(listener) { disconnectListeners.push(listener); },
     onManagedAccounts(listener) { accountListeners.push(listener); },

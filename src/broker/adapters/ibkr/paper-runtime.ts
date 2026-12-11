@@ -27,17 +27,19 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
   const now = options.now ?? (() => new Date());
   const log = options.log ?? (() => {});
   let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', readings: 'none', lastTickAt: null, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null };
+  // The connection the current readings came from; once it ends they are no longer current.
+  let publishedToken: number | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let running: Promise<void> | null = null;
 
   async function runTick(): Promise<void> {
     const at = now().toISOString();
+    publishedToken = null;
     const cleared = { readings: 'none' as const, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
     if (!engine.session.isConfirmed()) { status = { ...status, ...cleared, connection: 'unconfirmed', lastTickAt: at, error: null }; return; }
     try {
-      const added = await engine.reconcile();
-      const unresolved = await engine.settle();
-      const account = await engine.readAccount();
+      const { token, added, unresolved, account } = await engine.tick();
+      publishedToken = token;
       status = { ...status, connection: 'confirmed', readings: 'current', lastTickAt: at, cashCents: account.cashCents, heldOrders: account.heldOrders.length, unresolvedIntents: unresolved, positions: account.positions.length, trustedExecutionsAdded: status.trustedExecutionsAdded + added, error: null };
     } catch (error) {
       status = { ...status, ...cleared, connection: engine.session.isConfirmed() ? 'confirmed' : 'unconfirmed', lastTickAt: at, error: error instanceof Error ? error.message : 'unreadable' };
@@ -51,7 +53,10 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
   return Object.freeze({
     engine,
     tick,
-    status: (): IbkrPaperStatus => ({ ...status }),
+    status: (): IbkrPaperStatus => {
+      if (publishedToken !== null && !engine.session.isCurrent(publishedToken)) return { ...status, connection: 'unconfirmed', readings: 'none', cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
+      return { ...status };
+    },
     start() { if (!timer) timer = setInterval(() => { void tick(); }, options.intervalMs ?? 60_000); },
     async stop() { if (timer) clearInterval(timer); timer = null; await running; engine.close(); },
   });

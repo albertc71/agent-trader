@@ -32,6 +32,7 @@ export function createPaperSession(expectedAccount: string) {
       if (!confirmed) throw new NotSentError('IBKR paper account identity is not confirmed on this connection');
       return epoch;
     },
+    isCurrent: (token: number): boolean => confirmed && token === epoch,
     assertCurrent(token: number): void {
       if (!confirmed || token !== epoch) throw new NotSentError('IBKR connection changed during the request');
     },

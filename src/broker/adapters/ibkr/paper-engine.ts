@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { claimStores } from '../../../environment.ts';
+import { claimStores, storeOwner } from '../../../environment.ts';
 import { acquireEngineLock } from '../../../loop/engine-lock.ts';
 import { NotSentError } from '../../errors.ts';
 import { openJournal } from '../../../orders/journal.ts';
@@ -11,7 +11,7 @@ import { createSpendCap } from '../../../risk/spend.ts';
 import { openRiskStore } from '../../../risk/store.ts';
 import type { IbContract, IbGateway, IbOrder, IbOrderStatus } from './gateway.ts';
 import { isGatewayStandIn } from './gateway-stand-in.ts';
-import { bindOwnOrders, reconcileOwn } from './own-orders.ts';
+import { bindOwnOrders, reconcileOwn, statusOf, validatedExecutions } from './own-orders.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER } from './paper-broker.ts';
 import { createPaperSession } from './paper-session.ts';
 import { isFreshIbkrAsk } from './quote-freshness.ts';
@@ -72,6 +72,9 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
   const { dataDir, clientId } = options;
   const gateway = fenceWrites(options.gateway);
   const now = options.now ?? (() => new Date());
+  // Inputs are judged before any file is created or stamped.
+  const session = createPaperSession(options.account);
+  const config = loadRiskConfig(options.riskConfigPath ?? DEFAULT_CONFIG_PATH);
   mkdirSync(dataDir, { recursive: true });
   const owner = IBKR_PAPER_DEFAULTS.owner;
   const paths = ['orders.sqlite', 'risk.sqlite', 'lots.sqlite'].map(name => join(dataDir, name));
@@ -80,15 +83,17 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
   const lock = acquireEngineLock(dataDir);
   const opened: { close(): void }[] = [{ close: () => lock.release() }];
   try {
-    const others = readdirSync(dataDir).filter(name => name.endsWith('.sqlite')).map(name => join(dataDir, name)).filter(path => !paths.includes(path));
-    claimStores([...paths, ...others], owner);
-    const session = createPaperSession(options.account);
+    // Other databases in the folder are looked at, never stamped: one that is not this engine's own refuses the folder.
+    for (const path of readdirSync(dataDir).filter(name => name.endsWith('.sqlite')).map(name => join(dataDir, name)).filter(item => !paths.includes(item))) {
+      const found = storeOwner(path);
+      if (found !== null && found !== owner) throw new Error(`${path} belongs to a ${found === 'demo' ? 'Demo' : found} engine and this folder is not its own`);
+    }
+    claimStores(paths, owner);
     options.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
     options.gateway.onDisconnect(() => session.onDisconnect());
     const journal = openJournal(paths[0], now, { owner }); opened.push(journal);
     const riskStore = openRiskStore(paths[1], owner); opened.push(riskStore);
     const lots = openRecordedJournal(paths[2]); opened.push(lots);
-    const config = loadRiskConfig(options.riskConfigPath ?? DEFAULT_CONFIG_PATH);
     const risk = createRiskEngine({ config, store: riskStore, haltFile: join(dataDir, 'HALT'), now });
     const spend = createSpendCap({ config, store: riskStore, now });
     const ledger = asLotLedger(lots);
@@ -104,6 +109,9 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       if (proposal.side !== 'buy') return refuse('IBKR paper engine only buys');
       if (!askGate(context.ask, now().getTime()) || context.ask.sourceTimeMs === null) return refuse('IBKR ask is not verified fresh');
       const token = session.begin();
+      // The write goes only through this broker view: it re-checks the buy's own connection token just before
+      // the broker starts its request, so a reconnect since the reads above cannot slip through.
+      const pinned = { ...broker, open: (...args: Parameters<typeof broker.open>) => { session.assertCurrent(token); return broker.open(...args); } } as typeof broker;
       const step = async <T>(work: Promise<T>): Promise<T> => { session.assertCurrent(token); const value = await work; session.assertCurrent(token); return value; };
       const [eligibility] = await step(broker.eligibility([proposal.symbol]));
       const contract = await step(gateway.contractBySymbol(proposal.symbol));
@@ -115,20 +123,27 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       // The quote belongs to the contract Gateway resolved for this symbol, which is the proposal's instrument.
       if (context.conId !== contract.conId || ibkrContractId(proposal.instrument) !== contract.conId) return refuse('IBKR quote is not for this stock');
       // Cash holds and exposure are complete only when every working order and every position is this journal's own.
-      const ownOrders = new Set(ledger.intents().map(item => `${item.clientId}:${item.orderId}`));
-      if (working.some(item => !ownOrders.has(`${item.clientId}:${item.orderId}`))) return refuse('IBKR has working orders this journal did not send');
-      const ownLots = new Set(portfolio.positions.map(item => item.instrument));
-      if (positions.some(item => item.account === options.account && item.pos !== 0 && !ownLots.has(ibkrKeyOf(item.conId)))) return refuse('IBKR holds a position this journal did not open');
+      // An order is the journal's own only by the full identity of one of its intents, never a bare number.
+      const ownMatches = (item: IbOrderStatus) => ledger.intents().some(intent => statusOf(ledger, [item], intent) !== undefined);
+      if (working.some(item => !ownMatches(item))) return refuse('IBKR has working orders this journal did not send');
+      const ownLots = new Map(portfolio.positions.map(item => [item.instrument, item.units]));
+      const here = positions.filter(item => item.account === options.account && item.pos !== 0);
+      if (here.some(item => !ownLots.has(ibkrKeyOf(item.conId)))) return refuse('IBKR holds a position this journal did not open');
+      // The journal's units and the venue's must agree for every lot, or the exposure is not known.
+      if (portfolio.positions.some(item => here.find(row => ibkrKeyOf(row.conId) === item.instrument)?.pos !== item.units)) return refuse('IBKR position units differ from this journal');
       if (!eligibility.canOpen || eligibility.minimumCents === null || !Number.isSafeInteger(eligibility.minimumCents) || eligibility.minimumCents < 0 ||
           eligibility.maxUnits === null || !Number.isSafeInteger(eligibility.maxUnits) || eligibility.maxUnits < 1 || eligibility.maxUnits > MAX_UNITS_PER_ORDER) return refuse('IBKR eligibility is not usable');
       const net = summary.filter(row => row.tag === 'NetLiquidation' && row.currency === 'USD');
       const equity = net.length === 1 ? Number(net[0].value) : NaN;
       if (!Number.isFinite(equity) || equity <= 0) return refuse('IBKR account equity is not readable in dollars');
       const held = [];
+      // Held lots are valued at a live mark, as Demo values them, never at what they cost.
       for (const position of portfolio.positions) {
-        const row = positions.find(item => item.account === options.account && ibkrKeyOf(item.conId) === position.instrument);
-        if (!row) return refuse('IBKR position value is not readable');
-        held.push({ positionId: position.positionId, instrument: position.instrument, symbol: String(position.instrument), valueCents: Math.round(Math.abs(row.pos * row.avgCost) * 100) });
+        const row = here.find(item => ibkrKeyOf(item.conId) === position.instrument)!;
+        const mark = await step(gateway.quote(row.conId));
+        const price = mark.ask !== null && mark.ask > 0 ? mark.ask : mark.bid;
+        if (mark.marketDataType !== 1 || price === null || !(price > 0)) return refuse('IBKR has no live mark for a held position');
+        held.push({ positionId: position.positionId, instrument: position.instrument, symbol: String(position.instrument), valueCents: Math.round(Math.abs(row.pos * price) * 100) });
       }
       const input = {
         account: { at: now().toISOString(), equityCents: Math.floor(equity * 100), cashCents: portfolio.cashCents, heldOrders: portfolio.heldOrders, positions: held },
@@ -139,16 +154,18 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
           eligibility: { instrument: proposal.instrument, minimumCents: eligibility.minimumCents, maxUnits: eligibility.maxUnits, fractionalUnits: false },
         },
       };
-      return { admitted: true as const, ...(await risk.placeBuy(journal, broker, proposal, input)) };
+      return { admitted: true as const, ...(await risk.placeBuy(journal, pinned, proposal, input)) };
     }
 
     // Trusts the executions of this engine's own orders that Gateway reports, so lots and sales read them.
-    async function reconcile(): Promise<number> {
-      const token = session.begin();
+    async function reconcile(pinnedToken?: number): Promise<number> {
+      const token = pinnedToken ?? session.begin();
       const open = await gateway.openOrderStatuses();
+      session.assertCurrent(token);
       const completed = await gateway.completedOrders();
-      const statuses: IbOrderStatus[] = [...open, ...completed.filter(item => !open.some(other => other.orderId === item.orderId && other.clientId === item.clientId))];
-      const executions = await gateway.executions();
+      session.assertCurrent(token);
+      const statuses: IbOrderStatus[] = [...open, ...completed.filter(item => !open.some(other => other.permId > 0 && other.permId === item.permId))];
+      const executions = validatedExecutions(await gateway.executions());
       session.assertCurrent(token);
       bindOwnOrders(ledger, statuses);
       return reconcileOwn(options.account, executions, ledger);
@@ -158,11 +175,24 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     // intent to what the lookups now say. Returns how many intents are still unresolved.
     async function settle(): Promise<number> { return (await journal.reconcile(broker)).length; }
 
+    // One tick under one connection token: every step starts only while it stands, and the result is handed
+    // back with the token so a caller publishes it only while the same connection still stands.
+    async function tick() {
+      const token = session.begin();
+      const added = await reconcile(token);
+      session.assertCurrent(token);
+      const unresolved = await settle();
+      session.assertCurrent(token);
+      const account = await broker.portfolio();
+      session.assertCurrent(token);
+      return { token, added, unresolved, account };
+    }
+
     // The account as the engine's own broker reads it: cash less working buys, and the lots this journal owns.
     const readAccount = () => broker.portfolio();
 
     return Object.freeze({
-      session, buy, reconcile, settle, readAccount, spend,
+      session, buy, reconcile, settle, tick, readAccount, spend,
       // Simulated writes and the engine's raw parts exist only over a stand-in gateway, for checks.
       standIn: isGatewayStandIn(options.gateway) ? Object.freeze({ broker, risk, journal, riskStore, lots, config }) : null,
       close: () => { for (const item of opened.splice(0).reverse()) item.close(); },

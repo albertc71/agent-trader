@@ -28,6 +28,9 @@ export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitte
 // Identity fields come from the order's own report (openOrder, completedOrder); orderStatus alone carries none.
 export interface IbOrderStatus {
   orderId: number;
+  // A completed order arrives with no order id or client id (the pinned decoder reads none): it is known by
+  // its permanent id, which the journal binds from an open order's report.
+  completed?: true;
   clientId?: number;
   conId?: number;
   account?: string;

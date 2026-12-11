@@ -22,7 +22,6 @@ function runtimeIn(t: { after(fn: () => void): void }, scriptInput: Parameters<t
   return { runtime, ...standIn };
 }
 
-// Review request: the engine runs as a loop, driven by the stand-in gateway, with orders still refused.
 test('Approved offline paper plan: the reconcile loop reads nothing until the paper account is confirmed, then trusts only its own executions', async t => {
   const { runtime, calls, managedAccounts, state, disconnect } = runtimeIn(t);
   await runtime.tick();
@@ -38,6 +37,8 @@ test('Approved offline paper plan: the reconcile loop reads nothing until the pa
   await runtime.tick();
   assert.deepEqual({ ...runtime.status(), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 100_000, heldOrders: 0, unresolvedIntents: 0, positions: 1, trustedExecutionsAdded: 1, error: null });
   disconnect();
+  // Before any further tick, the old connection's figures are no longer served as current.
+  assert.deepEqual([runtime.status().connection, runtime.status().readings, runtime.status().cashCents, runtime.status().positions], ['unconfirmed', 'none', null, 0]);
   const before = calls.length;
   await runtime.tick();
   assert.equal(runtime.status().connection, 'unconfirmed');

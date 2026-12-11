@@ -16,6 +16,8 @@ export function createGatewayStandIn(script: {
   executions?: IbExecution[];
   summary?: IbAccountRow[];
   positions?: Awaited<ReturnType<IbGateway['positions']>>;
+  // Marks by contract id, as a market-data snapshot would give them; a contract with none answers empty.
+  quotes?: Record<number, IbQuote>;
   whatIf?: IbWhatIf;
   nextId?: number;
   placeFails?: Error;
@@ -41,7 +43,7 @@ export function createGatewayStandIn(script: {
     async priceIncrements() { return note('priceIncrements', script.increments ?? [{ lowEdge: 0, increment: 0.01 }]); },
     async contract(conId) { return note('contract', contracts.find(item => item.conId === conId) ?? null); },
     async contractBySymbol(symbol) { return note('contractBySymbol', contracts.find(item => item.symbol === symbol) ?? null); },
-    async quote(conId): Promise<IbQuote> { return note('quote', { conId, ask: null, bid: null, marketDataType: null, tickType: null, sourceTimeMs: null }); },
+    async quote(conId): Promise<IbQuote> { return note('quote', script.quotes?.[conId] ?? { conId, ask: null, bid: null, marketDataType: null, tickType: null, sourceTimeMs: null }); },
     async place(contract, orders) {
       if (script.placeFails) { calls.push('place'); throw script.placeFails; }
       placed.push({ contract, orders: [...orders] });

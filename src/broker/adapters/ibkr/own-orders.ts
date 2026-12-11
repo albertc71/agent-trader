@@ -28,17 +28,35 @@ export const TERMINAL = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'];
 // A status is this app's own order only when a durable intent names it and every identity field Gateway
 // reported agrees with the intent: client, instrument, account and side.
 // A field Gateway left out is a mismatch, not a pass, and a permanent id the journal already bound must agree.
+// A completed order carries no client or order number, so it counts only through the permanent id the journal
+// bound to this intent.
 export function statusMatches(status: IbOrderStatus, intent: OwnIntent, boundPermId?: number): boolean {
-  if (status.orderId !== intent.orderId) return false;
-  if (status.clientId !== intent.clientId || status.conId !== intent.contractId || status.account !== intent.account) return false;
+  if (status.conId !== intent.contractId || status.account !== intent.account) return false;
   if (status.action !== (intent.side === 'BOT' ? 'BUY' : 'SELL')) return false;
+  if (status.completed) return boundPermId !== undefined && status.permId === boundPermId;
+  if (status.orderId !== intent.orderId || status.clientId !== intent.clientId) return false;
   return boundPermId === undefined || status.permId === boundPermId;
 }
 
 // The one status of an own order: found by the full identity, never by the bare order number.
+// Two matching rows that disagree (an open and a completed report of one order) leave it unknown.
 export function statusOf(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent): IbOrderStatus | undefined {
   const bound = ledger.bindings().find(item => item.clientId === intent.clientId && item.orderId === intent.orderId);
-  return statuses.find(item => statusMatches(item, intent, bound?.permId));
+  const found = statuses.filter(item => statusMatches(item, intent, bound?.permId));
+  if (found.some(item => item.status !== found[0].status || item.filled !== found[0].filled)) return undefined;
+  return found[0];
+}
+
+// Every row of Gateway's answer for one execution id has to be identical in every field, price, time and
+// commission included; exact repeats collapse to one, and any difference refuses the whole answer.
+export function validatedExecutions(executions: readonly IbExecution[]): IbExecution[] {
+  const first = new Map<string, IbExecution>();
+  for (const item of executions) {
+    const earlier = first.get(item.execId);
+    if (earlier && JSON.stringify(earlier) !== JSON.stringify(item)) throw new Error('IBKR execution id was reported with different content');
+    if (!earlier) first.set(item.execId, item);
+  }
+  return [...first.values()];
 }
 
 export function ownIntent(ledger: LotLedger, clientId: number, orderId: number): OwnIntent | undefined {
@@ -60,7 +78,7 @@ export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatu
 // Gateway's executions must agree with the trusted set before a lot is read from it: every bound or own
 // execution has to be trusted already and unchanged, and an unbound one may not claim a bound permanent id.
 export function checkAgainstTrusted(account: string, executions: readonly IbExecution[], ledger: LotLedger): void {
-  const reported = executions.map(toRecorded);
+  const reported = validatedExecutions(executions).map(toRecorded);
   const present = new Set(reported.map(item => item.execId));
   const trusted = ledger.trustedExecutions().filter(item => present.has(item.execId));
   const own = new Set(ledger.intents().map(item => `${item.clientId}:${item.orderId}`));
@@ -72,7 +90,7 @@ export function checkAgainstTrusted(account: string, executions: readonly IbExec
 // Trusts what Gateway reports of this app's own orders. Everything Gateway reported is validated first, then
 // only the own part is kept, so a foreign execution cannot hide a conflicting permanent id or a correction.
 export function reconcileOwn(account: string, executions: readonly IbExecution[], ledger: LotLedger): number {
-  const reported = executions.map(toRecorded);
+  const reported = validatedExecutions(executions).map(toRecorded);
   // Only a bound pair is trusted: an execution of an intended order with no permanent id yet stays untrusted
   // and keeps blocking reads, rather than entering the ledger without a corroborated identity.
   const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
