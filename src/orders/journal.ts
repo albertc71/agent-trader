@@ -200,6 +200,13 @@ export interface FillRow {
 
 const placeholders = UNRESOLVED.map(() => '?').join(',');
 
+// The order intents were saved in, oldest first, and its reverse. created_at counts whole
+// milliseconds, so intents saved within one tie on it, and id is a random UUID. rowid breaks the
+// tie: SQLite gives each new row one more than the largest rowid in the table, so it follows the
+// order rows were inserted in, whichever build inserted them.
+const SAVED_ORDER = 'created_at, rowid';
+const NEWEST_SAVED_FIRST = 'created_at DESC, rowid DESC';
+
 function toIntent(row: Record<string, any>): Intent {
   return { id: row.id, kind: row.kind, subject: row.subject, payload: JSON.parse(row.payload), state: row.state,
     orderId: row.order_id ?? null, positionId: row.position_id ?? null, detail: row.detail ?? null, lookups: row.lookups,
@@ -293,18 +300,18 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   function unresolved(): Intent[] {
-    return (db.prepare(`SELECT * FROM intents WHERE state IN (${placeholders}) ORDER BY created_at, id`).all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
+    return (db.prepare(`SELECT * FROM intents WHERE state IN (${placeholders}) ORDER BY ${SAVED_ORDER}`).all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
   }
 
   // Opens a lookup found filled whose position eToro has not yet been seen to close. A portfolio
   // read may not show such a position yet, so a reader counts each one until a portfolio does.
   function closedOpensWithoutFill(): Intent[] {
     return (db.prepare(`SELECT * FROM intents i WHERE kind = 'open' AND state = 'filled-closed' AND order_id IS NOT NULL AND position_id IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = i.id) ORDER BY created_at, id`).all() as Record<string, any>[]).map(toIntent);
+      AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = i.id) ORDER BY ${SAVED_ORDER}`).all() as Record<string, any>[]).map(toIntent);
   }
 
   function filledOpens(): Intent[] {
-    return (db.prepare("SELECT * FROM intents WHERE kind = 'open' AND state IN ('filled', 'partial-terminal') ORDER BY created_at, id")
+    return (db.prepare(`SELECT * FROM intents WHERE kind = 'open' AND state IN ('filled', 'partial-terminal') ORDER BY ${SAVED_ORDER}`)
       .all() as Record<string, any>[]).map(toIntent);
   }
 
@@ -312,7 +319,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // and not yet seen closed. One statement reads one snapshot, so an open that reconcile moves
   // from accepted to filled meanwhile is listed once, in one of its two states.
   function openExposure(): Intent[] {
-    return (db.prepare(`SELECT * FROM intents WHERE kind = 'open' AND state IN (${placeholders}, 'filled', 'partial-terminal') ORDER BY created_at, id`)
+    return (db.prepare(`SELECT * FROM intents WHERE kind = 'open' AND state IN (${placeholders}, 'filled', 'partial-terminal') ORDER BY ${SAVED_ORDER}`)
       .all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
   }
 
@@ -420,7 +427,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         > (SELECT SUM(units) FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id) + ${UNITS_ROUNDOFF}` : ''})
     AND NOT EXISTS (SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id
       AND (c.state = 'saved' OR (c.order_id IS NOT NULL AND c.state IN (${CLOSE_SETTLES_BY_LOOKUP.map(() => '?').join(',')}))))`;
-  const awaitingAll = db.prepare(`${AWAITING} ORDER BY o.created_at, o.id`);
+  const awaitingAll = db.prepare(`${AWAITING} ORDER BY ${SAVED_ORDER}`);
   const awaitingOne = db.prepare(`${AWAITING} AND o.position_id = ? LIMIT 1`);
   function awaitingCloseRecord(): Intent[] {
     return (awaitingAll.all(...CLOSE_SETTLES_BY_LOOKUP) as Record<string, any>[]).map(toIntent);
@@ -458,7 +465,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   function openedAt(positionId: number): string | null {
     const fill = db.prepare("SELECT executed_at FROM fills WHERE kind = 'open' AND position_id = ? LIMIT 1").get(positionId) as { executed_at: string } | undefined;
     if (fill) return fill.executed_at;
-    const intent = db.prepare("SELECT id, updated_at FROM intents WHERE kind = 'open' AND position_id = ? ORDER BY created_at LIMIT 1").get(positionId) as { id: string; updated_at: string } | undefined;
+    const intent = db.prepare(`SELECT id, updated_at FROM intents WHERE kind = 'open' AND position_id = ? ORDER BY ${SAVED_ORDER} LIMIT 1`).get(positionId) as { id: string; updated_at: string } | undefined;
     if (!intent) return null;
     const answered = db.prepare(`SELECT MIN(at) AS at FROM intent_events WHERE intent_id = ? AND state IN ('filled', 'partial-terminal', 'filled-closed')`).get(intent.id) as { at: string | null };
     // An owned position always has such an answer; without one the latest change is the safe bound.
@@ -666,13 +673,13 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   function recent(limit = 50): Intent[] {
-    return (db.prepare('SELECT * FROM intents ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?').all(limit) as Record<string, any>[]).map(toIntent);
+    return (db.prepare(`SELECT * FROM intents ORDER BY updated_at DESC, ${NEWEST_SAVED_FIRST} LIMIT ?`).all(limit) as Record<string, any>[]).map(toIntent);
   }
 
   // The positions this journal's own opens filled into, each with the instrument its order named.
   // These, and nothing else in the account, are the positions an engine opened itself.
   function ownedPositions(): { intentId: string; positionId: number; instrument: InstrumentKey }[] {
-    const rows = db.prepare("SELECT * FROM intents WHERE kind = 'open' AND position_id IS NOT NULL ORDER BY created_at, id").all() as Record<string, any>[];
+    const rows = db.prepare(`SELECT * FROM intents WHERE kind = 'open' AND position_id IS NOT NULL ORDER BY ${SAVED_ORDER}`).all() as Record<string, any>[];
     return rows.map(toIntent).flatMap(intent => {
       const instrument = intentInstrument(intent.payload);
       return instrument === null || intent.positionId === null ? [] : [{ intentId: intent.id, positionId: intent.positionId, instrument }];
@@ -686,7 +693,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Intents of the given kinds created at or after since, newest first.
   function ordersSince(kinds: readonly IntentKind[], since: string, limit = 100): Intent[] {
-    return (db.prepare(`SELECT * FROM intents WHERE kind IN (${kinds.map(() => '?').join(', ')}) AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?`)
+    return (db.prepare(`SELECT * FROM intents WHERE kind IN (${kinds.map(() => '?').join(', ')}) AND created_at >= ? ORDER BY ${NEWEST_SAVED_FIRST} LIMIT ?`)
       .all(...kinds, since, limit) as Record<string, any>[]).map(toIntent);
   }
 

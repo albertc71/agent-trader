@@ -787,6 +787,40 @@ test('Spec journal journey: a close, a cancel and a stop edit each reach eToro o
   second.close();
 });
 
+test('Spec journal: intents saved in the same millisecond are listed in the order they were saved, also after a restart', async t => {
+  const path = join(tempDir(t), 'journal.sqlite');
+  // created_at counts whole milliseconds, so a clock that does not move puts every intent in one.
+  const at = () => new Date('2026-12-05T15:07:54.088Z');
+  let orderId = 13902600;
+  const broker = {
+    open: async () => ({ orderId: orderId++ }),
+    close: async () => ({ orderId: orderId++ }),
+    cancel: async () => ({ accepted: true as const }),
+    editStops: async () => ({ accepted: true as const }),
+  };
+  const first = openJournal(path, at);
+  const saved = [
+    await first.submitOpen(broker, AAPL),
+    await first.submitClose(broker, 3384520391, 'etoro:1002'),
+    await first.submitCancel(broker, { orderId: 13902599, instrument: 'etoro:1003', symbol: 'GOOG' }),
+    await first.submitEdit(broker, 3384520392, { stopLossRate: 401.99 }),
+    await first.submitOpen(broker, MSFT),
+    await first.submitClose(broker, 3384520393, 'etoro:1005'),
+    await first.submitCancel(broker, { orderId: 13902598, instrument: 'etoro:1006', symbol: 'AMZN' }),
+    await first.submitEdit(broker, 3384520394, { takeProfitRate: 426.6 }),
+  ];
+  assert.deepEqual(new Set(saved.map(intent => intent.createdAt)), new Set(['2026-12-05T15:07:54.088Z']));
+  const ids = saved.map(intent => intent.id);
+  assert.deepEqual(first.unresolved().map(intent => intent.id), ids);
+  first.close();
+
+  const second = openJournal(path, at);
+  assert.deepEqual(second.unresolved().map(intent => intent.id), ids);
+  assert.deepEqual(second.recent().map(intent => intent.id), ids.toReversed());
+  assert.deepEqual(second.ordersSince(['open', 'close', 'cancel', 'edit'], '2026-12-05').map(intent => intent.id), ids.toReversed());
+  second.close();
+});
+
 test('Spec journal: cancel and stop edits are settled by lookup, not by their acceptance', async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'));
   let status = 6;
