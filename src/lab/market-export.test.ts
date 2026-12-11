@@ -4,6 +4,7 @@
 // since the watchlist holds only today's stocks. The store is the real market store in a temporary
 // folder, holding the generated finished AAPL daily bars, 11 Sep to 3 Dec 2026, and a forming 4 Dec bar
 // built from that day's generated five-minute bars, as the poller stores it while the session runs.
+// One of the 60 generated bars is dated Thanksgiving, 26 Nov, when NYSE was shut, so 59 are sessions.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -12,7 +13,10 @@ import { join } from 'node:path';
 import { exportMarket } from './market-export.ts';
 import { importDataset, loadDataset } from './data.ts';
 import { openMarketStore } from '../market/store.ts';
+import { NYSE_HOLIDAYS } from '../market/test-nyse-days.ts';
+import { LSE_HOLIDAYS } from '../market/test-lse-days.ts';
 import type { Candle } from '../broker/adapter.ts';
+import type { WatchedStock } from '../watchlist.ts';
 
 const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as
   { cases: Record<'AAPL', { now: string; daily: Candle[]; fiveMinute: Candle[] }> };
@@ -35,12 +39,64 @@ test('Spec lab market export: the session forming on the export day is left out,
     assert.equal(store.candles(1001, 'OneDay', now, 1000).at(-1)!.fromDate.slice(0, 10), today);
 
     const folder = join(dir, 'dataset');
-    assert.deepEqual(exportMarket(store, [{ symbol: 'AAPL', market: 'US' }], new Date(now), folder), [{ symbol: 'AAPL', bars: 60 }]);
+    assert.deepEqual(exportMarket(store, [{ symbol: 'AAPL', market: 'US' }], new Date(now), folder), [{ symbol: 'AAPL', bars: 59 }]);
     const manifest = importDataset(folder);
     assert.deepEqual(manifest.quarantined, []);
     assert.deepEqual(manifest.securities.map(s => [s.symbol, s.market, s.firstDate, s.lastDate, s.delisted]), [['AAPL', 'us', '2026-09-11', '2026-12-03', false]]);
     assert.equal(manifest.survivorshipFree, false);
     assert.equal(loadDataset(folder).securities[0].bars.at(-1)!.close, 236.4);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Rule (the ask that the export leave out daily bars dated a weekend or an NYSE or LSE holiday, so a
+// backtest of exported eToro bars never trades on a day the exchange was shut): an exported dataset holds,
+// for each stock, exactly the finished daily bars dated days its own exchange opened, NYSE for a US stock
+// and LSE for a London one. No bar dated a weekend or a holiday of that exchange is written, and no bar
+// dated one of its sessions is left out, early closes and half days included.
+//
+// Formal verification (bounded check, every day of 2026 to 2028): the store holds a daily bar for every
+// calendar day from 1 Jan 2026 to 31 Dec 2028 for AAPL and VOD.L, weekends and holidays included, each with
+// its own prices. The export at the start of 1 Jan 2029 is compared with files worked out here from the
+// typed NYSE and LSE holiday lists and the weekdays, which never consult the exchange calendar's own rules.
+test('Formal lab market export: on every day of 2026 to 2028 a daily bar dated a weekend or a holiday of the stock\'s own exchange is left out, and every session is kept', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lab-export-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  const stocks: { stock: WatchedStock; id: number; holidays: Set<string> }[] = [
+    { stock: { symbol: 'AAPL', market: 'US' }, id: 1001, holidays: new Set(NYSE_HOLIDAYS) },
+    { stock: { symbol: 'VOD.L', market: 'UK' }, id: 1002, holidays: new Set(LSE_HOLIDAYS) },
+  ];
+  const opens = (holidays: Set<string>, date: string) => {
+    const weekday = new Date(`${date}T12:00:00Z`).getUTCDay();
+    return weekday !== 0 && weekday !== 6 && !holidays.has(date);
+  };
+  try {
+    for (const { stock, id } of stocks) store.putInstrument(stock.symbol, id, stock.symbol, '2025-12-31T14:00:00.000Z');
+    const expected = new Map<string, string[]>(stocks.map(({ stock }) => [stock.symbol, []]));
+    let days = 0;
+    for (let at = Date.parse('2026-01-01T00:00:00Z'), k = 0; at <= Date.parse('2028-12-31T00:00:00Z'); at += 86_400_000, k++) {
+      const date = new Date(at).toISOString().slice(0, 10);
+      stocks.forEach(({ stock, id, holidays }, s) => {
+        const close = 100 + s * 50 + (k % 37) * 0.5 + (k % 11) * 0.25;
+        const bar: Candle = { fromDate: `${date}T00:00:00.000Z`, open: close - 0.25, high: close + 1 + (k % 5), low: close - 1 - (k % 3), close, volume: 1000 + k };
+        store.putCandles(id, 'OneDay', [bar], `${date}T22:00:00.000Z`);
+        if (opens(holidays, date)) expected.get(stock.symbol)!.push(`${date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume}`);
+      });
+      days++;
+    }
+    const folder = join(dir, 'dataset');
+    const written = exportMarket(store, stocks.map(({ stock }) => stock), new Date('2029-01-01T00:00:00.000Z'), folder);
+    // 261, 261 and 260 weekdays, less NYSE's 10, 10 and 9 weekday holidays and LSE's 8 in each year.
+    assert.deepEqual([days, ...written.map(item => [item.symbol, item.bars])], [1096, ['AAPL', 753], ['VOD.L', 758]]);
+    for (const { stock } of stocks) {
+      const rows = readFileSync(join(folder, 'bars', `${stock.symbol}.csv`), 'utf8').trimEnd().split('\n').slice(1);
+      const want = expected.get(stock.symbol)!;
+      const extra = rows.filter(row => !want.includes(row)).slice(0, 10);
+      const missing = want.filter(row => !rows.includes(row)).slice(0, 10);
+      assert.deepEqual({ extra, missing, inOrder: JSON.stringify(rows) === JSON.stringify(want) }, { extra: [], missing: [], inOrder: true }, stock.symbol);
+    }
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

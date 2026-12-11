@@ -2,9 +2,15 @@
 // replay the bars the trading loop saw. The watchlist holds today's stocks only and the venue's
 // history is short (eToro returns 1,000 bars), so such a dataset is never survivorship-free: its
 // universe marks no stock delisted, and its manifest says so.
+//
+// eToro serves daily bars dated days the exchange did not open: its Demo daily bars read on 5 Dec 2026
+// held an AAPL bar dated Thanksgiving, 26 Nov 2026. A bar dated a weekend or a holiday of the stock's own
+// exchange (NYSE for a US stock, LSE for a London one) is left out, so a backtest never decides on it or
+// fills at its open, and a US dataset holds the sessions the market snapshot reads.
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tradingHours } from '../market/calendar.ts';
 import type { MarketStore } from '../market/store.ts';
 import type { WatchedStock } from '../watchlist.ts';
 
@@ -19,7 +25,7 @@ export function exportMarket(store: MarketStore, stocks: readonly WatchedStock[]
     // A bar dated today is the session in progress; only finished sessions are exported.
     const bars = store.candles(id, 'OneDay', at.toISOString(), 100_000)
       .map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }))
-      .filter(bar => bar.date < today)
+      .filter(bar => bar.date < today && tradingHours(stock.market, bar.date) !== null)
       .sort((a, b) => a.date.localeCompare(b.date));
     if (bars.length === 0) continue;
     const lines = ['date,open,high,low,close,volume', ...bars.map(bar => `${bar.date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume ?? 0}`)];
