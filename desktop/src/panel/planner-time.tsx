@@ -1,0 +1,63 @@
+// The one-time offer for an installed app whose planner.json still holds the 14:00 London US planning time
+// earlier versions shipped. The installer keeps a planner.json already there, so only the person can say
+// whether that time is theirs: nothing changes until they answer, and the engine keeps either answer.
+import * as React from "react"
+
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Button } from "@/components/ui/button"
+
+import { request } from "./model"
+import { usePanel } from "./panel-state"
+
+type Stage = "asking" | "saved" | null
+
+// The offer's banner for the notices line, or null when there is nothing to ask.
+export function usePlannerTimeOffer(): React.ReactNode {
+  const { ui, set, actions } = usePanel()
+  const [stage, setStage] = React.useState<Stage>(null)
+  React.useEffect(() => {
+    request("trader.planner.time").then(
+      (answer) => setStage(answer.offered ? "asking" : null),
+      (error: unknown) => set({ error: error instanceof Error ? error.message : String(error) }),
+    )
+  }, [set])
+
+  const answer = async (choice: "update" | "keep") => {
+    set({ busy: choice === "update" ? "Update the US plan time" : "Keep the US plan time", error: null, notice: null })
+    try {
+      const saved = await request("trader.planner.time.answer", { answer: choice })
+      setStage(choice === "update" ? "saved" : null)
+      set({ busy: null, notice: choice === "update" ? `Saved ${saved.changed.join(" and ")}. Restart the engine to use it.` : "The US plan keeps 14:00 London time. This is not asked again." })
+    } catch (error) {
+      set({ busy: null, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  if (stage === "saved") {
+    return (
+      <Alert key="planner-time" id="planner-time" variant="info">
+        <AlertTitle>The US plan starts at 09:00 New York time once the engine restarts</AlertTitle>
+        <AlertDescription>
+          <Button id="planner-time-restart" size="sm" className="mt-1.5 w-fit" disabled={ui.busy !== null} onClick={() => { setStage(null); actions.restart() }}>Restart engine</Button>
+        </AlertDescription>
+      </Alert>
+    )
+  }
+  if (stage !== "asking") return null
+  return (
+    <Alert key="planner-time" id="planner-time" variant="warning">
+      <AlertTitle>The US plan starts at 14:00 London time</AlertTitle>
+      <AlertDescription>
+        <span>
+          This app's planner.json still has the US planning time earlier versions shipped. In the weeks when the US and UK
+          clocks change on different dates, New York opens at 13:30 London, so that plan starts after the open and US buys
+          wait for it. 09:00 New York time is 14:00 London in every other week. The UK plan stays at 07:30 London.
+        </span>
+        <div className="mt-1.5 flex gap-1.5">
+          <Button id="planner-time-update" size="sm" disabled={ui.busy !== null} onClick={() => void answer("update")}>Start it at 09:00 New York time</Button>
+          <Button id="planner-time-keep" size="sm" variant="outline" disabled={ui.busy !== null} onClick={() => void answer("keep")}>Keep 14:00 London</Button>
+        </div>
+      </AlertDescription>
+    </Alert>
+  )
+}

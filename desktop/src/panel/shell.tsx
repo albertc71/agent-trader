@@ -35,6 +35,7 @@ import {
 import { stopped, time, type View } from "./model"
 import { usePanel } from "./panel-state"
 import { Cap } from "./parts"
+import { usePlannerTimeOffer } from "./planner-time"
 
 export const SCREENS: Array<[View, string, React.ComponentType, string]> = [
   ["overview", "Overview", LayoutDashboardIcon, "Account, positions and controls"],
@@ -146,6 +147,7 @@ export function TopBar() {
 
 export function Notices() {
   const { trader, engineError, ui, set, actions } = usePanel()
+  const plannerTime = usePlannerTimeOffer()
   const lines: React.ReactNode[] = []
   if (engineError) {
     lines.push(
@@ -174,6 +176,7 @@ export function Notices() {
       </Alert>,
     )
   }
+  if (plannerTime) lines.push(plannerTime)
   if (ui.error) lines.push(<p key="error" id="error" role="alert" className="error rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground">{ui.error}</p>)
   if (ui.notice) lines.push(<p key="notice" id="notice" role="status" className="rounded-lg bg-brand-soft px-3 py-2 text-xs text-brand-foreground">{ui.notice}</p>)
   if (ui.busy) lines.push(<Badge key="busy" variant="secondary" className="w-fit">{ui.busy}…</Badge>)

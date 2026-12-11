@@ -119,8 +119,9 @@ function recordedRun(root: string) {
   const config = path.join(root, "config");
   fs.mkdirSync(config, { recursive: true });
   for (const file of ["risk.json", "llm.json", "schedule.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
-  // The recorded clock stands still at 14:45, after the US plan's 14:00-14:30 window, so the scratch
-  // planner config widens that window to an hour for the first tick to write the plan.
+  // The recorded clock stands still at 14:45, after the US plan's 09:00-09:30 New York window (14:00-14:30
+  // London in December), so the scratch planner config widens that window to an hour for the first tick to
+  // write the plan.
   const planner = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
   fs.writeFileSync(path.join(config, "planner.json"), JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }, null, 2));
   const fixturesPath = path.join(root, "fixtures.json");
@@ -581,6 +582,52 @@ test("a Real window reads and saves the schedule file it is given and leaves the
   await page.click("#schedule-restart");
   await idle(page);
   await page.waitForFunction(() => (document.querySelector("[data-testid=schedule-running]")?.textContent ?? "").startsWith("At 14:30, Monday to Friday"), undefined, { timeout: 30_000 });
+});
+
+// Intent: the captain's choice for an installed app that kept the planner.json an earlier version shipped,
+// whose US plan at 14:00 London starts after New York opens in the weeks the US and UK clocks change on
+// different dates: offer once to start it at 09:00 New York time, change nothing until the person answers,
+// and keep the answer.
+test("a kept planner.json with the old 14:00 London US time is offered 09:00 New York time once", { timeout: 300_000 }, async (t) => {
+  const shipped = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
+  const oldCopy = `${JSON.stringify({ ...shipped, schedule: { ukTime: "07:30", usTime: "14:00", timeZone: "Europe/London", windowMinutes: 30 } }, null, 2)}\n`;
+  const ticked = (page: Page) => page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { timeout: 60_000 });
+
+  // Start it at 09:00 New York time: saved at once, used by the engine after Restart engine.
+  const updated = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
+  const updatedRun = recordedRun(updated);
+  fs.writeFileSync(path.join(updatedRun.config, "planner.json"), oldCopy);
+  const { page } = await launch(t, updated, updatedRun.args);
+  await page.locator("#planner-time").waitFor();
+  await ticked(page);
+  assert.match(await page.locator("#planner-time").innerText(), /^The US plan starts at 14:00 London time\n/);
+  assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "14:00 London" });
+  await shot(page, "planner-time-offer");
+  await page.click("#planner-time-update");
+  await page.locator("#planner-time-restart").waitFor();
+  assert.equal(await page.locator("#notice").innerText(), "Saved planner.json. Restart the engine to use it.");
+  assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "14:00 London" });
+  await shot(page, "planner-time-saved");
+  await page.click("#planner-time-restart");
+  await idle(page);
+  assert.equal(await page.locator("#planner-time").count(), 0);
+  assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "09:00 New York" });
+
+  // Keep 14:00 London: nothing changes, and the app does not ask again when it next opens.
+  const kept = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
+  const keptRun = recordedRun(kept);
+  fs.writeFileSync(path.join(keptRun.config, "planner.json"), oldCopy);
+  const first = await launch(t, kept, keptRun.args);
+  await first.page.locator("#planner-time").waitFor();
+  await first.page.click("#planner-time-keep");
+  await first.page.waitForFunction(() => document.querySelector("#planner-time") === null);
+  assert.equal(await first.page.locator("#notice").innerText(), "The US plan keeps 14:00 London time. This is not asked again.");
+  await first.quit();
+  const again = await launch(t, kept, keptRun.args);
+  await ticked(again.page);
+  assert.deepEqual(await again.page.evaluate(() => (window as any).traderRequest("trader.planner.time")), { offered: false });
+  assert.equal(await again.page.locator("#planner-time").count(), 0);
+  assert.deepEqual((await state(again.page)).plans.times, { uk: "07:30 London", us: "14:00 London" });
 });
 
 test("the window loads only its own panel and only the panel reaches the engine", { timeout: 120_000 }, async (t) => {
