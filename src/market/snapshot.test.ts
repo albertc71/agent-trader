@@ -12,10 +12,12 @@ import type { MarketStore } from './store.ts';
 import { buildSnapshot, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
 import { computeIndicators } from './indicators.ts';
 import { NYSE_HOLIDAYS } from './test-nyse-days.ts';
+import { LSE_HOLIDAYS } from './test-lse-days.ts';
 import { latestAtr } from '../lab/indicators.ts';
 import { noteSearchFlag } from './sessions.ts';
 import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import type { Candle } from '../broker/adapter.ts';
+import type { WatchedStock } from '../watchlist.ts';
 
 const AAPL = { symbol: 'AAPL', market: 'US' as const, cik: 320193 };
 const ID = 1001;
@@ -477,21 +479,22 @@ test('Spec snapshot: a US daily bar dated Thanksgiving or a Saturday is no sessi
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-// Rule: a US snapshot's daily figures use only bars dated days NYSE opens: a daily bar dated a weekend or an
-// NYSE holiday is never today's session in progress, the prior day, or a day of the 20- and 50-day averages or
-// the ATR, and does not take a session's place among the daily bars the snapshot reads.
+// Rule: a snapshot's daily figures use only bars dated days the stock's exchange opens, NYSE for a US stock
+// and LSE for a London one: a daily bar dated a weekend or a holiday of that exchange is never today's session
+// in progress, the prior day, or a day of the 20- and 50-day averages or the ATR, and does not take a session's
+// place among the daily bars the snapshot reads.
 //
-// Formal verification (bounded check, every day of 2026 to 2028): the store holds a daily bar for every
-// calendar day from 1 Jan 2026, weekends and holidays included, each read at 09:00 New York on its own day,
-// with its own close and range, so a bar let in or left out moves the prior day, the averages and the ATR.
-// On each day the snapshot at noon New York (17:00 UTC in winter, 13:00 New York in summer) is compared with
-// figures worked out here from the typed NYSE holidays and weekdays: the newest 300 sessions, as the README
-// says a US snapshot reads, today's among them when NYSE opens, and Wilder's ATR over the finished ones by the
-// lab's own tested formula.
-test('Formal daily bars: on every New York day of 2026 to 2028 a US snapshot leaves out a daily bar dated a weekend or an NYSE holiday', () => {
+// Formal verification (bounded check, every day of 2026 to 2028, for each exchange): the store holds a daily
+// bar for every calendar day from 1 Jan 2026, weekends and holidays included, each read before the exchange
+// opens on its own day, with its own close and range, so a bar let in or left out moves the prior day, the
+// averages and the ATR. On each day the snapshot at noon (17:00 UTC for New York, 12:00 UTC for London, an
+// hour later on summer time and before a half day's 12:30 close) is compared with figures worked out here
+// from the typed holidays and weekdays: the newest 300 sessions, as the README says a snapshot reads, today's
+// among them when the exchange opens, and Wilder's ATR over the finished ones by the lab's own tested formula.
+function dailyBarsEveryDay(stock: WatchedStock, holidays: readonly string[], readAt: string, noon: string) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));
-  const closed = new Set(NYSE_HOLIDAYS);
+  const closed = new Set(holidays);
   const opens = (date: string) => {
     const weekday = new Date(`${date}T12:00:00Z`).getUTCDay();
     return weekday !== 0 && weekday !== 6 && !closed.has(date);
@@ -504,14 +507,14 @@ test('Formal daily bars: on every New York day of 2026 to 2028 a US snapshot lea
   let days = 0;
   let sessions = 0;
   try {
-    store.putInstrument('AAPL', ID, 'Apple', '2025-12-31T14:00:00.000Z');
+    store.putInstrument(stock.symbol, ID, stock.symbol, '2025-12-31T14:00:00.000Z');
     const sessionsBefore: Candle[] = [];
     for (let at = Date.parse('2026-01-01T00:00:00Z'), k = 0; at <= Date.parse('2028-12-31T00:00:00Z'); at += DAY_MS, k++) {
       const date = new Date(at).toISOString().slice(0, 10);
       const close = 100 + (k % 37) * 0.5 + (k % 11) * 0.25;
       const bar: Candle = { fromDate: `${date}T00:00:00.000Z`, open: close - 0.2, high: close + 1 + (k % 5), low: close - 1 - (k % 3), close, volume: 1000 + k };
-      store.putCandles(ID, 'OneDay', [bar], `${date}T14:00:00.000Z`);
-      const figures = buildSnapshot(store, AAPL, new Date(`${date}T17:00:00.000Z`)).indicators!;
+      store.putCandles(ID, 'OneDay', [bar], `${date}T${readAt}`);
+      const figures = buildSnapshot(store, stock, new Date(`${date}T${noon}`)).indicators!;
       const finished = sessionsBefore.slice(-(300 - (opens(date) ? 1 : 0)));
       const prior = finished.length > 0 ? finished[finished.length - 1] : null;
       const closes = finished.map(session => session.close);
@@ -526,7 +529,15 @@ test('Formal daily bars: on every New York day of 2026 to 2028 a US snapshot lea
       days++;
     }
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
-  assert.deepEqual(wrong.slice(0, 20), []);
+  return { wrong: wrong.slice(0, 20), days, sessions };
+}
+
+test('Formal daily bars: on every New York day of 2026 to 2028 a US snapshot leaves out a daily bar dated a weekend or an NYSE holiday', () => {
   // 261, 261 and 260 weekdays, less 10, 10 and 9 weekday holidays.
-  assert.deepEqual([days, sessions], [1096, 753]);
+  assert.deepEqual(dailyBarsEveryDay(AAPL, NYSE_HOLIDAYS, '14:00:00.000Z', '17:00:00.000Z'), { wrong: [], days: 1096, sessions: 753 });
+});
+
+test('Formal daily bars: on every London day of 2026 to 2028 a London snapshot leaves out a daily bar dated a weekend or an LSE holiday', () => {
+  // 261, 261 and 260 weekdays, less 8 weekday holidays a year.
+  assert.deepEqual(dailyBarsEveryDay({ symbol: 'VOD.L', market: 'UK' }, LSE_HOLIDAYS, '06:00:00.000Z', '12:00:00.000Z'), { wrong: [], days: 1096, sessions: 758 });
 });
