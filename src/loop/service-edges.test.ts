@@ -818,3 +818,62 @@ test('approved reversible feed switch rescreens legacy news and SEC filings at t
     assert.equal(loopStore.isFilingScreened('0000320193-26-000001', 'AAPL', 'new-generation'), true);
   });
 });
+
+// Intent (AGT-176, from AGT-163): one saved news story tagged to several watchlist stocks is screened
+// by Jev once, with the full watchlist, and its policy is applied once.
+function newsStandIn(fail = false) {
+  const requests: string[] = [];
+  const jevScreener = createJevScreener({ client: { async systemOne(request: unknown) {
+    requests.push(JSON.stringify(request));
+    if (fail) throw new Error('stand-in outage');
+    return { model: 'jev-latest', answers: {
+      ticker_forward: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
+      ticker_reversed: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
+      material: { type: 'noul', noul: 0.9 }, direction: { type: 'choice', choice: 'negative', confidence: 0.8, probabilities: {} },
+      contradicts: { type: 'noul', noul: 0.1 }, promo: { type: 'noul', noul: 0.1 }, escalate: { type: 'noul', noul: 0.1 },
+    } as any, usage: { input_tokens: 400, output_tokens: 10 } };
+  } } });
+  return { requests, jevScreener };
+}
+const tagged: WatchedStock[] = [
+  { symbol: 'AAPL', market: 'US', cik: 320193 }, { symbol: 'MSFT', market: 'US', cik: 789019 }, { symbol: 'NVDA', market: 'US', cik: 1045810 },
+];
+
+test('Spec news: a story tagged to three watchlist stocks gets one Jev request with the full watchlist and one policy record', async () => {
+  const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
+  const { requests, jevScreener } = newsStandIn();
+  const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
+    async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
+  await withService({ nowMs: () => nowMs, broker, stocks: tagged, gbpUsd: () => 1.25, extra: { jevScreener } }, async ({ service, loopStore, marketStore, jevStore }) => {
+    const at = '2026-12-07T14:30:00.000Z';
+    const item = { source: 'finnhub', externalId: 'shared-1', headline: 'Chip export rules tighten', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at };
+    let id = 0;
+    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) id = marketStore.putNews(item, symbol, at).id;
+    await service.tick();
+    assert.equal(requests.length, 1);
+    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) assert.match(requests[0], new RegExp(symbol));
+    assert.equal(jevStore.recentNewsScreens().length, 1);
+    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) assert.equal(loopStore.isNewsScreened(id, symbol), true);
+    await service.tick();
+    assert.equal(requests.length, 1);
+  });
+});
+
+test('Spec news: a failed screen of a multi-tagged story is tried once per pass and retried on the next pass', async () => {
+  const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
+  const { requests, jevScreener } = newsStandIn(true);
+  const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
+    async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
+  await withService({ nowMs: () => nowMs, broker, stocks: tagged, gbpUsd: () => 1.25, extra: { jevScreener } }, async ({ service, loopStore, marketStore }) => {
+    const at = '2026-12-07T14:30:00.000Z';
+    const item = { source: 'finnhub', externalId: 'shared-2', headline: 'Chip export rules tighten', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at };
+    let id = 0;
+    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) id = marketStore.putNews(item, symbol, at).id;
+    await service.tick();
+    const firstPass = requests.length;
+    assert.equal(firstPass, 1);
+    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) assert.equal(loopStore.isNewsScreened(id, symbol), false);
+    await service.tick();
+    assert.equal(requests.length, firstPass * 2);
+  });
+});
