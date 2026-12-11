@@ -35,7 +35,7 @@ import { isFeedPlan, runSessionPlan } from '../planner/agents.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
 import type { PlanTrigger, SessionPlan } from '../planner/schema.ts';
-import { admitEscalation, dueScheduledMarkets } from '../planner/scheduler.ts';
+import { admitEscalation, dueScheduledMarkets, planningTime } from '../planner/scheduler.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
 import { createRiskEngine } from '../risk/engine.ts';
@@ -148,6 +148,8 @@ export interface DashboardState {
   aiPausedFor: string | null;
   plans: {
     today: string;
+    // Each scheduled plan's start, as the running planner config reads it, such as 09:00 New York.
+    times: { uk: string; us: string };
     uk: SessionPlan | null;
     us: SessionPlan | null;
   };
@@ -1250,10 +1252,13 @@ export function createTradingService(options: TradingServiceOptions) {
         }
 
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
+        // The window is read on a fresh clock: the broker reads above can carry a check that began inside
+        // it past its end, and a plan started then would start after the market opened.
         if (!feedBlocked) {
-          for (const market of pausedFor ? [] : dueScheduledMarkets(plannerStore, plannerConfig, now)) {
+          const dispatchAt = nowDate();
+          for (const market of pausedFor ? [] : dueScheduledMarkets(plannerStore, plannerConfig, dispatchAt)) {
             // Preserve the admitted London date even if planning crosses midnight.
-            schedulePlanForMarket(market, 'scheduled', today);
+            schedulePlanForMarket(market, 'scheduled', londonDate(dispatchAt));
           }
         }
 
@@ -1310,8 +1315,11 @@ export function createTradingService(options: TradingServiceOptions) {
         const scheduledFeedPlan = feedBlocked && feedHistory && options.feedPolicy?.generation
           ? feedHistory.plans.latestFeedPlanEntry(today, options.feedPolicy.generation, stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol), now.toISOString(), 'scheduled') : null;
         if (feedBlocked && !pausedFor && options.feedPlanning && !scheduledFeedPlan && !plannerInFlight.has('us')) {
-          if (feedPlanningDue(plannerConfig, now) && now.getTime() - feedPlanAttemptMs >= 300_000) {
-            feedPlanAttemptMs = now.getTime();
+          // A fresh clock, as for the scheduled planner above; the saved plan was looked up under today, so a
+          // check that has crossed London midnight leaves the new date to the next check.
+          const dispatchAt = nowDate();
+          if (londonDate(dispatchAt) === today && feedPlanningDue(plannerConfig, dispatchAt) && dispatchAt.getTime() - feedPlanAttemptMs >= 300_000) {
+            feedPlanAttemptMs = dispatchAt.getTime();
             schedulePlanForMarket('us', 'scheduled', today);
           }
         }
@@ -1605,6 +1613,7 @@ export function createTradingService(options: TradingServiceOptions) {
       aiPausedFor,
       plans: {
         today,
+        times: { uk: planningTime(plannerConfig.schedule, 'UK'), us: planningTime(plannerConfig.schedule, 'US') },
         uk: options.feedPolicy?.source === 'tiingo' ? null : plannerStore.latestPlan(today, 'uk'),
         us: options.feedPolicy?.source === 'tiingo' ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
       },

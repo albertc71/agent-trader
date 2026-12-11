@@ -545,7 +545,8 @@ test('Spec schedule: a schedule saved for the Real engine applies when it starts
 const CRON_FIRE = '2026-12-07T16:00:00.000Z';
 function recordedCronSession(nowIso: string, dir: string) {
   writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(recordedAaplSession(nowIso)));
-  // The US plan is written at 14:00 London time; a three-hour window lets the first tick write it.
+  // The US plan is written at 09:00 New York time, 14:00 London in December; a three-hour window lets the
+  // first tick write it.
   const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
   writeFileSync(join(dir, 'planner.json'), JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 180 } }));
   return { fixturesPath: join(dir, 'fixtures.json'), plannerConfigPath: join(dir, 'planner.json') };

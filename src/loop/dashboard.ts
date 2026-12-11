@@ -257,8 +257,8 @@ function render(state) {
 
   document.getElementById('plan-day').textContent = state.plans.today;
   document.getElementById('plans-container').innerHTML =
-    renderPlan('UK Session (07:30 London)', state.plans.uk) +
-    renderPlan('US Session (14:00 London)', state.plans.us);
+    renderPlan('UK Session (' + state.plans.times.uk + ')', state.plans.uk) +
+    renderPlan('US Session (' + state.plans.times.us + ')', state.plans.us);
 
   document.getElementById('positions-container').innerHTML = a.positions.length === 0
     ? '<p class="empty">No open positions on Demo.</p>'

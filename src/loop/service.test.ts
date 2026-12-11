@@ -282,8 +282,8 @@ async function recordedJourney(identity: VenueIdentity) {
     await service.flush();
     assert.equal(plannerRuns, 1);
     assert.ok(loopStore.events(20).some(e => e.kind === 'ai-resumed'));
-    // The US plan is written in its 14:00 London window, before New York opens at 14:30 London; the buy
-    // waits for the regular session.
+    // The US plan is written in its 09:00 New York window, 14:00 London in December, before New York opens;
+    // the buy waits for the regular session.
     assert.equal(openCalls, 0);
     nowMs = Date.parse('2026-12-07T14:45:00.000Z');
     await service.tick();

@@ -251,6 +251,49 @@ test('Spec schedule: a US plan admitted just before London midnight on 24 Dec is
   });
 });
 
+// Intent (README: before London and New York open, AI analysts write the day's plan): the US plan starts
+// before New York opens, also on 15 March 2027, when New York is on daylight time and London is not, so the
+// 09:00 to 09:30 New York window is 13:00 to 13:30 London. A check that begins inside the window but whose
+// broker read returns after the 13:30 open starts no plan then; one whose read returns before it starts the
+// plan at that moment. Its dashboard state names the window in New York time.
+test('Spec schedule: a check whose broker read crosses the 13:30 London open on 15 Mar 2027 starts no US plan, and one that returns before it does', async () => {
+  const state = { nowMs: 0, exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  // The moment the portfolio read returns, standing for a slow answer from the broker.
+  let portfolioReturnsAt = 0;
+  let plannerRuns = 0;
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => { plannerRuns++; return runSessionPlan(options); };
+  const broker: BrokerAdapter = {
+    ...vodBroker(state),
+    async portfolio() { state.nowMs = portfolioReturnsAt; return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
+    async search() { return [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isCurrentlyTradable: false, currentRate: 205 }]; },
+    async instruments() { return [{ instrumentId: 1001, symbol: 'AAPL' }]; },
+    async rates() { return [{ instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: new Date(state.nowMs - 5_000).toISOString() }]; },
+  };
+  await withService({
+    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+    extra: { runPlanner },
+  }, async ({ service, plannerStore }) => {
+    state.nowMs = Date.parse('2027-03-15T13:29:45.000Z');
+    portfolioReturnsAt = Date.parse('2027-03-15T13:30:05.000Z');
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerRuns, 0);
+    assert.equal(plannerStore.latestPlan('2027-03-15', 'us'), null);
+    assert.deepEqual(service.getState().plans.times, { uk: '07:30 London', us: '09:00 New York' });
+  });
+  await withService({
+    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+    extra: { runPlanner },
+  }, async ({ service, plannerStore }) => {
+    state.nowMs = Date.parse('2027-03-15T13:29:30.000Z');
+    portfolioReturnsAt = Date.parse('2027-03-15T13:29:50.000Z');
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerRuns, 1);
+    assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, '2027-03-15T13:29:50.000Z');
+  });
+});
+
 // Intent: each scheduled UK plan is written for the London session it was started for, so the scheduler,
 // which looks plans up under that date, never takes it for another session's. A UK window that ends at
 // London midnight admits Tuesday 8 Dec at 23:59; the planner run it starts reads the clock after midnight

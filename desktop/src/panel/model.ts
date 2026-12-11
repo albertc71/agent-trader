@@ -64,7 +64,7 @@ export const signedUsd = (cents: number | null | undefined) => (cents == null ? 
 
 export const microsUsd = (micros: number) => `US$${(micros / 1e6).toFixed(4)}`
 
-// Times show in London time, which the planner's schedule and the loss day are kept in.
+// Times show in London time, which the loss day and each plan's date are kept in.
 export function time(iso: string | null | undefined, withDate = false): string {
   if (!iso) return "--"
   const date = new Date(iso)

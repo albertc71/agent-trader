@@ -81,11 +81,12 @@ export function loadScheduleConfig(path = DEFAULT_SCHEDULE_CONFIG_PATH, now = ne
   return schedule;
 }
 
-export const zoneFor = (schedule: Extract<DecisionSchedule, { mode: 'cron' }>, market: Market) =>
+// The clock a market's times are read on, for a decision schedule or the planner's schedule.
+export const zoneFor = (schedule: { timeZone: string }, market: Market) =>
   schedule.timeZone === MARKET_TIME ? REGULAR_SESSION[market].zone : schedule.timeZone;
 
 const ZONE_WORDS: Record<string, string> = { 'Europe/London': 'London', 'America/New_York': 'New York' };
-const zoneWord = (zone: string) => ZONE_WORDS[zone] ?? zone;
+export const zoneWord = (zone: string) => ZONE_WORDS[zone] ?? zone;
 
 const localizers = new Map<string, (ms: number) => LocalMinute>();
 function localIn(zone: string, ms: number): LocalMinute {

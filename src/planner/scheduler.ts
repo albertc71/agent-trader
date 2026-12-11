@@ -1,6 +1,6 @@
-import { REGULAR_SESSION, tradingHours } from '../market/calendar.ts';
+import { tradingHours } from '../market/calendar.ts';
 import { londonDate } from '../risk/store.ts';
-import { MARKET_TIME } from '../schedule/config.ts';
+import { zoneFor, zoneWord } from '../schedule/config.ts';
 import type { Market } from '../watchlist.ts';
 import type { PlannerConfig, ScheduleConfig } from './config.ts';
 import type { EscalationAdmission, PlannerStore } from './store.ts';
@@ -39,11 +39,9 @@ function parseMinutes(hhmm: string): number {
 
 const WEEKDAYS = new Set(['Mon', 'Tue', 'Wed', 'Thu', 'Fri']);
 
-// The clock a market's planning time is read on. Under 'market' it is the exchange's own, so a time set
-// before the open stays before it all year, including the weeks when New York and London change their
-// clocks on different dates.
-export function planningZone(schedule: ScheduleConfig, market: Market): string {
-  return schedule.timeZone === MARKET_TIME ? REGULAR_SESSION[market].zone : schedule.timeZone;
+// A market's planning time with the clock it is read on, such as 09:00 New York.
+export function planningTime(schedule: ScheduleConfig, market: Market): string {
+  return `${market === 'UK' ? schedule.ukTime : schedule.usTime} ${zoneWord(zoneFor(schedule, market))}`;
 }
 
 // A scheduled plan needs a trading session on the London date it will be saved under.
@@ -51,7 +49,9 @@ export function planningZone(schedule: ScheduleConfig, market: Market): string {
 export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, at: Date): ('uk' | 'us')[] {
   const window = config.schedule.windowMinutes;
   const inWindow = (market: Market, time: string) => {
-    const clock = londonClock(at, planningZone(config.schedule, market));
+    // Under 'market' each time is read on its exchange's own clock, so a time set before the open stays
+    // before it all year, including the weeks when New York and London change their clocks on different dates.
+    const clock = londonClock(at, zoneFor(config.schedule, market));
     const start = parseMinutes(time);
     return WEEKDAYS.has(clock.weekday) && clock.minutesSinceMidnight >= start && clock.minutesSinceMidnight < start + window;
   };
