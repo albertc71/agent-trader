@@ -715,11 +715,28 @@ export function createTradingService(options: TradingServiceOptions) {
       }
     }
 
+    // A saved story tagged to several watchlist stocks is one story: the first stock that reaches it
+    // sends the one Jev request (which already carries the whole watchlist), applies its policy once and
+    // marks its own tag; each other tag of the story is marked, without a request, when the pass reaches
+    // it, as is a tag a later poll adds to a story already screened in this feed generation. A failed attempt is not retried by a later stock in
+    // the same pass, so a failure cannot multiply paid calls; no stock is marked and the next pass tries again.
+    const attemptedNews = new Set<number>();
+    const generation = options.feedPolicy?.generation;
     for (const stock of stocks) {
       if (!hasNewsFeed(stock)) continue;
       const items = marketStore.news(stock.symbol, at, 24 * 60 * 60_000);
       for (const item of items) {
-        if (loopStore.isNewsScreened(item.id, stock.symbol, options.feedPolicy?.generation)) continue;
+        if (loopStore.isNewsScreened(item.id, stock.symbol, generation)) continue;
+        if (loopStore.isNewsScreenedAny(item.id, generation)) {
+          try {
+            loopStore.markNewsScreened(item.id, stock.symbol, at, generation);
+          } catch (error) {
+            loopStore.logEvent(at, 'error', stock.symbol, 'Jev news marker failed', error instanceof Error ? error.message : 'unknown');
+          }
+          continue;
+        }
+        if (attemptedNews.has(item.id)) continue;
+        attemptedNews.add(item.id);
         try {
           await screenOneItem({
             feedStock: stock,
@@ -728,7 +745,7 @@ export function createTradingService(options: TradingServiceOptions) {
             publisher: item.publisher,
             source: item.source,
             publishedAt: item.publishedAt,
-            markScreened: () => loopStore.markNewsScreened(item.id, stock.symbol, at, options.feedPolicy?.generation),
+            markScreened: () => loopStore.markNewsScreened(item.id, stock.symbol, at, generation),
           });
         } catch (error) {
           loopStore.logEvent(at, 'error', stock.symbol, 'Jev news screen failed', error instanceof Error ? error.message : 'unknown');
