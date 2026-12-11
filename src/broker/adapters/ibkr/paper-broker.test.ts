@@ -178,3 +178,13 @@ test('Approved offline paper plan: an unreadable send is unconfirmed, a refused 
   refused.managedAccounts(ACCOUNT);
   await assert.rejects(() => refused.broker.open(order, 'r'), NotSentError);
 });
+
+test('Approved offline paper plan: a session only trusts a paper account id, and only the one account it expects', () => {
+  for (const live of ['U1234567', 'DF1234567', 'du1234567', 'DU12', '', ' DU1234567']) assert.throws(() => createPaperSession(live), /not a paper account/, live);
+  const session = createPaperSession(ACCOUNT);
+  assert.equal(session.isConfirmed(), false);
+  session.onManagedAccounts(` ${ACCOUNT} `);
+  assert.equal(session.isConfirmed(), true);
+  session.onManagedAccounts(`${ACCOUNT},${ACCOUNT}`);
+  assert.equal(session.isConfirmed(), false);
+});

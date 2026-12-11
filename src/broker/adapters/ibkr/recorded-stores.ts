@@ -23,6 +23,8 @@ function openRecordedDatabase(path: string, kind: RecordedStoreKind): DatabaseSy
         const storedKind = db.prepare('SELECT kind FROM recorded_store_kind WHERE id = 1').get() as { kind: unknown } | undefined;
         if (owner?.environment !== 'ibkr-recorded' || storedKind?.kind !== kind) throw new Error('Foreign or incorrect recorded IBKR store');
       }
+      if (kind === 'journal') db.exec('CREATE TABLE IF NOT EXISTS recorded_lot_bindings (client_id INTEGER NOT NULL, order_id INTEGER NOT NULL, perm_id INTEGER NOT NULL UNIQUE, binding TEXT NOT NULL, PRIMARY KEY (client_id, order_id))');
+      if (kind === 'journal') db.exec('CREATE TABLE IF NOT EXISTS recorded_trusted_executions (exec_id TEXT PRIMARY KEY, execution TEXT NOT NULL)');
       if (kind === 'journal') db.exec('CREATE TABLE IF NOT EXISTS recorded_replay_baseline (id INTEGER PRIMARY KEY CHECK (id = 1), account TEXT NOT NULL, bindings TEXT NOT NULL, executions TEXT NOT NULL)');
       db.exec('COMMIT');
     } catch (error) {
@@ -56,6 +58,28 @@ export function openRecordedJournal(path: string) {
       return projectRecordedLots(row.account, JSON.parse(row.bindings) as RecordedOrderBinding[], executions,
         JSON.parse(row.executions) as RecordedExecution[]);
     },
+    // Orders this engine sent, bound to the lot each one opens or sells. The pair and the permanent id are
+    // each unique, so one order identity never joins two lots.
+    addBinding: (binding: RecordedOrderBinding) => {
+      db.prepare('INSERT INTO recorded_lot_bindings (client_id, order_id, perm_id, binding) VALUES (?, ?, ?, ?)')
+        .run(binding.clientId, binding.orderId, binding.permId, JSON.stringify(binding));
+    },
+    bindings: () => (db.prepare('SELECT binding FROM recorded_lot_bindings ORDER BY rowid').all() as { binding: string }[]).map(row => JSON.parse(row.binding) as RecordedOrderBinding),
+    // Trusts executions Gateway reported once they are consistent with every earlier trusted one: an
+    // execution already trusted may not change, and the whole set must still project to sound lots.
+    appendTrustedExecutions: (account: string, executions: readonly RecordedExecution[]) => {
+      const stored = (db.prepare('SELECT execution FROM recorded_trusted_executions ORDER BY rowid').all() as { execution: string }[]).map(row => JSON.parse(row.execution) as RecordedExecution);
+      const known = new Map(stored.map(item => [item.execId, JSON.stringify(item)]));
+      const fresh = executions.filter(item => !known.has(item.execId));
+      for (const item of executions) if (known.has(item.execId) && known.get(item.execId) !== JSON.stringify(item)) throw new Error('Trusted execution changed');
+      const all = [...stored, ...fresh];
+      const bindings = (db.prepare('SELECT binding FROM recorded_lot_bindings').all() as { binding: string }[]).map(row => JSON.parse(row.binding) as RecordedOrderBinding);
+      projectRecordedLots(account, bindings, all, all);
+      const insert = db.prepare('INSERT INTO recorded_trusted_executions (exec_id, execution) VALUES (?, ?)');
+      db.exec('BEGIN IMMEDIATE');
+      try { for (const item of fresh) insert.run(item.execId, JSON.stringify(item)); db.exec('COMMIT'); } catch (error) { db.exec('ROLLBACK'); throw error; }
+    },
+    trustedExecutions: () => (db.prepare('SELECT execution FROM recorded_trusted_executions ORDER BY rowid').all() as { execution: string }[]).map(row => JSON.parse(row.execution) as RecordedExecution),
     close: () => db.close(),
   });
 }

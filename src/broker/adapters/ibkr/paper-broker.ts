@@ -26,6 +26,8 @@ export interface PaperBrokerOptions {
   protection?: 'unverified' | 'verified';
 }
 
+// IBKR sets no minimum order value, so one whole share is the floor; the per-order share cap is this engine's own.
+export const MAX_UNITS_PER_ORDER = 10_000;
 const FX_BPS = 3;
 const STAMP_DUTY_BPS = 50;
 
@@ -65,9 +67,22 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
     return contract;
   };
 
+  // Lots come from the executions this app already trusted, never from a fresh Gateway answer alone:
+  // Gateway's execution window is short, so a lot held longer would otherwise vanish. Gateway's answer
+  // only has to agree with what is trusted; a new or changed execution of our own orders blocks until
+  // it is reconciled.
   async function lotsNow() {
     const executions: IbExecution[] = await gateway.executions();
-    return { executions, lots: projectRecordedLots(session.account, ledger.bindings(), executions.map(toRecorded), ledger.trustedExecutions()) };
+    const trusted = ledger.trustedExecutions();
+    const known = new Map(trusted.map(item => [item.execId, item]));
+    const ours = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
+    for (const execution of executions.filter(item => ours.has(`${item.clientId}:${item.orderId}`)).map(toRecorded)) {
+      const before = known.get(execution.execId);
+      if (!before) throw new Error('IBKR execution is not reconciled yet');
+      if (JSON.stringify([before.account, before.clientId, before.orderId, before.permId, before.contractId, before.side, before.shares]) !==
+          JSON.stringify([execution.account, execution.clientId, execution.orderId, execution.permId, execution.contractId, execution.side, execution.shares])) throw new Error('IBKR execution changed since it was trusted');
+    }
+    return { executions, lots: projectRecordedLots(session.account, ledger.bindings(), trusted, trusted) };
   }
 
   const toRecorded = (execution: IbExecution): RecordedExecution => ({
@@ -242,7 +257,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): BrokerAdapte
         const contract = await gateway.contractBySymbol(symbol);
         const found = contract !== null;
         return { symbol, instrument: found ? ibkrKey(contract.conId) : null, canOpen: found && verified, canClose: found, allowOpenPosition: found, allowEntryOrders: found,
-          fractionalUnits: false, maxUnits: null, minimumCents: null, allowedOrderQuantityType: null, unitsQuantityType: 'shares' };
+          fractionalUnits: false, maxUnits: found ? MAX_UNITS_PER_ORDER : null, minimumCents: found ? 0 : null, allowedOrderQuantityType: null, unitsQuantityType: 'shares' };
       }));
     },
     open, lookupOpen, close, lookupClose, cancel,
