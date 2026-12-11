@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openMarketStore } from './store.ts';
 import type { MarketStore } from './store.ts';
-import { buildSnapshot, DAILY_HISTORY, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
+import { buildSnapshot, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
 import { computeIndicators } from './indicators.ts';
 import { NYSE_HOLIDAYS } from './test-nyse-days.ts';
 import { latestAtr } from '../lab/indicators.ts';
@@ -485,8 +485,9 @@ test('Spec snapshot: a US daily bar dated Thanksgiving or a Saturday is no sessi
 // calendar day from 1 Jan 2026, weekends and holidays included, each read at 09:00 New York on its own day,
 // with its own close and range, so a bar let in or left out moves the prior day, the averages and the ATR.
 // On each day the snapshot at noon New York (17:00 UTC in winter, 13:00 New York in summer) is compared with
-// figures worked out here from the typed NYSE holidays and weekdays: the newest DAILY_HISTORY sessions,
-// today's among them when NYSE opens, and Wilder's ATR over the finished ones by the lab's own tested formula.
+// figures worked out here from the typed NYSE holidays and weekdays: the newest 300 sessions, as the README
+// says a US snapshot reads, today's among them when NYSE opens, and Wilder's ATR over the finished ones by the
+// lab's own tested formula.
 test('Formal daily bars: on every New York day of 2026 to 2028 a US snapshot leaves out a daily bar dated a weekend or an NYSE holiday', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));
@@ -511,7 +512,7 @@ test('Formal daily bars: on every New York day of 2026 to 2028 a US snapshot lea
       const bar: Candle = { fromDate: `${date}T00:00:00.000Z`, open: close - 0.2, high: close + 1 + (k % 5), low: close - 1 - (k % 3), close, volume: 1000 + k };
       store.putCandles(ID, 'OneDay', [bar], `${date}T14:00:00.000Z`);
       const figures = buildSnapshot(store, AAPL, new Date(`${date}T17:00:00.000Z`)).indicators!;
-      const finished = sessionsBefore.slice(-(DAILY_HISTORY - (opens(date) ? 1 : 0)));
+      const finished = sessionsBefore.slice(-(300 - (opens(date) ? 1 : 0)));
       const prior = finished.length > 0 ? finished[finished.length - 1] : null;
       const closes = finished.map(session => session.close);
       const today = [figures.sessionToday, figures.price, figures.priorHigh, figures.priorLow, figures.priorClose, figures.completedDays];

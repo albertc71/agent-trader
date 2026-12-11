@@ -44,7 +44,7 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 //    bars a US snapshot reads are 300 sessions.
 export const SNAPSHOT_RULES = 9;
 // The daily bars a snapshot reads; for a US stock, the NYSE sessions.
-export const DAILY_HISTORY = 300;
+const DAILY_HISTORY = 300;
 
 export interface TaggedItem {
   headline: string;
