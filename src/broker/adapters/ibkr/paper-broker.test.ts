@@ -163,6 +163,10 @@ test('Approved offline paper plan: Gateway order states map to terminal, partial
   set([status({ status: 'Filled' })], [exec({ at: '20261209 15:00:01 US/Eastern' })]);
   assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100 });
   // Gateway stops listing a finished order as open; the completed list still answers for it.
+  set([status({ status: 'Submitted', filled: 0, remaining: 4 })], []);
+  assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: ibkrKey(4082345) }), { state: 'unknown' });
+  set([status({ status: 'Submitted', filled: 0, remaining: 4, action: 'SELL' })], []);
+  assert.deepEqual(await ask(), { state: 'unknown' });
   set([], [exec({})], [status({ status: 'Filled' })]);
   assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100, fill: { price: 238.5, units: 4, at, conversionRate: 1, feesUsd: 1.4 } });
   // An order id nobody here sent is not this engine's, whatever Gateway says of it.
@@ -351,4 +355,31 @@ test('Approved offline paper plan: a session only trusts a paper account id, and
   assert.throws(() => session.assertCurrent(token), NotSentError);
   session.onManagedAccounts(`${ACCOUNT},${ACCOUNT}`);
   assert.equal(session.isConfirmed(), false);
+});
+
+test('Approved offline paper plan: a sale refused before it left frees the lot, while one that may have left keeps it reserved', async () => {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.executions = [exec({})];
+  t.reconcile();
+  const place = t.gateway.place;
+  t.gateway.place = async () => { throw new NotSentError('refused'); };
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), NotSentError);
+  t.gateway.place = async () => { throw new Error('socket closed'); };
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /request unconfirmed/);
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /already open/);
+  t.gateway.place = place;
+});
+
+test('Approved offline paper plan: an own execution that is not trusted yet blocks the account read even before its order has a permanent id', async () => {
+  const t = build({ summary: [{ tag: 'TotalCashValue', value: '1000', currency: 'USD' }] });
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [];
+  t.state.executions = [exec({})];
+  await assert.rejects(() => t.broker.portfolio(), /not reconciled/);
+  t.reconcile();
+  assert.deepEqual((await t.broker.portfolio()).positions, []);
 });
