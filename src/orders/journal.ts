@@ -292,8 +292,11 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return db.prepare('SELECT at, state, detail FROM intent_events WHERE intent_id = ? ORDER BY seq').all(intentId) as { at: string; state: string; detail: string | null }[];
   }
 
+  // In the order they were saved. SQLite gives each new row a rowid one more than the largest in the
+  // table, whichever build inserts it. created_at is not that order: intents saved in one millisecond
+  // tie on it, and a save made after the clock steps back sorts before earlier ones.
   function unresolved(): Intent[] {
-    return (db.prepare(`SELECT * FROM intents WHERE state IN (${placeholders}) ORDER BY created_at, id`).all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
+    return (db.prepare(`SELECT * FROM intents WHERE state IN (${placeholders}) ORDER BY rowid`).all(...UNRESOLVED) as Record<string, any>[]).map(toIntent);
   }
 
   // Opens a lookup found filled whose position eToro has not yet been seen to close. A portfolio
