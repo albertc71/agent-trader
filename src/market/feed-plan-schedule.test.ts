@@ -25,7 +25,20 @@ import { openTiingoStore } from './tiingo-store.ts';
 test('approved licensed-feed plan: scheduled US planning keeps its configured pre-open window', () => {
   const config = loadPlannerConfig();
   for (const at of ['2026-12-07T14:00:00Z', '2026-12-07T14:29:59Z', '2027-03-15T13:00:00Z', '2027-03-15T13:29:59Z']) assert.equal(feedPlanningDue(config, new Date(at)), true, at);
-  for (const at of ['2026-12-07T13:59:59Z', '2026-12-07T14:30:00Z', '2026-12-07T14:35:00Z', '2026-12-25T14:00:00Z', '2027-03-15T12:59:59Z', '2027-03-15T13:30:00Z', '2027-03-15T14:00:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), false, at);
+  for (const at of ['2026-12-07T13:59:59Z', '2026-12-25T14:00:00Z', '2027-03-15T12:59:59Z']) assert.equal(feedPlanningDue(config, new Date(at)), false, at);
+});
+
+// Intent (the missed-plan fix): a licensed-feed plan missed in its window is due from the window's start until
+// 30 minutes before New York closes, 20:30 London, 17:30 on an early close; with no decision left it is not.
+test('approved licensed-feed plan: a missed scheduled US plan is due until 30 minutes before the close', () => {
+  const config = loadPlannerConfig();
+  for (const at of ['2026-12-07T14:30:00Z', '2026-12-09T14:42:00Z', '2026-12-09T20:29:00Z', '2026-12-24T17:29:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), true, at);
+  for (const at of ['2026-12-09T20:30:00Z', '2026-12-24T17:30:00Z', '2026-12-12T15:00:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), false, at);
+  assert.equal(feedPlanningDue(config, new Date('2026-12-09T14:42:00Z'), () => false), false);
+  // Inside its own window the plan is not held back by the decisions.
+  assert.equal(feedPlanningDue(config, new Date('2026-12-09T14:10:00Z'), () => false), true);
+  // New York opens at 13:30 London on 15 March 2027: the window ends then and the plan is caught up.
+  for (const at of ['2027-03-15T13:30:00Z', '2027-03-15T14:00:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), true, at);
 });
 
 // Intent (README: before London and New York open, AI analysts write the day's plan): the licensed-feed

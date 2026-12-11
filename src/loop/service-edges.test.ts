@@ -20,6 +20,7 @@ import { openJournal } from '../orders/journal.ts';
 import { runSessionPlan } from '../planner/agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../planner/config.ts';
 import type { SessionPlan } from '../planner/schema.ts';
+import { seedScheduledPlan } from '../planner/test-plans.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
@@ -240,12 +241,53 @@ test('Spec escalation: a second escalating item while the US re-plan it started 
       runPlanner: (async () => { plannerCalls++; await plannerRunning; throw new Error('released'); }) as any,
     },
   }, async ({ service, plannerStore, loopStore }) => {
+    seedScheduledPlan(plannerStore, 'uk', '2026-12-07');
     await service.tick();
     assert.equal(plannerCalls, 1);
     assert.equal(plannerStore.escalationsOn('2026-12-07'), 1);
     assert.ok(loopStore.events(20).some(e => e.summary === 'Re-plan already running; no escalation slot used'));
     releasePlanner();
     await service.flush();
+  });
+});
+
+// Intent (the Windows restart of 9 Dec 2026): the engine came back at 14:42 London, 12 minutes after
+// the US window closed, and that day had no plan. A stopped engine that starts after its planning window
+// builds each market's scheduled plan once, and names the window it missed.
+test('Spec catch-up: an engine restarted at 14:42 London on 9 Dec 2026 builds the day\'s US and UK plans once each', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T14:42:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25 }, async ({ service, plannerStore, loopStore }) => {
+    for (let check = 0; check < 4; check++) {
+      await service.tick();
+      await service.flush();
+      state.nowMs += 30_000;
+    }
+    for (const market of ['uk', 'us'] as const) {
+      assert.equal(plannerStore.plansForDay('2026-12-09').filter(plan => plan.market === market).length, 1, market);
+      assert.equal(plannerStore.latestPlan('2026-12-09', market)?.trigger, 'scheduled');
+    }
+    const caught = loopStore.events(50).filter(event => event.summary.startsWith('Catching up the US plan'));
+    assert.equal(caught.length, 1);
+    assert.match(caught[0].summary, /window starting 2026-12-09T14:00:00\.000Z was missed/);
+  });
+});
+
+// Intent: a catch-up run that saves no plan is tried again no sooner than 5 minutes later.
+test('Spec catch-up: a catch-up run that saves no plan is retried no sooner than 5 minutes later', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T14:42:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  let usRuns = 0;
+  const runPlanner = (async (options: { market: 'uk' | 'us' }) => {
+    if (options.market === 'us') usRuns++;
+    throw new Error('planner unavailable');
+  }) as any;
+  await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25, extra: { runPlanner } }, async ({ service }) => {
+    const checkAt = async (iso: string) => { state.nowMs = Date.parse(iso); await service.tick(); await service.flush(); };
+    await checkAt('2026-12-09T14:42:00.000Z');
+    await checkAt('2026-12-09T14:42:30.000Z');
+    await checkAt('2026-12-09T14:46:59.000Z');
+    assert.equal(usRuns, 1);
+    await checkAt('2026-12-09T14:47:00.000Z');
+    assert.equal(usRuns, 2);
   });
 });
 

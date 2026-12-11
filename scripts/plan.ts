@@ -195,7 +195,7 @@ try {
       const at = now();
       const due = dueScheduledMarkets(plannerStore, config, at);
       if (!due.includes(market)) {
-        console.error(`Scheduled ${market.toUpperCase()} run refused: outside schedule window, exchange closed all day, or already completed for ${londonDate(at)}`);
+        console.error(`Scheduled ${market.toUpperCase()} run refused: before the planning window, past the catch-up span (30 minutes before the session ends), exchange closed all day, or already completed for ${londonDate(at)}`);
         process.exitCode = 2;
         admitted = false;
       } else {
