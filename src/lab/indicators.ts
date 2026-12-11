@@ -1,7 +1,8 @@
-// Indicator formulas shared by the lab and the live market snapshot, so a strategy is tested on the
-// same numbers it trades on. Each follows TA-Lib's definition and seeding (Wilder, New Concepts in
-// Technical Trading Systems, 1978, for ATR, RSI and ADX), as TauricResearch/TradingAgents'
-// Apache-2.0 src/compute/indicators.ts also does, so a value here equals TA-Lib's for the same bars.
+// Indicator formulas shared by the lab and the live market snapshot, so a strategy is tested with the
+// formulas it trades on; a value seeded from a history that starts on another day can still differ.
+// Each follows TA-Lib's definition and seeding (Wilder, New Concepts in Technical Trading Systems, 1978,
+// for ATR, RSI and ADX), as TauricResearch/TradingAgents' Apache-2.0 src/compute/indicators.ts also
+// does, so a value here equals TA-Lib's for the same bars.
 // The one departure: TA-Lib gives an RSI of 0 when price never moved; here it is unknown (null),
 // since 0 would read as deeply oversold.
 //
