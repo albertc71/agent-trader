@@ -19,8 +19,8 @@
   },
   "schedule": {
     "ukTime": "07:30",
-    "usTime": "14:00",
-    "timeZone": "Europe/London",
+    "usTime": "09:00",
+    "timeZone": "market",
     "windowMinutes": 30
   },
   "timeoutMs": 120000,

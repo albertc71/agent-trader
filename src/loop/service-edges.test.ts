@@ -225,7 +225,7 @@ test('Spec escalation: a second escalating item while the US re-plan it started 
 test('Spec schedule: a US plan admitted just before London midnight on 24 Dec is written for 24 Dec, not Christmas', async () => {
   const state = { nowMs: Date.parse('2026-12-24T23:59:00.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
   const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
-  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, usTime: '23:30' } };
+  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, usTime: '23:30', timeZone: 'Europe/London' } };
   let plannerRuns = 0;
   const runPlanner: TradingServiceOptions['runPlanner'] = async options => {
     plannerRuns++;

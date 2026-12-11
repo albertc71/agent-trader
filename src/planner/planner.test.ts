@@ -89,7 +89,8 @@ test('Spec config: default config/planner.json uses 5.5 API models, jevFallbackC
     manager: 'claude-opus-5-5',
   });
   assert.equal(cfg.schedule.ukTime, '07:30');
-  assert.equal(cfg.schedule.usTime, '14:00');
+  assert.equal(cfg.schedule.usTime, '09:00');
+  assert.equal(cfg.schedule.timeZone, 'market');
   assert.throws(() => parsePlannerConfig({ ...cfg, mode: 'unknown' }), /Planner mode/);
   assert.throws(() => parsePlannerConfig({ ...cfg, schedule: { ...cfg.schedule, ukTime: '25:00' } }), /HH:MM/);
 });
