@@ -819,13 +819,15 @@ test('approved reversible feed switch rescreens legacy news and SEC filings at t
   });
 });
 
-// Intent (AGT-176, from AGT-163): one saved news story tagged to several watchlist stocks is screened
-// by Jev once, with the full watchlist, and its policy is applied once.
-function newsStandIn(fail = false) {
-  const requests: string[] = [];
+// Intent (AGT-176, from AGT-163; review finding on late tags): one saved news story is screened by Jev
+// once per feed generation however its stock tags arrive, with the full watchlist, and its policy is
+// applied once. A failed attempt marks nothing and is retried by the next pass only.
+function newsStandIn(failFirst = 0) {
+  const requests: string[][] = [];
   const jevScreener = createJevScreener({ client: { async systemOne(request: unknown) {
-    requests.push(JSON.stringify(request));
-    if (fail) throw new Error('stand-in outage');
+    const watchlist = JSON.parse(/"watchlist":(\[[^\]]*\])/.exec(JSON.stringify(request))![1]) as string[];
+    requests.push(watchlist);
+    if (requests.length <= failFirst) throw new Error('stand-in outage');
     return { model: 'jev-latest', answers: {
       ticker_forward: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
       ticker_reversed: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
@@ -835,45 +837,84 @@ function newsStandIn(fail = false) {
   } } });
   return { requests, jevScreener };
 }
-const tagged: WatchedStock[] = [
+// GOOGL is watched but never tagged to the story, so a request that names only the tagged stocks fails.
+const watched: WatchedStock[] = [
   { symbol: 'AAPL', market: 'US', cik: 320193 }, { symbol: 'MSFT', market: 'US', cik: 789019 }, { symbol: 'NVDA', market: 'US', cik: 1045810 },
+  { symbol: 'GOOGL', market: 'US', cik: 1652044 },
 ];
+const watchedSymbols = watched.map(stock => stock.symbol);
+const tags = ['AAPL', 'MSFT', 'NVDA'];
+const permutations = <T,>(items: T[]): T[][] => items.length <= 1 ? [items] : items.flatMap((item, index) => permutations([...items.slice(0, index), ...items.slice(index + 1)]).map(rest => [item, ...rest]));
 
-test('Spec news: a story tagged to three watchlist stocks gets one Jev request with the full watchlist and one policy record', async () => {
+// Replays one ordering through the real loop: tags arrive in `order`, with a pass after the first
+// `passesAfter` arrivals, and a last pass at the end. `failFirst` Jev attempts throw.
+async function replayStory(order: string[], passesAfter: number, failFirst: number, externalId: string) {
   const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
-  const { requests, jevScreener } = newsStandIn();
+  const { requests, jevScreener } = newsStandIn(failFirst);
   const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
     async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
-  await withService({ nowMs: () => nowMs, broker, stocks: tagged, gbpUsd: () => 1.25, extra: { jevScreener } }, async ({ service, loopStore, marketStore, jevStore }) => {
+  let outcome: { requests: string[][]; screens: number; successEvents: number; errorEvents: number; marked: boolean[] } | null = null;
+  await withService({ nowMs: () => nowMs, broker, stocks: watched, gbpUsd: () => 1.25, extra: { jevScreener } }, async ({ service, loopStore, marketStore, jevStore }) => {
     const at = '2026-12-07T14:30:00.000Z';
-    const item = { source: 'finnhub', externalId: 'shared-1', headline: 'Chip export rules tighten', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at };
+    const item = { source: 'finnhub', externalId, headline: 'Chip export rules tighten', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at };
     let id = 0;
-    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) id = marketStore.putNews(item, symbol, at).id;
+    for (const [index, symbol] of order.entries()) {
+      id = marketStore.putNews(item, symbol, at).id;
+      if (index + 1 === passesAfter) await service.tick();
+    }
     await service.tick();
-    assert.equal(requests.length, 1);
-    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) assert.match(requests[0], new RegExp(symbol));
-    assert.equal(jevStore.recentNewsScreens().length, 1);
-    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) assert.equal(loopStore.isNewsScreened(id, symbol), true);
-    await service.tick();
-    assert.equal(requests.length, 1);
+    const events = loopStore.events(200);
+    outcome = { requests, screens: jevStore.recentNewsScreens().length,
+      successEvents: events.filter(event => event.kind === 'jev-news' && event.summary.startsWith('Screened')).length,
+      errorEvents: events.filter(event => event.kind === 'error' && event.summary === 'Jev news screen failed').length,
+      marked: order.map(symbol => loopStore.isNewsScreened(id, symbol)) };
   });
+  return outcome!;
+}
+
+test('Spec news: a story tagged to three watchlist stocks gets one Jev request naming the whole watchlist, one policy record and one log line', async () => {
+  const result = await replayStory(tags, 3, 0, 'together');
+  assert.deepEqual(result.requests, [watchedSymbols]);
+  assert.deepEqual([result.screens, result.successEvents, result.errorEvents], [1, 1, 0]);
+  assert.deepEqual(result.marked, [true, true, true]);
 });
 
-test('Spec news: a failed screen of a multi-tagged story is tried once per pass and retried on the next pass', async () => {
-  const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
-  const { requests, jevScreener } = newsStandIn(true);
-  const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
-    async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
-  await withService({ nowMs: () => nowMs, broker, stocks: tagged, gbpUsd: () => 1.25, extra: { jevScreener } }, async ({ service, loopStore, marketStore }) => {
-    const at = '2026-12-07T14:30:00.000Z';
-    const item = { source: 'finnhub', externalId: 'shared-2', headline: 'Chip export rules tighten', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at };
-    let id = 0;
-    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) id = marketStore.putNews(item, symbol, at).id;
-    await service.tick();
-    const firstPass = requests.length;
-    assert.equal(firstPass, 1);
-    for (const symbol of ['AAPL', 'MSFT', 'NVDA']) assert.equal(loopStore.isNewsScreened(id, symbol), false);
-    await service.tick();
-    assert.equal(requests.length, firstPass * 2);
-  });
+test('Spec news: a tag added after the story was screened is marked without a second Jev request or policy record', async () => {
+  const result = await replayStory(['AAPL', 'MSFT'], 1, 0, 'late');
+  assert.equal(result.requests.length, 1);
+  assert.deepEqual([result.screens, result.successEvents], [1, 1]);
+  assert.deepEqual(result.marked, [true, true]);
+});
+
+test('Spec news: a failed screen of a multi-tagged story is tried once per pass, marks nothing and is retried on the next pass', async () => {
+  const result = await replayStory(tags, 3, 1, 'failing');
+  assert.deepEqual(result.requests, [watchedSymbols, watchedSymbols]);
+  assert.deepEqual([result.screens, result.successEvents, result.errorEvents], [1, 1, 1]);
+  assert.deepEqual(result.marked, [true, true, true]);
+});
+
+test('Spec news: while Jev keeps failing, a multi-tagged story costs one attempt per pass and no stock is marked', async () => {
+  const result = await replayStory(tags, 3, 99, 'always-failing');
+  assert.deepEqual(result.requests, [watchedSymbols, watchedSymbols]);
+  assert.deepEqual([result.screens, result.successEvents, result.errorEvents], [0, 0, 2]);
+  assert.deepEqual(result.marked, [false, false, false]);
+});
+
+// Bounded check: every arrival order of the three tags, with a pass after the first, second or third
+// arrival (and always one at the end), with and without one failed attempt, replayed through the real loop.
+test('Formal news: across every tag arrival order and pass position, a story is screened successfully once', async () => {
+  for (const order of permutations(tags)) {
+    for (const passesAfter of [1, 2, 3]) {
+      for (const failFirst of [0, 1]) {
+        const label = `${order.join('>')} pass after ${passesAfter} fail ${failFirst}`;
+        const result = await replayStory(order, passesAfter, failFirst, `bounded-${order.join('')}-${passesAfter}-${failFirst}`);
+        assert.equal(result.screens, 1, label);
+        assert.equal(result.successEvents, 1, label);
+        assert.equal(result.requests.length, 1 + failFirst, label);
+        for (const request of result.requests) assert.deepEqual(request, watchedSymbols, label);
+        assert.equal(result.errorEvents, failFirst, label);
+        assert.ok(result.marked.every(Boolean), label);
+      }
+    }
+  }
 });

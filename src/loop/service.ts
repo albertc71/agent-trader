@@ -717,14 +717,22 @@ export function createTradingService(options: TradingServiceOptions) {
 
     // A saved story tagged to several watchlist stocks is one story: the first stock that reaches it
     // sends the one Jev request (which already carries the whole watchlist), applies its policy once and
-    // marks every tagged stock screened. A failed attempt is not retried by a later stock in the same
-    // pass, so a failure cannot multiply paid calls; no stock is marked and the next pass tries again.
+    // marks every tagged stock screened. A tag a later poll adds to a story already screened in this
+    // feed generation is marked without a request. A failed attempt is not retried by a later stock in
+    // the same pass, so a failure cannot multiply paid calls; no stock is marked and the next pass tries again.
     const attemptedNews = new Set<number>();
+    const generation = options.feedPolicy?.generation;
+    const newsBySymbol = new Map<string, ReturnType<typeof marketStore.news>>();
+    for (const stock of stocks) if (hasNewsFeed(stock)) newsBySymbol.set(stock.symbol, marketStore.news(stock.symbol, at, 24 * 60 * 60_000));
     for (const stock of stocks) {
       if (!hasNewsFeed(stock)) continue;
-      const items = marketStore.news(stock.symbol, at, 24 * 60 * 60_000);
+      const items = newsBySymbol.get(stock.symbol)!;
       for (const item of items) {
-        if (loopStore.isNewsScreened(item.id, stock.symbol, options.feedPolicy?.generation)) continue;
+        if (loopStore.isNewsScreened(item.id, stock.symbol, generation)) continue;
+        if (loopStore.isNewsScreenedAny(item.id, generation)) {
+          loopStore.markNewsScreened(item.id, stock.symbol, at, generation);
+          continue;
+        }
         if (attemptedNews.has(item.id)) continue;
         attemptedNews.add(item.id);
         try {
@@ -736,10 +744,8 @@ export function createTradingService(options: TradingServiceOptions) {
             source: item.source,
             publishedAt: item.publishedAt,
             markScreened: () => {
-              for (const tagged of stocks) {
-                if (hasNewsFeed(tagged) && marketStore.news(tagged.symbol, at, 24 * 60 * 60_000).some(other => other.id === item.id)) {
-                  loopStore.markNewsScreened(item.id, tagged.symbol, at, options.feedPolicy?.generation);
-                }
+              for (const [symbol, list] of newsBySymbol) {
+                if (list.some(other => other.id === item.id)) loopStore.markNewsScreened(item.id, symbol, at, generation);
               }
             },
           });

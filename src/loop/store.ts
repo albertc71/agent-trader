@@ -88,6 +88,11 @@ export function openLoopStore(dbPath: string) {
     isNewsScreened(newsId: number, symbol: string, generation?: string | null): boolean {
       return generation ? Boolean(db.prepare('SELECT 1 FROM screened_news_generation WHERE generation = ? AND news_id = ? AND symbol = ?').get(generation, newsId, symbol)) : Boolean(hasNewsStmt.get(newsId, symbol));
     },
+    // True once any tag of the story was screened successfully in this feed generation: markers are
+    // written only after a success, so one marker means the story's Jev request was already sent.
+    isNewsScreenedAny(newsId: number, generation?: string | null): boolean {
+      return generation ? Boolean(db.prepare('SELECT 1 FROM screened_news_generation WHERE generation = ? AND news_id = ? LIMIT 1').get(generation, newsId)) : Boolean(db.prepare('SELECT 1 FROM screened_news WHERE news_id = ? LIMIT 1').get(newsId));
+    },
     markNewsScreened(newsId: number, symbol: string, at: string, generation?: string | null) {
       if (generation) db.prepare('INSERT OR IGNORE INTO screened_news_generation VALUES (?, ?, ?, ?)').run(generation, newsId, symbol, at);
       else markNewsStmt.run(newsId, symbol, at);
