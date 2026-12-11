@@ -28,7 +28,8 @@ export function exportMarket(store: MarketStore, stocks: readonly WatchedStock[]
     return [{ stock, finished }];
   });
   // Before CALENDAR_FROM the calendar does not know which days each exchange opened, so an older bar could
-  // be a closed day taken for a session; a store holding one is refused before anything is written.
+  // be a closed day taken for a session. If the finished bars read above for a watched stock include one, the
+  // export stops before anything is written; rows of the store it does not read are not checked.
   for (const { stock, finished } of read) {
     if (finished.length > 0 && finished[0].date < CALENDAR_FROM) {
       throw new Error(`${stock.symbol} has a daily bar dated ${finished[0].date}, before ${CALENDAR_FROM}, the first day the exchange calendar knows which days the exchange opened; nothing was exported`);

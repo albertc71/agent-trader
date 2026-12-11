@@ -52,13 +52,13 @@ test('Spec lab market export: the session forming on the export day is left out,
 });
 
 // Intent (the decision to reject exports holding bars before 2022): the exchange calendar knows which days
-// NYSE and LSE opened only from 1 Jan 2022, so an export of a store holding an older daily bar is refused,
-// with nothing written, rather than classified by rules that do not hold then. In 2020 London's early May
+// NYSE and LSE opened only from 1 Jan 2022, so an export that reads a watched stock's finished daily bar dated
+// earlier is refused, with nothing written, rather than classified by rules that do not hold then. In 2020 London's early May
 // bank holiday moved from Monday 4 May to Friday 8 May, so the recurring rules take the 4 May session for a
-// holiday: the store holds a VOD.L bar for 4 May 2020 beside the generated AAPL bars of 2026, and is refused
-// though the rules would leave that bar out. MSFT's bars for 31 Dec 2021, the last day before the
+// holiday: the store holds a VOD.L bar for 4 May 2020 beside the generated AAPL bars of 2026, and the export is
+// refused though the rules would leave that bar out. MSFT's bars for 31 Dec 2021, the last day before the
 // calendar's range, and 3 Jan 2022 are refused too, though the newer one is inside it.
-test('Spec lab market export: a store holding a daily bar dated before 2022 is refused and nothing is written', () => {
+test('Spec lab market export: a watched stock\'s finished daily bar dated before 2022 stops the export, and nothing is written', () => {
   const dir = mkdtempSync(join(tmpdir(), 'lab-export-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));
   try {

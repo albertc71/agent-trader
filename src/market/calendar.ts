@@ -119,10 +119,11 @@ function lseYear(year: number) {
   return { holidays, earlyCloses: [lastWeekdayUpTo(dayOf(year, 12, 24)), lastWeekdayUpTo(dayOf(year, 12, 31))] };
 }
 
-// Closures and openings since CALENDAR_FROM that no recurring rule above gives. A market store's daily
-// history reaches back no further than late 2022: eToro returns at most 1,000 daily bars, about four years
-// of sessions, and this project first read them in December 2026. Earlier years are not covered (Juneteenth,
-// for one, became an NYSE holiday only in 2022), and the lab's market export refuses a store holding them.
+// Closures and openings since CALENDAR_FROM that no recurring rule above gives. The poller's first daily
+// read of a stock reaches back to late 2022: eToro returns at most 1,000 daily bars, about four years of
+// sessions, and this project first read them in December 2026; a store written another way can hold older
+// bars. Earlier years are not covered (Juneteenth, for one, became an NYSE holiday only in 2022), and the
+// lab's market export stops, writing nothing, when a watched stock's finished bar it reads is dated in them.
 // New York: NYSE shut on Thursday 9 Jan 2025, the national day of mourning for President Carter.
 // London: in 2022 the spring bank holiday moved from Monday 30 May to Thursday 2 June, Friday 3 June was the
 // Platinum Jubilee bank holiday and Monday 19 Sep the bank holiday for Queen Elizabeth II's state funeral;
