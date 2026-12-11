@@ -1,0 +1,79 @@
+// The narrow surface the paper broker needs from IB Gateway, as promises over the TWS API's calls and
+// events (documented at interactivebrokers.github.io/tws-api). A stand-in implements it for offline
+// checks; stoqey-gateway.ts implements it over @stoqey/ib. Nothing here connects to anything.
+
+export type IbSide = 'BUY' | 'SELL';
+
+export interface IbContract { conId: number; symbol: string; currency: string; exchange: string }
+
+// One order as the API takes it. transmit false holds the order at Gateway until a later order in the
+// same placement sets it true, which is how a bracket is sent as one unit.
+export interface IbOrder {
+  orderId: number;
+  parentId?: number;
+  action: IbSide;
+  orderType: 'LMT' | 'STP' | 'MKT';
+  totalQuantity: number;
+  lmtPrice?: number;
+  auxPrice?: number;
+  tif: 'IOC' | 'GTC' | 'DAY';
+  transmit: boolean;
+  account: string;
+  orderRef: string;
+  whatIf?: boolean;
+}
+
+export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitted' | 'Submitted' | 'ApiCancelled' | 'Cancelled' | 'Filled' | 'Inactive';
+
+export interface IbOrderStatus {
+  orderId: number;
+  permId: number;
+  status: IbOrderStatusName;
+  filled: number;
+  remaining: number;
+  avgFillPrice: number;
+}
+
+export interface IbExecution {
+  execId: string;
+  orderId: number;
+  permId: number;
+  clientId: number;
+  conId: number;
+  account: string;
+  side: 'BOT' | 'SLD';
+  shares: number;
+  price: number;
+  // ISO time Gateway reported for the execution.
+  at: string;
+  commission: number | null;
+  commissionCurrency: string | null;
+}
+
+export interface IbWhatIf { commission: number | null; commissionCurrency: string | null }
+
+export interface IbPriceIncrement { lowEdge: number; increment: number }
+
+export interface IbQuote { conId: number; ask: number | null; bid: number | null; marketDataType: number | null; tickType: number | null; sourceTimeMs: number | null }
+
+export interface IbAccountRow { tag: string; value: string; currency: string }
+
+export interface IbGateway {
+  nextOrderId(): Promise<number>;
+  managedAccounts(): Promise<string>;
+  accountSummary(tags: readonly string[]): Promise<IbAccountRow[]>;
+  positions(): Promise<{ account: string; conId: number; pos: number; avgCost: number }[]>;
+  // Orders of every API client on the account, so an order this app lost track of still shows.
+  openOrderStatuses(): Promise<IbOrderStatus[]>;
+  executions(): Promise<IbExecution[]>;
+  priceIncrements(conId: number): Promise<IbPriceIncrement[]>;
+  contract(conId: number): Promise<IbContract | null>;
+  contractBySymbol(symbol: string): Promise<IbContract | null>;
+  quote(conId: number): Promise<IbQuote>;
+  // Sends the orders in one placement; the last must carry transmit true.
+  place(contract: IbContract, orders: readonly IbOrder[]): Promise<void>;
+  whatIf(contract: IbContract, order: IbOrder): Promise<IbWhatIf>;
+  cancel(orderId: number): Promise<void>;
+  onDisconnect(listener: () => void): void;
+  onManagedAccounts(listener: (accountsList: string) => void): void;
+}

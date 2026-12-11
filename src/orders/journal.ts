@@ -222,10 +222,10 @@ type OpenedFill = { price: number; units: number; conversion_rate: number; fees_
 // engine's loss limits hold buys until every own result is known, so it recovers what eToro can
 // still tell it - an opening fill missing from the first answer, a close recorded before that fill,
 // and the rest of a position eToro closed after the bot's own partial close. Demo does none of it.
-export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean } = {}) {
+export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: 'ibkr-recorded' } = {}) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-  initializeLegacyStore(db, path, SCHEMA);
+  initializeLegacyStore(db, path, SCHEMA, options.owner);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   // Gives pre-key open subjects their eToro key, so a new intent for the same instrument finds them.
   // Payloads stay as they were saved; intentInstrument reads both spellings.

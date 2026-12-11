@@ -116,11 +116,14 @@ export function assertLegacyStore(db: DatabaseSync, path: string): void {
   if (owner !== null && owner !== 'real' && owner !== 'real-recorded') throw new EnvironmentMismatchError(`${path} has an unreadable store owner`);
 }
 
-export function initializeLegacyStore(db: DatabaseSync, path: string, schema: string): void {
+// owner is only the offline IBKR engine: it stamps an empty store, or accepts its own stamp, in the
+// same write that creates the schema, so no other engine can claim the file between the two steps.
+export function initializeLegacyStore(db: DatabaseSync, path: string, schema: string, owner?: 'ibkr-recorded'): void {
   try {
     db.exec('BEGIN IMMEDIATE');
     try {
-      assertLegacyStore(db, path);
+      if (owner === undefined) assertLegacyStore(db, path);
+      else claimOpenStore(db, path, owner);
       db.exec(schema);
       db.exec('COMMIT');
     } catch (error) {
@@ -137,6 +140,15 @@ export function refuseRecordedIbkrStores(paths: readonly string[]): void {
   for (const path of paths) {
     if (storeOwner(path) === 'ibkr-recorded') throw new EnvironmentMismatchError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
   }
+}
+
+function claimOpenStore(db: DatabaseSync, path: string, owner: StoreOwner): void {
+  const stamped = stampOf(db);
+  if (stamped === owner) return;
+  if (stamped !== null) throw mismatch(path, stamped, owner);
+  if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
+  db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded')))");
+  db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
 }
 
 function stampOf(db: DatabaseSync): string | null {
