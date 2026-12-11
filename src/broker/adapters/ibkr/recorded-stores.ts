@@ -63,16 +63,23 @@ export function openRecordedJournal(path: string) {
       for (const intent of intents) insert.run(intent.clientId, intent.orderId, JSON.stringify(intent));
     }),
     intents: () => (db.prepare('SELECT intent AS json FROM recorded_order_intents ORDER BY rowid').all() as { json: string }[]).map(row => parse<OwnIntent>(row)),
-    // One sale per lot, kept across restarts: reserving again with an order already sent is refused, and
-    // a reservation without an order resumes.
+    // One sale per lot, kept across restarts: the first reservation owns the lot until it is released, so a
+    // second close is refused whether or not the first has an order yet.
     reserveSale: (lotId: string) => inTransaction(() => {
       const row = db.prepare('SELECT order_id FROM recorded_sales WHERE lot_id = ?').get(lotId) as { order_id: number | null } | undefined;
-      if (row && row.order_id !== null) throw new Error('A sale of this lot is already open');
-      if (!row) db.prepare('INSERT INTO recorded_sales (lot_id) VALUES (?)').run(lotId);
+      if (row) throw new Error('A sale of this lot is already open');
+      db.prepare('INSERT INTO recorded_sales (lot_id) VALUES (?)').run(lotId);
     }),
     markSale: (lotId: string, intent: OwnIntent) => inTransaction(() => {
-      db.prepare('UPDATE recorded_sales SET client_id = ?, order_id = ? WHERE lot_id = ? AND order_id IS NULL').run(intent.clientId, intent.orderId, lotId);
+      const claimed = db.prepare('UPDATE recorded_sales SET client_id = ?, order_id = ? WHERE lot_id = ? AND order_id IS NULL').run(intent.clientId, intent.orderId, lotId);
+      if (Number(claimed.changes) !== 1) throw new Error('The sale reservation is not held for this lot');
       db.prepare('INSERT INTO recorded_order_intents (client_id, order_id, intent) VALUES (?, ?, ?)').run(intent.clientId, intent.orderId, JSON.stringify(intent));
+    }),
+    // Intents of an order refused before it left are removed; a bound one is never dropped.
+    dropIntents: (intents: readonly OwnIntent[]) => inTransaction(() => {
+      const bound = db.prepare('SELECT 1 FROM recorded_lot_bindings WHERE client_id = ? AND order_id = ?');
+      const drop = db.prepare('DELETE FROM recorded_order_intents WHERE client_id = ? AND order_id = ?');
+      for (const intent of intents) if (!bound.get(intent.clientId, intent.orderId)) drop.run(intent.clientId, intent.orderId);
     }),
     // A sale refused before it left stays unsent: its reservation and intent go so the lot can be sold again.
     releaseSale: (lotId: string) => inTransaction(() => {
@@ -87,11 +94,19 @@ export function openRecordedJournal(path: string) {
     appendTrustedExecutions: (account: string, seen: readonly RecordedExecution[], own: readonly RecordedExecution[]) => inTransaction(() => {
       const stored = allTrusted();
       const known = new Map(stored.map(item => [item.execId, item]));
+      // Every raw row is checked before an exact duplicate collapses: a later row with the same id as an
+      // earlier one, trusted or not, must be identical to it.
+      const firstSeen = new Map<string, RecordedExecution>();
+      for (const item of seen) {
+        const earlier = known.get(item.execId) ?? firstSeen.get(item.execId);
+        if (earlier && !same(earlier, item)) throw new Error('IBKR execution id was reported with different content');
+        firstSeen.set(item.execId, earlier ?? item);
+      }
       const fresh: RecordedExecution[] = [];
       for (const item of own) {
-        const before = known.get(item.execId);
-        if (before) { if (!same(before, item)) throw new Error('Trusted execution changed'); continue; }
-        if (!fresh.some(other => other.execId === item.execId)) fresh.push(item);
+        const earlier = known.get(item.execId) ?? firstSeen.get(item.execId);
+        if (earlier && !same(earlier, item)) throw new Error('Trusted execution changed');
+        if (!known.has(item.execId) && !fresh.some(other => other.execId === item.execId)) fresh.push(item);
       }
       const all = [...stored, ...fresh];
       const everything = [...seen.filter(item => !all.some(other => other.execId === item.execId)), ...all];
@@ -109,5 +124,5 @@ export type RecordedJournal = ReturnType<typeof openRecordedJournal>;
 
 export const asLotLedger = (lots: RecordedJournal): LotLedger => ({
   bindings: lots.bindings, trustedExecutions: lots.trustedExecutions, bind: lots.addBinding, intents: lots.intents, addIntents: lots.addIntents,
-  reserveSale: lots.reserveSale, markSale: lots.markSale, releaseSale: lots.releaseSale, appendTrusted: lots.appendTrustedExecutions,
+  reserveSale: lots.reserveSale, markSale: lots.markSale, releaseSale: lots.releaseSale, dropIntents: lots.dropIntents, appendTrusted: lots.appendTrustedExecutions,
 });

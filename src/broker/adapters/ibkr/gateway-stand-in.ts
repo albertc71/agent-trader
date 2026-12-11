@@ -15,6 +15,7 @@ export function createGatewayStandIn(script: {
   completed?: IbOrderStatus[];
   executions?: IbExecution[];
   summary?: IbAccountRow[];
+  positions?: Awaited<ReturnType<IbGateway['positions']>>;
   whatIf?: IbWhatIf;
   nextId?: number;
   placeFails?: Error;
@@ -33,7 +34,7 @@ export function createGatewayStandIn(script: {
     async nextOrderId() { const id = state.nextId; state.nextId += 3; return note('nextOrderId', id); },
     async managedAccounts() { return note('managedAccounts', ''); },
     async accountSummary() { return note('accountSummary', script.summary ?? []); },
-    async positions() { return note('positions', []); },
+    async positions() { return note('positions', [...(script.positions ?? [])]); },
     async openOrderStatuses() { return note('openOrderStatuses', state.statuses.map(item => ({ ...item }))); },
     async completedOrders() { return note('completedOrders', state.completed.map(item => ({ ...item }))); },
     async executions() { return note('executions', state.executions.map(item => ({ ...item }))); },

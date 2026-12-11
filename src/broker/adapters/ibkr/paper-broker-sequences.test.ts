@@ -1,4 +1,7 @@
 import test from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { NotSentError, BrokerUnconfirmedError } from '../../errors.ts';
 import type { OpenOrder } from '../../adapter.ts';
@@ -13,18 +16,24 @@ import { ibkrKey } from './venue.ts';
 const ACCOUNT = 'DU1234567';
 const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART' };
 const order: OpenOrder = { symbol: 'AAPL', instrument: ibkrKey(265598), units: 4, limitRate: 238.5, stopLossRate: 233.74, takeProfitRate: 248.05 };
-const EVENTS = ['disconnect', 'confirm', 'stopFill', 'restart', 'close', 'reconcile'] as const;
+// lateFill: the stop reports a partial fill before its execution is listed; deliver lists it. closeTwice: two
+// closes started together. restart reopens the journal file, so reservations and intents come back from disk.
+const EVENTS = ['disconnect', 'confirm', 'stopFill', 'lateFill', 'deliver', 'restart', 'close', 'closeTwice', 'reconcile'] as const;
 type Event = typeof EVENTS[number];
 
-const status = (orderId: number, state: IbOrderStatus['status'], filled: number): IbOrderStatus => ({ orderId, permId: 7000 + orderId, status: state, filled, remaining: 4 - filled, avgFillPrice: 238.5 });
+const status = (orderId: number, state: IbOrderStatus['status'], filled: number): IbOrderStatus => ({ orderId, permId: 7000 + orderId, status: state, filled, remaining: 4 - filled, avgFillPrice: 238.5, clientId: 3, conId: 265598, account: ACCOUNT, action: orderId === 100 ? 'BUY' : 'SELL' });
 const execution = (orderId: number, side: 'BOT' | 'SLD', shares: number): IbExecution => ({ execId: `0000e0d5.65a1${orderId}.01.01`, orderId, permId: 7000 + orderId, clientId: 3, conId: 265598, account: ACCOUNT, side, shares, price: 238.5, at: '2026-12-09T15:00:01Z', commission: 1, commissionCurrency: 'USD' });
 
-// Rule (review of the offline paper engine): in every order of reconnect, confirm, stop fill, restart, close and
-// reconcile, a sale is written only while the connection is confirmed, at most once per lot, and never for
-// more than the lot holds at the time it is written, however the events interleave.
+// Rule (review of the offline paper engine): in every serial order of these events, a sale is written only
+// while the connection is confirmed, at most once per lot, and never for more than the lot holds, counting
+// a stop fill Gateway has reported even when its execution is not listed yet. This is bounded testing of
+// serial event sequences against a stand-in, not a model check of every interleaving of concurrent steps.
 function run(sequence: readonly Event[]) {
-  const lots = openRecordedJournal(':memory:');
-  const ledger = asLotLedger(lots);
+  const folder = mkdtempSync(join(tmpdir(), 'ibkr-sequence-'));
+  const file = join(folder, 'lots.sqlite');
+  let lots = openRecordedJournal(file);
+  let ledger = asLotLedger(lots);
+  const pending: IbExecution[] = [];
   const standIn = createGatewayStandIn({ contracts: [AAPL] });
   let session = createPaperSession(ACCOUNT);
   const wire = () => { standIn.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts)); standIn.gateway.onDisconnect(() => session.onDisconnect()); };
@@ -37,7 +46,7 @@ function run(sequence: readonly Event[]) {
   const originalPlace = base.gateway.place;
   base.gateway.place = async (contract, orders) => {
     if (orders[0].action === 'SELL' && orders[0].orderType === 'MKT') {
-      const stopSold = base.state.executions.filter(item => item.side === 'SLD').reduce((sum, item) => sum + item.shares, 0);
+      const stopSold = base.state.statuses.filter(item => item.orderId === 101 || item.orderId === 102).reduce((sum, item) => sum + item.filled, 0);
       sales.push({ quantity: orders[0].totalQuantity, confirmed: session.isConfirmed(), stopSold });
     }
     return originalPlace(contract, orders);
@@ -52,7 +61,15 @@ function run(sequence: readonly Event[]) {
       try {
         if (event === 'disconnect') standIn.disconnect();
         else if (event === 'confirm') standIn.managedAccounts(ACCOUNT);
-        else if (event === 'restart') { standIn.disconnect(); session = createPaperSession(ACCOUNT); wire(); broker = makeBroker(); }
+        else if (event === 'restart') { standIn.disconnect(); lots.close(); lots = openRecordedJournal(file); ledger = asLotLedger(lots); session = createPaperSession(ACCOUNT); wire(); broker = makeBroker(); }
+        else if (event === 'lateFill') {
+          const stop = base.state.statuses.find(item => item.orderId === 101)!;
+          if (stop.status === 'Submitted') { Object.assign(stop, status(101, 'Filled', 2)); pending.push(execution(101, 'SLD', 2)); }
+        } else if (event === 'deliver') base.state.executions.push(...pending.splice(0));
+        else if (event === 'closeTwice') {
+          const both = await Promise.allSettled([broker.close(100, order.instrument, 'c'), broker.close(100, order.instrument, 'd')]);
+          for (const item of both) if (item.status === 'rejected') throw item.reason;
+        }
         else if (event === 'stopFill') {
           const stop = base.state.statuses.find(item => item.orderId === 101)!;
           if (stop.status === 'Submitted') { Object.assign(stop, status(101, 'Filled', 4)); base.state.executions.push(execution(101, 'SLD', 4)); }
@@ -60,7 +77,7 @@ function run(sequence: readonly Event[]) {
         else await broker.close(100, order.instrument, 'c');
       } catch (error) {
         // A refusal is the expected answer to an event that cannot be served; anything else is a defect.
-        if (!(error instanceof NotSentError || error instanceof BrokerUnconfirmedError || (error instanceof Error && /not confirmed|not reconciled|lacks trusted baseline|already open|nothing left|owns no such lot/.test(error.message)))) violations.push(`${event}: ${String(error)}`);
+        if (!(error instanceof NotSentError || error instanceof BrokerUnconfirmedError || (error instanceof Error && /not confirmed|not reconciled|not in the trusted executions|lacks trusted baseline|already open|nothing left|owns no such lot/.test(error.message)))) violations.push(`${event}: ${String(error)}`);
       }
     }
     if (sales.length > 1) violations.push('lot sold more than once');
@@ -69,11 +86,12 @@ function run(sequence: readonly Event[]) {
       if (sale.quantity + sale.stopSold > 4) violations.push(`sale of ${sale.quantity} after ${sale.stopSold} sold by the stop`);
     }
     lots.close();
+    rmSync(folder, { recursive: true, force: true });
     return violations;
   })();
 }
 
-test('Approved offline paper plan: no order of reconnect, confirm, stop fill, restart, close and reconcile sells a lot twice, unconfirmed or beyond what it holds', async () => {
+test('Approved offline paper plan: no serial order of up to three events from reconnect, confirm, stop fill, late partial fill, restart, close, overlapping close and reconcile sells a lot twice, unconfirmed or beyond what it holds', async () => {
   let sequences = 0;
   const walk = async (prefix: Event[], depth: number): Promise<void> => {
     const found = await run(prefix);
@@ -82,6 +100,6 @@ test('Approved offline paper plan: no order of reconnect, confirm, stop fill, re
     if (depth === 0) return;
     for (const event of EVENTS) await walk([...prefix, event], depth - 1);
   };
-  await walk([], 4);
-  assert.equal(sequences, 1 + 6 + 36 + 216 + 1296);
+  await walk([], 3);
+  assert.equal(sequences, 1 + 9 + 81 + 729);
 });

@@ -38,20 +38,29 @@ export function assertPaperEndpoint(host: string, port: number): void {
 
 // The only place an SDK object is built: the endpoint and client id are checked first, and the object
 // comes back unconnected. The connect call is a separate step this file does not take.
-export function createPaperGatewayClient(Api: new (options: { host: string; port: number; clientId: number }) => IbApiLike, options: { host: string; port: number; clientId: number; timeoutMs?: number }) {
+export function createPaperGatewayClient(Api: new (options: { host: string; port: number; clientId: number }) => IbApiLike, options: { host: string; port: number; clientId: number; account: string; timeoutMs?: number }) {
   assertPaperEndpoint(options.host, options.port);
   if (!Number.isSafeInteger(options.clientId) || options.clientId < 0) throw new NotSentError('IBKR client id is not valid');
   const api = new Api({ host: options.host, port: options.port, clientId: options.clientId });
-  return Object.freeze({ api, gateway: createStoqeyGateway(api, { timeoutMs: options.timeoutMs }) });
+  // The SDK object stays inside the gateway: callers get no handle that could send an order or connect.
+  return Object.freeze({ gateway: createStoqeyGateway(api, { account: options.account, timeoutMs: options.timeoutMs }) });
 }
 
 const STATUSES: readonly string[] = ['PendingSubmit', 'PendingCancel', 'PreSubmitted', 'Submitted', 'ApiCancelled', 'Cancelled', 'Filled', 'Inactive'];
 
 interface Waiter { handle(event: string, args: unknown[]): void; abort(error: Error): void }
 
-export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: number } = {}): IbGateway & { handshake(): void } {
+// account pins every request to the one paper account the engine expects. writes 'for-checks' lets an offline
+// check observe how a placement would be shaped; the application factory never sets it, so place and cancel
+// refuse at this boundary whatever the engine above does.
+export function createStoqeyGateway(api: IbApiLike, options: { account: string; timeoutMs?: number; writes?: 'refused' | 'for-checks' }): IbGateway & { handshake(): void } {
+  if (!isPaperAccountId(options.account)) throw new NotSentError('Expected account is not a paper account id');
   const timeoutMs = options.timeoutMs ?? 10_000;
-  let reqId = 1000;
+  // Request ids live far above any order id, so one error id cannot belong to both.
+  let reqId = 1_000_000_000;
+  let epoch = 0;
+  const reserved = new Set<number>();
+  const poisoned = new Set<string>();
   let nextValid: number | null = null;
   let accounts = '';
   let statuses = new Map<number, IbOrderStatus>();
@@ -65,9 +74,9 @@ export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: numbe
   // One path in for every event: the state handler runs first, then waiting requests see it.
   const listen = (event: string, handler: (...args: any[]) => void = () => {}) => api.on(event, (...args: unknown[]) => { handler(...args); emit(event, ...args); });
 
-  listen('nextValidId', (id: number) => { nextValid = id; });
-  listen('managedAccounts', (list: string) => { accounts = list; abortAll('IBKR account list changed during the request'); for (const item of accountListeners) item(list); });
-  listen('disconnected', () => { nextValid = null; accounts = ''; statuses = new Map(); identities.clear(); abortAll('IBKR connection ended during the request'); for (const item of disconnectListeners) item(); });
+  listen('nextValidId', (id: number) => { nextValid = nextValid === null ? id : Math.max(nextValid, id); });
+  listen('managedAccounts', (list: string) => { accounts = list; epoch += 1; poisoned.clear(); abortAll('IBKR account list changed during the request'); for (const item of accountListeners) item(list); });
+  listen('disconnected', () => { nextValid = null; accounts = ''; epoch += 1; poisoned.clear(); reserved.clear(); reports.clear(); statuses = new Map(); identities.clear(); abortAll('IBKR connection ended during the request'); for (const item of disconnectListeners) item(); });
   listen('orderStatus', (orderId: number, status: string, filled: number, remaining: number, avgFillPrice: number, permId: number) => {
     if (STATUSES.includes(status)) statuses.set(orderId, { orderId, permId, status: status as IbOrderStatusName, filled, remaining, avgFillPrice });
   });
@@ -83,7 +92,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: numbe
   // a paper id, or the request does not start.
   const account = (): string => {
     const list = accounts.split(',').map(item => item.trim()).filter(Boolean);
-    if (list.length !== 1 || !isPaperAccountId(list[0])) throw new NotSentError('IBKR Gateway does not name exactly one paper account');
+    if (list.length !== 1 || !isPaperAccountId(list[0]) || list[0] !== options.account) throw new NotSentError('IBKR Gateway does not name exactly one paper account');
     return list[0];
   };
 
@@ -111,8 +120,16 @@ export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: numbe
 
   // Requests that carry no id share their answers, so two at once would mix them; they take turns.
   let turn: Promise<unknown> = Promise.resolve();
-  const serial = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = turn.then(work, work);
+  // A queued read starts only on the connection it was asked on, and a read that timed out leaves its kind
+  // refused until the connection resets, since its late end marker could close the next read of that kind.
+  const serial = <T>(kind: string, work: () => Promise<T>): Promise<T> => {
+    const asked = epoch;
+    const guarded = async () => {
+      if (asked !== epoch) throw new NotSentError('IBKR connection changed before the request started');
+      if (poisoned.has(kind)) throw new NotSentError('An earlier IBKR read of this kind did not finish on this connection');
+      try { return await work(); } catch (error) { if (error instanceof Error && /timed out/.test(error.message)) poisoned.add(kind); throw error; }
+    };
+    const next = turn.then(guarded, guarded);
     turn = next.catch(() => {});
     return next;
   };
@@ -137,7 +154,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: numbe
   // Order ids come from one sequence for every request that names an order, what-if included.
   const takeOrderId = (): number => {
     if (nextValid === null) throw new NotSentError('IBKR order id is not known on this connection');
-    const id = nextValid; nextValid += 3; return id;
+    const id = nextValid; nextValid += 3; for (let step = 0; step < 3; step++) reserved.add(id + step); return id;
   };
 
   return {
@@ -158,7 +175,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: numbe
     },
     async positions() {
       const mine = account();
-      return serial(async () => {
+      return serial('positions', async () => {
         try {
           const rows = await gather<{ account: string; conId: number; pos: number; avgCost: number }>(() => api.reqPositions(), (event, args, sink) => {
             if (event === 'position') sink.push({ account: String(args[0]), conId: (args[1] as { conId: number }).conId, pos: Number(args[2]), avgCost: Number(args[3]) });
@@ -170,14 +187,14 @@ export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: numbe
     },
     async openOrderStatuses() {
       account();
-      return serial(async () => {
+      return serial('open', async () => {
         await gather<never>(() => api.reqAllOpenOrders(), event => event === 'openOrderEnd');
         return statusList();
       });
     },
     async completedOrders() {
       const mine = account();
-      return serial(async () => {
+      return serial('completed', async () => {
         const rows = await gather<IbOrderStatus>(() => api.reqCompletedOrders(true), (event, args, sink) => {
           if (event === 'completedOrder') {
             const contract = args[0] as { conId: number }, order = args[1] as { orderId: number; permId: number; clientId: number; account: string; action: string; totalQuantity: number; filledQuantity: number }, state = args[2] as { status: string };
@@ -238,6 +255,8 @@ export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: numbe
     },
     async place(contract, orders) {
       const mine = account();
+      if (options.writes !== 'for-checks') throw new NotSentError('IBKR orders are off at the SDK boundary');
+      if (orders.some(order => !reserved.has(order.orderId))) throw new NotSentError('Order id was not reserved on this connection');
       if (orders.length === 0 || orders[orders.length - 1].transmit !== true || orders.slice(0, -1).some(order => order.transmit)) throw new NotSentError('Only the last order of a placement transmits');
       if (orders.some(order => order.account !== mine || order.whatIf)) throw new NotSentError('Order does not name the confirmed paper account');
       for (const order of orders) api.placeOrder(order.orderId, apiContract(contract), toApiOrder(order));
@@ -257,7 +276,11 @@ export function createStoqeyGateway(api: IbApiLike, options: { timeoutMs?: numbe
       }, [], [id]);
       return answer;
     },
-    async cancel(orderId) { account(); api.cancelOrder(orderId); },
+    async cancel(orderId) {
+      account();
+      if (options.writes !== 'for-checks') throw new NotSentError('IBKR orders are off at the SDK boundary');
+      api.cancelOrder(orderId);
+    },
     onDisconnect(listener) { disconnectListeners.push(listener); },
     onManagedAccounts(listener) { accountListeners.push(listener); },
   };

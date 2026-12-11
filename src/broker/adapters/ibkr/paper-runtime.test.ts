@@ -30,17 +30,19 @@ test('Approved offline paper plan: the reconcile loop reads nothing until the pa
   managedAccounts(ACCOUNT);
   const intent = { clientId: 3, orderId: 100, role: 'open' as const, lotId: 'lot-100', account: ACCOUNT, contractId: 265598, side: 'BOT' as const, units: 4 };
   runtime.engine.standIn!.lots.addIntents([intent]);
-  state.statuses = [{ orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5 }];
+  state.statuses = [{ orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, clientId: 3, conId: 265598, account: ACCOUNT, action: 'BUY' }];
   state.executions = [
     { execId: '0000e0d5.65a12345.01.01', orderId: 100, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 4, price: 238.5, at: '2026-12-09T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' },
     { execId: '0000e0d5.65a12399.01.01', orderId: 9, permId: 9, clientId: 7, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 1, price: 1, at: '2026-12-09T15:00:01Z', commission: 0, commissionCurrency: 'USD' },
   ];
   await runtime.tick();
-  assert.deepEqual({ ...runtime.status(), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', lastTickAt: null, cashCents: 100_000, heldOrders: 0, positions: 1, trustedExecutionsAdded: 1, error: null });
+  assert.deepEqual({ ...runtime.status(), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 100_000, heldOrders: 0, unresolvedIntents: 0, positions: 1, trustedExecutionsAdded: 1, error: null });
   disconnect();
   const before = calls.length;
   await runtime.tick();
   assert.equal(runtime.status().connection, 'unconfirmed');
+  // The figures of the earlier tick are cleared, not carried over as if they were current.
+  assert.deepEqual([runtime.status().readings, runtime.status().cashCents, runtime.status().positions], ['none', null, 0]);
   assert.equal(calls.length, before);
 });
 
@@ -49,6 +51,7 @@ test('Approved offline paper plan: a tick that cannot be served is recorded and 
   managedAccounts(ACCOUNT);
   await runtime.tick();
   assert.match(runtime.status().error ?? '', /cash is not readable/);
+  assert.deepEqual([runtime.status().readings, runtime.status().cashCents], ['none', null]);
   state.statuses = []; 
   runtime.engine.standIn!.lots.addIntents([{ clientId: 3, orderId: 100, role: 'open', lotId: 'lot-100', account: ACCOUNT, contractId: 265598, side: 'BOT', units: 4 }]);
   await runtime.tick();
@@ -68,7 +71,16 @@ test('Approved offline paper plan: the start script runs only against a stand-in
   assert.equal(existsSync(join(dir, 'a')), false);
   const once = spawnSync('node', [script, '--stand-in', '--once', '--account', ACCOUNT, '--script', input, '--data', join(dir, 'b')], { cwd: root, encoding: 'utf8', env });
   assert.equal(once.status, 0, once.stderr);
-  assert.deepEqual({ ...JSON.parse(once.stdout), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', lastTickAt: null, cashCents: 250_050, heldOrders: 0, positions: 0, trustedExecutionsAdded: 0, error: null });
+  assert.deepEqual({ ...JSON.parse(once.stdout), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 250_050, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null });
+  // A one-shot run whose tick fails exits non-zero, and no script means the documented synthetic account.
+  const empty = join(dir, 'empty.json');
+  writeFileSync(empty, JSON.stringify({ summary: [] }));
+  const failed = spawnSync('node', [script, '--stand-in', '--once', '--account', ACCOUNT, '--script', empty, '--data', join(dir, 'e')], { cwd: root, encoding: 'utf8', env });
+  assert.equal(failed.status, 1);
+  assert.match(JSON.parse(failed.stdout).error, /cash is not readable/);
+  const bare = spawnSync('node', [script, '--stand-in', '--once', '--account', ACCOUNT, '--data', join(dir, 'f')], { cwd: root, encoding: 'utf8', env });
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.equal(JSON.parse(bare.stdout).cashCents, 10_000_000);
   for (const bad of [['--account', 'U1234567'], ['--port', '70000'], ['--client-id', '-1']]) {
     const run = spawnSync('node', [script, '--stand-in', '--once', '--data', join(dir, 'c'), ...bad], { cwd: root, encoding: 'utf8', env });
     assert.notEqual(run.status, 0, bad.join(' '));

@@ -19,7 +19,8 @@ const VOD = { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' };
 const order: OpenOrder = { symbol: 'AAPL', instrument: ibkrKey(265598), units: 4, limitRate: 238.505, stopLossRate: 233.7349, takeProfitRate: 248.0401 };
 
 const exec = (patch: Partial<IbExecution>): IbExecution => ({ execId: '0000e0d5.65a12345.01.01', orderId: 100, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 4, price: 238.5, at: '2026-12-09T15:00:01Z', commission: 1.4, commissionCurrency: 'USD', ...patch });
-const status = (patch: Partial<IbOrderStatus>): IbOrderStatus => ({ orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, ...patch });
+// A status carries the identity Gateway reports with it; orders 100 and 103 are the buys, any other is a sell.
+const status = (patch: Partial<IbOrderStatus>): IbOrderStatus => ({ orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, clientId: 3, conId: 265598, account: ACCOUNT, action: [100, 103].includes(patch.orderId ?? 100) ? 'BUY' : 'SELL', ...patch });
 
 function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified', baseCurrency = 'USD', path = ':memory:') {
   const standIn = createGatewayStandIn({ contracts: [AAPL, VOD], ...script });
@@ -178,7 +179,7 @@ test('Approved offline paper plan: a fill in another currency than dollars carri
   const t = build();
   t.managedAccounts(ACCOUNT);
   await t.broker.open({ ...order, symbol: 'VOD', instrument: ibkrKey(4082345), limitRate: 0.72, stopLossRate: 0.7, takeProfitRate: 0.75 }, 'r');
-  t.state.statuses = [status({})];
+  t.state.statuses = [status({ conId: 4082345 })];
   t.state.executions = [exec({ conId: 4082345 })];
   assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: ibkrKey(4082345) }), { state: 'filled', orderId: 100, positionId: 100 });
 });
@@ -234,7 +235,7 @@ test('Approved offline paper plan: a sale is sized from what is left after a pro
   assert.deepEqual([last.action, last.totalQuantity], ['SELL', 3]);
 });
 
-test('Approved offline paper plan: a sale waits when the protective orders are not confirmed ended, and resumes without a second reservation', async () => {
+test('Approved offline paper plan: a sale waits when the protective orders are not confirmed ended, and frees the lot so one retry sells it once', async () => {
   const t = build();
   t.managedAccounts(ACCOUNT);
   await t.broker.open(order, 'a');
@@ -380,6 +381,120 @@ test('Approved offline paper plan: an own execution that is not trusted yet bloc
   t.state.statuses = [];
   t.state.executions = [exec({})];
   await assert.rejects(() => t.broker.portfolio(), /not reconciled/);
+  // Without a permanent id the pair is unbound, so reconciling trusts nothing and the block stays.
+  assert.equal(t.reconcile(), 0);
+  await assert.rejects(() => t.broker.portfolio(), /not reconciled/);
+  t.state.statuses = [status({})];
+  assert.equal(t.reconcile(), 1);
+  assert.equal((await t.broker.portfolio()).positions.length, 1);
+});
+
+// A lot of 4 shares bought as order 100 with stop 101 and target 102 still working, trusted by the journal.
+async function heldLot() {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.executions = [exec({})];
   t.reconcile();
-  assert.deepEqual((await t.broker.portfolio()).positions, []);
+  return t;
+}
+
+// Review finding: a status that leaves out part of its identity, or names another client, was taken as ours.
+test('Approved offline paper plan: a status is this engine\'s order only when client, contract, account, side and any bound permanent id all agree', async () => {
+  const t = await heldLot();
+  const ask = () => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument });
+  assert.equal((await ask()).state, 'filled');
+  for (const [name, patch] of [
+    ['no client', { clientId: undefined }], ['other client', { clientId: 9 }], ['no contract', { conId: undefined }], ['other contract', { conId: 1 }],
+    ['no account', { account: undefined }], ['other account', { account: 'DU7654321' }], ['no side', { action: undefined }], ['wrong side', { action: 'SELL' as const }], ['other permanent id', { permId: 7999 }],
+  ] as const) {
+    t.state.statuses[0] = status(patch as Partial<IbOrderStatus>);
+    assert.deepEqual(await ask(), { state: 'unknown' }, name);
+    await assert.rejects(() => t.broker.cancel(100, 'x'), NotSentError, name);
+  }
+  // Another client reusing the same order number never stands in for ours.
+  t.state.statuses[0] = status({ clientId: 9, status: 'Cancelled', filled: 0 });
+  t.state.statuses.push(status({}));
+  assert.equal((await ask()).state, 'filled');
+  // An open order of another client with our number does not hide our completed one.
+  t.state.statuses = [status({ clientId: 9, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.completed = [status({})];
+  assert.equal((await ask()).state, 'filled');
+});
+
+test('Approved offline paper plan: a buy refused before it left keeps no intent, so it holds no cash and blocks nothing', async () => {
+  const t = build({ summary: [{ tag: 'TotalCashValue', value: '1000', currency: 'USD' }] });
+  t.managedAccounts(ACCOUNT);
+  t.gateway.place = async () => { throw new NotSentError('refused'); };
+  await assert.rejects(() => t.broker.open(order, 'a'), NotSentError);
+  assert.deepEqual(t.ledger.intents(), []);
+  await assert.rejects(() => t.broker.open(order, 'b', () => { throw new NotSentError('guard'); }), /guard/);
+  assert.deepEqual(t.ledger.intents(), []);
+  assert.deepEqual((await t.broker.portfolio()).heldOrders, []);
+});
+
+test('Approved offline paper plan: two closes at once send one sale, and the loser leaves the winner\'s reservation alone', async () => {
+  const t = await heldLot();
+  const results = await Promise.allSettled([t.broker.close(100, order.instrument, 'c1'), t.broker.close(100, order.instrument, 'c2')]);
+  assert.deepEqual(results.map(item => item.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal(t.placed.length, 2);
+  assert.equal(t.placed.filter(item => item.orders[0].action === 'SELL').length, 1);
+  assert.equal(t.ledger.intents().filter(item => item.role === 'sale').length, 1);
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c3'), /already open/);
+});
+
+test('Approved offline paper plan: a sale is not written for a lot whose reservation this close does not hold', async () => {
+  const t = await heldLot();
+  assert.throws(() => t.ledger.markSale('lot-100', { clientId: 3, orderId: 500, role: 'sale', lotId: 'lot-100', account: ACCOUNT, contractId: 265598, side: 'SLD', units: 4 }), /reservation is not held/);
+  assert.equal(t.ledger.intents().some(item => item.orderId === 500), false);
+  t.ledger.reserveSale('lot-100');
+  assert.throws(() => t.ledger.reserveSale('lot-100'), /already open/);
+});
+
+// Review finding: a stop reported Filled, whose fill is not yet among the executions, ended the close early.
+test('Approved offline paper plan: a protective order that reports a fill the executions do not show yet stops the sale and frees the lot', async () => {
+  let t: ReturnType<typeof build>;
+  t = build({ afterCall: call => {
+    if (call === 'cancel' && t.cancelled.length === 1) Object.assign(t.state.statuses.find(item => item.orderId === 101)!, { status: 'Filled', filled: 2, remaining: 2 });
+  } });
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.executions = [exec({})];
+  t.reconcile();
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /not in the trusted executions/);
+  assert.equal(t.placed.length, 1);
+  // The execution arrives and is reconciled; the same close now sizes the sale from what is left.
+  t.state.executions.push(exec({ orderId: 101, permId: 7101, execId: '0000e0d5.65a12500.01.01', side: 'SLD', shares: 2 }));
+  t.reconcile();
+  await t.broker.close(100, order.instrument, 'c');
+  assert.equal(t.placed.at(-1)!.orders[0].totalQuantity, 2);
+});
+
+// Review finding: a filled buy was reported closed whenever any exit order of the lot was filled by bare id.
+test('Approved offline paper plan: a filled buy is reported closed only when the reconciled lot has nothing left, whether a stop or a sale took it', async () => {
+  const t = await heldLot();
+  const ask = () => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument });
+  Object.assign(t.state.statuses[1], { status: 'Filled', filled: 1, remaining: 3 });
+  t.state.executions.push(exec({ orderId: 101, permId: 7101, execId: '0000e0d5.65a12500.01.01', side: 'SLD', shares: 1 }));
+  t.reconcile();
+  assert.equal((await ask()).state, 'filled');
+  t.state.executions.push(exec({ orderId: 101, permId: 7101, execId: '0000e0d5.65a12501.01.01', side: 'SLD', shares: 3 }));
+  Object.assign(t.state.statuses[1], { filled: 4, remaining: 0 });
+  t.reconcile();
+  assert.equal((await ask()).state, 'filled-closed');
+});
+
+// Review finding: rows with a repeated execution id were dropped before they were compared with the first.
+test('Approved offline paper plan: an execution id reported again with different content is refused, whether first or later in the answer', async () => {
+  const t = await heldLot();
+  const again = exec({ shares: 3 });
+  const foreign = exec({ orderId: 55, permId: 55, clientId: 8, shares: 3 });
+  for (const rows of [[exec({}), again], [foreign, exec({})], [exec({}), foreign]]) {
+    t.state.executions = rows;
+    assert.throws(() => t.reconcile(), /different content|changed/);
+  }
+  t.state.executions = [exec({}), exec({})];
+  assert.equal(t.reconcile(), 0);
 });

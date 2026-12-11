@@ -14,6 +14,7 @@ export interface LotLedger {
   reserveSale(lotId: string): void;
   markSale(lotId: string, intent: OwnIntent): void;
   releaseSale(lotId: string): void;
+  dropIntents(intents: readonly OwnIntent[]): void;
   appendTrusted(account: string, seen: readonly RecordedExecution[], own: readonly RecordedExecution[]): number;
 }
 
@@ -26,13 +27,18 @@ export const TERMINAL = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'];
 
 // A status is this app's own order only when a durable intent names it and every identity field Gateway
 // reported agrees with the intent: client, instrument, account and side.
-export function statusMatches(status: IbOrderStatus, intent: OwnIntent): boolean {
+// A field Gateway left out is a mismatch, not a pass, and a permanent id the journal already bound must agree.
+export function statusMatches(status: IbOrderStatus, intent: OwnIntent, boundPermId?: number): boolean {
   if (status.orderId !== intent.orderId) return false;
-  if (status.clientId !== undefined && status.clientId !== intent.clientId) return false;
-  if (status.conId !== undefined && status.conId !== intent.contractId) return false;
-  if (status.account !== undefined && status.account !== intent.account) return false;
-  if (status.action !== undefined && status.action !== (intent.side === 'BOT' ? 'BUY' : 'SELL')) return false;
-  return true;
+  if (status.clientId !== intent.clientId || status.conId !== intent.contractId || status.account !== intent.account) return false;
+  if (status.action !== (intent.side === 'BOT' ? 'BUY' : 'SELL')) return false;
+  return boundPermId === undefined || status.permId === boundPermId;
+}
+
+// The one status of an own order: found by the full identity, never by the bare order number.
+export function statusOf(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent): IbOrderStatus | undefined {
+  const bound = ledger.bindings().find(item => item.clientId === intent.clientId && item.orderId === intent.orderId);
+  return statuses.find(item => statusMatches(item, intent, bound?.permId));
 }
 
 export function ownIntent(ledger: LotLedger, clientId: number, orderId: number): OwnIntent | undefined {
@@ -45,7 +51,7 @@ export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatu
   const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
   for (const intent of ledger.intents()) {
     if (bound.has(`${intent.clientId}:${intent.orderId}`)) continue;
-    const status = statuses.find(item => item.orderId === intent.orderId && statusMatches(item, intent));
+    const status = statusOf(ledger, statuses, intent);
     if (!status || !(status.permId > 0)) continue;
     ledger.bind({ account: intent.account, lotId: intent.lotId, clientId: intent.clientId, orderId: intent.orderId, permId: status.permId, contractId: intent.contractId, side: intent.side });
   }
@@ -67,8 +73,10 @@ export function checkAgainstTrusted(account: string, executions: readonly IbExec
 // only the own part is kept, so a foreign execution cannot hide a conflicting permanent id or a correction.
 export function reconcileOwn(account: string, executions: readonly IbExecution[], ledger: LotLedger): number {
   const reported = executions.map(toRecorded);
-  const own = new Set(ledger.intents().map(item => `${item.clientId}:${item.orderId}`));
-  return ledger.appendTrusted(account, reported, reported.filter(item => own.has(`${item.clientId}:${item.orderId}`)));
+  // Only a bound pair is trusted: an execution of an intended order with no permanent id yet stays untrusted
+  // and keeps blocking reads, rather than entering the ledger without a corroborated identity.
+  const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
+  return ledger.appendTrusted(account, reported, reported.filter(item => bound.has(`${item.clientId}:${item.orderId}`)));
 }
 
 // Gateway's time for an execution as an ISO string, or null when it names no zone this engine can read.

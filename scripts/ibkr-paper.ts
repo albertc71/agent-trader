@@ -35,7 +35,10 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('--port
 if (!Number.isInteger(clientId) || clientId < 0) throw new Error('--client-id must be a non-negative integer');
 if (!(intervalSeconds >= 1)) throw new Error('--interval must be at least one second');
 
-const script = values.script ? JSON.parse(readFileSync(values.script, 'utf8')) as Parameters<typeof createGatewayStandIn>[0] : {};
+// Without --script the stand-in answers a synthetic paper account: US$100,000 cash and net liquidation,
+// nothing held. The figures are made up for the offline loop and say nothing about any real account.
+const script = values.script ? JSON.parse(readFileSync(values.script, 'utf8')) as Parameters<typeof createGatewayStandIn>[0]
+  : { summary: [{ tag: 'TotalCashValue', value: '100000', currency: 'USD' }, { tag: 'NetLiquidation', value: '100000', currency: 'USD' }] };
 const standIn = createGatewayStandIn(script);
 const runtime = createIbkrPaperRuntime({
   dataDir: values.data ?? IBKR_PAPER_DEFAULTS.dataDir,
@@ -52,9 +55,10 @@ standIn.managedAccounts(values.account!);
 
 if (values.once) {
   await runtime.tick();
-  console.log(JSON.stringify(runtime.status()));
+  const status = runtime.status();
+  console.log(JSON.stringify(status));
   await runtime.stop();
-  process.exit(0);
+  process.exit(status.error === null && status.connection === 'confirmed' ? 0 : 1);
 }
 
 const server = createServer((request, response) => {

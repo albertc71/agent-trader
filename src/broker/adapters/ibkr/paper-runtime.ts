@@ -7,34 +7,40 @@ export interface IbkrPaperStatus {
   orders: 'refused';
   account: string;
   connection: 'unconfirmed' | 'confirmed';
+  // current: the figures below were read in the last tick. none: that tick did not read them, so they are cleared, never carried over.
+  readings: 'current' | 'none';
   lastTickAt: string | null;
   cashCents: number | null;
   heldOrders: number;
+  // Intents in the order journal still unresolved after the tick's reconcile round.
+  unresolvedIntents: number;
   positions: number;
   trustedExecutionsAdded: number;
   error: string | null;
 }
 
 // The engine's reconcile loop: each tick confirms the connection still names the paper account, trusts the
-// executions Gateway reports of this engine's own orders and reads the account back. It plans and buys
+// executions Gateway reports of this engine's own orders, runs the order journal's reconcile round and reads the account back. It plans and buys
 // nothing; a tick that cannot be served is recorded as an error and the loop goes on.
 export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { intervalMs?: number; log?: (line: string) => void }) {
   const engine = createIbkrPaperEngine(options);
   const now = options.now ?? (() => new Date());
   const log = options.log ?? (() => {});
-  let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', lastTickAt: null, cashCents: null, heldOrders: 0, positions: 0, trustedExecutionsAdded: 0, error: null };
+  let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', readings: 'none', lastTickAt: null, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null };
   let timer: ReturnType<typeof setInterval> | null = null;
   let running: Promise<void> | null = null;
 
   async function runTick(): Promise<void> {
     const at = now().toISOString();
-    if (!engine.session.isConfirmed()) { status = { ...status, connection: 'unconfirmed', lastTickAt: at, error: null }; return; }
+    const cleared = { readings: 'none' as const, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
+    if (!engine.session.isConfirmed()) { status = { ...status, ...cleared, connection: 'unconfirmed', lastTickAt: at, error: null }; return; }
     try {
       const added = await engine.reconcile();
+      const unresolved = await engine.settle();
       const account = await engine.readAccount();
-      status = { ...status, connection: 'confirmed', lastTickAt: at, cashCents: account.cashCents, heldOrders: account.heldOrders.length, positions: account.positions.length, trustedExecutionsAdded: status.trustedExecutionsAdded + added, error: null };
+      status = { ...status, connection: 'confirmed', readings: 'current', lastTickAt: at, cashCents: account.cashCents, heldOrders: account.heldOrders.length, unresolvedIntents: unresolved, positions: account.positions.length, trustedExecutionsAdded: status.trustedExecutionsAdded + added, error: null };
     } catch (error) {
-      status = { ...status, connection: engine.session.isConfirmed() ? 'confirmed' : 'unconfirmed', lastTickAt: at, error: error instanceof Error ? error.message : 'unreadable' };
+      status = { ...status, ...cleared, connection: engine.session.isConfirmed() ? 'confirmed' : 'unconfirmed', lastTickAt: at, error: error instanceof Error ? error.message : 'unreadable' };
       log(`IBKR paper tick failed: ${status.error}`);
     }
   }

@@ -51,7 +51,7 @@ function fakeApi(patch: Partial<IbApiLike> = {}, details: Record<string, unknown
 
 async function ready(patch: Partial<IbApiLike> = {}, details: Record<string, unknown> = {}, timeoutMs = 200) {
   const t = fakeApi(patch, details);
-  const gateway = createStoqeyGateway(t.api, { timeoutMs });
+  const gateway = createStoqeyGateway(t.api, { account: ACCOUNT, writes: 'for-checks', timeoutMs });
   gateway.handshake();
   t.bus.emit('nextValidId', 100);
   await new Promise(resolve => setImmediate(resolve));
@@ -60,7 +60,7 @@ async function ready(patch: Partial<IbApiLike> = {}, details: Record<string, unk
 
 test('Approved offline paper plan: the SDK wrapper turns documented Gateway callbacks into the engine gateway answers for the one paper account', async () => {
   const bare = fakeApi();
-  const gateway = createStoqeyGateway(bare.api, { timeoutMs: 200 });
+  const gateway = createStoqeyGateway(bare.api, { account: ACCOUNT, timeoutMs: 200 });
   const accounts: string[] = [];
   gateway.onManagedAccounts(list => accounts.push(list));
   await assert.rejects(() => gateway.nextOrderId(), NotSentError);
@@ -101,7 +101,7 @@ test('Approved offline paper plan: an SDK error for a request ends it, an unrela
   const first = t.gateway.contract(1).then(() => 'answered', (error: Error) => error.message);
   t.bus.emit('error', new Error('unrelated'), 2104, -1);
   t.bus.emit('error', new Error('another request'), 200, 4242);
-  t.bus.emit('error', new Error('No security definition'), 200, 1001);
+  t.bus.emit('error', new Error('No security definition'), 200, 1_000_000_001);
   assert.match(await first, /IBKR error 200 for the request: No security definition/);
   const second = t.gateway.contract(2).then(() => 'answered', (error: Error) => error.message);
   t.bus.emit('disconnected');
@@ -146,7 +146,7 @@ test('Approved offline paper plan: the tick rule is the one Gateway pairs with t
 test('Approved offline paper plan: nothing is requested until Gateway has named exactly one paper account', async () => {
   for (const list of [undefined, 'U7654321', `${ACCOUNT},DU7654321`, '']) {
     const t = fakeApi();
-    const gateway = createStoqeyGateway(t.api, { timeoutMs: 20 });
+    const gateway = createStoqeyGateway(t.api, { account: ACCOUNT, writes: 'for-checks', timeoutMs: 20 });
     if (list !== undefined) t.bus.emit('managedAccounts', list);
     for (const call of [() => gateway.accountSummary(['x']), () => gateway.positions(), () => gateway.openOrderStatuses(), () => gateway.completedOrders(), () => gateway.executions(), () => gateway.contract(1), () => gateway.priceIncrements(1), () => gateway.cancel(1), () => gateway.nextOrderId()]) {
       await assert.rejects(call, NotSentError, String(list));
@@ -162,8 +162,10 @@ test('Approved offline paper plan: a placement sends only its last order to tran
   await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: 1, transmit: false }]), NotSentError);
   await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: 1, transmit: true, account: 'DU7654321' }]), NotSentError);
   assert.ok(!t.sent.some(item => item.startsWith('placeOrder')));
-  await t.gateway.place(contract, [{ ...base, orderId: 1, transmit: false }, { ...base, orderId: 2, transmit: true }]);
-  assert.deepEqual(t.sent.filter(item => item.startsWith('placeOrder')), ['placeOrder 1 LMT false false', 'placeOrder 2 LMT true false']);
+  await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: 1, transmit: false }, { ...base, orderId: 2, transmit: true }]), /not reserved/);
+  const first = await t.gateway.nextOrderId();
+  await t.gateway.place(contract, [{ ...base, orderId: first, transmit: false }, { ...base, orderId: first + 1, transmit: true }]);
+  assert.deepEqual(t.sent.filter(item => item.startsWith('placeOrder')), [`placeOrder ${first} LMT false false`, `placeOrder ${first + 1} LMT true false`]);
   const silent = await ready({ reqAllOpenOrders: () => {} }, {}, 20);
   await assert.rejects(() => silent.gateway.openOrderStatuses(), /timed out/);
 });
@@ -173,10 +175,10 @@ test('Approved offline paper plan: only a loopback Gateway on a paper port is ac
   assertPaperEndpoint('localhost', 7497);
   let built = 0;
   class Spy { constructor() { built += 1; } on() {} }
-  createPaperGatewayClient(Spy as never, { host: '127.0.0.1', port: 4002, clientId: 3 });
+  createPaperGatewayClient(Spy as never, { host: '127.0.0.1', port: 4002, clientId: 3, account: ACCOUNT });
   assert.equal(built, 1);
   for (const [host, port, clientId] of [['127.0.0.1', 4001, 3], ['127.0.0.1', 7496, 3], ['127.0.0.1', 0, 3], ['192.168.1.20', 4002, 3], ['gateway.example.com', 7497, 3], ['127.0.0.1', 4002, -1], ['127.0.0.1', 4002, 1.5]] as const) {
-    assert.throws(() => createPaperGatewayClient(Spy as never, { host, port, clientId }), NotSentError, `${host}:${port}:${clientId}`);
+    assert.throws(() => createPaperGatewayClient(Spy as never, { host, port, clientId, account: ACCOUNT }), NotSentError, `${host}:${port}:${clientId}`);
   }
   assert.equal(built, 1);
 });
@@ -189,10 +191,67 @@ test('Approved offline paper plan: the pinned @stoqey/ib 1.6.15 has every call a
     const child = fileURLToPath(new URL('./stoqey-sdk-child.ts', import.meta.url));
     const run = spawnSync('node', [child], { cwd: folder, encoding: 'utf8', env: { PATH: process.env.PATH ?? '' } });
     assert.equal(run.status, 0, run.stderr);
-    const seen = JSON.parse(run.stdout) as { connects: number; missingEvents: string[]; missingMethods: string[]; connected: boolean; answers: { managed: string; errorEnds: string }; refused: string };
+    const seen = JSON.parse(run.stdout) as { connects: number; missingEvents: string[]; missingMethods: string[]; connected: boolean; answers: { managed: string; errorEnds: string }; refused: string; writeRefused: string };
     assert.deepEqual([seen.connects, seen.connected, seen.missingEvents, seen.missingMethods], [0, false, [], []]);
     assert.equal(seen.answers.managed, ACCOUNT);
     assert.match(seen.answers.errorEnds, /IBKR error 200/);
     assert.match(seen.refused, /not a paper port/);
+    assert.match(seen.writeRefused, /orders are off/);
   } finally { rmSync(folder, { recursive: true, force: true }); }
+});
+
+test('Approved offline paper plan: the application factory refuses placement and cancellation at the SDK boundary and never sends them', async () => {
+  const t = fakeApi();
+  const gateway = createStoqeyGateway(t.api, { account: ACCOUNT, timeoutMs: 20 });
+  gateway.handshake();
+  t.bus.emit('nextValidId', 100);
+  await new Promise(resolve => setImmediate(resolve));
+  const id = await gateway.nextOrderId();
+  const base = { action: 'BUY' as const, orderType: 'LMT' as const, totalQuantity: 1, lmtPrice: 1, tif: 'IOC' as const, account: ACCOUNT, orderRef: 'r' };
+  await assert.rejects(() => gateway.place(contract, [{ ...base, orderId: id, transmit: true }]), /orders are off/);
+  await assert.rejects(() => gateway.cancel(id), /orders are off/);
+  assert.ok(!t.sent.some(item => item.startsWith('placeOrder') || item.startsWith('cancelOrder')));
+  assert.throws(() => createStoqeyGateway(t.api, { account: 'U1234567' }), NotSentError);
+});
+
+test('Approved offline paper plan: a second managed account that is not the configured one stops every request', async () => {
+  const t = fakeApi();
+  const gateway = createStoqeyGateway(t.api, { account: ACCOUNT, timeoutMs: 20 });
+  t.bus.emit('managedAccounts', 'DU7654321');
+  await assert.rejects(() => gateway.positions(), NotSentError);
+  assert.deepEqual(t.sent, []);
+});
+
+test('Approved offline paper plan: a late nextValidId never rewinds the order sequence', async () => {
+  const t = await ready();
+  assert.equal(await t.gateway.nextOrderId(), 100);
+  t.bus.emit('nextValidId', 100);
+  assert.equal(await t.gateway.nextOrderId(), 103);
+  t.bus.emit('nextValidId', 500);
+  assert.equal(await t.gateway.nextOrderId(), 500);
+});
+
+// A read that timed out can still be answered later with its untagged end marker.
+test('Approved offline paper plan: after a read timed out its kind stays refused until the connection resets, so a late end marker cannot close the next read', async () => {
+  const t = await ready({ reqAllOpenOrders: () => {} }, {}, 20);
+  await assert.rejects(() => t.gateway.openOrderStatuses(), /timed out/);
+  t.bus.emit('openOrderEnd');
+  await assert.rejects(() => t.gateway.openOrderStatuses(), NotSentError);
+  assert.equal((await t.gateway.positions()).length, 1);
+  t.bus.emit('disconnected');
+  t.bus.emit('managedAccounts', ACCOUNT);
+  t.bus.emit('nextValidId', 100);
+  await assert.rejects(() => t.gateway.openOrderStatuses(), /timed out/);
+});
+
+test('Approved offline paper plan: a read queued before a disconnect never starts on the next connection', async () => {
+  const t = await ready();
+  const first = t.gateway.positions();
+  const queued = t.gateway.openOrderStatuses();
+  const queuedAssertion = assert.rejects(() => queued, NotSentError);
+  t.bus.emit('disconnected');
+  t.bus.emit('managedAccounts', ACCOUNT);
+  await first.catch(() => {});
+  await queuedAssertion;
+  assert.ok(!t.sent.includes('reqAllOpenOrders'));
 });
