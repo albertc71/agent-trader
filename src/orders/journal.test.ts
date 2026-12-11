@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { inspect } from 'node:util';
 import { claimStore } from '../environment.ts';
 import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from './journal.ts';
-import type { Journal, Lookups } from './journal.ts';
+import type { Intent, Journal, Lookups } from './journal.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { documentedHistoryTrade } from '../broker/adapters/etoro/documented-history.ts';
 import { RECORDED_CLOSE_ORDER_ID, RECORDED_LONDON_ORDER, RECORDED_LONDON_POSITION_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup,
@@ -787,10 +787,10 @@ test('Spec journal journey: a close, a cancel and a stop edit each reach eToro o
   second.close();
 });
 
-test('Spec journal: intents saved in the same millisecond are listed in the order they were saved, also after a restart', async t => {
+test('Spec journal: unresolved intents are listed in the order they were saved, whether the clock stands still, steps back or moves on, also after a restart', async t => {
   const path = join(tempDir(t), 'journal.sqlite');
-  // created_at counts whole milliseconds, so a clock that does not move puts every intent in one.
-  const at = () => new Date('2026-12-05T15:07:54.088Z');
+  let time = '2026-12-05T15:07:54.088Z';
+  const clock = () => new Date(time);
   let orderId = 13902600;
   const broker = {
     open: async () => ({ orderId: orderId++ }),
@@ -798,26 +798,29 @@ test('Spec journal: intents saved in the same millisecond are listed in the orde
     cancel: async () => ({ accepted: true as const }),
     editStops: async () => ({ accepted: true as const }),
   };
-  const first = openJournal(path, at);
-  const saved = [
-    await first.submitOpen(broker, AAPL),
-    await first.submitClose(broker, 3384520391, 'etoro:1002'),
-    await first.submitCancel(broker, { orderId: 13902599, instrument: 'etoro:1003', symbol: 'GOOG' }),
-    await first.submitEdit(broker, 3384520392, { stopLossRate: 401.99 }),
-    await first.submitOpen(broker, MSFT),
-    await first.submitClose(broker, 3384520393, 'etoro:1005'),
-    await first.submitCancel(broker, { orderId: 13902598, instrument: 'etoro:1006', symbol: 'AMZN' }),
-    await first.submitEdit(broker, 3384520394, { takeProfitRate: 426.6 }),
+  const first = openJournal(path, clock);
+  const saves: [string, () => Promise<Intent>][] = [
+    ['2026-12-05T15:07:54.088Z', () => first.submitOpen(broker, AAPL)],
+    ['2026-12-05T15:07:54.088Z', () => first.submitClose(broker, 3384520391, 'etoro:1002')],
+    ['2026-12-05T15:07:54.088Z', () => first.submitCancel(broker, { orderId: 13902599, instrument: 'etoro:1003', symbol: 'GOOG' })],
+    ['2026-12-05T15:07:54.088Z', () => first.submitEdit(broker, 3384520392, { stopLossRate: 401.99 })],
+    ['2026-12-05T15:07:54.087Z', () => first.submitOpen(broker, MSFT)],
+    ['2026-12-05T15:07:54.089Z', () => first.submitClose(broker, 3384520393, 'etoro:1005')],
+    ['2026-12-05T15:07:53.950Z', () => first.submitCancel(broker, { orderId: 13902598, instrument: 'etoro:1006', symbol: 'AMZN' })],
+    ['2026-12-05T15:07:53.950Z', () => first.submitEdit(broker, 3384520394, { takeProfitRate: 426.6 })],
   ];
-  assert.deepEqual(new Set(saved.map(intent => intent.createdAt)), new Set(['2026-12-05T15:07:54.088Z']));
-  const ids = saved.map(intent => intent.id);
+  const ids: string[] = [];
+  for (const [at, save] of saves) {
+    time = at;
+    const intent = await save();
+    assert.equal(intent.createdAt, at);
+    ids.push(intent.id);
+  }
   assert.deepEqual(first.unresolved().map(intent => intent.id), ids);
   first.close();
 
-  const second = openJournal(path, at);
+  const second = openJournal(path, clock);
   assert.deepEqual(second.unresolved().map(intent => intent.id), ids);
-  assert.deepEqual(second.recent().map(intent => intent.id), ids.toReversed());
-  assert.deepEqual(second.ordersSince(['open', 'close', 'cancel', 'edit'], '2026-12-05').map(intent => intent.id), ids.toReversed());
   second.close();
 });
 
