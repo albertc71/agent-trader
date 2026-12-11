@@ -82,7 +82,7 @@ const atOffset = (offset: string) => (date: string, minute: number) => new Date(
 // set), NYSE opens on the London date the plan is saved under, early closes included, and no scheduled US
 // plan is saved yet for that date. It is never due when NYSE does not open that date: a weekend or an NYSE
 // holiday. Every case here starts with no plan saved; the tests above show a saved plan stops a second one.
-test('Formal schedule: across every day of 2026 to 2028 the US plan is due exactly on NYSE\'s published trading days, before New York opens, for the shipped New York window and a London, Tokyo or Honolulu window', async () => {
+test('Formal schedule: across every day of 2026 to 2028 the US plan is due exactly in its window on NYSE\'s published trading days, for the shipped New York window, which ends as New York opens, and for a London, Tokyo or Honolulu window', async () => {
   await withStore(store => {
     const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
     assert.deepEqual([shipped.schedule.timeZone, shipped.schedule.usTime, shipped.schedule.windowMinutes], ['market', '09:00', 30]);

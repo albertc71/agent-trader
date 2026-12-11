@@ -6,6 +6,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { answerPlannerTimeUpdate, plannerTimeUpdateOffered, readRouteSettings, saveRouteSettings, type PlannerTimeAnswer, type RouteEdit } from "../../src/loop/route-settings.ts";
+import { planningTime } from "../../src/planner/scheduler.ts";
 import { createDashboardServer } from "../../src/loop/dashboard.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
@@ -30,8 +31,6 @@ const { values } = parseArgs({
 const environment = parseEnvironment(values.env);
 const dataDir = values.data!;
 const paths = { plannerConfigPath: values["planner-config"]!, llmConfigPath: values["llm-config"]! };
-// The answer to the one-time planning time offer is kept beside the engine's own stores.
-const timeUpdatePaths = { plannerConfigPath: paths.plannerConfigPath, answerPath: path.join(dataDir, "planner-time-update.json") };
 const options = {
   environment,
   dataDir,
@@ -185,11 +184,17 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   },
   // Whether planner.json still holds the old 14:00 London US planning time, unanswered.
   "trader.planner.time"() {
-    return { offered: plannerTimeUpdateOffered(timeUpdatePaths) };
+    return { offered: plannerTimeUpdateOffered(paths.plannerConfigPath) };
   },
+  // usTime is the US planning time planner.json now holds, as trader.plans.times reads it once an engine
+  // has started from it.
   "trader.planner.time.answer"(input) {
-    const saved = answerPlannerTimeUpdate(timeUpdatePaths, (input as { answer?: unknown } | null)?.answer as PlannerTimeAnswer);
-    return { offered: plannerTimeUpdateOffered(timeUpdatePaths), changed: saved.changed.map((file) => path.basename(file)) };
+    const saved = answerPlannerTimeUpdate(paths.plannerConfigPath, (input as { answer?: unknown } | null)?.answer as PlannerTimeAnswer);
+    return {
+      offered: plannerTimeUpdateOffered(paths.plannerConfigPath),
+      changed: saved.changed.map((file) => path.basename(file)),
+      usTime: planningTime(saved.schedule, "US"),
+    };
   },
   // The schedule file as saved, which may differ from the running engine's until a restart, with its
   // check: reading, next runs, warnings, and errors for a file the engine would refuse.

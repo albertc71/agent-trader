@@ -4,7 +4,7 @@
 // writes. A save is checked with the same loaders npm start uses before any file is touched, and each
 // file is replaced whole by a rename.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import { parseLlmConfig } from '../llm/config.ts';
 import { EFFORTS, PROVIDERS } from '../llm/models.ts';
 import { parsePlannerConfig, PLANNER_MODES, type ScheduleConfig } from '../planner/config.ts';
@@ -99,13 +99,14 @@ const OLD_PLANNER_SCHEDULE: Readonly<ScheduleConfig> = Object.freeze({ ukTime: '
 // What the update writes over it: the US time on New York's clock. ukTime stays 07:30, read on London's.
 const PLANNER_TIME_UPDATE: Readonly<Pick<ScheduleConfig, 'usTime' | 'timeZone'>> = Object.freeze({ usTime: '09:00', timeZone: MARKET_TIME });
 
-export interface PlannerTimeUpdatePaths {
-  plannerConfigPath: string;
-  // Where the person's answer is kept, so the update is offered once.
-  answerPath: string;
-}
-
 export type PlannerTimeAnswer = 'update' | 'keep';
+
+// The answer is kept beside the planner.json it answers, named after it: a different planner.json is
+// offered on its own, and the engine's data folder, which a licensed-feed purge checks for unknown files,
+// holds none of it.
+export function plannerTimeAnswerPath(plannerConfigPath: string): string {
+  return join(dirname(plannerConfigPath), `${basename(plannerConfigPath, extname(plannerConfigPath))}-time-update.json`);
+}
 
 // Only a schedule equal to the old shipped one in every field is offered the update: one changed by hand
 // is the person's own and is left alone.
@@ -115,27 +116,34 @@ const holdsOldSchedule = (planner: Record<string, any>) => {
     && Object.entries(OLD_PLANNER_SCHEDULE).every(([key, value]) => schedule[key] === value);
 };
 
-export function plannerTimeUpdateOffered(paths: PlannerTimeUpdatePaths): boolean {
-  return !existsSync(paths.answerPath) && holdsOldSchedule(readJson(paths.plannerConfigPath));
+export function plannerTimeUpdateOffered(plannerConfigPath: string): boolean {
+  return !existsSync(plannerTimeAnswerPath(plannerConfigPath)) && holdsOldSchedule(readJson(plannerConfigPath));
 }
 
 // update rewrites usTime and timeZone and nothing else; keep writes nothing to planner.json. Either answer
-// is kept, so the offer is not made again. Answers which files changed; an update applies when the engine
-// next starts.
-export function answerPlannerTimeUpdate(paths: PlannerTimeUpdatePaths, answer: PlannerTimeAnswer): { changed: string[] } {
+// is kept, so the offer is not made again. Answers which files changed and the schedule planner.json now
+// holds; an update applies when the engine next starts.
+export function answerPlannerTimeUpdate(plannerConfigPath: string, answer: PlannerTimeAnswer): { changed: string[]; schedule: ScheduleConfig } {
   if (answer !== 'update' && answer !== 'keep') throw new RangeError(`The planning time offer takes update or keep, not ${String(answer)}`);
-  if (!plannerTimeUpdateOffered(paths)) throw new RangeError('planner.json no longer holds the old 14:00 London US time, or the offer was answered; nothing changed');
+  const answerPath = plannerTimeAnswerPath(plannerConfigPath);
+  // The read that is matched against the old schedule is the one an update rewrites, so an edit saved after
+  // the offer was shown is refused here rather than overwritten. A write landing between this read and the
+  // rename below is not guarded against.
+  const planner = readJson(plannerConfigPath);
+  if (existsSync(answerPath) || !holdsOldSchedule(planner)) {
+    throw new RangeError('planner.json no longer holds the old 14:00 London US time, or the offer was answered; nothing changed');
+  }
   const changed: string[] = [];
+  let schedule: ScheduleConfig = { ...OLD_PLANNER_SCHEDULE };
   if (answer === 'update') {
-    const planner = readJson(paths.plannerConfigPath);
     const next = { ...planner, schedule: { ...planner.schedule, ...PLANNER_TIME_UPDATE } };
-    parsePlannerConfig(next);
-    replaceFile(paths.plannerConfigPath, `${JSON.stringify(next, null, 2)}\n`);
-    changed.push(paths.plannerConfigPath);
+    schedule = parsePlannerConfig(next).schedule;
+    replaceFile(plannerConfigPath, `${JSON.stringify(next, null, 2)}\n`);
+    changed.push(plannerConfigPath);
   }
   // Written after planner.json: an update whose answer failed to save is not offered again anyway, since the
   // schedule no longer matches.
-  mkdirSync(dirname(paths.answerPath), { recursive: true });
-  writeFileSync(paths.answerPath, `${JSON.stringify({ answer, at: new Date().toISOString() })}\n`);
-  return { changed };
+  mkdirSync(dirname(answerPath), { recursive: true });
+  writeFileSync(answerPath, `${JSON.stringify({ answer, at: new Date().toISOString() })}\n`);
+  return { changed, schedule };
 }

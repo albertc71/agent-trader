@@ -1,7 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { BrokerAdapter } from '../broker/adapter.ts';
+import { ETORO_VENUE, etoroKey } from '../broker/adapters/etoro/venue.ts';
+import { openJevStore } from '../jev/store.ts';
+import { createTradingService } from '../loop/service.ts';
+import { openLoopStore } from '../loop/store.ts';
+import { openJournal } from '../orders/journal.ts';
 import { loadPlannerConfig } from '../planner/config.ts';
+import { openPlannerStore } from '../planner/store.ts';
+import { loadRiskConfig } from '../risk/config.ts';
+import { openRiskStore } from '../risk/store.ts';
+import { tradingHours } from './calendar.ts';
+import { makeDeploymentBindingRecord, verifyDeploymentBinding } from './deployment-binding.ts';
 import { feedPlanningDue } from './feed-plan-schedule.ts';
+import { openMarketStore } from './store.ts';
+import { openTiingoStore } from './tiingo-store.ts';
 
 // Intent (README: before London and New York open, AI analysts write the day's plan): licensed-feed planning
 // starts in the same window, 09:00 to 09:30 New York, also in the weeks when New York is on daylight time and
@@ -10,4 +26,95 @@ test('approved licensed-feed plan: scheduled US planning keeps its configured pr
   const config = loadPlannerConfig();
   for (const at of ['2026-12-07T14:00:00Z', '2026-12-07T14:29:59Z', '2027-03-15T13:00:00Z', '2027-03-15T13:29:59Z']) assert.equal(feedPlanningDue(config, new Date(at)), true, at);
   for (const at of ['2026-12-07T13:59:59Z', '2026-12-07T14:30:00Z', '2026-12-07T14:35:00Z', '2026-12-25T14:00:00Z', '2027-03-15T12:59:59Z', '2027-03-15T13:30:00Z', '2027-03-15T14:00:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), false, at);
+});
+
+// Intent (README: before London and New York open, AI analysts write the day's plan): the licensed-feed
+// loop starts the scheduled US plan only before New York opens. On 15 March 2027, when New York opens at
+// 13:30 London, a check at 13:29:50 London whose broker read returns at 13:30:05 starts no plan, nor does
+// one whose feed snapshots take until 13:30:01, since the window is read again as the planner starts; one
+// whose snapshots finish at 13:29:59 starts the planner then. The feed data is generated and the planner is
+// a stand-in, so no feed or model account is reached.
+test('approved licensed-feed plan: a scheduled US plan whose broker read or feed snapshots reach the 13:30 London open on 15 Mar 2027 is not started, and one ready before it is', async t => {
+  const daily: { fromDate: string; open: number; high: number; low: number; close: number; volume: number }[] = [];
+  for (let day = Date.parse('2027-03-12T00:00:00Z'); daily.length < 300; day -= 86_400_000) {
+    const date = new Date(day).toISOString().slice(0, 10);
+    if (tradingHours('US', date)) daily.push({ fromDate: `${date}T00:00:00.000Z`, open: 99, high: 102, low: 98, close: 100, volume: 5000 });
+  }
+  // Twenty sessions before New York's clocks change on 14 March 2027, so each is five hours behind UTC.
+  const bars = [];
+  let sessions = 0;
+  for (let day = Date.parse('2027-03-12T00:00:00Z'); sessions < 20; day -= 86_400_000) {
+    const hours = tradingHours('US', new Date(day).toISOString().slice(0, 10));
+    if (!hours) continue;
+    sessions++;
+    for (let minute = hours.open; minute < hours.close; minute += 5) bars.push({ fromDate: new Date(day + (minute + 300) * 60_000).toISOString(), open: 100, high: 102, low: 99, close: 101, volume: 500 });
+  }
+  const instrument = etoroKey(987654321);
+  const binding = verifyDeploymentBinding(makeDeploymentBindingRecord('anthropic-api', 'personal', 'generated-key', 'Generated account proof'), 'generated-key');
+
+  const cases = [
+    { readReturnsAt: null, builtAt: '2027-03-15T13:30:01.000Z', runs: 0 },
+    { readReturnsAt: null, builtAt: '2027-03-15T13:29:59.000Z', runs: 1 },
+    { readReturnsAt: '2027-03-15T13:30:05.000Z', builtAt: null, runs: 0 },
+  ] as const;
+  for (const { readReturnsAt, builtAt, runs } of cases) {
+    const dir = mkdtempSync(join(tmpdir(), 'feed-plan-entry-'));
+    let nowMs = Date.parse('2027-03-15T13:29:50.000Z');
+    const readAt = '2027-03-15T13:29:45.000Z';
+    const feed = openTiingoStore(':memory:');
+    feed.putBars({ symbol: 'ACME', interval: 'daily', source: 'tiingo', askedAt: readAt, bars: daily }, readAt);
+    feed.putBars({ symbol: 'ACME', interval: '5min', source: 'tiingo', askedAt: readAt, bars }, readAt);
+    feed.putPrice({ symbol: 'ACME', source: 'tiingo', at: readAt, price: 101 }, readAt);
+    feed.putNews('ACME', [], readAt);
+    const plannerStore = openPlannerStore(join(dir, 'planner.sqlite'));
+    const loopStore = openLoopStore(join(dir, 'loop.sqlite'));
+    const stores = [feed, loopStore, plannerStore, openRiskStore(join(dir, 'risk.sqlite')), openMarketStore(join(dir, 'market.sqlite')), openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs)), openJevStore(join(dir, 'jev.sqlite'))] as const;
+    const [, , , riskStore, marketStore, journal, jevStore] = stores;
+    // The lookup for a saved scheduled plan comes just before the plan is dispatched; the next feed read is
+    // the plan's own snapshot, which here finishes at builtAt.
+    let armed = false;
+    const latestFeedPlanEntry = plannerStore.latestFeedPlanEntry;
+    plannerStore.latestFeedPlanEntry = (...args) => { if (args[4] === 'scheduled') armed = true; return latestFeedPlanEntry(...args); };
+    const snapshotBars = feed.snapshotBars;
+    feed.snapshotBars = (...args) => { if (armed && builtAt) { nowMs = Date.parse(builtAt); armed = false; } return snapshotBars(...args); };
+    let plannerRuns = 0;
+    const broker: BrokerAdapter = {
+      ...ETORO_VENUE,
+      async portfolio() { if (readReturnsAt) nowMs = Date.parse(readReturnsAt); return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
+      async eligibility(symbols) { return symbols.map(symbol => ({ symbol, instrument, canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true, fractionalUnits: true, maxUnits: 10000, minimumCents: 1000, allowedOrderQuantityType: 'All', unitsQuantityType: 'Fractional' })); },
+      async open() { throw new Error('unexpected order'); },
+      async lookupOpen() { return { state: 'unknown' }; },
+      async close() { throw new Error('unexpected close'); },
+      async lookupClose() { return { state: 'unknown' }; },
+      async closedPositions() { return []; },
+      async cancel() { return { accepted: true }; },
+      async editStops() { return { accepted: true }; },
+      async search() { return [{ instrumentId: 987654321, symbol: 'ACME', displayName: 'Generated', exchangeId: 1, isCurrentlyTradable: false, currentRate: 101 }]; },
+      async instruments() { return [{ instrumentId: 987654321, symbol: 'ACME' }]; },
+      async rates() { return [{ instrumentId: 987654321, ask: 101.2, bid: 101, lastExecution: 101.1, date: new Date(nowMs - 5_000).toISOString() }]; },
+      async candles() { return { bars: [], rejected: 0 }; },
+    };
+    const service = createTradingService({ broker, riskStore, marketStore, journal, jevStore, plannerStore, loopStore,
+      riskConfig: loadRiskConfig(), plannerConfig: { ...loadPlannerConfig(), mode: 'jev-only' },
+      finnhub: null, edgar: null, jevScreener: null, stocks: [{ symbol: 'ACME', market: 'US', cik: 123456 }],
+      haltFile: join(dir, 'HALT'), clock: { now: () => nowMs, sleep: async () => {} }, readGbpUsdRate: async () => 1.25,
+      feedPolicy: { source: 'tiingo', generation: 'generation-a' },
+      feedPlanning: { store: feed, plans: plannerStore, binding },
+      runPlanner: async () => { plannerRuns++; throw new Error('The stand-in planner writes no plan'); },
+    });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    try {
+      await service.tick();
+      await service.flush();
+      const label = readReturnsAt ? `read returns ${readReturnsAt}` : `snapshots built ${builtAt}`;
+      assert.equal(nowMs, Date.parse(readReturnsAt ?? builtAt), label);
+      assert.equal(plannerRuns, runs, label);
+      // Only a plan dispatched in the window and refused as the planner starts is logged as ended.
+      const ended = loopStore.events(50).filter(event => event.summary === 'US planning window ended before the plan started');
+      assert.deepEqual(ended.map(event => event.at), builtAt && runs === 0 ? [builtAt] : [], label);
+    } finally {
+      await service.stop();
+      for (const store of stores) store.close();
+    }
+  }
 });

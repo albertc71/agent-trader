@@ -9,41 +9,49 @@ import { Button } from "@/components/ui/button"
 import { request } from "./model"
 import { usePanel } from "./panel-state"
 
-type Stage = "asking" | "saved" | null
+// After an update, saved holds the US planning time planner.json now holds, as the engine reports it.
+type Stage = { asking: true } | { saved: string } | null
 
 // The offer's banner for the notices line, or null when there is nothing to ask.
 export function usePlannerTimeOffer(): React.ReactNode {
-  const { ui, set, actions } = usePanel()
+  const { trader, ui, set, actions } = usePanel()
   const [stage, setStage] = React.useState<Stage>(null)
   React.useEffect(() => {
     request("trader.planner.time").then(
-      (answer) => setStage(answer.offered ? "asking" : null),
+      (answer) => setStage(answer.offered ? { asking: true } : null),
       (error: unknown) => set({ error: error instanceof Error ? error.message : String(error) }),
     )
   }, [set])
+  // The reminder to restart ends only when the running engine reads the saved time, whichever control
+  // restarted it; a restart that fails leaves the engine on the old time and the reminder up.
+  const running = trader?.plans.times.us
+  React.useEffect(() => {
+    if (stage && "saved" in stage && running === stage.saved) setStage(null)
+  }, [stage, running])
 
   const answer = async (choice: "update" | "keep") => {
     set({ busy: choice === "update" ? "Update the US plan time" : "Keep the US plan time", error: null, notice: null })
     try {
       const saved = await request("trader.planner.time.answer", { answer: choice })
-      setStage(choice === "update" ? "saved" : null)
+      setStage(choice === "update" ? { saved: saved.usTime } : null)
       set({ busy: null, notice: choice === "update" ? `Saved ${saved.changed.join(" and ")}. Restart the engine to use it.` : "The US plan keeps 14:00 London time. This is not asked again." })
     } catch (error) {
       set({ busy: null, error: error instanceof Error ? error.message : String(error) })
     }
   }
 
-  if (stage === "saved") {
+  if (stage && "saved" in stage) {
+    if (running === stage.saved) return null
     return (
       <Alert key="planner-time" id="planner-time" variant="info">
-        <AlertTitle>The US plan starts at 09:00 New York time once the engine restarts</AlertTitle>
+        <AlertTitle>The US plan starts at {stage.saved} time once the engine restarts</AlertTitle>
         <AlertDescription>
-          <Button id="planner-time-restart" size="sm" className="mt-1.5 w-fit" disabled={ui.busy !== null} onClick={() => { setStage(null); actions.restart() }}>Restart engine</Button>
+          <Button id="planner-time-restart" size="sm" className="mt-1.5 w-fit" disabled={ui.busy !== null} onClick={() => actions.restart()}>Restart engine</Button>
         </AlertDescription>
       </Alert>
     )
   }
-  if (stage !== "asking") return null
+  if (!stage) return null
   return (
     <Alert key="planner-time" id="planner-time" variant="warning">
       <AlertTitle>The US plan starts at 14:00 London time</AlertTitle>

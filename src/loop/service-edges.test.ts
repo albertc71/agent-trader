@@ -14,7 +14,7 @@ import { ETORO_VENUE, etoroKey } from '../broker/adapters/etoro/venue.ts';
 import { NotSentError } from '../broker/errors.ts';
 import { createJevScreener } from '../jev/client.ts';
 import { openJevStore } from '../jev/store.ts';
-import { openMarketStore } from '../market/store.ts';
+import { openMarketStore, type MarketStore } from '../market/store.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { openJournal } from '../orders/journal.ts';
 import { runSessionPlan } from '../planner/agents.ts';
@@ -292,6 +292,57 @@ test('Spec schedule: a check whose broker read crosses the 13:30 London open on 
     assert.equal(plannerRuns, 1);
     assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, '2027-03-15T13:29:50.000Z');
   });
+});
+
+// Intent (README: before London and New York open, AI analysts write the day's plan): the window is read
+// again as the planner starts, after the plan's market snapshots are built, so on 15 March 2027 a check
+// admitted at 13:29:50 London whose snapshots take until after the 13:30 open starts no plan, and one whose
+// snapshots finish at 13:29:59 starts the plan then.
+test('Spec schedule: a US plan whose snapshots are still being built at the 13:30 London open on 15 Mar 2027 is not started, and one built before it is', async () => {
+  const state = { nowMs: 0, exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  // The moment the plan's snapshots are built, standing for slow reads of the market store; set once the
+  // broker's portfolio read, which comes before planning in a tick, has returned.
+  let snapshotsBuiltAt = 0;
+  let armed = false;
+  let plannerRuns = 0;
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => { plannerRuns++; return runSessionPlan(options); };
+  const broker: BrokerAdapter = {
+    ...vodBroker(state),
+    async portfolio() { armed = true; return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
+    async search() { return [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isCurrentlyTradable: false, currentRate: 205 }]; },
+    async instruments() { return [{ instrumentId: 1001, symbol: 'AAPL' }]; },
+    async rates() { return [{ instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: new Date(state.nowMs - 5_000).toISOString() }]; },
+  };
+  const slowSnapshots = (marketStore: MarketStore) => {
+    const observations = marketStore.observations.bind(marketStore);
+    marketStore.observations = (...args) => {
+      if (armed) { state.nowMs = snapshotsBuiltAt; armed = false; }
+      return observations(...args);
+    };
+  };
+  for (const [builtAt, runs] of [['2027-03-15T13:30:01.000Z', 0], ['2027-03-15T13:29:59.000Z', 1]] as const) {
+    await withService({
+      nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+      extra: { runPlanner },
+    }, async ({ service, plannerStore, marketStore, loopStore }) => {
+      slowSnapshots(marketStore);
+      plannerRuns = 0;
+      state.nowMs = Date.parse('2027-03-15T13:29:50.000Z');
+      snapshotsBuiltAt = Date.parse(builtAt);
+      await service.tick();
+      await service.flush();
+      assert.equal(state.nowMs, Date.parse(builtAt), 'the snapshots were built');
+      assert.equal(plannerRuns, runs, builtAt);
+      const ended = loopStore.events(50).filter(event => event.summary === 'US planning window ended before the plan started');
+      if (runs === 0) {
+        assert.equal(plannerStore.latestPlan('2027-03-15', 'us'), null);
+        assert.deepEqual(ended.map(event => event.at), [builtAt]);
+      } else {
+        assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, builtAt);
+        assert.deepEqual(ended, []);
+      }
+    });
+  }
 });
 
 // Intent: each scheduled UK plan is written for the London session it was started for, so the scheduler,

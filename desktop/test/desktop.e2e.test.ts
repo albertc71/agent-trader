@@ -593,7 +593,9 @@ test("a kept planner.json with the old 14:00 London US time is offered 09:00 New
   const oldCopy = `${JSON.stringify({ ...shipped, schedule: { ukTime: "07:30", usTime: "14:00", timeZone: "Europe/London", windowMinutes: 30 } }, null, 2)}\n`;
   const ticked = (page: Page) => page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { timeout: 60_000 });
 
-  // Start it at 09:00 New York time: saved at once, used by the engine after Restart engine.
+  // Start it at 09:00 New York time: saved at once, used by the engine after a restart. The reminder to
+  // restart stays while the engine still reads 14:00 London, a restart that failed included, and ends once
+  // an engine restarted from any control reads 09:00 New York.
   const updated = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
   const updatedRun = recordedRun(updated);
   fs.writeFileSync(path.join(updatedRun.config, "planner.json"), oldCopy);
@@ -606,11 +608,22 @@ test("a kept planner.json with the old 14:00 London US time is offered 09:00 New
   await page.click("#planner-time-update");
   await page.locator("#planner-time-restart").waitFor();
   assert.equal(await page.locator("#notice").innerText(), "Saved planner.json. Restart the engine to use it.");
+  assert.match(await page.locator("#planner-time").innerText(), /^The US plan starts at 09:00 New York time once the engine restarts\n/);
   assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "14:00 London" });
   await shot(page, "planner-time-saved");
+  // A risk.json the engine refuses makes the reminder's own restart fail.
+  const riskPath = path.join(updatedRun.config, "risk.json");
+  const risk = fs.readFileSync(riskPath, "utf8");
+  fs.writeFileSync(riskPath, "{");
   await page.click("#planner-time-restart");
+  await page.locator("#error").waitFor();
+  await page.locator("#engine-error").waitFor();
+  assert.equal(await page.locator("#planner-time-restart").isVisible(), true);
+  fs.writeFileSync(riskPath, risk);
+  await screen(page, "Models");
+  await page.click("#engine-restart");
   await idle(page);
-  assert.equal(await page.locator("#planner-time").count(), 0);
+  await page.waitForFunction(() => document.querySelector("#planner-time") === null);
   assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "09:00 New York" });
 
   // Keep 14:00 London: nothing changes, and the app does not ask again when it next opens.

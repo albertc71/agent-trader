@@ -1,11 +1,13 @@
 // The desktop app's Models screen, as the captain chose for it: planner mode and each role's provider,
 // model and effort may be changed, checked by npm start's own loaders before anything is written.
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { answerPlannerTimeUpdate, plannerTimeUpdateOffered, readRouteSettings, saveRouteSettings } from './route-settings.ts';
+import { ENVIRONMENT_DEFAULTS } from '../environment.ts';
+import { openFeedCopyRegistry } from '../market/feed-copy-registry.ts';
+import { answerPlannerTimeUpdate, plannerTimeAnswerPath, plannerTimeUpdateOffered, readRouteSettings, saveRouteSettings } from './route-settings.ts';
 
 const config = new URL('../../config/', import.meta.url);
 
@@ -57,39 +59,77 @@ function installedCopy(t: import('node:test').TestContext, schedule: Record<stri
   const { plannerConfigPath } = scratchConfig(t);
   const shipped = JSON.parse(readFileSync(plannerConfigPath, 'utf8'));
   writeFileSync(plannerConfigPath, `${JSON.stringify({ ...shipped, schedule }, null, 2)}\n`);
-  return { paths: { plannerConfigPath, answerPath: join(dirname(plannerConfigPath), 'data', 'planner-time-update.json') }, shipped };
+  return { plannerConfigPath, shipped };
 }
 
 // The schedule config/planner.json shipped with until the US plan moved to New York time.
 const OLD = { ukTime: '07:30', usTime: '14:00', timeZone: 'Europe/London', windowMinutes: 30 };
 
 test('a copy holding the old 14:00 London schedule is offered once, and updating it gives the shipped file', t => {
-  const { paths, shipped } = installedCopy(t, OLD);
-  assert.equal(plannerTimeUpdateOffered(paths), true);
-  assert.deepEqual(answerPlannerTimeUpdate(paths, 'update'), { changed: [paths.plannerConfigPath] });
+  const { plannerConfigPath, shipped } = installedCopy(t, OLD);
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true);
+  assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'update'), { changed: [plannerConfigPath], schedule: shipped.schedule });
   // Only the schedule differed from today's shipped file, so the updated copy is that file.
-  assert.deepEqual(JSON.parse(readFileSync(paths.plannerConfigPath, 'utf8')), shipped);
-  assert.equal(plannerTimeUpdateOffered(paths), false);
-  assert.throws(() => answerPlannerTimeUpdate(paths, 'keep'), /nothing changed/);
+  assert.deepEqual(JSON.parse(readFileSync(plannerConfigPath, 'utf8')), shipped);
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
+  assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'keep'), /nothing changed/);
 });
 
 test('keeping the old schedule leaves planner.json byte for byte and is not offered again', t => {
-  const { paths } = installedCopy(t, OLD);
-  const before = readFileSync(paths.plannerConfigPath, 'utf8');
-  assert.deepEqual(answerPlannerTimeUpdate(paths, 'keep'), { changed: [] });
-  assert.equal(readFileSync(paths.plannerConfigPath, 'utf8'), before);
-  assert.equal(plannerTimeUpdateOffered(paths), false);
-  assert.throws(() => answerPlannerTimeUpdate(paths, 'update'), /nothing changed/);
-  assert.equal(readFileSync(paths.plannerConfigPath, 'utf8'), before);
+  const { plannerConfigPath } = installedCopy(t, OLD);
+  const before = readFileSync(plannerConfigPath, 'utf8');
+  assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'keep'), { changed: [], schedule: OLD });
+  assert.equal(readFileSync(plannerConfigPath, 'utf8'), before);
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
+  assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'update'), /nothing changed/);
+  assert.equal(readFileSync(plannerConfigPath, 'utf8'), before);
 });
 
 test('a schedule changed by hand in any field is never offered and never rewritten', t => {
   const edits = [{ ukTime: '08:00' }, { usTime: '14:30' }, { timeZone: 'America/New_York' }, { windowMinutes: 45 }, { usTime: '09:00', timeZone: 'market' }];
   for (const edit of edits) {
-    const { paths } = installedCopy(t, { ...OLD, ...edit });
-    const before = readFileSync(paths.plannerConfigPath, 'utf8');
-    assert.equal(plannerTimeUpdateOffered(paths), false, JSON.stringify(edit));
-    assert.throws(() => answerPlannerTimeUpdate(paths, 'update'), /nothing changed/, JSON.stringify(edit));
-    assert.equal(readFileSync(paths.plannerConfigPath, 'utf8'), before, JSON.stringify(edit));
+    const { plannerConfigPath } = installedCopy(t, { ...OLD, ...edit });
+    const before = readFileSync(plannerConfigPath, 'utf8');
+    assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false, JSON.stringify(edit));
+    assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'update'), /nothing changed/, JSON.stringify(edit));
+    assert.equal(readFileSync(plannerConfigPath, 'utf8'), before, JSON.stringify(edit));
   }
+});
+
+test('a schedule edited by hand after the offer was shown is kept when Update is pressed', t => {
+  const { plannerConfigPath } = installedCopy(t, OLD);
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true);
+  const edited = readFileSync(plannerConfigPath, 'utf8').replace('"usTime": "14:00"', '"usTime": "14:30"');
+  writeFileSync(plannerConfigPath, edited);
+  assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'update'), /nothing changed/);
+  assert.equal(readFileSync(plannerConfigPath, 'utf8'), edited);
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
+});
+
+// The installed app's layout: planner.json in <home>/config and each engine's data folder beside it, as
+// desktop/src/main.ts passes them. A licensed-feed purge refuses while its data folder holds a file it does
+// not know, so the answer must not be kept there.
+test('the answer is kept beside its own planner.json: another planner.json is still offered, and a feed purge of either data folder completes', t => {
+  const home = mkdtempSync(join(tmpdir(), 'agent-trader-installed-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const shipped = JSON.parse(readFileSync(new URL('planner.json', config), 'utf8'));
+  const write = (path: string) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ ...shipped, schedule: OLD }, null, 2)}\n`);
+  };
+  const installed = join(home, 'config', 'planner.json');
+  const other = join(home, 'other', 'planner.json');
+  write(installed);
+  write(other);
+
+  answerPlannerTimeUpdate(installed, 'keep');
+  for (const environment of ['demo', 'real'] as const) {
+    const registry = openFeedCopyRegistry(join(home, ENVIRONMENT_DEFAULTS[environment].dataDir));
+    registry.purge();
+    assert.equal(registry.isDisabled(), true, environment);
+  }
+  assert.equal(dirname(plannerTimeAnswerPath(installed)), dirname(installed));
+  assert.equal(existsSync(plannerTimeAnswerPath(installed)), true);
+  assert.equal(plannerTimeUpdateOffered(installed), false);
+  assert.equal(plannerTimeUpdateOffered(other), true);
 });
