@@ -848,13 +848,13 @@ const permutations = <T,>(items: T[]): T[][] => items.length <= 1 ? [items] : it
 
 // Replays one ordering through the real loop: tags arrive in `order`, with a pass after the first
 // `passesAfter` arrivals, and a last pass at the end. `failFirst` Jev attempts throw.
-async function replayStory(order: string[], passesAfter: number, failFirst: number, externalId: string) {
+async function replayStory(order: string[], passesAfter: number, failFirst: number, externalId: string, generation?: string) {
   const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
   const { requests, jevScreener } = newsStandIn(failFirst);
   const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
     async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
   let outcome: { requests: string[][]; screens: number; successEvents: number; errorEvents: number; marked: boolean[] } | null = null;
-  await withService({ nowMs: () => nowMs, broker, stocks: watched, gbpUsd: () => 1.25, extra: { jevScreener } }, async ({ service, loopStore, marketStore, jevStore }) => {
+  await withService({ nowMs: () => nowMs, broker, stocks: watched, gbpUsd: () => 1.25, extra: { jevScreener, ...(generation ? { feedPolicy: { source: 'legacy', generation } } : {}) } }, async ({ service, loopStore, marketStore, jevStore }) => {
     const at = '2026-12-07T14:30:00.000Z';
     const item = { source: 'finnhub', externalId, headline: 'Chip export rules tighten', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at };
     let id = 0;
@@ -867,7 +867,7 @@ async function replayStory(order: string[], passesAfter: number, failFirst: numb
     outcome = { requests, screens: jevStore.recentNewsScreens().length,
       successEvents: events.filter(event => event.kind === 'jev-news' && event.summary.startsWith('Screened')).length,
       errorEvents: events.filter(event => event.kind === 'error' && event.summary === 'Jev news screen failed').length,
-      marked: order.map(symbol => loopStore.isNewsScreened(id, symbol)) };
+      marked: order.map(symbol => loopStore.isNewsScreened(id, symbol, generation)) };
   });
   return outcome!;
 }
@@ -884,6 +884,48 @@ test('Spec news: a tag added after the story was screened is marked without a se
   assert.equal(result.requests.length, 1);
   assert.deepEqual([result.screens, result.successEvents], [1, 1]);
   assert.deepEqual(result.marked, [true, true]);
+});
+
+test('Spec news: inside a named feed generation a late tag is marked without a second request or policy record', async () => {
+  const result = await replayStory(['AAPL', 'MSFT'], 1, 0, 'late-generation', 'generation-a');
+  assert.equal(result.requests.length, 1);
+  assert.deepEqual([result.screens, result.successEvents], [1, 1]);
+  assert.deepEqual(result.marked, [true, true]);
+});
+
+test('Spec news: a story screened under an earlier feed generation is screened afresh under the new one', async () => {
+  const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
+  const { requests, jevScreener } = newsStandIn();
+  const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
+    async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
+  await withService({ nowMs: () => nowMs, broker, stocks: watched, gbpUsd: () => 1.25, extra: { jevScreener, feedPolicy: { source: 'legacy', generation: 'generation-b' } } }, async ({ service, loopStore, marketStore }) => {
+    const at = '2026-12-07T14:30:00.000Z';
+    const item = { source: 'finnhub', externalId: 'regeneration', headline: 'Chip export rules tighten', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at };
+    const id = marketStore.putNews(item, 'AAPL', at).id;
+    loopStore.markNewsScreened(id, 'AAPL', at, 'generation-a');
+    await service.tick();
+    assert.equal(requests.length, 1);
+    assert.equal(loopStore.isNewsScreened(id, 'AAPL', 'generation-b'), true);
+  });
+});
+
+test('Spec news: a failed marker write for a late tag is logged and does not end the tick', async () => {
+  const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
+  const { requests, jevScreener } = newsStandIn();
+  const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
+    async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
+  await withService({ nowMs: () => nowMs, broker, stocks: watched, gbpUsd: () => 1.25, extra: { jevScreener } }, async ({ service, loopStore, marketStore }) => {
+    const at = '2026-12-07T14:30:00.000Z';
+    const item = { source: 'finnhub', externalId: 'marker-fails', headline: 'Chip export rules tighten', summary: 'Generated report', url: null, publisher: 'Example', publishedAt: at };
+    marketStore.putNews(item, 'AAPL', at);
+    await service.tick();
+    marketStore.putNews(item, 'MSFT', at);
+    const mark = loopStore.markNewsScreened;
+    loopStore.markNewsScreened = () => { throw new Error('stand-in disk full'); };
+    try { await service.tick(); } finally { loopStore.markNewsScreened = mark; }
+    assert.equal(requests.length, 1);
+    assert.ok(loopStore.events(200).some(event => event.kind === 'error' && event.summary === 'Jev news marker failed' && event.symbol === 'MSFT'));
+  });
 });
 
 test('Spec news: a failed screen of a multi-tagged story is tried once per pass, marks nothing and is retried on the next pass', async () => {
@@ -912,6 +954,9 @@ test('Formal news: across every tag arrival order and pass position, a story is 
         assert.equal(result.successEvents, 1, label);
         assert.equal(result.requests.length, 1 + failFirst, label);
         for (const request of result.requests) assert.deepEqual(request, watchedSymbols, label);
+        const named = await replayStory(order, passesAfter, failFirst, `bounded-named-${order.join('')}-${passesAfter}-${failFirst}`, 'generation-a');
+        assert.deepEqual([named.screens, named.successEvents, named.requests.length, named.errorEvents], [1, 1, 1 + failFirst, failFirst], label + ' in a named generation');
+        assert.ok(named.marked.every(Boolean), label + ' in a named generation');
         assert.equal(result.errorEvents, failFirst, label);
         assert.ok(result.marked.every(Boolean), label);
       }
