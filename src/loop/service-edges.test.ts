@@ -910,9 +910,9 @@ test('Spec news: a story screened under an earlier feed generation is screened a
 });
 
 test('Spec news: a failed marker write for a late tag is logged and does not end the tick', async () => {
-  const nowMs = Date.parse('2026-12-07T14:35:00.000Z');
+  let nowMs = Date.parse('2026-12-07T14:35:00.000Z');
   const { requests, jevScreener } = newsStandIn();
-  const broker = { ...vodBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
+  const broker = { ...vodBroker({ nowMs: Date.parse('2026-12-07T14:35:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false }),
     async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
   await withService({ nowMs: () => nowMs, broker, stocks: watched, gbpUsd: () => 1.25, extra: { jevScreener } }, async ({ service, loopStore, marketStore }) => {
     const at = '2026-12-07T14:30:00.000Z';
@@ -922,7 +922,12 @@ test('Spec news: a failed marker write for a late tag is logged and does not end
     marketStore.putNews(item, 'MSFT', at);
     const mark = loopStore.markNewsScreened;
     loopStore.markNewsScreened = () => { throw new Error('stand-in disk full'); };
+    const before = service.getState().status.lastTickAt;
+    nowMs += 60_000;
     try { await service.tick(); } finally { loopStore.markNewsScreened = mark; }
+    // The tick ran to its end: a logged error that then aborted the tick would leave lastTickAt behind.
+    assert.equal(service.getState().status.lastTickAt, new Date(nowMs).toISOString());
+    assert.notEqual(service.getState().status.lastTickAt, before);
     assert.equal(requests.length, 1);
     assert.ok(loopStore.events(200).some(event => event.kind === 'error' && event.summary === 'Jev news marker failed' && event.symbol === 'MSFT'));
   });
