@@ -310,6 +310,29 @@ test('Spec catch-up: a check begun before the 20:30 London cutoff that reaches p
   });
 });
 
+// Intent (the missed-plan fix, cron rule): under a cron decision schedule the engine starts a catch-up only
+// while a decision fire is still ahead of the moment it admits the plan, not of the tick's earlier moment.
+// The schedule decides at 20:00 London (15:00 New York) and a slow portfolio read moves the clock 30 seconds.
+test('Spec catch-up: under a cron decision schedule a US catch-up starts while a fire is ahead, and not once the fire is the current moment', async () => {
+  const usRunsFrom = async (startIso: string) => {
+    const state = { nowMs: Date.parse(startIso) };
+    const broker = aaplBroker(state);
+    const slow: BrokerAdapter = { ...broker, async portfolio() { state.nowMs += 30_000; return broker.portfolio(); } };
+    let usRuns = 0;
+    const runPlanner = (async (options: { market: 'uk' | 'us' }) => { if (options.market === 'us') usRuns++; throw new Error('not saved'); }) as any;
+    await withService({ nowMs: () => state.nowMs, broker: slow, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+      extra: { runPlanner, schedule: { mode: 'cron', cron: '0 20 * * 1-5', timeZone: 'Europe/London' } } }, async ({ service }) => {
+      await service.tick();
+      await service.flush();
+    });
+    return usRuns;
+  };
+  // Admitted at 19:59:00, a minute before the fire.
+  assert.equal(await usRunsFrom('2026-12-09T19:58:30.000Z'), 1);
+  // Admitted at 20:00:00, the fire itself, which is no longer ahead.
+  assert.equal(await usRunsFrom('2026-12-09T19:59:30.000Z'), 0);
+});
+
 // Intent: a window missed while the kill switch held the AI paused is planned once the pause lifts.
 test('Spec catch-up: a US window missed during a kill switch is planned once, after it is switched off', async () => {
   const state = { nowMs: Date.parse('2026-12-09T14:05:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
