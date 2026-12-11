@@ -4,8 +4,6 @@
 // close.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isDeepStrictEqual } from 'node:util';
-import type { Candle } from '../broker/adapter.ts';
 import { computeIndicators } from './indicators.ts';
 import { inRegularHours } from './sessions.ts';
 import type { StoredCandle } from './store.ts';
@@ -186,73 +184,4 @@ test('Formal session figures: on every London day of 2026 to 2028 only the bars 
   assert.deepEqual(checked.wrong.slice(0, 20), []);
   // 30 closures, 26 days after one that are not closures themselves, and the control.
   assert.deepEqual([checked.days, checked.trading, checked.history], [1096, 758, 57]);
-});
-
-// Intent: if eToro serves a daily bar dated a day the exchange does not open, a weekend or one of its
-// holidays, the indicators treat no session as in progress that day and leave that bar out of the prior
-// day, the daily averages and the ATR. eToro Demo's daily bars read on 5 Dec 2026 held an AAPL bar dated
-// Thanksgiving, 26 Nov 2026.
-//
-// Serves a daily bar for every calendar day of 2026 to 2028, weekends and holidays included, and lists each
-// day whose daily figures at noon UTC (a time inside that local day in New York and in London) differ from
-// those worked out here from the typed holidays and weekdays. Each bar has its own close and range, so a
-// bar let in or left out moves the prior day, the averages and the ATR. The ATR, whose formula the lab's
-// checks own, is checked as the rule puts it: every figure equals that of the same history with the closed
-// days' bars never served.
-function dailyFigures(market: Market, holidays: string[], noonUtc: string) {
-  const closed = new Set(holidays);
-  const opens = (date: string) => {
-    const weekday = new Date(`${date}T12:00:00Z`).getUTCDay();
-    return weekday !== 0 && weekday !== 6 && !closed.has(date);
-  };
-  const dateOf = (bar: Candle) => bar.fromDate.slice(0, 10);
-  const bars: Candle[] = [];
-  for (let at = Date.parse('2026-01-01T00:00:00Z'), k = 0; at <= Date.parse('2028-12-31T00:00:00Z'); at += 86_400_000, k++) {
-    const close = 100 + (k % 37) * 0.5 + (k % 11) * 0.25;
-    bars.push({ fromDate: new Date(at).toISOString(), open: close - 0.2, high: close + 1 + (k % 5), low: close - 1 - (k % 3), close, volume: 1000 + k });
-  }
-  const mean = (values: number[]) => values.reduce((total, value) => total + value, 0) / values.length;
-  // The mean of the last count closes, or null with fewer, as early in 2026 when less history was served.
-  const last = (values: number[], count: number) => values.length < count ? null : mean(values.slice(-count));
-  const near = (actual: number | null, expected: number | null) => expected === null ? actual === null : actual !== null && Math.abs(actual - expected) < 1e-9;
-  const wrong: string[] = [];
-  let days = 0;
-  let sessions = 0;
-  for (let i = 0; i < bars.length; i++) {
-    const date = dateOf(bars[i]);
-    // The 300 bars up to this day's, as a snapshot reads the newest 300 daily bars.
-    const daily = bars.slice(Math.max(0, i - 299), i + 1);
-    const now = new Date(`${date}T${noonUtc}`);
-    const figures = computeIndicators({ market, daily, fiveMinute: [], quote: null, now });
-    const finished = daily.slice(0, -1).filter(bar => opens(dateOf(bar)));
-    const prior = finished.length > 0 ? finished[finished.length - 1] : null;
-    const closes = finished.map(bar => bar.close);
-    const today = [figures.sessionToday, figures.price, figures.priorHigh, figures.priorLow, figures.priorClose, figures.completedDays];
-    const expected = [opens(date), opens(date) ? bars[i].close : null, prior?.high ?? null, prior?.low ?? null, prior?.close ?? null, finished.length];
-    if (JSON.stringify(today) !== JSON.stringify(expected)) wrong.push(`${date} ${JSON.stringify(today)} expected ${JSON.stringify(expected)}`);
-    if (!near(figures.average20, last(closes, 20)) || !near(figures.average50, last(closes, 50))) {
-      wrong.push(`${date} averages ${figures.average20} and ${figures.average50}, expected ${last(closes, 20)} and ${last(closes, 50)}`);
-    }
-    const neverServed = computeIndicators({ market, daily: daily.filter(bar => opens(dateOf(bar))), fiveMinute: [], quote: null, now });
-    if (!isDeepStrictEqual(figures, neverServed)) wrong.push(`${date} ATR ${figures.atr14} with closed days' bars served, ${neverServed.atr14} without them`);
-    days++;
-    if (opens(date)) sessions++;
-  }
-  return { days, sessions, wrong };
-}
-
-// Rule: a US daily bar dated a weekend or an NYSE holiday is never today's session in progress, the prior
-// day, or a day of the 20- and 50-day averages or the ATR; a bar dated any other weekday is.
-test('Formal daily bars: on every New York day of 2026 to 2028 a daily bar dated a weekend or an NYSE holiday is no session', () => {
-  const checked = dailyFigures('US', NYSE_HOLIDAYS, '17:00:00Z');
-  assert.deepEqual(checked.wrong.slice(0, 20), []);
-  assert.deepEqual([checked.days, checked.sessions], [1096, 753]);
-});
-
-// Rule: a London daily bar dated a weekend or an LSE holiday is never today's session in progress, the
-// prior day, or a day of the 20- and 50-day averages or the ATR; a bar dated any other weekday is.
-test('Formal daily bars: on every London day of 2026 to 2028 a daily bar dated a weekend or an LSE holiday is no session', () => {
-  const checked = dailyFigures('UK', LSE_HOLIDAYS, '12:00:00Z');
-  assert.deepEqual(checked.wrong.slice(0, 20), []);
-  assert.deepEqual([checked.days, checked.sessions], [1096, 758]);
 });

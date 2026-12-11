@@ -9,8 +9,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openMarketStore } from './store.ts';
 import type { MarketStore } from './store.ts';
-import { buildSnapshot, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
+import { buildSnapshot, DAILY_HISTORY, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
 import { computeIndicators } from './indicators.ts';
+import { NYSE_HOLIDAYS } from './test-nyse-days.ts';
+import { latestAtr } from '../lab/indicators.ts';
 import { noteSearchFlag } from './sessions.ts';
 import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import type { Candle } from '../broker/adapter.ts';
@@ -435,4 +437,95 @@ test('Spec snapshot: the 5-minute history is read further back until 20 complete
       assert.equal(snapshot.buckets!.volume, label);
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+// Intent: if eToro serves a US daily bar dated an NYSE holiday or a weekend, the market indicators treat no
+// session as in progress that day and leave that bar out of the prior day, the daily averages and the ATR.
+// The fixture's generated AAPL daily bars hold one dated Thanksgiving, 26 Nov 2026, as eToro Demo's daily
+// bars read on 5 Dec 2026 did; Wednesday 25 Nov's bar is 233.50 high, 229.92 low and 233.24 close. The
+// averages and the ATR for the Friday after were worked out from the 54 bars of 11 Sep to 25 Nov, by Wilder's
+// smoothing as TA-Lib seeds it, not by this code. The Friday 4 Dec bar and the Saturday 5 Dec bar after it
+// are made up to follow the fixture. Each bar is read at 09:00 New York on its own day.
+test('Spec snapshot: a US daily bar dated Thanksgiving or a Saturday is no session, and is left out of the prior day, the averages and the ATR', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  const friday: Candle = { fromDate: '2026-12-04T00:00:00Z', open: 236.52, high: 240.15, low: 236.16, close: 239.02, volume: 52310000 };
+  const saturday: Candle = { fromDate: '2026-12-05T00:00:00Z', open: 239.1, high: 239.4, low: 238.8, close: 239.05, volume: 1250000 };
+  const near = (actual: number | null, expected: number) => assert.ok(actual !== null && Math.abs(actual - expected) < 5e-7, `${actual} is not ${expected}`);
+  try {
+    store.putInstrument('AAPL', ID, 'Apple', '2026-09-11T13:00:00.000Z');
+    for (const bar of [...bars.cases.AAPL.daily, friday, saturday]) store.putCandles(ID, 'OneDay', [bar], `${bar.fromDate.slice(0, 10)}T14:00:00.000Z`);
+    const at = (time: string) => buildSnapshot(store, AAPL, new Date(time));
+    // Noon New York on Thursday 26 Nov, with no quote and no 5-minute bars.
+    const thanksgiving = at('2026-11-26T17:00:00.000Z');
+    const t = thanksgiving.indicators!;
+    assert.deepEqual([t.sessionToday, t.price, t.sessionHigh, t.sessionLow, t.dayMovePct, thanksgiving.buckets!.gap], [false, null, null, null, null, 'no session today']);
+    assert.deepEqual([t.priorHigh, t.priorLow, t.priorClose, t.completedDays], [233.5, 229.92, 233.24, 54]);
+    // Noon New York on Friday 27 Nov, whose daily bar is the session in progress.
+    const f = at('2026-11-27T17:00:00.000Z').indicators!;
+    assert.deepEqual([f.sessionToday, f.price, f.priorHigh, f.priorLow, f.priorClose, f.completedDays], [true, 240.23, 233.5, 229.92, 233.24, 54]);
+    near(f.average20, 247.9115);
+    near(f.average50, 236.3816);
+    near(f.atr14, 5.931061);
+    // 10:00 New York on Saturday 5 Dec: 59 sessions from 11 Sep to 3 Dec without Thanksgiving, and Friday 4 Dec.
+    const weekend = at('2026-12-05T15:00:00.000Z');
+    const s = weekend.indicators!;
+    assert.deepEqual([s.sessionToday, s.price, s.priorHigh, s.priorLow, s.priorClose, s.completedDays, weekend.buckets!.gap], [false, null, 240.15, 236.16, 239.02, 60, 'no session today']);
+    // 10:00 New York on Monday 7 Dec, before Monday's daily bar is read.
+    const m = at('2026-12-07T15:00:00.000Z').indicators!;
+    assert.deepEqual([m.priorHigh, m.priorLow, m.priorClose, m.completedDays], [240.15, 236.16, 239.02, 60]);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Rule: a US snapshot's daily figures use only bars dated days NYSE opens: a daily bar dated a weekend or an
+// NYSE holiday is never today's session in progress, the prior day, or a day of the 20- and 50-day averages or
+// the ATR, and does not take a session's place among the daily bars the snapshot reads.
+//
+// Formal verification (bounded check, every day of 2026 to 2028): the store holds a daily bar for every
+// calendar day from 1 Jan 2026, weekends and holidays included, each read at 09:00 New York on its own day,
+// with its own close and range, so a bar let in or left out moves the prior day, the averages and the ATR.
+// On each day the snapshot at noon New York (17:00 UTC in winter, 13:00 New York in summer) is compared with
+// figures worked out here from the typed NYSE holidays and weekdays: the newest DAILY_HISTORY sessions,
+// today's among them when NYSE opens, and Wilder's ATR over the finished ones by the lab's own tested formula.
+test('Formal daily bars: on every New York day of 2026 to 2028 a US snapshot leaves out a daily bar dated a weekend or an NYSE holiday', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  const closed = new Set(NYSE_HOLIDAYS);
+  const opens = (date: string) => {
+    const weekday = new Date(`${date}T12:00:00Z`).getUTCDay();
+    return weekday !== 0 && weekday !== 6 && !closed.has(date);
+  };
+  const mean = (values: number[]) => values.reduce((total, value) => total + value, 0) / values.length;
+  // The mean of the last count closes, or null with fewer, as early in 2026 when less history was served.
+  const last = (values: number[], count: number) => values.length < count ? null : mean(values.slice(-count));
+  const near = (actual: number | null, expected: number | null) => expected === null ? actual === null : actual !== null && Math.abs(actual - expected) < 1e-9;
+  const wrong: string[] = [];
+  let days = 0;
+  let sessions = 0;
+  try {
+    store.putInstrument('AAPL', ID, 'Apple', '2025-12-31T14:00:00.000Z');
+    const sessionsBefore: Candle[] = [];
+    for (let at = Date.parse('2026-01-01T00:00:00Z'), k = 0; at <= Date.parse('2028-12-31T00:00:00Z'); at += DAY_MS, k++) {
+      const date = new Date(at).toISOString().slice(0, 10);
+      const close = 100 + (k % 37) * 0.5 + (k % 11) * 0.25;
+      const bar: Candle = { fromDate: `${date}T00:00:00.000Z`, open: close - 0.2, high: close + 1 + (k % 5), low: close - 1 - (k % 3), close, volume: 1000 + k };
+      store.putCandles(ID, 'OneDay', [bar], `${date}T14:00:00.000Z`);
+      const figures = buildSnapshot(store, AAPL, new Date(`${date}T17:00:00.000Z`)).indicators!;
+      const finished = sessionsBefore.slice(-(DAILY_HISTORY - (opens(date) ? 1 : 0)));
+      const prior = finished.length > 0 ? finished[finished.length - 1] : null;
+      const closes = finished.map(session => session.close);
+      const today = [figures.sessionToday, figures.price, figures.priorHigh, figures.priorLow, figures.priorClose, figures.completedDays];
+      const expected = [opens(date), opens(date) ? close : null, prior?.high ?? null, prior?.low ?? null, prior?.close ?? null, finished.length];
+      if (JSON.stringify(today) !== JSON.stringify(expected)) wrong.push(`${date} ${JSON.stringify(today)} expected ${JSON.stringify(expected)}`);
+      if (!near(figures.average20, last(closes, 20)) || !near(figures.average50, last(closes, 50))) {
+        wrong.push(`${date} averages ${figures.average20} and ${figures.average50}, expected ${last(closes, 20)} and ${last(closes, 50)}`);
+      }
+      if (!near(figures.atr14, latestAtr(finished, 14))) wrong.push(`${date} ATR ${figures.atr14}, expected ${latestAtr(finished, 14)}`);
+      if (opens(date)) { sessionsBefore.push(bar); sessions++; }
+      days++;
+    }
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  assert.deepEqual(wrong.slice(0, 20), []);
+  // 261, 261 and 260 weekdays, less 10, 10 and 9 weekday holidays.
+  assert.deepEqual([days, sessions], [1096, 753]);
 });
