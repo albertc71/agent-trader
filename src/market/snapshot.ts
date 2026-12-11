@@ -3,6 +3,7 @@ import type { Indicators } from './indicators.ts';
 import { ageBucket, ageMinutes, bucketize } from './buckets.ts';
 import type { Buckets, SessionState } from './buckets.ts';
 import { inRegularHours, sessionState } from './sessions.ts';
+import { tradingHours } from './calendar.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { observe } from './store.ts';
 import type { MarketStore, SavedSnapshot, StoredCandle } from './store.ts';
@@ -38,7 +39,12 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // 8: a London session is closed on London's holidays and from 12:30 London on its half days, and its
 //    intraday figures and volume history use those hours; a stock with no instrument id yet reads
 //    closed outside its exchange's hours instead of unknown.
-export const SNAPSHOT_RULES = 8;
+// 9: a US daily bar dated a weekend or an NYSE holiday is left out: it is not today's session in
+//    progress, the prior day or a day of the 20- and 50-day averages and the ATR, and the 300 daily
+//    bars a US snapshot reads are 300 sessions.
+export const SNAPSHOT_RULES = 9;
+// The daily bars a snapshot reads; for a US stock, the NYSE sessions.
+const DAILY_HISTORY = 300;
 
 export interface TaggedItem {
   headline: string;
@@ -76,6 +82,25 @@ export function replayOutcome(store: MarketStore, stock: WatchedStock, saved: Sa
   return isDeepStrictEqual(JSON.parse(JSON.stringify(replaySnapshot(store, stock, saved))), saved.data) ? 'same' : 'differs';
 }
 
+// The newest DAILY_HISTORY daily bars read by at. eToro can serve a US daily bar dated a day NYSE did
+// not open, a weekend or an NYSE holiday (its Demo daily bars read on 5 Dec 2026 held an AAPL bar dated
+// Thanksgiving, 26 Nov 2026). A US history leaves such a bar out, so it is not taken as today's session
+// in progress, the prior day or a day of the averages and the ATR, and reads an older session in its
+// place. A short page means the history has run out; each page reads only bars older than the last.
+function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedStock['market'], at: string): StoredCandle[] {
+  let page = store.candles(instrumentId, 'OneDay', at, DAILY_HISTORY);
+  if (market !== 'US') return page;
+  const opened = (bar: StoredCandle) => tradingHours('US', bar.fromDate.slice(0, 10)) !== null;
+  let asked = DAILY_HISTORY;
+  let sessions = page.filter(opened);
+  while (sessions.length < DAILY_HISTORY && page.length === asked) {
+    asked = DAILY_HISTORY - sessions.length;
+    page = store.candles(instrumentId, 'OneDay', at, asked, page[0].fromDate);
+    sessions = [...page.filter(opened), ...sessions];
+  }
+  return sessions;
+}
+
 // With barEnd, the snapshot is a decision snapshot: its price and indicators stand at the close of
 // the 5-minute bar that ended then, from the rows read by now. Bars after it, quotes and the trades
 // seen after it are left out, so a scheduled decision reads the closed bar, never a tick inside the
@@ -105,7 +130,7 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   const quote = rate && !barEnd ? observe(rate) : null;
   const observations = store.observations(instrumentId, at, SESSION_QUOTES_MS).filter(seen => !barEnd || Date.parse(seen.at) < barEnd.getTime());
   const session = sessionState(store, stock.market, instrumentId, at);
-  const daily = store.candles(instrumentId, 'OneDay', at, 300);
+  const daily = dailyHistory(store, instrumentId, stock.market, at);
   let asked = FIVE_MINUTE_HISTORY;
   let fiveMinute = store.candles(instrumentId, 'FiveMinutes', at, asked);
   let got = fiveMinute.length;

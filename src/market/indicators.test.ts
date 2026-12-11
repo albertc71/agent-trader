@@ -188,8 +188,8 @@ test('Spec indicators: without the opening bar the session open is unknown', () 
 
 // Intent: on an NYSE early-close day the indicators measure the regular session as 09:30 to 13:00 New
 // York, so session high, low, completeness and volume leave out the extended-hours bars after the close;
-// whether eToro serves bars on an NYSE holiday such as 25 Dec, which could be counted as a session, is
-// unobserved. NYSE closes at 13:00 on Thursday 24 Dec 2026 and all day on Friday 25 Dec. Each of those
+// whether eToro serves 5-minute bars on an NYSE holiday such as 25 Dec, which could be counted as a session,
+// is unobserved. NYSE closes at 13:00 on Thursday 24 Dec 2026 and all day on Friday 25 Dec. Each of those
 // days, and Monday 28 Dec, is the fixture's 3 Dec bars from 00:00 to 23:55 UTC copied onto that date, so
 // 24 Dec has bars after the close as eToro's round-the-clock US bars would. Expected figures were worked
 // out from the bars with fixed UTC windows, 14:30-18:00 for 24 Dec and 14:30-21:00 for 1 to 3 Dec, not by
