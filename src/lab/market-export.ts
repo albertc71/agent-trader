@@ -11,23 +11,34 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tradingHours } from '../market/calendar.ts';
+import { CALENDAR_FROM, tradingHours } from '../market/calendar.ts';
 import type { MarketStore } from '../market/store.ts';
 import type { WatchedStock } from '../watchlist.ts';
 
 export function exportMarket(store: MarketStore, stocks: readonly WatchedStock[], at: Date, folder: string): { symbol: string; bars: number }[] {
   const today = at.toISOString().slice(0, 10);
+  const read = stocks.flatMap(stock => {
+    const id = store.instrumentId(stock.symbol, at.toISOString());
+    if (id === null) return [];
+    // A bar dated today is the session in progress; only finished sessions are exported.
+    const finished = store.candles(id, 'OneDay', at.toISOString(), 100_000)
+      .map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }))
+      .filter(bar => bar.date < today)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    return [{ stock, finished }];
+  });
+  // Before CALENDAR_FROM the calendar does not know which days each exchange opened, so an older bar could
+  // be a closed day taken for a session; a store holding one is refused before anything is written.
+  for (const { stock, finished } of read) {
+    if (finished.length > 0 && finished[0].date < CALENDAR_FROM) {
+      throw new Error(`${stock.symbol} has a daily bar dated ${finished[0].date}, before ${CALENDAR_FROM}, the first day the exchange calendar knows which days the exchange opened; nothing was exported`);
+    }
+  }
   mkdirSync(join(folder, 'bars'), { recursive: true });
   const universe = ['symbol,market,first_date,last_date,delisted'];
   const written: { symbol: string; bars: number }[] = [];
-  for (const stock of stocks) {
-    const id = store.instrumentId(stock.symbol, at.toISOString());
-    if (id === null) continue;
-    // A bar dated today is the session in progress; only finished sessions are exported.
-    const bars = store.candles(id, 'OneDay', at.toISOString(), 100_000)
-      .map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }))
-      .filter(bar => bar.date < today && tradingHours(stock.market, bar.date) !== null)
-      .sort((a, b) => a.date.localeCompare(b.date));
+  for (const { stock, finished } of read) {
+    const bars = finished.filter(bar => tradingHours(stock.market, bar.date) !== null);
     if (bars.length === 0) continue;
     const lines = ['date,open,high,low,close,volume', ...bars.map(bar => `${bar.date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume ?? 0}`)];
     writeFileSync(join(folder, 'bars', `${stock.symbol}.csv`), `${lines.join('\n')}\n`);

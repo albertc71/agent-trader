@@ -7,7 +7,7 @@
 // One of the 60 generated bars is dated Thanksgiving, 26 Nov, when NYSE was shut, so 59 are sessions.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportMarket } from './market-export.ts';
@@ -45,6 +45,39 @@ test('Spec lab market export: the session forming on the export day is left out,
     assert.deepEqual(manifest.securities.map(s => [s.symbol, s.market, s.firstDate, s.lastDate, s.delisted]), [['AAPL', 'us', '2026-09-11', '2026-12-03', false]]);
     assert.equal(manifest.survivorshipFree, false);
     assert.equal(loadDataset(folder).securities[0].bars.at(-1)!.close, 236.4);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Intent (the decision to reject exports holding bars before 2022): the exchange calendar knows which days
+// NYSE and LSE opened only from 1 Jan 2022, so an export of a store holding an older daily bar is refused,
+// with nothing written, rather than classified by rules that do not hold then. In 2020 London's early May
+// bank holiday moved from Monday 4 May to Friday 8 May, so the recurring rules take the 4 May session for a
+// holiday: the store holds a VOD.L bar for 4 May 2020 beside the generated AAPL bars of 2026, and is refused
+// though the rules would leave that bar out. MSFT's bars for 31 Dec 2021, the last day before the
+// calendar's range, and 3 Jan 2022 are refused too, though the newer one is inside it.
+test('Spec lab market export: a store holding a daily bar dated before 2022 is refused and nothing is written', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lab-export-'));
+  const store = openMarketStore(join(dir, 'market.sqlite'));
+  try {
+    store.putInstrument('AAPL', 1001, 'Apple', '2026-09-11T13:00:00.000Z');
+    store.putCandles(1001, 'OneDay', daily, '2026-12-04T09:00:00.000Z');
+    store.putInstrument('VOD.L', 1002, 'Vodafone Group PLC', '2020-05-01T07:00:00.000Z');
+    store.putCandles(1002, 'OneDay', [{ fromDate: '2020-05-04T00:00:00.000Z', open: 1.1186, high: 1.129, low: 1.095, close: 1.11, volume: 85_000_000 }], '2020-05-05T07:00:00.000Z');
+    const stocks: WatchedStock[] = [{ symbol: 'AAPL', market: 'US' }, { symbol: 'VOD.L', market: 'UK' }];
+    const folder = join(dir, 'dataset');
+    assert.throws(() => exportMarket(store, stocks, new Date(now), folder), /^Error: VOD\.L has a daily bar dated 2020-05-04, before 2022-01-01\b/);
+    assert.equal(existsSync(folder), false);
+
+    store.putInstrument('MSFT', 1003, 'Microsoft', '2021-12-30T14:00:00.000Z');
+    store.putCandles(1003, 'OneDay', [
+      { fromDate: '2021-12-31T00:00:00.000Z', open: 341.91, high: 344.3, low: 336.27, close: 336.32, volume: 18_000_000 },
+      { fromDate: '2022-01-03T00:00:00.000Z', open: 335.35, high: 338, low: 329.78, close: 334.75, volume: 28_865_100 },
+    ], '2022-01-04T14:00:00.000Z');
+    assert.throws(() => exportMarket(store, [{ symbol: 'AAPL', market: 'US' }, { symbol: 'MSFT', market: 'US' }], new Date(now), folder), /^Error: MSFT has a daily bar dated 2021-12-31, before 2022-01-01\b/);
+    assert.equal(existsSync(folder), false);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
