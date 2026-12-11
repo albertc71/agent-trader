@@ -157,8 +157,9 @@ test('Formal schedule: across every day of 2026 to 2028 the US plan is due exact
     // Tokyo keeps +09:00 all year, so 01:59 to 02:30 there is 16:59 to 17:30 UTC on the day before, the
     // London date. 782 Tokyo weekdays less 156 Mondays, whose London date is a Sunday, and the 20 holidays
     // falling Monday to Thursday leave 606, 2 of them early closes (24 Dec 2026, 3 Jul 2028). On those two the
-    // first minute after the window, 17:30 London, is not before the catch-up span's end (17:30 and 16:30
-    // London), so it is outside both and the day loses that probe.
+    // first minute after the window, 17:30 UTC, is not before the catch-up span's end (17:30 UTC on
+    // 24 Dec 2026, 16:30 UTC on 3 Jul 2028, when London is on BST and reads 18:30 against a 17:30 cutoff),
+    // so it is outside both and the day loses that probe.
     const tokyo = check(withUsWindow(shipped, 'Asia/Tokyo', '02:00'), atOffset('+09:00'), date => shift(date, -1));
     assert.deepEqual(tokyo, { wrong: [], due: 606 * 3 - 2, earlyClosesDue: 2 * 3 - 2 });
 

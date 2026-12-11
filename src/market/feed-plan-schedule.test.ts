@@ -29,7 +29,8 @@ test('approved licensed-feed plan: scheduled US planning keeps its configured pr
 });
 
 // Intent (the missed-plan fix): a licensed-feed plan missed in its window is due from the window's start until
-// 30 minutes before New York closes, 20:30 London, 17:30 on an early close; with no decision left it is not.
+// 30 minutes before New York closes, which in December is 20:30 London (15:30 New York), or 17:30 London on
+// the 24 Dec early close; with no decision left it is not.
 test('approved licensed-feed plan: a missed scheduled US plan is due until 30 minutes before the close', () => {
   const config = loadPlannerConfig();
   for (const at of ['2026-12-07T14:30:00Z', '2026-12-09T14:42:00Z', '2026-12-09T20:29:00Z', '2026-12-24T17:29:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), true, at);

@@ -299,8 +299,10 @@ export function createTradingService(options: TradingServiceOptions) {
   let reconcilePromise: Promise<Intent[]> | null = null;
   const plannerInFlight = new Map<'uk' | 'us', Promise<void>>();
   let feedActivePlan: SessionPlan | null = null;
-  // When each market's last scheduled planner run finished: a catch-up, and any licensed-feed plan, waits this long after it.
+  // A catch-up waits this long after its market's last scheduled run finished; the licensed feed's in-window
+  // retries wait it from the last start.
   const CATCH_UP_RETRY_MS = 300_000;
+  let feedPlanAttemptMs = -Infinity;
   const scheduledEndedMs = { uk: -Infinity, us: -Infinity };
   let feedScreenPromise: Promise<void> | null = null;
   let filingsPromise: Promise<void> | null = null;
@@ -1352,17 +1354,23 @@ export function createTradingService(options: TradingServiceOptions) {
             if (!feedActivePlan || JSON.stringify(storedFeedPlan.plan) !== JSON.stringify(feedActivePlan)) feedActivePlan = storedFeedPlan.plan;
           } else if (!storedFeedPlan || !feedActivePlan || JSON.stringify(storedFeedPlan.plan) !== JSON.stringify(feedActivePlan)) feedActivePlan = null;
         }
-        const scheduledFeedPlan = feedBlocked && feedHistory && options.feedPolicy?.generation
-          ? feedHistory.plans.latestFeedPlanEntry(today, options.feedPolicy.generation, stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol), now.toISOString(), 'scheduled') : null;
-        if (feedBlocked && !pausedFor && options.feedPlanning && !scheduledFeedPlan && !plannerInFlight.has('us')) {
-          // A fresh clock, as for the scheduled planner above; the saved plan was looked up under today, so a
-          // check that has crossed London midnight leaves the new date to the next check.
+        // Awaited work since the tick began (news screens, early exits) may have moved the clock past midnight
+        // or switched a pause on, so this admission reads the clock and the pause again.
+        if (feedBlocked && options.feedPlanning && !plannerInFlight.has('us') && !(aiPauseReason() ?? null)) {
           const admittedAt = nowDate();
-          const feedAhead = schedule.mode === 'cron' && cron ? (when: Date) => () => decisionAhead(schedule, cron, 'US', today, when) : undefined;
-          const feedState = feedPlanningState(plannerConfig, admittedAt, feedAhead?.(admittedAt));
-          if (londonDate(admittedAt) === today && feedState !== null && admittedAt.getTime() - scheduledEndedMs.us >= CATCH_UP_RETRY_MS) {
-            if (feedState === 'catch-up') loopStore.logEvent(admittedAt.toISOString(), 'planner', null, `Catching up the US plan: its window starting ${planningTime(plannerConfig.schedule, 'US')} was missed`);
-            schedulePlanForMarket('us', 'scheduled', today, when => feedPlanningDue(plannerConfig, when, feedAhead?.(when)));
+          const admittedDay = londonDate(admittedAt);
+          const scheduledFeedPlan = feedHistory && options.feedPolicy?.generation
+            ? feedHistory.plans.latestFeedPlanEntry(admittedDay, options.feedPolicy.generation, stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol), admittedAt.toISOString(), 'scheduled') : null;
+          const feedAhead = schedule.mode === 'cron' && cron ? (when: Date) => () => decisionAhead(schedule, cron, 'US', admittedDay, when) : undefined;
+          const feedState = scheduledFeedPlan ? null : feedPlanningState(plannerConfig, admittedAt, feedAhead?.(admittedAt));
+          // A plan inside its window is retried five minutes after the last start; a catch-up, five minutes
+          // after the last run ended.
+          if (feedState === 'window' && admittedAt.getTime() - feedPlanAttemptMs >= CATCH_UP_RETRY_MS) {
+            feedPlanAttemptMs = admittedAt.getTime();
+            schedulePlanForMarket('us', 'scheduled', admittedDay, when => feedPlanningDue(plannerConfig, when, feedAhead?.(when)));
+          } else if (feedState === 'catch-up' && admittedAt.getTime() - scheduledEndedMs.us >= CATCH_UP_RETRY_MS) {
+            loopStore.logEvent(admittedAt.toISOString(), 'planner', null, `Catching up the US plan: its window starting ${planningTime(plannerConfig.schedule, 'US')} was missed`);
+            schedulePlanForMarket('us', 'scheduled', admittedDay, when => feedPlanningDue(plannerConfig, when, feedAhead?.(when)));
           }
         }
         const planEntries = feedBlocked
