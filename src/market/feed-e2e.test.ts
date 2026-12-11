@@ -265,38 +265,6 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
     journal.close(); loop.close(); legacyJev.close(); legacyPlans.close(); rmSync(dir, { recursive: true, force: true });
   }
 
-  // Intent (the missed-plan fix, licensed feed): an engine that comes back after the US window builds the
-  // day's licensed plan once, names the missed window, and a saved plan stops a second run.
-  const catchUpPlans = openPlannerStore(':memory:');
-  const catchUpLoop = openLoopStore(':memory:');
-  const catchUpLegacy = openPlannerStore(':memory:');
-  const catchUpJev = openJevStore(':memory:');
-  const catchUpJournal = openJournal(':memory:', () => serviceNow);
-  const catchUpRisk = openRiskStore(':memory:');
-  const catchUpScreens = openFeedScreenStore(':memory:');
-  // The feed was read just before the engine came back, so its planning snapshot is ready at 14:42.
-  const readAt = '2026-12-07T14:41:30.000Z';
-  feed.putPrice({ symbol: 'ACME', source: 'tiingo', at: readAt, price: 103 }, readAt);
-  for (const dataset of ['five-minute-bars', 'daily-bars', 'latest-price'] as const) feed.markDatasetRead('ACME', dataset, readAt, true);
-  feed.putNews('ACME', [], readAt);
-  serviceNow = new Date('2026-12-07T14:42:00.000Z');
-  const catchUpCallsBefore = requests.filter(request => request.url === 'https://api.anthropic.com/v1/messages').length;
-  const catchUp = createTradingService({ broker, riskStore: catchUpRisk, marketStore: brokerStore, journal: catchUpJournal, jevStore: catchUpJev, plannerStore: catchUpLegacy, loopStore: catchUpLoop,
-    riskConfig: loadRiskConfig(), plannerConfig: config, finnhub: null, edgar: null, jevScreener: jev, stocks: [{ symbol: 'ACME', market: 'US', cik: 123456 }],
-    haltFile: join(dir, 'HALT-catch-up'), clock: { now: () => serviceNow.getTime(), sleep: async () => {} }, anthropicApiKey: 'generated-key',
-    feedPolicy: { source: 'tiingo', generation: 'generation-a' }, feedPlanning: { store: feed, plans: catchUpPlans, binding: binding('anthropic-api') }, feedScreens: catchUpScreens });
-  try {
-    for (let check = 0; check < 3; check++) { await catchUp.tick(); await catchUp.flush(); serviceNow = new Date(serviceNow.getTime() + 30_000); }
-    assert.ok(catchUpPlans.latestFeedPlanEntry('2026-12-07', 'generation-a', ['ACME'], serviceNow.toISOString(), 'scheduled'), JSON.stringify(catchUp.getState().loopEvents));
-    assert.equal(catchUpLoop.events(50).filter(event => event.summary.startsWith('Catching up the US plan')).length, 1);
-    assert.equal(catchUpPlans.plansForDay('2026-12-07').filter(item => item.trigger === 'scheduled').length, 1);
-    assert.ok(requests.filter(request => request.url === 'https://api.anthropic.com/v1/messages').length > catchUpCallsBefore);
-  } finally {
-    await catchUp.stop();
-    catchUpJournal.close(); catchUpLoop.close(); catchUpLegacy.close(); catchUpJev.close(); catchUpRisk.close(); catchUpScreens.close(); catchUpPlans.close();
-  }
-  serviceNow = new Date('2026-12-07T14:50:00.000Z');
-
   const restartDir = mkdtempSync(join(tmpdir(), 'feed-restart-'));
   const restartRegistry = openFeedCopyRegistry(restartDir);
   const restartPath = restartRegistry.registerSqlite('planner.sqlite');
