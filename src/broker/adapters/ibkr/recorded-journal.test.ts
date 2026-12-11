@@ -22,6 +22,8 @@ test('Approved offline paper plan: journal replay retains distinct owned lots an
     const path = join(root, 'journal.sqlite');
     const first = openRecordedJournal(path);
     try {
+      assert.throws(() => first.recordTrustedBaseline(account, bindings, [buy, { ...sell, shares: 4 }]));
+      assert.throws(() => first.replay([buy]), /No recorded trusted baseline/);
       assert.throws(() => first.replay([buy]), /No recorded trusted baseline/);
       first.recordTrustedBaseline(account, bindings, [buy, sell, otherBuy]);
       assert.throws(() => first.recordTrustedBaseline(account, bindings, [buy, sell, otherBuy]));
