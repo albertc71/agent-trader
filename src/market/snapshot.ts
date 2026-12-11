@@ -38,7 +38,9 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // 8: a London session is closed on London's holidays and from 12:30 London on its half days, and its
 //    intraday figures and volume history use those hours; a stock with no instrument id yet reads
 //    closed outside its exchange's hours instead of unknown.
-export const SNAPSHOT_RULES = 8;
+// 9: a daily bar dated a weekend or one of the exchange's holidays is no session: not today's session
+//    in progress, the prior day or a day of the 20- and 50-day averages and the ATR.
+export const SNAPSHOT_RULES = 9;
 
 export interface TaggedItem {
   headline: string;

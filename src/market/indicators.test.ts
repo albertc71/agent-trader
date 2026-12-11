@@ -4,6 +4,8 @@
 // that had started by each case's moment. Expected figures were worked out from those bars with fixed
 // December session windows in UTC (New York 14:30-21:00, London 08:00-16:30), not by this code; the
 // ATR is Wilder's over every finished bar, as TA-Lib's ATR, which pins the lab's formula on the live path.
+// The generated AAPL daily bars include one dated Thanksgiving, 26 Nov 2026, as eToro Demo's daily bars
+// read on 5 Dec 2026 did, though NYSE did not open that day: the AAPL daily figures leave it out.
 // Each 5-minute bar is taken as asked for and read the moment it ended, or at the case's moment while it was still
 // forming, as the poller reads them every 5 minutes.
 import test from 'node:test';
@@ -28,17 +30,18 @@ test('Spec indicators: AAPL at noon New York on Friday - prior day, averages, AT
   const { now, daily, fiveMinute } = fixture.cases.AAPL;
   const aapl = computeIndicators({ market: 'US', daily, fiveMinute, quote: null, now: new Date(now) });
   assert.deepEqual([aapl.priorHigh, aapl.priorLow, aapl.priorClose], [237.8, 231.93, 236.4]);
-  close(aapl.average20, 241.0285);
-  close(aapl.average50, 239.0948);
-  close(aapl.atr14, 5.910106);
-  assert.equal(aapl.completedDays, 60);
+  // The 59 finished sessions from 11 Sep to 3 Dec, without the bar dated Thanksgiving.
+  close(aapl.average20, 242.0355);
+  close(aapl.average50, 238.6658);
+  close(aapl.atr14, 6.05043);
+  assert.equal(aapl.completedDays, 59);
   // The price falls back to the newest regular-session bar's close, 239.40.
   assert.equal(aapl.price, 239.4);
   close(aapl.dayMovePct, 1.269036);
-  close(aapl.dayMoveAtr, 0.507605);
+  close(aapl.dayMoveAtr, 0.495833);
   // The regular session opened at 237.13, 0.12 ATR above Thursday's close.
   assert.equal(aapl.sessionOpen, 237.13);
-  close(aapl.gapAtr, 0.123517);
+  close(aapl.gapAtr, 0.120653);
   assert.deepEqual([aapl.sessionLow, aapl.sessionHigh, aapl.minutesSinceOpen], [236.62, 239.66, 150]);
 });
 
@@ -88,7 +91,7 @@ const friday: Candle = { fromDate: '2026-12-04T00:00:00Z', open: 236.52, high: 2
 
 test('Spec indicators: a daily bar dated today is the session in progress, so Thursday stays the prior day', () => {
   const during = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T19:59:54Z', traded: true }, now: new Date('2026-12-04T20:00:00Z') });
-  assert.deepEqual([during.priorHigh, during.priorLow, during.priorClose, during.sessionToday, during.completedDays], [237.8, 231.93, 236.4, true, 60]);
+  assert.deepEqual([during.priorHigh, during.priorLow, during.priorClose, during.sessionToday, during.completedDays], [237.8, 231.93, 236.4, true, 59]);
 });
 
 // The daily bar's open (236.52) can be an extended-hours trade, so with no regular-session 5-minute bars
@@ -102,6 +105,45 @@ test('Spec indicators: on Saturday no session is in progress and Friday is the p
   const saturday = computeIndicators({ market: 'US', daily: [...fixture.cases.AAPL.daily, friday], fiveMinute: [], quote: { price: 239.035, at: '2026-12-04T20:59:54Z', traded: true }, now: new Date('2026-12-05T15:00:00Z') });
   assert.equal(saturday.sessionToday, false);
   assert.deepEqual([saturday.priorHigh, saturday.priorLow, saturday.priorClose, saturday.sessionOpen, saturday.minutesSinceOpen], [240.15, 236.16, 239.02, null, null]);
+});
+
+// Intent: if eToro serves a US daily bar dated an NYSE holiday or a weekend, the indicators treat no
+// session as in progress that day and leave that bar out of the prior day, the daily averages and the ATR.
+// The fixture's AAPL bar dated Thanksgiving, 26 Nov 2026, is such a bar; Wednesday 25 Nov's bar is 233.50
+// high, 229.92 low and 233.24 close. Averages and the ATR for the Friday after were worked out from the 54
+// bars of 11 Sep to 25 Nov, by Wilder's smoothing as TA-Lib seeds it, not by this code.
+const untilDay = (date: string) => fixture.cases.AAPL.daily.filter(bar => bar.fromDate.slice(0, 10) <= date);
+
+test('Spec indicators: on Thanksgiving a daily bar dated that day is no session in progress, and Wednesday stays the prior day', () => {
+  // Noon New York on Thursday 26 Nov 2026, with no quote and no 5-minute bars.
+  const thanksgiving = computeIndicators({ market: 'US', daily: untilDay('2026-11-26'), fiveMinute: [], quote: null, now: new Date('2026-11-26T17:00:00Z') });
+  assert.deepEqual([thanksgiving.sessionToday, thanksgiving.price, thanksgiving.sessionHigh, thanksgiving.sessionLow, thanksgiving.dayMovePct],
+    [false, null, null, null, null]);
+  assert.deepEqual([thanksgiving.priorHigh, thanksgiving.priorLow, thanksgiving.priorClose, thanksgiving.completedDays], [233.5, 229.92, 233.24, 54]);
+});
+
+test('Spec indicators: the day after Thanksgiving the bar dated the holiday is not the prior day and is left out of the averages and the ATR', () => {
+  // Noon New York on Friday 27 Nov 2026, whose daily bar is the session in progress.
+  const dayAfter = computeIndicators({ market: 'US', daily: untilDay('2026-11-27'), fiveMinute: [], quote: null, now: new Date('2026-11-27T17:00:00Z') });
+  assert.deepEqual([dayAfter.sessionToday, dayAfter.price, dayAfter.priorHigh, dayAfter.priorLow, dayAfter.priorClose, dayAfter.completedDays],
+    [true, 240.23, 233.5, 229.92, 233.24, 54]);
+  close(dayAfter.average20, 247.9115);
+  close(dayAfter.average50, 236.3816);
+  close(dayAfter.atr14, 5.931061);
+});
+
+// A made-up AAPL daily bar dated Saturday 5 Dec 2026, after the Friday bar above, as eToro could serve one.
+const saturdayBar: Candle = { fromDate: '2026-12-05T00:00:00Z', open: 239.1, high: 239.4, low: 238.8, close: 239.05, volume: 1250000 };
+
+test('Spec indicators: a daily bar dated a Saturday is no session in progress, and Friday stays the prior day into Monday', () => {
+  const daily = [...fixture.cases.AAPL.daily, friday, saturdayBar];
+  const saturday = computeIndicators({ market: 'US', daily, fiveMinute: [], quote: null, now: new Date('2026-12-05T15:00:00Z') });
+  // 59 sessions from 11 Sep to 3 Dec, without Thanksgiving, and Friday 4 Dec.
+  assert.deepEqual([saturday.sessionToday, saturday.price, saturday.priorHigh, saturday.priorLow, saturday.priorClose, saturday.completedDays],
+    [false, null, 240.15, 236.16, 239.02, 60]);
+  // 10:00 New York on Monday 7 Dec, before Monday's daily bar is read.
+  const monday = computeIndicators({ market: 'US', daily, fiveMinute: [], quote: null, now: new Date('2026-12-07T15:00:00Z') });
+  assert.deepEqual([monday.priorHigh, monday.priorLow, monday.priorClose, monday.completedDays], [240.15, 236.16, 239.02, 60]);
 });
 
 test('Spec indicators: bars given newest first, as eToro returns them, give the same figures', () => {

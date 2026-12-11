@@ -6,9 +6,10 @@ import type { Observation, StoredCandle } from './store.ts';
 
 // Numbers worked out in code from eToro candles, because Jev reads numbers and dates poorly.
 //
-// Daily bars are dated by eToro at midnight UTC of their session, so a daily bar dated today is the
-// session in progress and every earlier bar is complete. eToro's US 5-minute bars run almost round
-// the clock (extended hours), while the open, the gap and volume mean the exchange's regular session,
+// Daily bars are dated by eToro at midnight UTC of their session, so on a day the exchange opens, a
+// daily bar dated today is the session in progress and every earlier bar is complete. eToro's US
+// 5-minute bars run almost round the clock (extended hours), while the open, the gap and volume mean
+// the exchange's regular session,
 // so intraday figures use only 5-minute bars inside each exchange's hours for that day (calendar.ts),
 // in its own time zone: on an early close the session ends at 13:00 New York or 12:30 London and counts
 // as a whole session of those hours, and on a day the exchange does not open no 5-minute bar counts.
@@ -97,7 +98,10 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const local = localTime(now, zone);
   const today = local.date;
   const hours = hoursOn(today);
-  const sorted = [...daily].sort((a, b) => Date.parse(a.fromDate) - Date.parse(b.fromDate));
+  // A daily bar dated a day the exchange does not open, a weekend or one of its holidays, is no session:
+  // not today's session in progress, the prior day or a day of the averages and the ATR. eToro serves
+  // such bars: its Demo daily bars read on 5 Dec 2026 held an AAPL bar dated Thanksgiving, 26 Nov 2026.
+  const sorted = daily.filter(bar => tradingHours(market, day(bar.fromDate)) !== null).sort((a, b) => Date.parse(a.fromDate) - Date.parse(b.fromDate));
   const current = sorted.length > 0 && day(sorted[sorted.length - 1].fromDate) === today ? sorted[sorted.length - 1] : null;
   // A daily history whose newest finished bar is more than MAX_PRIOR_GAP_DAYS before today has
   // stopped updating: its prior day, averages and ATR describe an older market, so they are unknown.
