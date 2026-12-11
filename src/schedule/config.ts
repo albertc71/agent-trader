@@ -105,12 +105,12 @@ export function decidesAt(market: Market, ms: number): boolean {
   return hours !== null && minute >= hours.open + BAR_MINUTES && minute < hours.close;
 }
 
-// Whether a cron schedule still has a fire at or after `at` that decides `market` on the exchange's local
+// Whether a cron schedule still has a fire strictly after `at` that decides `market` on the exchange's local
 // date `sessionDay`. A missed plan is worth building only while such a decision can still use it.
 export function decisionAhead(schedule: Extract<DecisionSchedule, { mode: 'cron' }>, cron: Cron, market: Market, sessionDay: string, at: Date): boolean {
   const zone = REGULAR_SESSION[market].zone;
   return fireTimes(cron, zoneFor(schedule, market), at.getTime(), at.getTime() + 26 * 3_600_000)
-    .some(fire => decidesAt(market, fire) && dateOf(localIn(zone, fire)) === sessionDay);
+    .some(fire => fire > at.getTime() && decidesAt(market, fire) && dateOf(localIn(zone, fire)) === sessionDay);
 }
 
 export interface ScheduleReview {

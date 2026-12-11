@@ -157,8 +157,8 @@ test('Formal schedule: across every day of 2026 to 2028 the US plan is due exact
     // Tokyo keeps +09:00 all year, so 01:59 to 02:30 there is 16:59 to 17:30 UTC on the day before, the
     // London date. 782 Tokyo weekdays less 156 Mondays, whose London date is a Sunday, and the 20 holidays
     // falling Monday to Thursday leave 606, 2 of them early closes (24 Dec 2026, 3 Jul 2028). On those two the
-    // window's last minute, 17:30 London, is not before the catch-up span's end (17:30, 16:30 London), so it is
-    // read as outside both.
+    // first minute after the window, 17:30 London, is not before the catch-up span's end (17:30 and 16:30
+    // London), so it is outside both and the day loses that probe.
     const tokyo = check(withUsWindow(shipped, 'Asia/Tokyo', '02:00'), atOffset('+09:00'), date => shift(date, -1));
     assert.deepEqual(tokyo, { wrong: [], due: 606 * 3 - 2, earlyClosesDue: 2 * 3 - 2 });
 
@@ -345,6 +345,8 @@ test('Spec catch-up: under a cron decision schedule a catch-up waits for a decis
     // The LSE's decisions are 11:00 and 15:00 London: at 15:30 none is left, though 30 minutes of its
     // catch-up span remain, while New York's 16:00 London decision is still ahead.
     assert.deepEqual(dueScheduledMarkets(store, config, new Date('2026-12-09T15:30:00.000Z'), ahead), ['us']);
+    // A decision at the very moment is not ahead: at 20:00 London New York's last fire is now, not next.
+    assert.deepEqual(dueScheduledMarkets(store, config, new Date('2026-12-09T20:00:00.000Z'), ahead), []);
     // In its own window a plan is due whatever the decisions.
     assert.deepEqual(dueScheduledMarkets(store, config, new Date('2026-12-09T07:35:00.000Z'), () => false), ['uk']);
   });

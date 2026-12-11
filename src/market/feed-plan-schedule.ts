@@ -14,7 +14,9 @@ export function feedPlanningState(config: PlannerConfig, now: Date, decisionAhea
   const [hour, minute] = config.schedule.usTime.split(':').map(Number);
   const scheduled = hour * 60 + minute;
   const inWindow = clock.minutesSinceMidnight >= scheduled && clock.minutesSinceMidnight < scheduled + config.schedule.windowMinutes;
-  if (session && inWindow) return 'window';
+  // Inside the window the original rule alone decides, so a window the New York calendar holds closed
+  // is never read as a missed one.
+  if (inWindow) return session ? 'window' : null;
   if (catchUpStart('US', zoneFor(config.schedule, 'US'), scheduled, now) !== null && (!decisionAhead || decisionAhead())) return 'catch-up';
   return null;
 }

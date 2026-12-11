@@ -276,18 +276,53 @@ test('Spec catch-up: an engine restarted at 14:42 London on 9 Dec 2026 builds th
 test('Spec catch-up: a catch-up run that saves no plan is retried no sooner than 5 minutes later', async () => {
   const state = { nowMs: Date.parse('2026-12-09T14:42:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
   let usRuns = 0;
+  // Each run takes 6 simulated minutes before it fails, so a cooldown counted from the start would already
+  // be over when it ends.
   const runPlanner = (async (options: { market: 'uk' | 'us' }) => {
-    if (options.market === 'us') usRuns++;
+    if (options.market === 'us') { usRuns++; state.nowMs += 6 * 60_000; }
     throw new Error('planner unavailable');
   }) as any;
   await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25, extra: { runPlanner } }, async ({ service }) => {
     const checkAt = async (iso: string) => { state.nowMs = Date.parse(iso); await service.tick(); await service.flush(); };
     await checkAt('2026-12-09T14:42:00.000Z');
-    await checkAt('2026-12-09T14:42:30.000Z');
-    await checkAt('2026-12-09T14:46:59.000Z');
     assert.equal(usRuns, 1);
-    await checkAt('2026-12-09T14:47:00.000Z');
+    // The run ended at 14:48:00 on its own clock; 14:52:59 is 4 minutes 59 seconds later.
+    await checkAt('2026-12-09T14:48:30.000Z');
+    await checkAt('2026-12-09T14:52:59.000Z');
+    assert.equal(usRuns, 1);
+    await checkAt('2026-12-09T14:53:00.000Z');
     assert.equal(usRuns, 2);
+  });
+});
+
+// Intent: a plan is admitted at the moment the planner would start, not the tick's earlier moment; a check
+// that began 30 seconds before the cutoff and spent a minute on the broker starts no catch-up.
+test('Spec catch-up: a check begun before the 20:30 London cutoff that reaches planning after it starts no US catch-up', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T20:29:30.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  const broker = aaplBroker(state);
+  const slow: BrokerAdapter = { ...broker, async portfolio() { state.nowMs += 60_000; return broker.portfolio(); } };
+  let usRuns = 0;
+  const runPlanner = (async (options: { market: 'uk' | 'us' }) => { if (options.market === 'us') usRuns++; throw new Error('not reached'); }) as any;
+  await withService({ nowMs: () => state.nowMs, broker: slow, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25, extra: { runPlanner } }, async ({ service }) => {
+    await service.tick();
+    await service.flush();
+    assert.equal(usRuns, 0);
+  });
+});
+
+// Intent: a window missed while the kill switch held the AI paused is planned once the pause lifts.
+test('Spec catch-up: a US window missed during a kill switch is planned once, after it is switched off', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T14:05:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25 }, async ({ service, plannerStore }) => {
+    service.setKillSwitch(true, 'catch-up-test');
+    await service.tick();
+    state.nowMs = Date.parse('2026-12-09T15:10:00.000Z');
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerStore.hasScheduledPlan('2026-12-09', 'us'), false);
+    service.setKillSwitch(false, 'catch-up-test-clear');
+    for (let check = 0; check < 3; check++) { state.nowMs += 30_000; await service.tick(); await service.flush(); }
+    assert.equal(plannerStore.plansForDay('2026-12-09').filter(plan => plan.market === 'us').length, 1);
   });
 });
 

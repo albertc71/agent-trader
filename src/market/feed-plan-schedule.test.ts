@@ -15,7 +15,7 @@ import { loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { tradingHours } from './calendar.ts';
 import { makeDeploymentBindingRecord, verifyDeploymentBinding } from './deployment-binding.ts';
-import { feedPlanningDue } from './feed-plan-schedule.ts';
+import { feedPlanningDue, feedPlanningState } from './feed-plan-schedule.ts';
 import { openMarketStore } from './store.ts';
 import { openTiingoStore } from './tiingo-store.ts';
 
@@ -140,4 +140,14 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
       for (const store of stores) store.close();
     }
   }
+});
+
+// Intent: an open window is judged by the window rule alone. At 00:10 London on Monday 7 Dec with a 00:00
+// window, London is on Monday but New York is still on Sunday, which has no session: the window is open
+// with no plan due, not a missed one.
+test('approved licensed-feed plan: a window still open while New York is on a closed day is not read as a missed plan', () => {
+  const config = loadPlannerConfig();
+  const midnight = { ...config, schedule: { ...config.schedule, usTime: '00:00' } };
+  assert.equal(feedPlanningState(midnight, new Date('2026-12-07T00:10:00Z')), null);
+  assert.equal(feedPlanningState(midnight, new Date('2026-12-07T00:40:00Z')), 'catch-up');
 });
