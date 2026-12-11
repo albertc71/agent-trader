@@ -87,3 +87,13 @@ test('Offline increment: separate entry point reads local input without a scratc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Approved offline paper plan: the offline engine admits no buy while ask freshness is unverified', () => {
+  const engine = createOfflineIbkrEngine(input);
+  try {
+    const now = Date.parse('2026-12-09T15:00:00Z');
+    const ask = { marketDataType: 1, tickType: 2, ask: 200, sourceTimeMs: now - 1_000 };
+    assert.deepEqual(engine.admitBuy(ask, now), { admitted: false, reason: 'IBKR ask is not verified fresh' });
+    assert.equal(engine.admitBuy({ ...ask, sourceTimeMs: null }, now).admitted, false);
+  } finally { engine.close(); }
+});

@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createDisabledIbkrBroker } from './disabled-broker.ts';
+import { isFreshIbkrAsk } from './quote-freshness.ts';
+import type { IbkrAsk } from './quote-freshness.ts';
 import { createRecordedReadOnly } from './recorded-runtime.ts';
 import type { RecordedReadInput } from './recorded-runtime.ts';
 
@@ -13,6 +15,9 @@ export function createOfflineIbkrEngine(input: RecordedReadInput) {
     db.prepare('INSERT INTO recorded_account (id, snapshot) VALUES (1, ?)').run(JSON.stringify(account));
     return Object.freeze({
       broker: createDisabledIbkrBroker(),
+      // Every buy passes through this gate; it admits nothing until isFreshIbkrAsk can verify source-time provenance.
+      admitBuy: (quote: IbkrAsk, nowMs: number): { admitted: false; reason: string } | { admitted: true } =>
+        isFreshIbkrAsk(quote, nowMs) ? { admitted: true } : { admitted: false, reason: 'IBKR ask is not verified fresh' },
       storeOwner: () => {
         const row = db.prepare('SELECT environment FROM store_environment WHERE id = 1').get() as { environment: string };
         return row.environment;
