@@ -1,0 +1,52 @@
+import { createIbkrPaperEngine } from './paper-engine.ts';
+import type { IbkrPaperEngineOptions } from './paper-engine.ts';
+
+export interface IbkrPaperStatus {
+  environment: 'ibkr-paper';
+  // Orders are refused in this build: IOC with linked protection and ask source time are unverified.
+  orders: 'refused';
+  account: string;
+  connection: 'unconfirmed' | 'confirmed';
+  lastTickAt: string | null;
+  cashCents: number | null;
+  heldOrders: number;
+  positions: number;
+  trustedExecutionsAdded: number;
+  error: string | null;
+}
+
+// The engine's reconcile loop: each tick confirms the connection still names the paper account, trusts the
+// executions Gateway reports of this engine's own orders and reads the account back. It plans and buys
+// nothing; a tick that cannot be served is recorded as an error and the loop goes on.
+export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { intervalMs?: number; log?: (line: string) => void }) {
+  const engine = createIbkrPaperEngine(options);
+  const now = options.now ?? (() => new Date());
+  const log = options.log ?? (() => {});
+  let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', lastTickAt: null, cashCents: null, heldOrders: 0, positions: 0, trustedExecutionsAdded: 0, error: null };
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let running: Promise<void> | null = null;
+
+  async function runTick(): Promise<void> {
+    const at = now().toISOString();
+    if (!engine.session.isConfirmed()) { status = { ...status, connection: 'unconfirmed', lastTickAt: at, error: null }; return; }
+    try {
+      const added = await engine.reconcile();
+      const account = await engine.readAccount();
+      status = { ...status, connection: 'confirmed', lastTickAt: at, cashCents: account.cashCents, heldOrders: account.heldOrders.length, positions: account.positions.length, trustedExecutionsAdded: status.trustedExecutionsAdded + added, error: null };
+    } catch (error) {
+      status = { ...status, connection: engine.session.isConfirmed() ? 'confirmed' : 'unconfirmed', lastTickAt: at, error: error instanceof Error ? error.message : 'unreadable' };
+      log(`IBKR paper tick failed: ${status.error}`);
+    }
+  }
+
+  // One tick at a time: a slow tick is not started again by the next interval.
+  const tick = (): Promise<void> => running ??= runTick().finally(() => { running = null; });
+
+  return Object.freeze({
+    engine,
+    tick,
+    status: (): IbkrPaperStatus => ({ ...status }),
+    start() { if (!timer) timer = setInterval(() => { void tick(); }, options.intervalMs ?? 60_000); },
+    async stop() { if (timer) clearInterval(timer); timer = null; await running; engine.close(); },
+  });
+}

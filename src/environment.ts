@@ -96,7 +96,8 @@ function stampStore(path: string, owner: StoreOwner): void {
   }
 }
 
-const tableCount = (db: DatabaseSync) => (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").get() as { n: number }).n;
+// Counts every user schema object, not tables alone: a file holding only a view, index or trigger is not empty.
+const tableCount = (db: DatabaseSync) => (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get() as { n: number }).n;
 
 // The owner a store's stamp names, Demo for an unstamped store, or null when there is no file. Reads only.
 export function storeOwner(path: string): string | null {
@@ -142,7 +143,7 @@ export function refuseRecordedIbkrStores(paths: readonly string[]): void {
   }
 }
 
-function claimOpenStore(db: DatabaseSync, path: string, owner: StoreOwner): void {
+export function claimOpenStore(db: DatabaseSync, path: string, owner: StoreOwner): void {
   const stamped = stampOf(db);
   if (stamped === owner) return;
   if (stamped !== null) throw mismatch(path, stamped, owner);

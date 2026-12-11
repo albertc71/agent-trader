@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { NotSentError } from '../../errors.ts';
 import type { BrokerAdapter, OpenOrder } from '../../adapter.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
-import { createPaperIbkrBroker, roundToTick } from './paper-broker.ts';
-import type { LotLedger } from './paper-broker.ts';
+import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
 import { createPaperSession } from './paper-session.ts';
-import type { IbExecution, IbOrderStatus } from './gateway.ts';
-import type { RecordedOrderBinding } from './execution-reconciliation.ts';
+import type { IbExecution, IbGateway, IbOrderStatus } from './gateway.ts';
+import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
+import { bindOwnOrders, reconcileOwn } from './own-orders.ts';
 import { ibkrKey } from './venue.ts';
 
 const ACCOUNT = 'DU1234567';
@@ -15,23 +18,20 @@ const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART'
 const VOD = { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' };
 const order: OpenOrder = { symbol: 'AAPL', instrument: ibkrKey(265598), units: 4, limitRate: 238.505, stopLossRate: 233.7349, takeProfitRate: 248.0401 };
 
-function ledgerStandIn(): LotLedger & { all: RecordedOrderBinding[]; trusted: IbExecution[] } {
-  const all: RecordedOrderBinding[] = [];
-  const trusted: IbExecution[] = [];
-  return { all, trusted, bindings: () => all, trustedExecutions: () => trusted.map(item => ({ account: item.account, clientId: item.clientId, orderId: item.orderId, permId: item.permId, contractId: item.conId, execId: item.execId, side: item.side, shares: item.shares })), bind: binding => { all.push(binding); } };
-}
-
 const exec = (patch: Partial<IbExecution>): IbExecution => ({ execId: '0000e0d5.65a12345.01.01', orderId: 100, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 4, price: 238.5, at: '2026-12-09T15:00:01Z', commission: 1.4, commissionCurrency: 'USD', ...patch });
 const status = (patch: Partial<IbOrderStatus>): IbOrderStatus => ({ orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, ...patch });
 
-function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified', baseCurrency = 'USD') {
+function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified', baseCurrency = 'USD', path = ':memory:') {
   const standIn = createGatewayStandIn({ contracts: [AAPL, VOD], ...script });
   const session = createPaperSession(ACCOUNT);
   standIn.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
   standIn.gateway.onDisconnect(() => session.onDisconnect());
-  const ledger = ledgerStandIn();
+  const lots = openRecordedJournal(path);
+  const ledger = asLotLedger(lots);
   const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger, clientId: 3, baseCurrency, protection });
-  return { ...standIn, session, ledger, broker };
+  // What an engine reconcile does: bind the orders Gateway has named, then trust what it reports of them.
+  const reconcile = () => { bindOwnOrders(ledger, standIn.state.statuses); return reconcileOwn(ACCOUNT, standIn.state.executions, ledger); };
+  return { ...standIn, session, ledger, lots, broker, reconcile };
 }
 
 test('Approved offline paper plan: no broker call reaches Gateway until this connection confirmed the one paper account', async () => {
@@ -48,7 +48,7 @@ test('Approved offline paper plan: no broker call reaches Gateway until this con
     const b = t.broker as BrokerAdapter;
     const calls: (() => Promise<unknown>)[] = [
       () => b.portfolio(), () => b.eligibility(['AAPL']), () => b.open(order, 'r', () => {}), () => b.lookupOpen({ orderId: 100, instrument: order.instrument }),
-      () => b.close(100, order.instrument, 'r'), () => b.lookupClose(101), () => b.cancel(100, 'r'), () => b.quoteCosts!(order),
+      () => b.close(100, order.instrument, 'r'), () => b.lookupClose(101), () => b.cancel(100, 'r'), () => b.quoteCosts!(order), () => b.closedPositions('2026-12-01'),
     ];
     for (const call of calls) await assert.rejects(call, NotSentError, name);
     assert.deepEqual(t.calls, [], name);
@@ -57,24 +57,50 @@ test('Approved offline paper plan: no broker call reaches Gateway until this con
   t.managedAccounts(ACCOUNT); t.disconnect();
   await assert.rejects(() => t.broker.portfolio(), NotSentError);
   t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'r');
   t.state.statuses.push(status({ status: 'Submitted', filled: 0, remaining: 4 }));
   assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), { state: 'pending', waitingForMarket: false });
 });
 
-test('Approved offline paper plan: an unverified IOC protection sends no buy', async () => {
+// Review finding: a request that began on one connection kept going across awaits after a reconnect.
+test('Approved offline paper plan: a request ends when the connection changes between its steps and sends nothing', async () => {
+  for (const [name, call] of [
+    ['quoteCosts', 'whatIf'], ['portfolio', 'accountSummary'], ['eligibility', 'contractBySymbol'], ['lookupOpen', 'openOrderStatuses'], ['close', 'openOrderStatuses'], ['open', 'priceIncrements'],
+  ] as const) {
+    let t: ReturnType<typeof build>;
+    t = build({ whatIf: { commission: 1, commissionCurrency: 'USD' }, summary: [{ tag: 'TotalCashValue', value: '1000', currency: 'USD' }], afterCall: done => { if (done === call) t.disconnect(); } });
+    t.managedAccounts(ACCOUNT);
+    const placedBefore = t.placed.length;
+    const run: Record<string, () => Promise<unknown>> = {
+      quoteCosts: () => t.broker.quoteCosts!(order), portfolio: () => t.broker.portfolio(), eligibility: () => t.broker.eligibility(['AAPL']),
+      lookupOpen: async () => { await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }); }, close: () => t.broker.close(100, order.instrument, 'c'), open: () => t.broker.open(order, 'r'),
+    };
+    if (name === 'lookupOpen' || name === 'close') { t.ledger.addIntents([{ clientId: 3, orderId: 100, role: 'open', lotId: 'lot-100', account: ACCOUNT, contractId: 265598, side: 'BOT', units: 4 }]); }
+    await assert.rejects(run[name], error => error instanceof NotSentError && /changed|not confirmed/.test(error.message), name);
+    assert.equal(t.placed.length, placedBefore, name);
+  }
+});
+
+test('Approved offline paper plan: an unverified IOC protection sends no order and a real gateway cannot be given verified', async () => {
   const t = build({}, 'unverified');
   t.managedAccounts(ACCOUNT);
   await assert.rejects(() => t.broker.open(order, 'r'), /not verified/);
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /not verified/);
+  await assert.rejects(() => t.broker.cancel(100, 'c'), /not verified/);
   assert.deepEqual(t.placed, []);
-  assert.equal((await t.broker.eligibility(['AAPL']))[0].canOpen, false);
+  assert.deepEqual(t.cancelled, []);
+  const eligible = (await t.broker.eligibility(['AAPL']))[0];
+  assert.deepEqual([eligible.canOpen, eligible.canClose], [false, false]);
   assert.deepEqual(t.broker.capabilities.orderTypes, []);
+  const real = Object.fromEntries(Object.entries(t.gateway)) as unknown as IbGateway;
+  assert.throws(() => createPaperIbkrBroker({ gateway: real, session: createPaperSession(ACCOUNT), ledger: t.ledger, clientId: 3, baseCurrency: 'USD', protection: 'verified' }), /only a stand-in gateway/);
 });
 
-test('Approved offline paper plan: a verified buy is one whole-share IOC limit with linked stop and target on tick prices', async () => {
+test('Approved offline paper plan: a verified buy is one whole-share IOC limit with linked stop and target on tick prices, recorded before it is sent', async () => {
   const t = build();
   t.managedAccounts(ACCOUNT);
   let before = 0;
-  const sent = await t.broker.open(order, 'req-1', () => { before += 1; assert.equal(t.placed.length, 0); });
+  const sent = await t.broker.open(order, 'req-1', () => { before += 1; assert.equal(t.placed.length, 0); assert.equal(t.ledger.intents().length, 3); });
   assert.equal(before, 1);
   assert.deepEqual(sent, { orderId: 100 });
   const [{ orders }] = t.placed;
@@ -85,7 +111,9 @@ test('Approved offline paper plan: a verified buy is one whole-share IOC limit w
   ]);
   assert.deepEqual([orders[0].lmtPrice, orders[1].auxPrice, orders[2].lmtPrice], [238.5, 233.74, 248.05]);
   assert.ok(orders.every(item => item.account === ACCOUNT && item.orderRef === 'req-1'));
+  assert.deepEqual(t.ledger.intents().map(item => [item.orderId, item.role, item.side, item.lotId]), [[100, 'open', 'BOT', 'lot-100'], [101, 'stop', 'SLD', 'lot-100'], [102, 'target', 'SLD', 'lot-100']]);
   await assert.rejects(() => t.broker.open({ ...order, units: 1.5 }, 'r'), NotSentError);
+  await assert.rejects(() => t.broker.open({ ...order, units: MAX_UNITS_PER_ORDER + 1 }, 'r'), NotSentError);
   await assert.rejects(() => t.broker.open({ ...order, stopLossRate: 239 }, 'r'), NotSentError);
   await assert.rejects(() => t.broker.open({ ...order, instrument: 'etoro:1001' }, 'r'), NotSentError);
 });
@@ -101,11 +129,13 @@ test('Approved offline paper plan: tick sizes follow the market rule band of eac
   assert.throws(() => roundToTick(Number.NaN, rule, 'down'), NotSentError);
 });
 
-test('Approved offline paper plan: Gateway order states map to terminal, partial and unknown buy states', async () => {
+test('Approved offline paper plan: Gateway order states map to terminal, partial and unknown buy states for this engine\'s own order only', async () => {
   const t = build();
   t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'r');
   const ask = () => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument });
-  const set = (statuses: IbOrderStatus[], executions: IbExecution[]) => { t.state.statuses = statuses; t.state.executions = executions; };
+  const set = (statuses: IbOrderStatus[], executions: IbExecution[], completed: IbOrderStatus[] = []) => { t.state.statuses = statuses; t.state.executions = executions; t.state.completed = completed; };
+  const at = '2026-12-09T15:00:01.000Z';
   set([], []);
   assert.deepEqual(await ask(), { state: 'unknown' });
   set([status({ status: 'PreSubmitted', filled: 0, remaining: 4, permId: 0 })], []);
@@ -113,7 +143,7 @@ test('Approved offline paper plan: Gateway order states map to terminal, partial
   set([status({ status: 'Submitted', filled: 2, remaining: 2 })], [exec({ shares: 2 })]);
   assert.deepEqual(await ask(), { state: 'partial' });
   set([status({ status: 'Cancelled', filled: 2, remaining: 2 })], [exec({ shares: 2 })]);
-  assert.deepEqual(await ask(), { state: 'partial-terminal', orderId: 100, positionId: 100, fill: { price: 238.5, units: 2, at: '2026-12-09T15:00:01Z', conversionRate: 1, feesUsd: 1.4 } });
+  assert.deepEqual(await ask(), { state: 'partial-terminal', orderId: 100, positionId: 100, fill: { price: 238.5, units: 2, at, conversionRate: 1, feesUsd: 1.4 } });
   set([status({ status: 'Cancelled', filled: 0, remaining: 4 })], []);
   assert.deepEqual(await ask(), { state: 'cancelled', executed: false });
   set([status({ status: 'Inactive', filled: 0, remaining: 4 })], []);
@@ -122,38 +152,167 @@ test('Approved offline paper plan: Gateway order states map to terminal, partial
   assert.deepEqual(await ask(), { state: 'unknown' });
   set([status({ status: 'Filled' })], [exec({ account: 'DU7654321' })]);
   assert.deepEqual(await ask(), { state: 'unknown' });
+  set([status({ status: 'Filled' })], [exec({ side: 'SLD' })]);
+  assert.deepEqual(await ask(), { state: 'unknown' });
+  set([status({ status: 'Filled', clientId: 9 })], [exec({})]);
+  assert.deepEqual(await ask(), { state: 'unknown' });
   set([status({ status: 'Filled' })], [exec({ commission: null, commissionCurrency: null })]);
   assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100 });
-  set([status({ status: 'Filled' })], [exec({})]);
-  assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100, fill: { price: 238.5, units: 4, at: '2026-12-09T15:00:01Z', conversionRate: 1, feesUsd: 1.4 } });
+  set([status({ status: 'Filled' })], [exec({ at: '20261209 15:00:01 UTC' })]);
+  assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100, fill: { price: 238.5, units: 4, at, conversionRate: 1, feesUsd: 1.4 } });
+  set([status({ status: 'Filled' })], [exec({ at: '20261209 15:00:01 US/Eastern' })]);
+  assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100 });
+  // Gateway stops listing a finished order as open; the completed list still answers for it.
+  set([], [exec({})], [status({ status: 'Filled' })]);
+  assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100, fill: { price: 238.5, units: 4, at, conversionRate: 1, feesUsd: 1.4 } });
+  // An order id nobody here sent is not this engine's, whatever Gateway says of it.
+  assert.deepEqual(await t.broker.lookupOpen({ orderId: 555, instrument: order.instrument }), { state: 'unknown' });
+  assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: ibkrKey(4082345) }), { state: 'unknown' });
+});
+
+test('Approved offline paper plan: a fill in another currency than dollars carries no fill', async () => {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open({ ...order, symbol: 'VOD', instrument: ibkrKey(4082345), limitRate: 0.72, stopLossRate: 0.7, takeProfitRate: 0.75 }, 'r');
+  t.state.statuses = [status({})];
+  t.state.executions = [exec({ conId: 4082345 })];
+  assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: ibkrKey(4082345) }), { state: 'filled', orderId: 100, positionId: 100 });
 });
 
 // Two journal lots share the AAPL contract: only the lot asked for is sold, once, for exactly what it holds.
-test('Approved offline paper plan: a sale takes only the asked lot of a shared contract, cancels its protection, and cannot repeat', async () => {
+test('Approved offline paper plan: a sale takes only the asked lot of a shared contract, waits for its protection to end, and cannot repeat', async () => {
   const t = build();
   t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  await t.broker.open({ ...order, units: 2 }, 'b');
   const buyA = exec({});
-  const buyB = exec({ orderId: 150, permId: 7103, execId: '0000e0d5.65a12347.01.01', shares: 2 });
-  t.ledger.all.push(
-    { account: ACCOUNT, lotId: 'lot-100', clientId: 3, orderId: 100, permId: 7100, contractId: 265598, side: 'BOT' },
-    { account: ACCOUNT, lotId: 'lot-103', clientId: 3, orderId: 150, permId: 7103, contractId: 265598, side: 'BOT' });
-  t.ledger.trusted.push(buyA, buyB);
+  const buyB = exec({ orderId: 103, permId: 7103, execId: '0000e0d5.65a12347.01.01', shares: 2 });
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 }),
+    status({ orderId: 103, permId: 7103, filled: 2, remaining: 0 }), status({ orderId: 104, permId: 7104, status: 'Submitted', filled: 0, remaining: 2 }), status({ orderId: 105, permId: 7105, status: 'Submitted', filled: 0, remaining: 2 })];
   t.state.executions = [buyA, buyB];
-  await t.broker.open(order, 'r');
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /not reconciled|lacks trusted baseline/);
+  t.reconcile();
   await assert.rejects(() => t.broker.close(100, ibkrKey(4082345), 'c'), /owns no such lot/);
   await assert.rejects(() => t.broker.close(999, order.instrument, 'c'), /owns no such lot/);
+  assert.deepEqual(t.ledger.bindings().map(item => [item.orderId, item.side, item.lotId]).filter(item => Number(item[0]) < 103), [[100, 'BOT', 'lot-100'], [101, 'SLD', 'lot-100'], [102, 'SLD', 'lot-100']]);
   const sale = await t.broker.close(100, order.instrument, 'c');
   assert.deepEqual(t.cancelled, [101, 102]);
   const last = t.placed[t.placed.length - 1].orders[0];
   assert.deepEqual([last.action, last.orderType, last.totalQuantity], ['SELL', 'MKT', 4]);
   await assert.rejects(() => t.broker.close(100, order.instrument, 'c2'), /already open/);
-  t.state.statuses = [status({ orderId: sale.orderId, permId: 7200, filled: 4, remaining: 0 })];
+  t.state.statuses.push(status({ orderId: sale.orderId, permId: 7200, filled: 4, remaining: 0 }));
   const saleExec = exec({ orderId: sale.orderId, permId: 7200, execId: '0000e0d5.65a12400.01.01', side: 'SLD', shares: 4 });
   t.state.executions = [buyA, buyB, saleExec];
-  t.ledger.trusted.push(saleExec);
-  assert.deepEqual(await t.broker.lookupClose(sale.orderId), { state: 'filled', positionId: 100, remainingUnits: 0 });
-  assert.equal(t.ledger.all.at(-1)?.side, 'SLD');
-  await assert.rejects(() => t.broker.close(150, order.instrument, 'c3').then(async () => t.broker.close(150, order.instrument, 'c4')), /already open/);
+  assert.deepEqual(await t.broker.lookupClose(sale.orderId), { state: 'filled', positionId: 100, remainingUnits: 0, fill: { price: 238.5, units: 4, at: '2026-12-09T15:00:01.000Z', conversionRate: 1, feesUsd: 1.4 } });
+  assert.equal(t.ledger.bindings().find(item => item.orderId === sale.orderId)?.side, 'SLD');
+  // Orders and executions that are not this engine's sale are not answered as one.
+  assert.deepEqual(await t.broker.lookupClose(101), { state: 'unknown' });
+  assert.deepEqual(await t.broker.lookupClose(100), { state: 'unknown' });
+  assert.deepEqual(await t.broker.lookupClose(777), { state: 'unknown' });
+});
+
+test('Approved offline paper plan: a sale is sized from what is left after a protective order filled during the close', async () => {
+  let t: ReturnType<typeof build>;
+  t = build({ afterCall: call => {
+    if (call === 'cancel' && t.cancelled.length === 1) {
+      const stop = t.state.statuses.find(item => item.orderId === 101)!;
+      Object.assign(stop, { status: 'Filled', filled: 1, remaining: 3 });
+      t.state.executions.push(exec({ orderId: 101, permId: 7101, execId: '0000e0d5.65a12500.01.01', side: 'SLD', shares: 1 }));
+    }
+  } });
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.executions = [exec({})];
+  t.reconcile();
+  await t.broker.close(100, order.instrument, 'c');
+  const last = t.placed[t.placed.length - 1].orders[0];
+  assert.deepEqual([last.action, last.totalQuantity], ['SELL', 3]);
+});
+
+test('Approved offline paper plan: a sale waits when the protective orders are not confirmed ended, and resumes without a second reservation', async () => {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.executions = [exec({})];
+  t.reconcile();
+  const stuck = t.state.statuses[1];
+  const cancel = t.gateway.cancel;
+  t.gateway.cancel = async id => { t.cancelled.push(id); if (id !== 101) stuck.status = 'Submitted'; else t.state.statuses[1].status = 'PendingCancel'; };
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /not confirmed/);
+  assert.equal(t.placed.length, 1);
+  t.gateway.cancel = cancel;
+  await t.broker.close(100, order.instrument, 'c');
+  assert.equal(t.placed.length, 2);
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /already open/);
+});
+
+test('Approved offline paper plan: a sale reserved before a restart is still reserved after it, and a lot sold out is not sold again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-broker-restart-'));
+  try {
+    const path = join(dir, 'lots.sqlite');
+    const first = build({}, 'verified', 'USD', path);
+    first.managedAccounts(ACCOUNT);
+    await first.broker.open(order, 'a');
+    first.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+    first.state.executions = [exec({})];
+    first.reconcile();
+    await first.broker.close(100, order.instrument, 'c');
+    first.lots.close();
+    const second = build({ statuses: first.state.statuses, executions: first.state.executions }, 'verified', 'USD', path);
+    second.managedAccounts(ACCOUNT);
+    assert.equal(second.ledger.intents().length, 4);
+    await assert.rejects(() => second.broker.close(100, order.instrument, 'again'), /already open/);
+    assert.deepEqual(second.placed, []);
+    second.lots.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Approved offline paper plan: cancel touches only an order this engine sent', async () => {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({ status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 900, permId: 9900, status: 'Submitted', filled: 0, remaining: 4 })];
+  await assert.rejects(() => t.broker.cancel(900, 'c'), /not one this engine sent/);
+  assert.deepEqual(t.cancelled, []);
+  await t.broker.cancel(100, 'c');
+  assert.deepEqual(t.cancelled, [100]);
+});
+
+test('Approved offline paper plan: portfolio holds the limit value of a working buy and refuses unreadable cash', async () => {
+  const t = build({ summary: [{ tag: 'TotalCashValue', value: '10000.50', currency: 'USD' }] });
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({ status: 'Submitted', filled: 0, remaining: 4 })];
+  const working = await t.broker.portfolio();
+  assert.deepEqual(working.heldOrders, [{ orderId: 100, cents: 95_400 }]);
+  assert.equal(working.cashCents, 1_000_050 - 95_400);
+  t.state.statuses = [status({ status: 'Cancelled', filled: 0, remaining: 4 })];
+  assert.deepEqual((await t.broker.portfolio()).heldOrders, []);
+  for (const value of ['abc', '-5', '']) {
+    const bad = build({ summary: [{ tag: 'TotalCashValue', value, currency: 'USD' }] });
+    bad.managedAccounts(ACCOUNT);
+    await assert.rejects(() => bad.broker.portfolio(), /cash is not readable/, value);
+  }
+  const euro = build({ summary: [{ tag: 'TotalCashValue', value: '100', currency: 'EUR' }] });
+  euro.managedAccounts(ACCOUNT);
+  await assert.rejects(() => euro.broker.portfolio(), /cash is not readable/);
+});
+
+test('Approved offline paper plan: a sold-out lot is reported as a closed position with its dollar result', async () => {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Filled', filled: 4, remaining: 0 }), status({ orderId: 102, permId: 7102, status: 'Cancelled', filled: 0, remaining: 4 })];
+  const stopExec = exec({ orderId: 101, permId: 7101, execId: '0000e0d5.65a12500.01.01', side: 'SLD', price: 233.74, at: '2026-12-10T15:30:00Z' });
+  t.state.executions = [exec({}), stopExec];
+  t.reconcile();
+  const closed = await t.broker.closedPositions('2026-12-10');
+  assert.equal(closed.length, 1);
+  assert.deepEqual([closed[0].positionId, closed[0].units, closed[0].closeRate, closed[0].closedAt, closed[0].exit], [100, 4, 233.74, '2026-12-10T15:30:00.000Z', 'stop-loss']);
+  assert.ok(Math.abs(closed[0].netProfitUsd - ((233.74 - 238.5) * 4 - 2.8)) < 1e-9);
+  assert.deepEqual(await t.broker.closedPositions('2026-12-11'), []);
 });
 
 test('Approved offline paper plan: costs come from IBKR what-if, add the 0.03% conversion and 0.5% London stamp duty, and never invent a commission', async () => {
@@ -185,6 +344,11 @@ test('Approved offline paper plan: a session only trusts a paper account id, and
   assert.equal(session.isConfirmed(), false);
   session.onManagedAccounts(` ${ACCOUNT} `);
   assert.equal(session.isConfirmed(), true);
+  const token = session.begin();
+  session.onDisconnect();
+  assert.throws(() => session.assertCurrent(token), NotSentError);
+  session.onManagedAccounts(ACCOUNT);
+  assert.throws(() => session.assertCurrent(token), NotSentError);
   session.onManagedAccounts(`${ACCOUNT},${ACCOUNT}`);
   assert.equal(session.isConfirmed(), false);
 });

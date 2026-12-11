@@ -1,0 +1,81 @@
+import type { IbExecution, IbOrderStatus } from './gateway.ts';
+import type { RecordedExecution, RecordedOrderBinding } from './execution-reconciliation.ts';
+import { projectRecordedLots } from './execution-reconciliation.ts';
+import type { OwnIntent } from './recorded-stores.ts';
+
+// The journal's side of lot ownership. A contract id names an instrument, not a lot, so a sale is sized
+// only from a lot the journal bound to an order this app sent.
+export interface LotLedger {
+  bindings(): RecordedOrderBinding[];
+  trustedExecutions(): RecordedExecution[];
+  bind(binding: RecordedOrderBinding): void;
+  intents(): OwnIntent[];
+  addIntents(intents: readonly OwnIntent[]): void;
+  reserveSale(lotId: string): void;
+  markSale(lotId: string, intent: OwnIntent): void;
+  releaseSale(lotId: string): void;
+  appendTrusted(account: string, seen: readonly RecordedExecution[], own: readonly RecordedExecution[]): number;
+}
+
+export const toRecorded = (execution: IbExecution): RecordedExecution => ({
+  account: execution.account, clientId: execution.clientId, orderId: execution.orderId, permId: execution.permId,
+  contractId: execution.conId, execId: execution.execId, side: execution.side, shares: execution.shares,
+});
+
+export const TERMINAL = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'];
+
+// A status is this app's own order only when a durable intent names it and every identity field Gateway
+// reported agrees with the intent: client, instrument, account and side.
+export function statusMatches(status: IbOrderStatus, intent: OwnIntent): boolean {
+  if (status.orderId !== intent.orderId) return false;
+  if (status.clientId !== undefined && status.clientId !== intent.clientId) return false;
+  if (status.conId !== undefined && status.conId !== intent.contractId) return false;
+  if (status.account !== undefined && status.account !== intent.account) return false;
+  if (status.action !== undefined && status.action !== (intent.side === 'BOT' ? 'BUY' : 'SELL')) return false;
+  return true;
+}
+
+export function ownIntent(ledger: LotLedger, clientId: number, orderId: number): OwnIntent | undefined {
+  return ledger.intents().find(item => item.clientId === clientId && item.orderId === orderId);
+}
+
+// Gives each own order Gateway has named a permanent id its lot binding, protective orders included, so
+// a stop or target that sells shows up as a sale of the lot it protects.
+export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatus[]): void {
+  const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
+  for (const intent of ledger.intents()) {
+    if (bound.has(`${intent.clientId}:${intent.orderId}`)) continue;
+    const status = statuses.find(item => item.orderId === intent.orderId && statusMatches(item, intent));
+    if (!status || !(status.permId > 0)) continue;
+    ledger.bind({ account: intent.account, lotId: intent.lotId, clientId: intent.clientId, orderId: intent.orderId, permId: status.permId, contractId: intent.contractId, side: intent.side });
+  }
+}
+
+// Gateway's executions must agree with the trusted set before a lot is read from it: every bound or own
+// execution has to be trusted already and unchanged, and an unbound one may not claim a bound permanent id.
+export function checkAgainstTrusted(account: string, executions: readonly IbExecution[], ledger: LotLedger): void {
+  const reported = executions.map(toRecorded);
+  const present = new Set(reported.map(item => item.execId));
+  const trusted = ledger.trustedExecutions().filter(item => present.has(item.execId));
+  const own = new Set(ledger.intents().map(item => `${item.clientId}:${item.orderId}`));
+  projectRecordedLots(account, ledger.bindings(), reported, trusted);
+  const known = new Set(trusted.map(item => item.execId));
+  if (reported.some(item => own.has(`${item.clientId}:${item.orderId}`) && !known.has(item.execId))) throw new Error('IBKR execution is not reconciled yet');
+}
+
+// Trusts what Gateway reports of this app's own orders. Everything Gateway reported is validated first, then
+// only the own part is kept, so a foreign execution cannot hide a conflicting permanent id or a correction.
+export function reconcileOwn(account: string, executions: readonly IbExecution[], ledger: LotLedger): number {
+  const reported = executions.map(toRecorded);
+  const own = new Set(ledger.intents().map(item => `${item.clientId}:${item.orderId}`));
+  return ledger.appendTrusted(account, reported, reported.filter(item => own.has(`${item.clientId}:${item.orderId}`)));
+}
+
+// Gateway's time for an execution as an ISO string, or null when it names no zone this engine can read.
+export function isoExecutionTime(value: string): string | null {
+  if (/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(value)) return Number.isNaN(Date.parse(value)) ? null : new Date(value).toISOString();
+  const match = /^(\d{4})(\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2}) (UTC|GMT)$/.exec(value);
+  if (!match) return null;
+  const at = new Date(`${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}Z`);
+  return Number.isNaN(at.getTime()) ? null : at.toISOString();
+}

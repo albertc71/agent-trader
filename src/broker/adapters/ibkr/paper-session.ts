@@ -12,16 +12,28 @@ export const isPaperAccountId = (value: unknown): value is string => typeof valu
 export function createPaperSession(expectedAccount: string) {
   if (!isPaperAccountId(expectedAccount)) throw new Error('Expected account is not a paper account id');
   let confirmed = false;
+  // Every answer that confirms and every disconnect starts a new connection epoch. A request holds the
+  // epoch it began in and is refused after any await that crossed an epoch, so work begun on one
+  // connection never finishes on another.
+  let epoch = 0;
   return Object.freeze({
     account: expectedAccount,
     onManagedAccounts(accountsList: string): void {
       const accounts = String(accountsList).split(',').map(value => value.trim()).filter(Boolean);
       confirmed = accounts.length === 1 && accounts[0] === expectedAccount;
+      epoch += 1;
     },
-    onDisconnect(): void { confirmed = false; },
+    onDisconnect(): void { confirmed = false; epoch += 1; },
     isConfirmed: () => confirmed,
     assertConfirmed(): void {
       if (!confirmed) throw new NotSentError('IBKR paper account identity is not confirmed on this connection');
+    },
+    begin(): number {
+      if (!confirmed) throw new NotSentError('IBKR paper account identity is not confirmed on this connection');
+      return epoch;
+    },
+    assertCurrent(token: number): void {
+      if (!confirmed || token !== epoch) throw new NotSentError('IBKR connection changed during the request');
     },
   });
 }

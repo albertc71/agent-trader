@@ -25,8 +25,13 @@ export interface IbOrder {
 
 export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitted' | 'Submitted' | 'ApiCancelled' | 'Cancelled' | 'Filled' | 'Inactive';
 
+// Identity fields come from the order's own report (openOrder, completedOrder); orderStatus alone carries none.
 export interface IbOrderStatus {
   orderId: number;
+  clientId?: number;
+  conId?: number;
+  account?: string;
+  action?: IbSide;
   permId: number;
   status: IbOrderStatusName;
   filled: number;
@@ -65,6 +70,8 @@ export interface IbGateway {
   positions(): Promise<{ account: string; conId: number; pos: number; avgCost: number }[]>;
   // Orders of every API client on the account, so an order this app lost track of still shows.
   openOrderStatuses(): Promise<IbOrderStatus[]>;
+  // Orders that already reached a terminal state, of this API client.
+  completedOrders(): Promise<IbOrderStatus[]>;
   executions(): Promise<IbExecution[]>;
   priceIncrements(conId: number): Promise<IbPriceIncrement[]>;
   contract(conId: number): Promise<IbContract | null>;

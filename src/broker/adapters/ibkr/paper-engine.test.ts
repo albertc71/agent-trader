@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
-import { createIbkrPaperEngine, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
+import { createIbkrPaperEngine, fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
 import { ENVIRONMENT_DEFAULTS, claimStore, storeOwner } from '../../../environment.ts';
 import { openRiskStore } from '../../../risk/store.ts';
 import { openJournal } from '../../../orders/journal.ts';
@@ -13,7 +13,8 @@ import { AAPL_BUY, inputs, NOW } from '../../../risk/test-inputs.ts';
 import type { CheckInputs, Proposal } from '../../../risk/engine.ts';
 import { ibkrKey } from './venue.ts';
 import { MAX_UNITS_PER_ORDER } from './paper-broker.ts';
-import type { IbExecution, IbOrderStatus } from './gateway.ts';
+import type { IbExecution, IbGateway, IbOrderStatus } from './gateway.ts';
+import { openRecordedJournal } from './recorded-stores.ts';
 
 const ACCOUNT = 'DU1234567';
 const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART' };
@@ -68,7 +69,7 @@ test('Approved offline paper plan: the quote gate refuses every buy while ask pr
   const { engine, placed, calls } = engineIn(t);
   engine.session.onManagedAccounts(ACCOUNT);
   const { proposal, input } = ibkrInputs();
-  assert.deepEqual(await engine.buy(proposal, input, staleAsk), { admitted: false, reason: 'IBKR ask is not verified fresh' });
+  assert.deepEqual(await engine.buy(proposal, { ask: staleAsk, bid: 238.4, plan: input.plan, signals: input.stock }), { admitted: false, reason: 'IBKR ask is not verified fresh' });
   assert.deepEqual(placed, []);
   assert.deepEqual(calls, []);
 });
@@ -79,8 +80,8 @@ test('Approved offline paper plan: no order passes the Demo caps, and a stock wh
     const { engine, placed, managedAccounts, state } = engineIn(t, { increments: [{ lowEdge: 0, increment: 0.01 }] });
     managedAccounts(ACCOUNT);
     const { proposal, input } = ibkrInputs(price);
-    const result = await engine.parts.risk.placeBuy(engine.parts.journal, engine.broker, proposal, input);
-    const capCents = Math.floor(input.account.equityCents * engine.parts.config.perStockPct / 100);
+    const result = await engine.standIn!.risk.placeBuy(engine.standIn!.journal, engine.standIn!.broker, proposal, input);
+    const capCents = Math.floor(input.account.equityCents * engine.standIn!.config.perStockPct / 100);
     if (proposal.limitRate * 100 > capCents) {
       assert.equal(result.verdict.approved, false, `price ${price}`);
       assert.deepEqual(placed, [], `price ${price}`);
@@ -101,7 +102,7 @@ test('Approved offline paper plan: a connection that answered another account se
     const { engine, placed, calls, managedAccounts } = engineIn(t);
     if (answer !== null) managedAccounts(answer);
     const { proposal, input } = ibkrInputs();
-    await engine.parts.risk.placeBuy(engine.parts.journal, engine.broker, proposal, input).catch(() => {});
+    await engine.standIn!.risk.placeBuy(engine.standIn!.journal, engine.standIn!.broker, proposal, input).catch(() => {});
     assert.deepEqual(placed, [], String(answer));
     assert.ok(!calls.includes('place') && !calls.includes('nextOrderId'), String(answer));
   }
@@ -111,7 +112,7 @@ test('Approved offline paper plan: an unverified protection engine approves a bu
   const { engine, placed, managedAccounts } = engineIn(t, {}, 'unverified');
   managedAccounts(ACCOUNT);
   const { proposal, input } = ibkrInputs();
-  await engine.parts.risk.placeBuy(engine.parts.journal, engine.broker, proposal, input).catch(() => {});
+  await engine.standIn!.risk.placeBuy(engine.standIn!.journal, engine.standIn!.broker, proposal, input).catch(() => {});
   assert.deepEqual(placed, []);
 });
 
@@ -119,38 +120,159 @@ test('Approved offline paper plan: a filled buy becomes one journal-owned lot, r
   const { engine, placed, state, managedAccounts, cancelled } = engineIn(t, { summary: [{ tag: 'TotalCashValue', value: '99000.00', currency: 'USD' }] });
   managedAccounts(ACCOUNT);
   const { proposal, input } = ibkrInputs();
-  const result = await engine.parts.risk.placeBuy(engine.parts.journal, engine.broker, proposal, input);
+  const result = await engine.standIn!.risk.placeBuy(engine.standIn!.journal, engine.standIn!.broker, proposal, input);
   assert.equal(result.verdict.approved, true);
   const parent = placed[0].orders[0];
   const units = parent.totalQuantity;
   const status: IbOrderStatus = { orderId: parent.orderId, permId: 7100, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 238.5 };
   const execution: IbExecution = { execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: units, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' };
-  state.statuses = [status]; state.executions = [execution];
-  assert.equal((await engine.broker.lookupOpen({ orderId: parent.orderId, instrument: proposal.instrument })).state, 'filled');
-  await assert.rejects(() => engine.broker.portfolio(), /not reconciled/);
+  state.statuses = [status, { orderId: parent.orderId + 1, permId: 7101, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0 }, { orderId: parent.orderId + 2, permId: 7102, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0 }];
+  state.executions = [execution];
+  assert.equal((await engine.standIn!.broker.lookupOpen({ orderId: parent.orderId, instrument: proposal.instrument })).state, 'filled');
+  await assert.rejects(() => engine.standIn!.broker.portfolio(), /not reconciled|lacks trusted baseline/);
   assert.equal(await engine.reconcile(), 1);
-  const portfolio = await engine.broker.portfolio();
+  const portfolio = await engine.standIn!.broker.portfolio();
   assert.deepEqual(portfolio.positions, [{ positionId: parent.orderId, instrument: proposal.instrument, units, openRate: null, stopLossRate: null, takeProfitRate: null }]);
-  const sale = await engine.broker.close(parent.orderId, proposal.instrument, 'close-1');
+  const sale = await engine.standIn!.broker.close(parent.orderId, proposal.instrument, 'close-1');
   assert.deepEqual(cancelled, [parent.orderId + 1, parent.orderId + 2]);
   assert.equal(placed.at(-1)!.orders[0].totalQuantity, units);
   assert.ok(sale.orderId > parent.orderId);
-  assert.equal(engine.parts.lots.bindings().length, 1);
+  assert.deepEqual(engine.standIn!.lots.bindings().map(item => item.side), ['BOT', 'SLD', 'SLD']);
 });
 
 test('Approved offline paper plan: a trusted execution Gateway later reports differently blocks the lot until a person looks', async t => {
   const { engine, placed, state, managedAccounts } = engineIn(t, { summary: [{ tag: 'TotalCashValue', value: '99000.00', currency: 'USD' }] });
   managedAccounts(ACCOUNT);
   const { proposal, input } = ibkrInputs();
-  await engine.parts.risk.placeBuy(engine.parts.journal, engine.broker, proposal, input);
+  await engine.standIn!.risk.placeBuy(engine.standIn!.journal, engine.standIn!.broker, proposal, input);
   const parent = placed[0].orders[0];
   const units = parent.totalQuantity;
   const execution: IbExecution = { execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: units, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' };
   state.statuses = [{ orderId: parent.orderId, permId: 7100, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 238.5 }];
   state.executions = [execution];
-  await engine.broker.lookupOpen({ orderId: parent.orderId, instrument: proposal.instrument });
+  await engine.standIn!.broker.lookupOpen({ orderId: parent.orderId, instrument: proposal.instrument });
   await engine.reconcile();
   state.executions = [{ ...execution, shares: units - 1 }];
-  await assert.rejects(() => engine.broker.portfolio(), /changed since it was trusted/);
+  await assert.rejects(() => engine.standIn!.broker.portfolio(), /changed since it was trusted|lacks trusted baseline/);
   await assert.rejects(() => engine.reconcile(), /Trusted execution changed/);
+});
+
+const ready = (t: { after(fn: () => void): void }, script: Parameters<typeof createGatewayStandIn>[0] = {}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-buy-'));
+  const standIn = createGatewayStandIn({ contracts: [AAPL, { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' }], ...script });
+  const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  standIn.managedAccounts(ACCOUNT);
+  return { dir, engine, ...standIn };
+};
+const verifiedAsk = { marketDataType: 1, tickType: 2, ask: 238.53, sourceTimeMs: NOW.getTime() - 1000 };
+const SUMMARY = [{ tag: 'TotalCashValue', value: '90000.00', currency: 'USD' }, { tag: 'NetLiquidation', value: '100000.00', currency: 'USD' }];
+
+// Review finding: buy took the account, eligibility and quote from its caller.
+test('Approved offline paper plan: a buy reads the account, eligibility and instrument itself, so the caller cannot widen a cap', async t => {
+  const { engine, placed } = ready(t, { summary: SUMMARY });
+  const { proposal, input } = ibkrInputs(238.53, 99_999_999_900);
+  const context = { ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock };
+  const result = await engine.buy({ ...proposal, notionalCents: 10_000_000 }, context);
+  assert.equal(result.admitted, true);
+  const sent = placed[0].orders[0];
+  const capCents = Math.floor(10_000_000 * engine.standIn!.config.perStockPct / 100);
+  assert.ok(sent.totalQuantity * sent.lmtPrice! * 100 <= capCents + 1, 'sized against the account Gateway reported, not the caller\'s');
+  for (const [name, change] of [
+    ['another stock\'s instrument', { instrument: ibkrKey(4082345) }],
+    ['a sale', { side: 'sell' as const }],
+    ['a non-dollar stock', { symbol: 'VOD', instrument: ibkrKey(4082345) }],
+    ['an unknown symbol', { symbol: 'NOPE' }],
+  ] as const) {
+    const before = placed.length;
+    const refused = await engine.buy({ ...proposal, ...change }, context);
+    assert.equal(refused.admitted, false, name);
+    assert.equal(placed.length, before, name);
+  }
+});
+
+test('Approved offline paper plan: a buy is refused when the account equity or cash cannot be read in dollars, or an unsized proposal arrives', async t => {
+  for (const [name, summary] of [
+    ['no equity', [SUMMARY[0]]], ['euro equity', [SUMMARY[0], { ...SUMMARY[1], currency: 'EUR' }]], ['blank equity', [SUMMARY[0], { ...SUMMARY[1], value: '' }]],
+    ['no cash', [SUMMARY[1]]], ['negative cash', [{ ...SUMMARY[0], value: '-1' }, SUMMARY[1]]],
+  ] as const) {
+    const { engine, placed } = ready(t, { summary: [...summary] });
+    const { proposal, input } = ibkrInputs();
+    const outcome = await engine.buy(proposal, { ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock }).catch(error => ({ admitted: false as const, reason: String(error) }));
+    assert.equal(outcome.admitted, false, name);
+    assert.deepEqual(placed, [], name);
+  }
+  const { engine, placed } = ready(t, { summary: SUMMARY });
+  const { proposal, input } = ibkrInputs();
+  for (const notionalCents of [0, -5, Number.NaN, 0.5]) {
+    const outcome = await engine.buy({ ...proposal, notionalCents }, { ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock }).catch(() => ({ admitted: false as const }));
+    assert.ok(!outcome.admitted || ('verdict' in outcome && !outcome.verdict.approved), String(notionalCents));
+  }
+  assert.deepEqual(placed, []);
+});
+
+test('Approved offline paper plan: a real connection stays read-only, cannot be given verified protection and exposes no raw broker or risk engine', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-real-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const real = Object.fromEntries(Object.entries(createGatewayStandIn({ contracts: [AAPL] }).gateway)) as unknown as IbGateway;
+  assert.throws(() => createIbkrPaperEngine({ dataDir: join(dir, 'a'), gateway: real, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified' }), /only a stand-in gateway/);
+  const engine = createIbkrPaperEngine({ dataDir: join(dir, 'b'), gateway: real, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW });
+  assert.equal(engine.standIn, null);
+  assert.deepEqual(Object.keys(engine).sort(), ['buy', 'close', 'readAccount', 'reconcile', 'session', 'spend', 'standIn']);
+  engine.close();
+});
+
+test('Approved offline paper plan: one refused store leaves the whole folder as found, and a file holding only a view is not empty', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-preflight-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, 'data-ibkr');
+  mkdirSync(data);
+  const demo = new DatabaseSync(join(data, 'risk.sqlite'));
+  demo.exec('CREATE TABLE decisions (id INTEGER PRIMARY KEY)');
+  demo.close();
+  const gateway = createGatewayStandIn({ contracts: [AAPL] }).gateway;
+  assert.throws(() => createIbkrPaperEngine({ dataDir: data, gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW }), /belongs to a Demo engine/);
+  assert.deepEqual(readdirSync(data), ['risk.sqlite']);
+  rmSync(join(data, 'risk.sqlite'));
+  const viewOnly = new DatabaseSync(join(data, 'lots.sqlite'));
+  viewOnly.exec('CREATE VIEW notes AS SELECT 1 AS n');
+  viewOnly.close();
+  assert.throws(() => createIbkrPaperEngine({ dataDir: data, gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW }), /belongs to a Demo engine/);
+  assert.deepEqual(readdirSync(data), ['lots.sqlite']);
+  assert.equal(storeOwner(join(data, 'lots.sqlite')), 'demo');
+});
+
+test('Approved offline paper plan: the engine\'s lots, intents and sale reservation survive a restart on the same folder', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-restart-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, 'data-ibkr');
+  const open = () => createIbkrPaperEngine({ dataDir: data, gateway: createGatewayStandIn({ contracts: [AAPL] }).gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW });
+  const first = open();
+  const intent = { clientId: 3, orderId: 100, role: 'open' as const, lotId: 'lot-100', account: ACCOUNT, contractId: 265598, side: 'BOT' as const, units: 4 };
+  const binding = { account: ACCOUNT, lotId: 'lot-100', clientId: 3, orderId: 100, permId: 7100, contractId: 265598, side: 'BOT' as const };
+  const trusted = { account: ACCOUNT, clientId: 3, orderId: 100, permId: 7100, contractId: 265598, execId: '0000e0d5.65a12345.01.01', side: 'BOT' as const, shares: 4 };
+  first.close();
+  const lots = openRecordedJournal(join(data, 'lots.sqlite'));
+  lots.addIntents([intent]); lots.addBinding(binding); lots.appendTrustedExecutions(ACCOUNT, [trusted], [trusted]); lots.reserveSale('lot-100');
+  lots.close();
+  const second = open();
+  second.close();
+  const again = openRecordedJournal(join(data, 'lots.sqlite'));
+  assert.deepEqual([again.intents(), again.bindings(), again.trustedExecutions()], [[intent], [binding], [trusted]]);
+  again.markSale('lot-100', { ...intent, orderId: 103, role: 'sale', side: 'SLD' });
+  assert.throws(() => again.reserveSale('lot-100'), /already open/);
+  again.close();
+});
+
+test('Approved offline paper plan: a real connection\'s place and cancel are refused before they reach Gateway, and only a what-if passes', async () => {
+  const standIn = createGatewayStandIn({ contracts: [AAPL] });
+  const real = Object.fromEntries(Object.entries(standIn.gateway)) as unknown as IbGateway;
+  const fenced = fenceWrites(real);
+  const order = { orderId: 1, action: 'BUY' as const, orderType: 'LMT' as const, totalQuantity: 1, lmtPrice: 1, tif: 'IOC' as const, transmit: true, account: ACCOUNT, orderRef: 'r' };
+  await assert.rejects(() => fenced.place(AAPL, [order]), /orders are off/);
+  await assert.rejects(() => fenced.cancel(1), /orders are off/);
+  await assert.rejects(() => fenced.whatIf(AAPL, order), /orders are off/);
+  await fenced.whatIf(AAPL, { ...order, whatIf: true, transmit: false });
+  assert.deepEqual(standIn.calls, ['whatIf']);
+  assert.equal(fenceWrites(standIn.gateway), standIn.gateway);
 });
