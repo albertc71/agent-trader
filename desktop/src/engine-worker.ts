@@ -168,14 +168,14 @@ const handlers: Record<string, (input: unknown) => unknown> = {
       throw new Error(`Resume refused: the halt file ${haltFile} exists. Delete it first.`);
     }
     service.setKillSwitch(false, "desktop");
-    if (service.getState().flatten.on) service.setFlatten(false, "desktop");
+    if (service.riskEngine.flatten().on) service.setFlatten(false, "desktop");
     return state();
   },
   // Flatten closes through the same orders it would block while HALT freezes every order, so it waits
   // for HALT to be off. It turns the service's flatten mode on and runs a tick so the closes go out now.
   async "trader.flatten"() {
     const { service } = await engine();
-    if (service.getState().killSwitch.on) throw new Error("Flatten is off while HALT is on: HALT freezes every order, closes included.");
+    if (service.riskEngine.killSwitch().on) throw new Error("Flatten is off while HALT is on: HALT freezes every order, closes included.");
     service.setFlatten(true, "desktop");
     await service.tick();
     return state();
@@ -238,19 +238,19 @@ const handlers: Record<string, (input: unknown) => unknown> = {
     return state();
   },
   // Five-minute bars of one watched stock as stored, with its fills and Jev chart screens.
-  // Fills are matched on their instrument, since a close of a position the app did not open carries no symbol.
+  // Fills are matched on their instrument, since a close can outlive the position that named the stock.
   async "trader.chart"(input) {
     const { service, broker, marketStore } = await engine();
     const symbol = String((input as { symbol?: unknown } | null)?.symbol ?? "");
     const id = marketStore.instrumentId(symbol);
     const bars = id === null ? [] : marketStore.candles(id, "FiveMinutes", ASOF_ALL, 300);
     const instrument = id === null ? null : broker.key(id);
-    const now = service.getState();
+    const { fills, chartScreens } = service.chartData();
     return {
       symbol,
       bars: bars.map((bar) => ({ time: bar.fromDate, open: bar.open, high: bar.high, low: bar.low, close: bar.close })),
-      fills: now.orders.fills.filter((fill) => instrument !== null && fill.instrument === instrument).map((fill) => ({ kind: fill.kind, price: fill.price, executedAt: fill.executedAt })),
-      jev: now.jev.chartScreens.filter((screen) => screen.symbol === symbol).map((screen) => ({ screenedAt: screen.screenedAt, entryMatch: screen.entryMatch, invalidated: screen.invalidated })),
+      fills: fills.filter((fill) => instrument !== null && fill.instrument === instrument).map((fill) => ({ kind: fill.kind, price: fill.price, executedAt: fill.executedAt })),
+      jev: chartScreens.filter((screen) => screen.symbol === symbol).map((screen) => ({ screenedAt: screen.screenedAt, entryMatch: screen.entryMatch, invalidated: screen.invalidated })),
     };
   },
   // A quit during a restart waits for the restart, then stops the engine it started, so that engine's

@@ -10,7 +10,7 @@ import { evaluateNewsPolicy } from '../jev/policy.ts';
 import { createPoller } from '../market/poller.ts';
 import { ageBucket, ageMinutes } from '../market/buckets.ts';
 import { inRegularHours, noteOrderState, sessionState } from '../market/sessions.ts';
-import { feedPlanningState } from '../market/feed-plan-schedule.ts';
+import { feedPlanningState, scheduledFeedState } from '../market/feed-plan-schedule.ts';
 import { isRestoredFeedPlan } from '../market/feed-plan-receipts.ts';
 import { buildSnapshot } from '../market/snapshot.ts';
 import type { Snapshot } from '../market/snapshot.ts';
@@ -30,12 +30,12 @@ import type { openFeedScreenStore } from '../market/feed-screen-store.ts';
 import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { intentInstrument, RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
-import type { FillRow, Intent, Journal, Lookups } from '../orders/journal.ts';
+import type { Intent, Journal, Lookups } from '../orders/journal.ts';
 import { isFeedPlan, runSessionPlan } from '../planner/agents.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
 import type { PlanTrigger, SessionPlan } from '../planner/schema.ts';
-import { admitEscalation, planEntry, planningTime, scheduledPlansDue } from '../planner/scheduler.ts';
+import { admitEscalation, nextScheduledPlan, planEntry, planningTime, scheduledPlansDue } from '../planner/scheduler.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
 import { createRiskEngine } from '../risk/engine.ts';
@@ -47,6 +47,7 @@ import { NO_PROVENANCE } from '../provenance.ts';
 import type { Provenance } from '../provenance.ts';
 import { hasNewsFeed, marketOfSymbol, WATCHLIST } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
+import { nameOrders } from './order-symbols.ts';
 import type { LoopStore } from './store.ts';
 import { closedBarRead, decisionBarEnd, decisionGate, scheduleCron } from './decisions.ts';
 import { checkSchedule, DECISION_WINDOW_MS, decisionAhead } from '../schedule/config.ts';
@@ -146,7 +147,9 @@ export interface DashboardState {
   };
   flatten: { on: boolean; readable: boolean; by: string | null; at: string | null };
   aiPausedFor: string | null;
+  markets: { uk: boolean; us: boolean };
   plans: {
+    next: (ReturnType<typeof nextScheduledPlan> & { status?: 'waiting' | 'writing' }) | null;
     today: string;
     // Each scheduled plan's start, as the running planner config reads it, such as 09:00 New York.
     times: { uk: string; us: string };
@@ -159,10 +162,7 @@ export interface DashboardState {
     escalationsToday: number;
     maxEscalationsPerDay: number;
   };
-  orders: {
-    unresolved: Intent[];
-    recentIntents: Intent[];
-    fills: FillRow[];
+  orders: ReturnType<typeof nameOrders> & {
     riskEvents: ReturnType<RiskStore['events']>;
   };
   spend: {
@@ -172,6 +172,7 @@ export interface DashboardState {
   limits: RiskConfig;
   schedule: { config: DecisionSchedule } & Pick<ScheduleReview, 'reading' | 'nextRuns' | 'warnings'>;
   loopEvents: ReturnType<LoopStore['events']>;
+  lastLoopError: ReturnType<LoopStore['lastError']>;
   // Present on a Real engine only.
   real: RealDashboard | null;
 }
@@ -216,6 +217,9 @@ export function createTradingService(options: TradingServiceOptions) {
     schedule = { mode: 'every-check' } as DecisionSchedule,
   } = options;
   const cron = scheduleCron(schedule);
+  const aheadFor = schedule.mode === 'cron' && cron
+    ? (market: 'uk' | 'us', sessionDay: string, when: Date) => decisionAhead(schedule, cron, market === 'uk' ? 'UK' : 'US', sessionDay, when)
+    : undefined;
 
   // The engine sizes limit orders that fill now or never and attaches stops to each buy; a venue
   // that cannot take them is refused before anything is read or sent.
@@ -299,6 +303,7 @@ export function createTradingService(options: TradingServiceOptions) {
   let reconcilePromise: Promise<Intent[]> | null = null;
   const plannerInFlight = new Map<'uk' | 'us', Promise<void>>();
   let feedActivePlan: SessionPlan | null = null;
+  let feedWaitingDay: string | null = null;
   // A catch-up waits this long after its market's last scheduled run finished; the licensed feed's in-window
   // retries wait it from the last start.
   const CATCH_UP_RETRY_MS = 300_000;
@@ -524,6 +529,39 @@ export function createTradingService(options: TradingServiceOptions) {
     return Math.max(1, real.limits.maxOpenCents + realized + open);
   }
 
+  function readyForPlan(market: 'uk' | 'us', catchUp: boolean, at: Date) {
+    if (plannerInFlight.has(market)) return false;
+    if (catchUp) return at.getTime() - scheduledEndedMs[market] >= CATCH_UP_RETRY_MS;
+    return options.feedPolicy?.source !== 'tiingo' || at.getTime() - feedPlanAttemptMs >= CATCH_UP_RETRY_MS;
+  }
+
+  function feedDue(at: Date) {
+    const history = options.feedHistory ?? options.feedPlanning;
+    return history ? scheduledFeedState(plannerConfig, at, history.plans, options.feedPolicy?.generation,
+      stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol),
+      aheadFor && (() => aheadFor('us', londonDate(at), at))) : null;
+  }
+
+  function feedPlanSnapshots(now: Date) {
+    const context = options.feedPlanning;
+    if (!context || !options.feedPolicy?.generation) return null;
+    const barEnd = new Date(Math.floor(now.getTime() / 300_000) * 300_000);
+    const snapshots = stocks.filter(stock => stock.market === 'US')
+      .map(stock => buildFeedSnapshot(context.store, stock.symbol, now, barEnd, false, marketStore));
+    return snapshots.length && snapshots.every(snapshot => snapshot.planningReady) ? snapshots : null;
+  }
+
+  function nextPlan(plans: PlannerStore, now: Date, licensed: boolean): DashboardState['plans']['next'] {
+    const writing = plannerInFlight.keys().next().value;
+    if (writing) return { market: writing, at: null, status: 'writing' };
+    const retries = [scheduledEndedMs.us, licensed ? feedPlanAttemptMs : scheduledEndedMs.uk]
+      .map(ms => ms + CATCH_UP_RETRY_MS).filter(ms => ms > now.getTime());
+    const next = nextScheduledPlan(plans, plannerConfig, now, {
+      decisionAhead: aheadFor, feed: licensed ? feedDue : undefined, ready: readyForPlan, retries,
+    });
+    return licensed && next.at === null && feedWaitingDay === londonDate(now) ? { ...next, status: 'waiting' } : next;
+  }
+
   // entryOf, when given, is read again on the clock the planner starts at: building its snapshots takes
   // time, and a plan admitted just before its catch-up cutoff or its last decision would otherwise start
   // after it. It names whether the plan then starts in its window or as a catch-up, or not at all.
@@ -568,17 +606,17 @@ export function createTradingService(options: TradingServiceOptions) {
 
   async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: EntryOf) {
     const now = nowDate();
-    const marketStocks = stocks.filter(s => (market === 'uk' ? s.market === 'UK' : s.market === 'US'));
     if (options.feedPolicy?.source === 'tiingo') {
       const context = options.feedPlanning;
       const generation = options.feedPolicy.generation;
-      if (market !== 'us' || !context || !generation || !marketStocks.length) return null;
-      const barEnd = new Date(Math.floor(now.getTime() / 300_000) * 300_000);
-      const feedSnapshots = marketStocks.map(stock => buildFeedSnapshot(context.store, stock.symbol, now, barEnd, false, marketStore));
-      if (feedSnapshots.some(snapshot => !snapshot.planningReady)) return null;
-      const clock = plannerClock(market, stillDue);
-      if (!clock) return null;
+      if (market !== 'us' || !context || !generation) return null;
+      feedWaitingDay = londonDate(now);
       try {
+        const feedSnapshots = feedPlanSnapshots(now);
+        if (!feedSnapshots) return null;
+        feedWaitingDay = null;
+        const clock = plannerClock(market, stillDue);
+        if (!clock) return null;
         const plan = await runPlanner({ config: plannerConfig, market: 'us', trigger, snapshots: [], store: context.plans,
           apiKey: anthropicApiKey, llmConfig, readLlmKey, spendCap, now: clock, date,
           licensedFeed: { binding: context.binding, generation, datasets: Object.keys(TIINGO_PRODUCTS) as FeedDataset[], snapshots: feedSnapshots } });
@@ -591,6 +629,7 @@ export function createTradingService(options: TradingServiceOptions) {
         return null;
       }
     }
+    const marketStocks = stocks.filter(s => (market === 'uk' ? s.market === 'UK' : s.market === 'US'));
     const snapshots = marketStocks.map(s => buildSnapshot(marketStore, s, now));
     const clock = plannerClock(market, stillDue);
     if (!clock) return null;
@@ -1299,16 +1338,9 @@ export function createTradingService(options: TradingServiceOptions) {
         if (!feedBlocked) {
           // Admission reads the clock again: the tick's own moment was taken before broker and exit work.
           const admittedAt = nowDate();
-          const aheadFor = schedule.mode === 'cron' && cron
-            ? (market: 'uk' | 'us', sessionDay: string, when: Date) => decisionAhead(schedule, cron, market === 'uk' ? 'UK' : 'US', sessionDay, when)
-            : undefined;
           for (const due of pausedFor ? [] : scheduledPlansDue(plannerStore, plannerConfig, admittedAt, aheadFor)) {
             const { market } = due;
-            if (plannerInFlight.has(market)) continue;
-            if (due.catchUp) {
-              // A catch-up run that saves nothing (Jev fallback off) is not tried again for five minutes after it ends.
-              if (admittedAt.getTime() - scheduledEndedMs[market] < CATCH_UP_RETRY_MS) continue;
-            }
+            if (!readyForPlan(market, due.catchUp, admittedAt)) continue;
             // Preserve the admitted London date even if planning crosses midnight.
             schedulePlanForMarket(market, 'scheduled', londonDate(admittedAt), when => {
               const entry = planEntry(plannerConfig, market, londonDate(admittedAt), when, aheadFor);
@@ -1372,21 +1404,11 @@ export function createTradingService(options: TradingServiceOptions) {
         if (feedBlocked && options.feedPlanning && !plannerInFlight.has('us') && !(aiPauseReason() ?? null)) {
           const admittedAt = nowDate();
           const admittedDay = londonDate(admittedAt);
-          const scheduledFeedPlan = feedHistory && options.feedPolicy?.generation
-            ? feedHistory.plans.latestFeedPlanEntry(admittedDay, options.feedPolicy.generation, stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol), admittedAt.toISOString(), 'scheduled') : null;
-          const feedAhead = schedule.mode === 'cron' && cron ? (when: Date) => () => decisionAhead(schedule, cron, 'US', admittedDay, when) : undefined;
-          const feedState = scheduledFeedPlan ? null : feedPlanningState(plannerConfig, admittedAt, feedAhead?.(admittedAt));
-          // A plan inside its window is retried five minutes after the last start; a catch-up, five minutes
-          // after the last run ended.
-          if (feedState === 'window' && admittedAt.getTime() - feedPlanAttemptMs >= CATCH_UP_RETRY_MS) {
-            feedPlanAttemptMs = admittedAt.getTime();
+          const feedState = feedDue(admittedAt);
+          if (feedState && readyForPlan('us', feedState === 'catch-up', admittedAt)) {
+            if (feedState === 'window') feedPlanAttemptMs = admittedAt.getTime();
             schedulePlanForMarket('us', 'scheduled', admittedDay, when => {
-              const state = feedPlanningState(plannerConfig, when, feedAhead?.(when));
-              return state && { catchUp: state === 'catch-up', missed: planningTime(plannerConfig.schedule, 'US') };
-            });
-          } else if (feedState === 'catch-up' && admittedAt.getTime() - scheduledEndedMs.us >= CATCH_UP_RETRY_MS) {
-            schedulePlanForMarket('us', 'scheduled', admittedDay, when => {
-              const state = feedPlanningState(plannerConfig, when, feedAhead?.(when));
+              const state = feedPlanningState(plannerConfig, when, aheadFor && (() => aheadFor('us', admittedDay, when)));
               return state && { catchUp: state === 'catch-up', missed: planningTime(plannerConfig.schedule, 'US') };
             });
           }
@@ -1619,11 +1641,11 @@ export function createTradingService(options: TradingServiceOptions) {
 
   // A Real engine not armed for orders may buy nothing, and its eToro-derived charts and plans may not
   // go to a model provider before eToro's clearance, so it sends no planner or Jev call either.
-  function aiPauseReason(): string | null {
+  function aiPauseReason(state?: Pick<DashboardState, 'killSwitch' | 'flatten'>): string | null {
     if (real && !real.ordersArmed) return 'Real order writes are not armed';
-    const switchState = riskEngine.killSwitch();
+    const switchState = state?.killSwitch ?? riskEngine.killSwitch();
     if (switchState.on) return `kill switch on (${switchState.reasons.join('; ')})`;
-    const flattenState = riskEngine.flatten();
+    const flattenState = state?.flatten ?? riskEngine.flatten();
     if (!flattenState.readable) return 'flatten state cannot be read';
     if (flattenState.on) return 'flatten on';
     try { if (riskStore.lossHalted()) return 'drawdown halt'; } catch { return 'loss state cannot be read'; }
@@ -1645,11 +1667,28 @@ export function createTradingService(options: TradingServiceOptions) {
     return view;
   }
 
+  function chartData() {
+    return { fills: journal.fills(40), chartScreens: options.feedPolicy?.source === 'tiingo' ? [] : jevStore.recentChartScreens(40) };
+  }
+
   function getState(): DashboardState {
     const now = nowDate();
+    const { fills, chartScreens } = chartData();
     const today = londonDate(now);
     const loss = riskStore.lossState();
     const killSwitch = riskEngine.killSwitch();
+    const flatten = riskEngine.flatten();
+    const licensed = options.feedPolicy?.source === 'tiingo';
+    const plans = licensed ? options.feedPlanning?.plans : plannerStore;
+    const paused = aiPauseReason({ killSwitch, flatten }) ?? (!plans ? 'licensed feed planning is not ready' : null);
+    const positions = lastAccount?.positions ?? [];
+    const instruments = new Map<InstrumentKey, string>();
+    for (const [id, symbol] of symbolByInstrumentId) instruments.set(broker.key(id), symbol);
+    for (const stock of stocks) {
+      const id = marketStore.instrumentId(stock.symbol);
+      if (id !== null) instruments.set(broker.key(id), stock.symbol);
+    }
+    const at = now.toISOString();
     const dayStartCents = loss.day === today ? loss.dayStartCents : null;
     const equityCents = lastAccount?.equityCents ?? loss.lastCents;
     const pnlCents = equityCents !== null && dayStartCents !== null ? equityCents - dayStartCents : null;
@@ -1674,27 +1713,27 @@ export function createTradingService(options: TradingServiceOptions) {
         pnlCents,
         drawdownHalted: loss.halted,
         dayPaused: loss.pausedDay === today,
-        positions: lastAccount?.positions ?? [],
+        positions,
       },
       killSwitch,
-      flatten: riskEngine.flatten(),
-      aiPausedFor,
+      flatten,
+      aiPausedFor: paused,
+      markets: { uk: inRegularHours('UK', at), us: inRegularHours('US', at) },
       plans: {
+        next: !paused && plans ? nextPlan(plans, now, licensed) : null,
         today,
         times: { uk: planningTime(plannerConfig.schedule, 'UK'), us: planningTime(plannerConfig.schedule, 'US') },
-        uk: options.feedPolicy?.source === 'tiingo' ? null : plannerStore.latestPlan(today, 'uk'),
-        us: options.feedPolicy?.source === 'tiingo' ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
+        uk: licensed ? null : plannerStore.latestPlan(today, 'uk'),
+        us: licensed ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
       },
       jev: {
-        newsScreens: options.feedPolicy?.source === 'tiingo' ? [] : jevStore.recentNewsScreens(40),
-        chartScreens: options.feedPolicy?.source === 'tiingo' ? [] : jevStore.recentChartScreens(40),
+        newsScreens: licensed ? [] : jevStore.recentNewsScreens(40),
+        chartScreens,
         escalationsToday: plannerStore.escalationsOn(today),
         maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
       },
       orders: {
-        unresolved: journal.unresolved(),
-        recentIntents: journal.recent(40),
-        fills: journal.fills(40),
+        ...nameOrders(journal.recent(40), journal.unresolved(), fills, positions, instruments, journal),
         riskEvents: riskStore.events(50),
       },
       spend: {
@@ -1704,6 +1743,7 @@ export function createTradingService(options: TradingServiceOptions) {
       limits: riskConfig,
       schedule: scheduleState(now),
       loopEvents: loopStore.events(40),
+      lastLoopError: loopStore.lastError(),
       real: realState(),
     };
   }
@@ -1718,6 +1758,7 @@ export function createTradingService(options: TradingServiceOptions) {
     setFlatten,
     noteDashboardRefusal,
     getState,
+    chartData,
     decideApproval,
     riskEngine,
   };

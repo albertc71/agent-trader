@@ -247,6 +247,7 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
     haltFile: join(dir, 'HALT'), clock: { now: () => serviceNow.getTime(), sleep: async () => {} }, anthropicApiKey: 'generated-key',
     feedPolicy: { source: 'tiingo', generation: 'generation-a' }, feedPlanning: { store: feed, plans, binding: binding('anthropic-api') }, feedScreens: screens });
   try {
+    assert.deepEqual(service.getState().plans.next, { market: 'us', at: null }, 'Overview shows a licensed plan due now when its market data is ready');
     await service.tick();
     await service.flush();
     serviceNow = now;

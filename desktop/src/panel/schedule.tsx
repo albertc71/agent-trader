@@ -13,7 +13,8 @@ import { Skeleton } from "@/components/ui/skeleton"
 import type { DecisionSchedule, ScheduleReview } from "../../../src/schedule/config.ts"
 import { request, type ScheduleFile, type TraderState } from "./model"
 import { usePanel } from "./panel-state"
-import { DataTable, Mono, Section } from "./parts"
+import { DataTable, Mono, Section, Term } from "./parts"
+import { venueName } from "./words"
 
 const ZONES: Array<[string, string]> = [
   ["market", "Each market's own time"],
@@ -131,8 +132,8 @@ export function Schedule({ t }: { t: TraderState }) {
       </Section>
       <Section title="On every 30-second check, whatever the schedule" testId="schedule-always">
         <ul className="list-disc pl-5 text-xs leading-6">
-          <li>Reconciliation with eToro, the kill switch, flatten and the drawdown halt.</li>
-          <li>News and filing screens, early exits on contradicting news, and eToro's own stop and target on each position.</li>
+          <li><Term name="Reconciliation" /> with {venueName(t.engine.venue)}, the <Term name="Kill switch" />, Flatten and the drawdown halt.</li>
+          <li><Term name="Jev news and filing screens" />, early exits on contradicting news, and {venueName(t.engine.venue)}'s own stop and target on each position.</li>
           <li>Brakes on every order: one order per stock an hour, no buy within 4 hours of a close, no buys for the rest of a day with three stop-loss exits, and no own close within 60 minutes of the open.</li>
         </ul>
       </Section>

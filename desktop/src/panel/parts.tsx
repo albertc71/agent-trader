@@ -3,8 +3,16 @@ import * as React from "react"
 
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+
+import { filterRows, type Filter } from "./filter"
+import { builtFromTitle, terms } from "./words"
+
+export function Term({ name, lowercase }: { name: keyof typeof terms; lowercase?: boolean }) {
+  return <span title={name}>{lowercase ? terms[name].toLowerCase() : terms[name]}</span>
+}
 
 // A section's small upper-case heading, as Packdeck's Cap.
 export function Cap({ children, className = "" }: { children: React.ReactNode; className?: string }) {
@@ -33,7 +41,7 @@ export function Metric({ label, value, sub, tone, testId }: { label: string; val
   )
 }
 
-export function Section({ title, description, action, children, testId }: { title: string; description?: React.ReactNode; action?: React.ReactNode; children: React.ReactNode; testId?: string }) {
+export function Section({ title, description, action, children, testId }: { title: React.ReactNode; description?: React.ReactNode; action?: React.ReactNode; children: React.ReactNode; testId?: string }) {
   return (
     <Card size="sm" data-testid={testId} className="min-w-0">
       <CardHeader>
@@ -41,30 +49,76 @@ export function Section({ title, description, action, children, testId }: { titl
         {description ? <CardDescription>{description}</CardDescription> : null}
         {action ? <CardAction>{action}</CardAction> : null}
       </CardHeader>
-      <CardContent className="min-w-0">{children}</CardContent>
+      <CardContent className="@container min-w-0 [overflow-wrap:anywhere]">{children}</CardContent>
     </Card>
   )
 }
 
-export function DataTable<Row>({ label, columns, rows, empty, cells }: {
+const all: Filter = { stock: "", kind: "" }
+const prose = new Set(["Thesis", "Entry", "Headline", "Summary", "Detail", "Why", "Limit", "Gate"])
+
+function FilterSelect({ label, allLabel, value, values, words, onChange }: {
+  allLabel: string
+  label: string
+  value: string
+  values: (string | null)[]
+  words?: Record<string, string>
+  onChange: (value: string) => void
+}) {
+  const options = new Set([...values, value].filter((v): v is string => !!v))
+  return (
+    <NativeSelect size="sm" aria-label={label} value={value} title={value || undefined} onChange={event => onChange(event.target.value)}>
+      <NativeSelectOption value="">{allLabel}</NativeSelectOption>
+      {[...options].sort().map(option => <NativeSelectOption key={option} value={option} title={option}>{words?.[option] ?? option}</NativeSelectOption>)}
+    </NativeSelect>
+  )
+}
+
+export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind, kinds, kindLabel = "kind" }: {
   label: string
   columns: string[]
   rows: Row[]
-  empty: string
+  empty: React.ReactNode
   cells: (row: Row) => React.ReactNode[]
+  stock?: (row: Row) => string | null
+  kind?: (row: Row) => string
+  kinds?: Record<string, string>
+  kindLabel?: "kind" | "rating"
 }) {
-  if (!rows.length) return <p className="empty rounded-lg bg-muted px-3 py-2 text-xs text-muted-foreground">{empty}</p>
+  const [filter, setFilter] = React.useState(all)
+  const filtered = filter.stock || filter.kind
+  const matches = stock && filtered ? filterRows(rows, filter, stock, kind) : rows
+  const headings = columns.map(name => Object.hasOwn(terms, name) ? <span title={name === "Code / config" ? builtFromTitle : name}>{terms[name as keyof typeof terms]}</span> : name)
+  const wide = columns.length > 5
   return (
-    <Table aria-label={label}>
-      <TableHeader>
-        <TableRow>{columns.map((column) => <TableHead key={column}>{column}</TableHead>)}</TableRow>
-      </TableHeader>
-      <TableBody>
-        {rows.map((row, index) => (
-          <TableRow key={index}>{cells(row).map((cell, column) => <TableCell key={column} className="max-w-[360px] truncate">{cell}</TableCell>)}</TableRow>
-        ))}
-      </TableBody>
-    </Table>
+    <>
+      {stock && (rows.length > 0 || filtered) ? (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <FilterSelect label={`${label} stock`} allLabel="All stocks" values={rows.map(stock)} value={filter.stock} onChange={stock => setFilter({ ...filter, stock })} />
+          {kind && <FilterSelect label={`${label} ${kindLabel}`} allLabel={`All ${kindLabel}s`} values={rows.map(kind)} words={kinds} value={filter.kind} onChange={kind => setFilter({ ...filter, kind })} />}
+          {filtered && <Button size="sm" variant="outline" onClick={() => setFilter(all)}>Clear filters</Button>}
+        </div>
+      ) : null}
+      {!matches.length ? <p className="empty rounded-lg bg-muted px-3 py-2 text-xs text-muted-foreground">{filtered ? "No rows match" : empty}</p> : (
+        <Table aria-label={label} className={wide ? "text-[13px] @max-[48rem]:block" : ""}>
+          <TableHeader className={wide ? "@max-[48rem]:sr-only" : ""}>
+            <TableRow>{headings.map((heading, i) => <TableHead key={i} className="px-1.5 whitespace-normal [overflow-wrap:normal]">{heading}</TableHead>)}</TableRow>
+          </TableHeader>
+          <TableBody className={wide ? "@max-[48rem]:block" : ""}>
+            {matches.map((row, index) => (
+              <TableRow key={index} className={wide ? "@max-[48rem]:grid @max-[48rem]:grid-cols-3" : ""}>
+                {cells(row).map((cell, i) => (
+                  <TableCell key={i} className={prose.has(columns[i]) ? "col-span-full min-w-28 px-1.5 break-words whitespace-normal [overflow-wrap:anywhere]!" : "px-1.5"}>
+                    {wide && <span data-column-label="" className="hidden text-xs whitespace-normal text-muted-foreground [overflow-wrap:normal] @max-[48rem]:block">{headings[i]}</span>}
+                    {cell}
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </>
   )
 }
 

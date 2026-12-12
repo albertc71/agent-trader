@@ -11,8 +11,10 @@ import { runSessionPlan } from './agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from './config.ts';
 import type { PlannerConfig } from './config.ts';
 import { openPlannerStore } from './store.ts';
-import { dueScheduledMarkets, scheduledPlansDue } from './scheduler.ts';
+import { dueScheduledMarkets, nextScheduledPlan, scheduledPlansDue } from './scheduler.ts';
 import { seedScheduledPlan } from './test-plans.ts';
+import { TIINGO_PRODUCTS } from '../market/clearance.ts';
+import { scheduledFeedState } from '../market/feed-plan-schedule.ts';
 import { londonDate } from '../risk/store.ts';
 import { decisionAhead } from '../schedule/config.ts';
 import { parseCron } from '../schedule/cron.ts';
@@ -348,7 +350,75 @@ test('Spec catch-up: under a cron decision schedule a catch-up waits for a decis
     assert.deepEqual(dueScheduledMarkets(store, config, new Date('2026-12-09T15:30:00.000Z'), ahead), ['us']);
     // A decision at the very moment is not ahead: at 20:00 London New York's last fire is now, not next.
     assert.deepEqual(dueScheduledMarkets(store, config, new Date('2026-12-09T20:00:00.000Z'), ahead), []);
+    assert.deepEqual(nextScheduledPlan(store, config, new Date('2026-12-09T19:59:00Z'), { decisionAhead: ahead }), { market: 'us', at: null });
+    assert.deepEqual(nextScheduledPlan(store, config, new Date('2026-12-09T20:00:00Z'), { decisionAhead: ahead }), { market: 'uk', at: '2026-12-10T07:30:00.000Z' });
     // In its own window a plan is due whatever the decisions.
     assert.deepEqual(dueScheduledMarkets(store, config, new Date('2026-12-09T07:35:00.000Z'), () => false), ['uk']);
+  });
+});
+
+// Intent: the status line must name the time the scheduler will really plan, even when the markets change clocks on different days.
+test('the next plan agrees with every half hour of the 2026–2028 schedule', async () => {
+  await withStore(store => {
+    const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
+    const start = Date.UTC(2026, 0, 1);
+    const end = Date.UTC(2029, 0, 1);
+    const step = 30 * 60_000;
+    for (const config of [shipped, withUsWindow(shipped, 'Europe/London', '14:00')]) {
+      let next: { market: string; at: string } | undefined;
+      for (let ms = end + 7 * DAY_MS; ms >= start; ms -= step) {
+        const at = new Date(ms);
+        const due = scheduledPlansDue(store, config, at);
+        const window = due.find(plan => !plan.catchUp);
+        if (window) next = { market: window.market, at: at.toISOString() };
+        if (ms >= end) continue;
+        const expected = due.length ? { market: due[0].market, at: null } : next;
+        assert.deepEqual(nextScheduledPlan(store, config, at), expected, `${config.schedule.timeZone} ${at.toISOString()}`);
+      }
+    }
+  });
+});
+
+test('Overview distinguishes a future window, a plan due now and a saved plan', async () => {
+  await withStore(store => {
+    const config = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
+    const next = (at: string) => nextScheduledPlan(store, config, new Date(at));
+    assert.deepEqual(next('2026-12-08T07:29:59.999Z'), { market: 'uk', at: '2026-12-08T07:30:00.000Z' });
+    assert.deepEqual(next('2026-12-08T07:30:00Z'), { market: 'uk', at: null });
+    assert.deepEqual(next('2026-12-08T07:45:00Z'), { market: 'uk', at: null });
+    assert.deepEqual(next('2026-12-08T08:10:00Z'), { market: 'uk', at: null });
+    seedScheduledPlan(store, 'uk', '2026-12-08');
+    assert.deepEqual(next('2026-12-08T08:10:00Z'), { market: 'us', at: '2026-12-08T14:00:00.000Z' });
+    seedScheduledPlan(store, 'us', '2026-12-08');
+    assert.deepEqual(next('2026-12-08T14:10:00Z'), { market: 'uk', at: '2026-12-09T07:30:00.000Z' });
+
+    // An 18:50 New York window spans two London dates with separate saved plans.
+    const late = withUsWindow(config, 'market', '18:50');
+    assert.deepEqual(nextScheduledPlan(store, late, new Date('2026-12-08T23:55:00Z')), { market: 'us', at: '2026-12-09T00:00:00.000Z' });
+    assert.deepEqual(nextScheduledPlan(store, late, new Date('2026-12-09T00:05:00Z')), { market: 'us', at: null });
+  });
+});
+
+test('licensed windows follow New York and only a matching scheduled feed plan settles the London date', async () => {
+  await withStore(store => {
+    const config = withUsWindow(loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), 'Europe/London', '00:00');
+    const feed = (at: Date) => scheduledFeedState(config, at, store, 'active', ['AAPL']);
+    const next = (at: string) => nextScheduledPlan(store, config, new Date(at), { feed });
+    // Monday in London is still Sunday in New York. Saturday in London is still Friday there.
+    assert.deepEqual(next('2026-12-07T00:10:00Z'), { market: 'us', at: '2026-12-08T00:00:00.000Z' });
+    assert.deepEqual(next('2026-12-07T00:40:00Z'), { market: 'us', at: null });
+    assert.deepEqual(next('2026-12-11T23:59:00Z'), { market: 'us', at: '2026-12-12T00:00:00.000Z' });
+    seedScheduledPlan(store, 'us', '2026-12-08');
+    const base = store.latestPlan('2026-12-08', 'us')!;
+    const plan = { ...base, generatedAt: '2026-12-08T00:01:00Z',
+      marketProvenance: { source: 'tiingo', generation: 'active', datasets: ['daily-bars', 'five-minute-bars', 'latest-price', 'company-news'], products: TIINGO_PRODUCTS } } as const;
+    const stocks = { AAPL: { symbol: 'AAPL', rating: 'Hold', conviction: 0.5, thesis: 'Hold', entryCondition: 'none', invalidation: '', positionSharePct: 0 } } as const;
+    store.savePlan(plan);
+    store.savePlan({ ...plan, stocks, trigger: 'manual' });
+    store.savePlan({ ...plan, stocks, marketProvenance: { ...plan.marketProvenance, generation: 'other' } });
+    assert.deepEqual(next('2026-12-08T00:10:00Z'), { market: 'us', at: null });
+    store.savePlan({ ...plan, stocks });
+    assert.deepEqual(next('2026-12-08T00:00:00Z'), { market: 'us', at: null });
+    assert.deepEqual(next('2026-12-08T00:10:00Z'), { market: 'us', at: '2026-12-09T00:00:00.000Z' });
   });
 });

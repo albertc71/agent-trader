@@ -912,7 +912,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     const guard = () => { checks(); inTime(); };
     const intent = await submitApproved(approval, notSent => journal.submitClose({
       close: (positionId: number, instrument: InstrumentKey, requestId: string) => markNotSent(notSent, () => broker.close(positionId, instrument, requestId, guard)),
-    }, position.positionId, position.instrument!));
+    }, position.positionId, position.instrument!, position.symbol));
     return { approved: true as const, intent };
   }
 

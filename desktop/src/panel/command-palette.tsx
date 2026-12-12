@@ -10,10 +10,12 @@ import { Kbd } from "@/components/ui/kbd"
 import { stopped } from "./model"
 import { usePanel } from "./panel-state"
 import { SCREENS } from "./shell"
+import { terms } from "./words"
 
 type PaletteItem = {
   id: string
   title: string
+  hint?: string
   subtitle: string
   badge: string
   icon: React.ReactNode
@@ -51,15 +53,15 @@ function CommandPaletteDialog() {
   if (trader && ui.busy === null) {
     if (!trader.killSwitch.on && !trader.flatten.on) items.push({ id: "flatten", title: "Flatten", subtitle: trader.engine.environment === "real" ? "Cancel this engine's resting orders and close the positions it opened" : "Cancel resting orders and close every Demo position", badge: "Control", icon: icon(TrendingDownIcon), run: () => set({ paletteOpen: false, flattenOpen: true, error: null }) })
     if (stopped(trader)) items.push({ id: "resume", title: "Resume", subtitle: "Turn HALT and Flatten off after typing RESUME", badge: "Control", icon: icon(PlayIcon), run: () => set({ paletteOpen: false, resumeOpen: true, error: null }) })
-    items.push({ id: "tick", title: "Run tick", subtitle: "Run one loop tick now", badge: "Control", icon: icon(PlayIcon), run: () => { close(); actions.tick() } })
+    items.push({ id: "tick", title: terms["Run tick"], hint: "Run tick", subtitle: "Check the account and markets now", badge: "Control", icon: icon(PlayIcon), run: () => { close(); actions.tick() } })
     items.push({ id: "restart", title: "Restart engine", subtitle: "Stop the engine and start it with the saved settings", badge: "Control", icon: icon(RotateCcwIcon), run: () => { close(); actions.restart() } })
   }
-  for (const [view, name, Icon, sub] of SCREENS) {
-    items.push({ id: `view:${view}`, title: name, subtitle: sub, badge: "Screen", icon: icon(Icon as React.ComponentType<{ className?: string }>), run: () => actions.go(view) })
+  for (const [view, name, Icon, sub, hint] of SCREENS) {
+    items.push({ id: `view:${view}`, title: name, subtitle: sub, hint, badge: "Screen", icon: icon(Icon as React.ComponentType<{ className?: string }>), run: () => actions.go(view) })
   }
 
   const q = query.trim().toLowerCase()
-  const results = q ? items.filter((item) => `${item.title} ${item.subtitle}`.toLowerCase().includes(q)) : items
+  const results = q ? items.filter((item) => `${item.title} ${item.subtitle} ${item.hint ?? ""}`.toLowerCase().includes(q)) : items
   const clampedIndex = activeIndex >= results.length ? 0 : activeIndex
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
@@ -99,7 +101,7 @@ function CommandPaletteDialog() {
         </div>
         <ul role="listbox" aria-label="Command palette results" className="m-0 max-h-[360px] list-none overflow-auto p-1.5">
           {results.length ? results.map((item, idx) => (
-            <li key={item.id} role="option" aria-selected={idx === clampedIndex} data-command={item.id}>
+            <li key={item.id} role="option" aria-selected={idx === clampedIndex} data-command={item.id} title={item.hint}>
               <button
                 type="button"
                 onMouseEnter={() => setActiveIndex(idx)}

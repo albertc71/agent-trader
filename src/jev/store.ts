@@ -231,7 +231,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null) {
       tickerForward: row.ticker_forward as string,
       tickerReversed: row.ticker_reversed as string,
       material: row.material as number,
-      direction: row.direction as string,
+      direction: row.direction as NewsScreenResult['direction'],
       contradicts: row.contradicts as number,
       promo: row.promo as number,
       escalate: row.escalate as number,

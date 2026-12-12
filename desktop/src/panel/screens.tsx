@@ -13,22 +13,51 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import type { SessionPlan } from "../../../src/planner/schema.ts"
 import { PriceChart } from "./chart"
-import { fixed, microsUsd, request, signedUsd, time, usd, type Routes, type TraderState } from "./model"
-import { usePanel } from "./panel-state"
+import { displayStatus, engineStatus, fixed, microsUsd, planTime, request, signedUsd, time, usd, type Routes, type TraderState, type View } from "./model"
+import { usePanel, useDestination, type ErrorLink } from "./panel-state"
 import { Schedule } from "./schedule"
-import { Cap, DataTable, Metric, Mono, Section } from "./parts"
+import { Cap, DataTable, Metric, Mono, Section, Term } from "./parts"
+import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, planProgress, riskKinds, roleName, terms, triggers, venueName } from "./words"
 
-function Screen({ id, children }: { id: string; children: React.ReactNode }) {
-  return <div id={`screen-${id}`} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px] *:shrink-0">{children}</div>
+function Screen({ id, active = true, children }: { id: View | "loading"; active?: boolean; children: React.ReactNode }) {
+  return <div hidden={!active} id={active ? `screen-${id}` : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px] *:shrink-0">{children}</div>
 }
 
 const grid = "grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-3"
 
-function Overview({ t }: { t: TraderState }) {
+function StatusLine({ t, go, engineError }: ScreenProps) {
+  const { markets, plans, status, aiPausedFor } = t
+  const last = t.lastLoopError
+  const error = status.lastError ? { message: status.lastError, title: status.lastError } : last && {
+    message: `${time(last.at, true)} · ${activitySummary(last)}`, title: last.summary, detail: last.detail, symbol: last.symbol,
+  }
+  const running = engineStatus(t, engineError) === "Running"
+  const progress = plans.next?.status && planProgress[plans.next.status]
+  return (
+    <div data-testid="status-line" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs [overflow-wrap:anywhere]">
+      <strong>{displayStatus(t, engineError)}</strong>
+      <span>London {markets.uk ? "open" : "closed"} · New York {markets.us ? "open" : "closed"}</span>
+      {aiPausedFor ? <span title={aiPausedFor}>AI planner paused · {pauseReason(aiPausedFor)}</span> : running && plans.next ? (
+        <span title={progress?.title ?? "Scheduled plan · London time"}>Next plan: {plans.next.market.toUpperCase()}, {progress?.text ?? (plans.next.at ? planTime(plans.next.at) : "due now")}</span>
+      ) : null}
+      {error ? (
+        <button title={error.title} className="text-left font-semibold text-destructive-foreground underline underline-offset-2" onClick={() => {
+          go("activity", error)
+          document.getElementById("screen-activity")?.scrollTo(0, 0)
+        }}>Last error: {error.message}</button>
+      ) : <span className="text-muted-foreground">No errors</span>}
+    </div>
+  )
+}
+
+type ScreenProps = { t: TraderState; go: (view: View, linkedError?: ErrorLink) => void; engineError: string | null }
+
+function Overview({ t, go, engineError }: ScreenProps) {
   const a = t.account
   const spendUsd = t.spend.dayMicros / 1e6
   return (
-    <Screen id="overview">
+    <>
+      <StatusLine t={t} go={go} engineError={engineError} />
       <div className={grid}>
         <Metric testId="equity" label="Equity" value={usd(a.equityCents)} sub={`Cash ${usd(a.cashCents)} · day start ${usd(a.dayStartCents)}`} />
         <Metric testId="pnl" label="Day P&L" value={signedUsd(a.pnlCents)} tone={a.pnlCents == null ? undefined : a.pnlCents >= 0 ? "good" : "bad"} sub={`Peak ${usd(a.peakCents)}${a.drawdownHalted ? " · drawdown halt" : a.dayPaused ? " · day paused" : ""}`} />
@@ -38,28 +67,32 @@ function Overview({ t }: { t: TraderState }) {
           value={microsUsd(t.spend.dayMicros)}
           sub={<div className="flex flex-col gap-1.5"><span>of the US${t.spend.capUsd.toFixed(2)} daily cap</span><Progress value={Math.min(100, (spendUsd / t.spend.capUsd) * 100)} aria-label="AI spend against the daily cap" /></div>}
         />
-        <Metric testId="positions-count" label="Positions" value={`${a.positions.length} / ${t.limits.maxPositions}`} sub={`Unresolved orders ${t.orders.unresolved.length} · Jev escalations ${t.jev.escalationsToday} / ${t.jev.maxEscalationsPerDay}`} />
+        <Metric testId="positions-count" label="Positions" value={`${a.positions.length} / ${t.limits.maxPositions}`} sub={<><Term name="Unresolved" /> {t.orders.unresolved.length} · <Term name="Jev escalations" /> {t.jev.escalationsToday} / {t.jev.maxEscalationsPerDay}</>} />
       </div>
-      <Section title="Open positions" description={`On ${t.engine.venue}${t.engine.recorded ? ", recorded answers" : ""} · as of ${time(a.at, true)}`} testId="positions">
+      <Section title="Open positions" description={`On ${venueName(t.engine.venue)}${t.engine.recorded ? ", recorded answers" : ""} · as of ${time(a.at, true)}`} testId="positions">
         <DataTable
           label="Open positions"
           columns={["Position", "Stock", "Units", "Open", "Price", "Stop", "Target", "Value"]}
           rows={a.positions}
           empty="No open positions."
-          cells={(p) => [<Mono>{p.positionId}</Mono>, <Mono>{p.symbol}</Mono>, p.units ?? "--", p.openRate ?? "--", p.currentPrice ?? "--", p.stopLossRate ?? "--", p.takeProfitRate ?? "--", usd(p.valueCents)]}
+          cells={p => [
+            <Mono>{p.positionId}</Mono>,
+            <span title={p.instrument ?? `position:${p.positionId}`}><Mono>{p.symbol === "UNKNOWN" || p.symbol.startsWith("ID:") ? "Unknown stock" : p.symbol}</Mono></span>,
+            p.units ?? "--", p.openRate ?? "--", p.currentPrice ?? "--", p.stopLossRate ?? "--", p.takeProfitRate ?? "--", usd(p.valueCents),
+          ]}
         />
       </Section>
       <Section title="Engine" testId="engine">
-        <div className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-xs">
-          <span className="text-muted-foreground">Status</span><span>{t.status.running ? "Running" : "Stopped"}{t.status.lastError ? ` · last error: ${t.status.lastError}` : ""}</span>
+        <div className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs [overflow-wrap:anywhere]">
+          <span className="text-muted-foreground">Status</span><span>{engineStatus(t, engineError)}</span>
           <span className="text-muted-foreground">Started</span><span>{time(t.status.startedAt, true)}</span>
-          <span className="text-muted-foreground">Last tick</span><span id="last-tick">{time(t.status.lastTickAt, true)}</span>
-          <span className="text-muted-foreground">Last reconcile</span><span>{time(t.status.lastReconcileAt, true)}</span>
+          <span className="text-muted-foreground"><Term name="Last tick" /></span><span id="last-tick">{time(t.status.lastTickAt, true)}</span>
+          <span className="text-muted-foreground"><Term name="Last reconcile" /></span><span>{time(t.status.lastReconcileAt, true)}</span>
           <span className="text-muted-foreground">Data folder</span><Mono>{t.engine.dataDir}</Mono>
-          <span className="text-muted-foreground">Planner and Jev</span><span>{t.aiPausedFor ? `Paused: ${t.aiPausedFor}` : "Running"}</span>
+          <span className="text-muted-foreground"><Term name="Planner and Jev" /></span><span>{t.aiPausedFor ? <span title={t.aiPausedFor}>Paused · {pauseReason(t.aiPausedFor)}</span> : "Running"}</span>
         </div>
       </Section>
-    </Screen>
+    </>
   )
 }
 
@@ -69,106 +102,138 @@ function PlanCard({ label, plan }: { label: string; plan: SessionPlan | null }) 
       title={label}
       testId={`plan-${label.slice(0, 2).toLowerCase()}`}
       description={plan ? plan.marketView : "No plan for today yet."}
-      action={plan ? <Badge variant="brand">{plan.mode} · {plan.trigger}</Badge> : undefined}
+      action={plan ? <Badge variant="brand"><span title={plan.mode}>{modes[plan.mode]}</span> · <span title={plan.trigger}>{triggers[plan.trigger]}</span></Badge> : undefined}
     >
-      {plan ? (
-        <div className="flex flex-col gap-2">
-          <DataTable
-            label={`${label} stocks`}
-            columns={["Stock", "Rating", "Conviction", "Entry", "Share", "Thesis"]}
-            rows={Object.values(plan.stocks)}
-            empty="The plan names no stocks."
-            cells={(s) => [<Mono>{s.symbol}</Mono>, s.rating, fixed(s.conviction), <Mono>{s.entryCondition}</Mono>, `${s.positionSharePct}%`, s.thesis]}
-          />
-          {plan.noTradeReasons.length ? <p className="text-xs text-muted-foreground">No trade: {plan.noTradeReasons.join("; ")}</p> : null}
-          <p className="text-xs text-muted-foreground">Generated {time(plan.generatedAt, true)} · {plan.usage.calls} calls · {microsUsd(plan.usage.costMicros)}</p>
-        </div>
-      ) : null}
+      <div hidden={!plan} className="flex flex-col gap-2">
+        <DataTable
+          label={`${label} stocks`}
+          columns={["Stock", "Rating", "Conviction", "Entry", "Share", "Thesis"]}
+          rows={plan ? Object.values(plan.stocks) : []}
+          stock={s => s.symbol}
+          kind={s => s.rating}
+          kindLabel="rating"
+          empty="The plan names no stocks."
+          cells={(s) => [<Mono>{s.symbol}</Mono>, s.rating, fixed(s.conviction), <span title={s.entryCondition}>{entries[s.entryCondition]}</span>, `${s.positionSharePct}%`, s.thesis]}
+        />
+        {plan?.noTradeReasons.length ? <p className="text-xs text-muted-foreground">No trade: {plan.noTradeReasons.join("; ")}</p> : null}
+        {plan && <p className="text-xs text-muted-foreground">Generated {time(plan.generatedAt, true)} · {plan.usage.calls} calls · {microsUsd(plan.usage.costMicros)}</p>}
+      </div>
     </Section>
   )
 }
 
 function Plans({ t }: { t: TraderState }) {
   return (
-    <Screen id="plans">
+    <>
       <Cap>Plans for {t.plans.today}</Cap>
       <PlanCard label="UK session" plan={t.plans.uk} />
       <PlanCard label="US session" plan={t.plans.us} />
-    </Screen>
+    </>
   )
 }
 
+const orderStock = (row: { symbol: string | null }) => row.symbol ?? "Unknown stock"
+
 function Orders({ t }: { t: TraderState }) {
-  const intents = (rows: TraderState["orders"]["recentIntents"], label: string, empty: string) => (
+  const intents = (rows: TraderState["orders"]["recentIntents"], label: string, empty: React.ReactNode) => (
     <DataTable
       label={label}
-      columns={["Kind", "Subject", "State", "Order", "Updated", "Detail"]}
+      columns={["Kind", "Stock", "State", "Order", "Updated", "Detail"]}
       rows={rows}
+      stock={orderStock}
+      kind={i => i.kind}
+      kinds={orderKinds}
       empty={empty}
-      cells={(i) => [i.kind, <Mono>{i.subject}</Mono>, <Badge variant="secondary">{i.state}</Badge>, <Mono>{i.orderId ?? "--"}</Mono>, time(i.updatedAt, true), i.detail ?? ""]}
+      cells={i => [
+        <span title={i.kind}>{orderKinds[i.kind]}</span>,
+        <span title={i.subject}><Mono>{orderStock(i)}</Mono></span>,
+        <Badge title={i.state} className="h-auto whitespace-normal" variant={
+          i.state === "rejected" || i.state === "refused" ? "destructive" :
+          i.state === "unknown" || i.state === "terminal-partial" ? "warning" : "secondary"
+        }>{orderStates[i.state]}</Badge>,
+        <Mono>{i.orderId ?? "--"}</Mono>, time(i.updatedAt, true), i.detail ?? "",
+      ]}
     />
   )
   return (
-    <Screen id="orders">
-      <Tabs defaultValue="journal">
-        <TabsList>
-          <TabsTrigger value="journal">Journal</TabsTrigger>
-          <TabsTrigger value="fills">Fills</TabsTrigger>
-          <TabsTrigger value="unresolved">Unresolved ({t.orders.unresolved.length})</TabsTrigger>
-        </TabsList>
-        <TabsContent value="journal">
-          <Section title="Order journal" description="The newest 40 intents">{intents(t.orders.recentIntents, "Order journal", "No order intents recorded yet.")}</Section>
-        </TabsContent>
-        <TabsContent value="fills">
-          <Section title="Fills, slippage and realized P&L" testId="fills">
-            <DataTable
-              label="Fills"
-              columns={["Time", "Kind", "Stock", "Units", "Price", "Slippage", "P&L", "Why", "Code / config"]}
-              rows={t.orders.fills}
-              empty="No fills recorded yet."
-              cells={(f) => [
-                time(f.executedAt, true), f.kind, <Mono>{f.symbol ?? "--"}</Mono>, f.units, f.price,
-                f.slippageBps == null ? "--" : `${f.slippageBps.toFixed(2)} bps`,
-                f.realizedPnlCents == null ? "--" : signedUsd(f.realizedPnlCents),
-                f.kind === "open" ? `${f.entryCondition ?? "--"}${f.conviction == null ? "" : ` · conv ${f.conviction.toFixed(2)}`}` : (f.exitReason ?? "--"),
-                <Mono>{`${(f.gitHead ?? "--").slice(0, 8)} / ${(f.riskConfigSha256 ?? "--").slice(0, 8)}`}</Mono>,
-              ]}
-            />
-          </Section>
-        </TabsContent>
-        <TabsContent value="unresolved">
-          <Section title="Unresolved orders" description="Orders still waiting for the venue's answer">{intents(t.orders.unresolved, "Unresolved orders", "No unresolved orders.")}</Section>
-        </TabsContent>
-      </Tabs>
-    </Screen>
+    <Tabs defaultValue="journal" className="min-w-0">
+      <TabsList>
+        <TabsTrigger value="journal" title="Order journal">{terms["Order journal"]}</TabsTrigger>
+        <TabsTrigger value="fills">Fills</TabsTrigger>
+        <TabsTrigger value="unresolved" title="Unresolved">{terms.Unresolved} ({t.orders.unresolved.length})</TabsTrigger>
+      </TabsList>
+      <TabsContent value="journal" keepMounted>
+        <Section title={<Term name="Order journal" />} description={<>The newest 40 <Term name="intents" /></>}>
+          {intents(t.orders.recentIntents, terms["Order journal"], <Term name="No order intents recorded yet." />)}
+        </Section>
+      </TabsContent>
+      <TabsContent value="fills" keepMounted>
+        <Section title={<>Fills, <Term name="Slippage" lowercase /> and realized P&amp;L</>} testId="fills">
+          <DataTable
+            label="Fills"
+            columns={["Time", "Kind", "Stock", "Units", "Price", "Slippage", "P&L", "Why", "Code / config"]}
+            rows={t.orders.fills}
+            stock={orderStock}
+            kind={f => f.kind}
+            kinds={orderKinds}
+            empty="No fills recorded yet."
+            cells={f => [
+              time(f.executedAt, true), <span title={f.kind}>{orderKinds[f.kind]}</span>,
+              <span title={f.kind === "open" ? `instrument:${f.instrument}` : `position:${f.positionId}`}><Mono>{orderStock(f)}</Mono></span>,
+              f.units, f.price,
+              f.slippageBps == null ? "--" : <span title={bpsTitle}>{f.slippageBps.toFixed(2)} bps</span>,
+              f.realizedPnlCents == null ? "--" : signedUsd(f.realizedPnlCents),
+              f.kind === "open" ? <>
+                {reason(entries, f.entryCondition)}
+                {f.conviction != null && <> · <Term name="Conviction" /> {fixed(f.conviction)}</>}
+              </> : reason(exits, f.exitReason),
+              <span title={`Git commit: ${f.gitHead ?? "--"} · Risk configuration SHA-256: ${f.riskConfigSha256 ?? "--"}`}>
+                <Mono>{`${(f.gitHead ?? "--").slice(0, 8)} / ${(f.riskConfigSha256 ?? "--").slice(0, 8)}`}</Mono>
+              </span>,
+            ]}
+          />
+        </Section>
+      </TabsContent>
+      <TabsContent value="unresolved" keepMounted>
+        <Section title={<Term name="Unresolved" />}>{intents(t.orders.unresolved, terms.Unresolved, <Term name="No unresolved orders." />)}</Section>
+      </TabsContent>
+    </Tabs>
   )
+}
+
+function reason(words: Record<string, string>, value: string | null) {
+  return value ? <span title={value}>{words[value] ?? value}</span> : "--"
 }
 
 function Signals({ t }: { t: TraderState }) {
   return (
-    <Screen id="signals">
-      <Section title="Five-minute chart" description="Stored bars with fills and Jev chart screens" testId="chart-section">
-        <PriceChart />
+    <>
+      <Section title="Five-minute chart" description={<>Stored bars with fills and <Term name="Jev chart screens" lowercase /></>} testId="chart-section">
+        <PriceChart tick={t.status.lastTickAt} />
       </Section>
-      <Section title="Jev news screens" testId="jev-news">
+      <Section title={<Term name="Jev news screens" />} testId="jev-news">
         <DataTable
-          label="Jev news screens"
+          label={terms["Jev news screens"]}
           columns={["Time", "Stock", "Direction", "Material", "Contradicts", "Escalate", "Headline"]}
           rows={t.jev.newsScreens}
-          empty="No Jev news screens recorded yet."
-          cells={(n) => [time(n.screenedAt, true), <Mono>{n.symbol}</Mono>, n.direction, fixed(n.material), fixed(n.contradicts), fixed(n.escalate), n.headline]}
+          stock={n => n.symbol}
+          kind={n => n.direction}
+          kinds={directions}
+          empty={<Term name="No Jev news screens recorded yet." />}
+          cells={n => [time(n.screenedAt, true), <Mono>{n.symbol}</Mono>, <span title={n.direction}>{directions[n.direction]}</span>, fixed(n.material), fixed(n.contradicts), fixed(n.escalate), n.headline]}
         />
       </Section>
-      <Section title="Jev chart screens" testId="jev-chart">
+      <Section title={<Term name="Jev chart screens" />} testId="jev-chart">
         <DataTable
-          label="Jev chart screens"
+          label={terms["Jev chart screens"]}
           columns={["Time", "Stock", "Entry match", "Invalidated", "Cost"]}
           rows={t.jev.chartScreens}
-          empty="No Jev chart screens recorded yet."
-          cells={(c) => [time(c.screenedAt, true), <Mono>{c.symbol}</Mono>, fixed(c.entryMatch), fixed(c.invalidated), microsUsd(c.costMicros)]}
+          stock={c => c.symbol}
+          empty={<Term name="No Jev chart screens recorded yet." />}
+          cells={c => [time(c.screenedAt, true), <Mono>{c.symbol}</Mono>, fixed(c.entryMatch), fixed(c.invalidated), microsUsd(c.costMicros)]}
         />
       </Section>
-    </Screen>
+    </>
   )
 }
 
@@ -210,7 +275,7 @@ function Models({ t }: { t: TraderState }) {
     <Screen id="models">
       <Section
         title="Planner"
-        description={`The engine runs in ${running} mode${mode !== running ? `; ${mode} applies after a restart` : ""}.`}
+        description={<>Current mode · <span title={running}>{modes[running]}</span>{mode !== running && <> · <span title={mode}>{modeName(mode)}</span> applies after saving and restarting</>}</>}
         action={
           <div className="flex gap-1.5">
             <Button id="routes-save" disabled={ui.busy !== null} onClick={() => void save()}><SaveIcon data-icon="inline-start" />Save</Button>
@@ -220,18 +285,18 @@ function Models({ t }: { t: TraderState }) {
       >
         <div className="flex items-center gap-2">
           <label htmlFor="planner-mode" className="text-xs text-muted-foreground">Planner mode</label>
-          <NativeSelect id="planner-mode" size="sm" value={mode} onChange={(event) => setMode(event.target.value)}>
-            {routes.modes.map((m) => <NativeSelectOption key={m} value={m}>{m}</NativeSelectOption>)}
+          <NativeSelect id="planner-mode" size="sm" title={mode} value={mode} onChange={(event) => setMode(event.target.value)}>
+            {routes.modes.map((m) => <NativeSelectOption key={m} value={m} title={m}>{modeName(m)}</NativeSelectOption>)}
           </NativeSelect>
         </div>
       </Section>
-      <Section title="Role routes" description="config/llm.json, used in providers mode. Risk limits and the AI spend cap are not editable here." testId="routes">
+      <Section title="Role routes" description={<><span title="providers">{modes.providers}</span> uses config/llm.json. Risk limits and the AI spend cap are read-only here.</>} testId="routes">
         <div className="flex flex-col gap-2">
           {Object.entries(roles).map(([role, r]) => (
             <div key={role} data-role={role} className="grid grid-cols-[150px_minmax(0,170px)_minmax(0,1fr)_minmax(0,110px)] items-center gap-2 max-[1000px]:grid-cols-[150px_minmax(0,130px)_minmax(0,1fr)_minmax(0,90px)]">
-              <span title={role} className="truncate font-mono text-xs">{role}</span>
-              <NativeSelect size="sm" aria-label={`${role} provider`} className="w-full" value={r.provider} onChange={(event) => edit(role, { provider: event.target.value })}>
-                {routes.providers.map((p) => <NativeSelectOption key={p} value={p}>{p}</NativeSelectOption>)}
+              <span title={role} className="text-xs">{roleName(role)}</span>
+              <NativeSelect size="sm" aria-label={`${role} provider`} className="w-full" title={r.provider} value={r.provider} onChange={(event) => edit(role, { provider: event.target.value })}>
+                {routes.providers.map((p) => <NativeSelectOption key={p} value={p} title={p}>{modeName(p)}</NativeSelectOption>)}
               </NativeSelect>
               <Input aria-label={`${role} model`} className="h-7" value={r.model} onChange={(event) => edit(role, { model: event.target.value })} />
               <NativeSelect size="sm" aria-label={`${role} effort`} className="w-full" value={r.effort} onChange={(event) => edit(role, { effort: event.target.value })}>
@@ -255,9 +320,9 @@ function Risk({ t }: { t: TraderState }) {
     ["Quote age / limit band", `${l.quoteMaxAgeSeconds} s / ${l.limitBandPct}%`],
   ]
   return (
-    <Screen id="risk">
+    <>
       <div className={grid}>
-        <Section title="Kill switch" testId="kill-switch">
+        <Section title={<Term name="Kill switch" />} testId="kill-switch">
           <div className="flex flex-col gap-1 text-xs">
             <Badge variant={t.killSwitch.on ? "warning" : "success"} className="w-fit">{t.killSwitch.on ? "HALT on" : "Off"}</Badge>
             {t.killSwitch.reasons.map((reason) => <span key={reason}>{reason}</span>)}
@@ -272,50 +337,81 @@ function Risk({ t }: { t: TraderState }) {
         </Section>
       </div>
       <Section title="Limits" description={t.real ? "Active Real configuration, read only" : "config/risk.json, read only"} testId="limits">
-        <div className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-xs">
+        <div className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs [overflow-wrap:anywhere]">
           {rows.map(([name, value]) => <React.Fragment key={name}><span className="text-muted-foreground">{name}</span><Mono>{value}</Mono></React.Fragment>)}
         </div>
       </Section>
-      <Section title="Risk gates" description="Proposed, clamped and blocked orders" testId="risk-events">
+      <Section title="Risk gates" description="Approved, reduced and blocked orders" testId="risk-events">
         <DataTable
           label="Risk gates"
           columns={["Time", "Kind", "Stock", "Gate", "Before", "After", "Limit"]}
           rows={t.orders.riskEvents}
-          empty="No proposed, clamped or blocked orders yet."
-          cells={(e) => [time(e.at, true), e.kind, <Mono>{e.symbol}</Mono>, e.gateName, usd(e.beforeCents), usd(e.afterCents), e.limit]}
+          stock={e => e.symbol}
+          kind={e => e.kind}
+          kinds={riskKinds}
+          empty="No orders checked yet."
+          cells={e => [
+            time(e.at, true),
+            <Badge title={e.kind} variant={e.kind === "block" ? "destructive" : "secondary"}>{riskKinds[e.kind]}</Badge>,
+            <Mono>{e.symbol}</Mono>, e.gateName === "kill switch" ? <Term name="Kill switch" /> : e.gateName,
+            usd(e.beforeCents), usd(e.afterCents), e.limit,
+          ]}
         />
       </Section>
-    </Screen>
+    </>
   )
 }
 
 function Activity({ t }: { t: TraderState }) {
+  const last = t.lastLoopError
+  const older = last && !t.loopEvents.some(event => event.seq === last.seq)
   return (
-    <Screen id="activity">
-      <Section title="Loop events" description="The newest 40" testId="loop-events">
-        <DataTable
-          label="Loop events"
-          columns={["Time", "Kind", "Stock", "Summary", "Detail"]}
-          rows={t.loopEvents}
-          empty="No loop activity yet."
-          cells={(e) => [time(e.at, true), <Badge variant="secondary">{e.kind}</Badge>, <Mono>{e.symbol ?? "--"}</Mono>, e.summary, e.detail ?? ""]}
-        />
-      </Section>
-    </Screen>
+    <Section title="Loop events" description={older ? "The newest 40 and the last error" : "The newest 40"} testId="loop-events">
+      <DataTable
+        label="Loop events"
+        columns={["Time", "Kind", "Stock", "Summary", "Detail"]}
+        rows={older ? [...t.loopEvents, last] : t.loopEvents}
+        stock={e => e.symbol}
+        kind={e => e.kind}
+        kinds={events}
+        empty="No loop activity yet."
+        cells={e => [
+          time(e.at, true),
+          <Badge title={e.kind} variant={e.kind === "error" ? "destructive" : "secondary"}>{events[e.kind] ?? e.kind}</Badge>,
+          <Mono>{e.symbol ?? "--"}</Mono>, <span title={e.summary}>{activitySummary(e)}</span>, e.detail ?? "",
+        ]}
+      />
+    </Section>
   )
 }
 
+const pages = { overview: Overview, plans: Plans, orders: Orders, signals: Signals, risk: Risk, activity: Activity }
+
+// Remounting would lose the filters. Hidden pages can wait for fresh data until they are shown.
+const Page = React.memo(function Page({ id, active, ...props }: ScreenProps & { id: keyof typeof pages; active: boolean }) {
+  const Content = pages[id]
+  return active ? <Content {...props} /> : null
+}, (prev, next) => !next.active || (prev.active && prev.t === next.t && prev.engineError === next.engineError && prev.go === next.go))
+
 export function Screens() {
-  const { trader, ui } = usePanel()
+  const { trader, engineError, actions } = usePanel()
+  const { view, linkedError } = useDestination()
   if (!trader) return <Screen id="loading"><Skeleton className="h-24" /><Skeleton className="h-48" /></Screen>
-  switch (ui.view) {
-    case "overview": return <Overview t={trader} />
-    case "plans": return <Plans t={trader} />
-    case "orders": return <Orders t={trader} />
-    case "signals": return <Signals t={trader} />
-    case "models": return <Models t={trader} />
-    case "schedule": return <Schedule t={trader} />
-    case "risk": return <Risk t={trader} />
-    case "activity": return <Activity t={trader} />
-  }
+  return (
+    <>
+      {(Object.keys(pages) as (keyof typeof pages)[]).map(id => (
+        <Screen key={id} id={id} active={view === id}>
+          {id === "activity" && linkedError && (
+            <div role="alert" title={linkedError.title} className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground [overflow-wrap:anywhere]">
+              <strong>Last error{linkedError.symbol && ` · ${linkedError.symbol}`}</strong> · {linkedError.message}
+              {linkedError.detail && <p>{linkedError.detail}</p>}
+            </div>
+          )}
+          <Page id={id} active={view === id} t={trader} go={actions.go} engineError={engineError} />
+        </Screen>
+      ))}
+      {view === "models" && <Models t={trader} />}
+      {view === "schedule" && <Schedule t={trader} />}
+    </>
+  )
 }

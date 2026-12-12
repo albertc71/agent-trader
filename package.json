@@ -9,7 +9,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test \"src/**/*.test.ts\"",
+    "test": "node --test \"src/**/*.test.ts\" desktop/test/filter.test.ts desktop/test/dashboard.test.ts",
     "check": "tsc --noEmit",
     "start": "node scripts/start.ts",
     "desktop": "npm --prefix desktop run desktop --",

@@ -127,7 +127,7 @@ async function shot(page: Page, name: string): Promise<void> {
   } else await page.screenshot({ path: path.join(shots, `${name}.png`) });
 }
 
-// While a request runs the panel disables Run tick; it is enabled again once the answer arrives.
+// The panel disables Check now while a request runs and enables it again when the answer arrives.
 async function idle(page: Page): Promise<void> {
   await page.waitForFunction(() => document.querySelector("#tick:not([disabled])") !== null);
 }
@@ -135,6 +135,33 @@ async function idle(page: Page): Promise<void> {
 async function screen(page: Page, name: string): Promise<void> {
   await page.getByRole("navigation", { name: "agent-trader screens" }).getByRole("button", { name, exact: true }).click();
   await page.locator(`#screen-${name.toLowerCase()}`).waitFor();
+}
+
+async function fitsWindow(page: Page) {
+  const layout = await page.evaluate(() => {
+    const screens = [...document.querySelectorAll('#content > [id^="screen-"]')];
+    const visible = screens.filter(screen => screen.getClientRects().length);
+    const areas = visible.flatMap(screen => [screen, ...screen.querySelectorAll('[data-slot="table-container"], table, td, th')]);
+    const overflow = areas.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
+      .map(el => [el.id || el.tagName, el.clientWidth, el.scrollWidth]);
+    const splitWords: string[] = [];
+    const range = document.createRange();
+    for (const heading of visible.flatMap(screen => [...screen.querySelectorAll("th, [data-column-label]")])) {
+      // Compact tables keep a one-pixel header for screen readers and show the labels beside the values.
+      if ((heading.closest("thead") ?? heading).getBoundingClientRect().height <= 1) continue;
+      const text = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT);
+      for (let node = text.nextNode(); node; node = text.nextNode()) {
+        for (const word of node.textContent!.matchAll(/\S+/g)) {
+          range.setStart(node, word.index);
+          range.setEnd(node, word.index + word[0].length);
+          const rects = [...range.getClientRects()];
+          if (rects.some(rect => Math.abs(rect.top - rects[0].top) > 1)) splitWords.push(word[0]);
+        }
+      }
+    }
+    return { screens: screens.length, visible: visible.length, overflow, splitWords };
+  });
+  assert.deepEqual(layout, { screens: 1, visible: 1, overflow: [], splitWords: [] });
 }
 
 function state(page: Page): Promise<any> {
@@ -180,6 +207,10 @@ async function npmStart(args: string[]): Promise<{ code: number | null; output: 
 test("desktop window drives every screen and control through its own engine", { timeout: 360_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixtures.plan.stocks.MSFT = { symbol: "MSFT", rating: "Hold", conviction: 0.6, thesis: "Keep the current position", entryCondition: "none", invalidation: "Below 390", positionSharePct: 0 };
+  fixtures.plan.ratings.MSFT = "Hold";
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
   const app = await launch(t, root, run.args);
   const { page } = app;
 
@@ -196,6 +227,15 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.match(await page.locator("#engine-footer").innerText(), new RegExp(`pid ${first.engine.pid}`));
   assert.match(await page.locator("[data-testid=positions]").innerText(), /3384520392/);
   assert.match(await page.locator("[data-testid=equity]").innerText(), /US\$/);
+  const status = page.getByTestId("status-line");
+  const badge = page.locator('[data-slot="trader-brand"] [data-slot="badge"]');
+  assert.match(await status.innerText(), /Trading/);
+  assert.equal(await badge.innerText(), "Trading");
+  assert.match(await status.innerText(), /London open · New York open/);
+  assert.match(await status.innerText(), /Next plan: UK, Tue 8 Dec 07:30/);
+  assert.match(await status.innerText(), /No errors/);
+  assert.equal(await page.locator("#tick").innerText(), "Check now");
+  assert.equal(await page.locator("#tick").getAttribute("title"), "Run tick");
   await shot(page, "overview");
 
   // A second engine on the same data folder is refused and names the app's engine.
@@ -206,9 +246,29 @@ test("desktop window drives every screen and control through its own engine", { 
   await screen(page, "Plans");
   assert.match(await page.locator("[data-testid=plan-us]").innerText(), /Recorded desktop run/);
   assert.match(await page.locator("[data-testid=plan-us]").innerText(), /AAPL/);
+  assert.equal(await page.getByTestId("plan-us").getByText("Confidence", { exact: true }).first().getAttribute("title"), "Conviction");
   await shot(page, "plans");
 
+  for (const market of ["UK", "US"]) {
+    const plan = page.getByTestId(`plan-${market.toLowerCase()}`);
+    const rows = plan.locator("tbody tr");
+    assert.equal(await rows.count(), 2);
+    await plan.getByLabel(`${market} session stocks rating`).selectOption("Hold");
+    assert.equal(await rows.count(), 1);
+    assert.match(await rows.innerText(), /MSFT/);
+    await plan.getByRole("button", { name: "Clear filters" }).click();
+    await plan.getByLabel(`${market} session stocks stock`).selectOption("AAPL");
+    assert.equal(await rows.count(), 1);
+    assert.match(await rows.innerText(), /AAPL/);
+    await plan.getByRole("button", { name: "Clear filters" }).click();
+  }
+
   await screen(page, "Orders");
+  const journal = page.getByRole("table", { name: "All orders" });
+  assert.match(await journal.innerText(), /AAPL/);
+  assert.doesNotMatch(await journal.innerText(), /instrument:/);
+  assert.equal(await journal.getByText("Buy", { exact: true }).getAttribute("title"), "open");
+  assert.match(await page.getByRole("tab", { name: /Not settled/ }).innerText(), /Not settled/);
   await shot(page, "orders");
 
   await screen(page, "Signals");
@@ -230,18 +290,41 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.ok((await page.locator("[data-testid=loop-events] tbody tr").count()) > 0);
   await shot(page, "activity");
 
-  // Run tick from the top bar. The recorded clock stands still, so the tick shows by its answer, which
-  // the notice reports only once the engine's tick has finished.
+  const activity = page.getByTestId("loop-events");
+  const kinds = activity.locator("tbody tr td:nth-child(2)");
+  const allKinds = await kinds.allInnerTexts();
+  const plans = allKinds.filter(kind => kind === "Plan");
+  assert.ok(plans.length > 0 && plans.length < allKinds.length);
+  await activity.getByLabel("Loop events kind").selectOption("planner");
+  assert.deepEqual(await kinds.allInnerTexts(), plans);
+  await screen(page, "Risk");
+  await screen(page, "Activity");
+  assert.equal(await activity.getByLabel("Loop events kind").inputValue(), "planner");
+  assert.deepEqual(await kinds.allInnerTexts(), plans);
+  await activity.getByLabel("Loop events stock").selectOption("AAPL");
+  assert.equal(await activity.locator(".empty").innerText(), "No rows match");
+  await activity.getByRole("button", { name: "Clear filters" }).click();
+  assert.deepEqual(await kinds.allInnerTexts(), allKinds);
+
+  // The recorded clock stands still, so only the answer confirms that the check finished.
   await page.click("#tick");
   await idle(page);
-  assert.equal(await page.locator("#notice").innerText(), "Tick finished.");
+  assert.equal(await page.locator("#notice").innerText(), "Check finished.");
 
   // The palette opens on Ctrl+K and offers the same commands and the screens.
   await page.keyboard.press("Control+K");
   await page.locator("#palette-search").waitFor();
   const offered = await page.locator("[data-command]").evaluateAll((items) => items.map((item) => item.getAttribute("data-command")));
   for (const command of ["halt", "flatten", "tick", "restart", "view:overview", "view:models"]) assert.ok(offered.includes(command), `${command} is offered: ${offered}`);
+  assert.equal(await page.locator('[data-command="tick"]').getAttribute("title"), "Run tick");
+  assert.match(await page.locator('[data-command="tick"]').innerText(), /Check now/);
   assert.equal(offered.includes("resume"), false, "Resume is not offered while trading runs");
+  for (const [alias, id] of [["Run tick", "tick"], ["Jev", "view:signals"], ["journal", "view:orders"], ["kill switch", "view:risk"]]) {
+    await page.locator("#palette-search").fill(alias);
+    const item = page.locator(`[data-command="${id}"]`);
+    assert.ok(await item.isVisible(), alias);
+    assert.ok(!(await item.innerText()).toLowerCase().includes(alias.toLowerCase()));
+  }
   await page.locator("#palette-search").fill("Overview");
   await page.keyboard.press("Enter");
   await page.locator("#screen-overview").waitFor();
@@ -255,6 +338,10 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(await page.locator("#flatten").isDisabled(), true);
   const halted = await state(page);
   assert.equal(halted.killSwitch.on, true);
+  assert.match(await status.innerText(), /HALT on/);
+  assert.equal(await badge.innerText(), "HALT on");
+  assert.match(await status.innerText(), /AI planner paused/);
+  assert.doesNotMatch(await status.innerText(), /Next plan/);
   await shot(page, "halt");
 
   // Resume needs RESUME typed, and is refused while data\HALT exists.
@@ -289,7 +376,13 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(flattened.flatten.on, true);
   assert.equal(flattened.flatten.by, "desktop");
   assert.ok(flattened.orders.recentIntents.some((intent: any) => intent.kind === "close" && intent.subject.includes("3384520392")), "Flatten sent a close for the MSFT position");
+  assert.match(await status.innerText(), /Flatten on/);
+  assert.equal(await badge.innerText(), "Flatten on");
   await shot(page, "flatten");
+  await screen(page, "Orders");
+  assert.match(await journal.innerText(), /MSFT/);
+  assert.doesNotMatch(await journal.innerText(), /instrument:|position:|order:/);
+  assert.equal(await journal.locator('[title="position:3384520392"]').innerText(), "MSFT");
   await page.click("#resume");
   await page.fill("#resume-word", "RESUME");
   await page.click("#resume-confirm");
@@ -343,7 +436,7 @@ test("desktop window drives every screen and control through its own engine", { 
 
   // The restarted engine's first reconcile records the AAPL buy's fill, which sits on AAPL's chart as a buy marker.
   await screen(page, "Signals");
-  await page.waitForFunction(() => /^20 five-minute bars · 1 fill · [1-9]\d* Jev screens?$/.test(document.querySelector("#chart-counts")?.textContent ?? ""), undefined, { timeout: 15_000 });
+  await page.waitForFunction(() => /^20 five-minute bars · 1 fill · [1-9]\d* chart checks?$/.test(document.querySelector("#chart-counts")?.textContent ?? ""), undefined, { timeout: 15_000 });
   if (shots) await page.locator("[data-testid=chart-section]").screenshot({ path: path.join(shots, "chart-aapl.png") });
   // Flatten's close of the MSFT position the app did not open is a sell fill on MSFT's chart.
   await page.selectOption("#chart-symbol", "MSFT");
@@ -367,6 +460,13 @@ test("desktop window drives every screen and control through its own engine", { 
     await page.waitForFunction(() => /^20 five-minute bars · 1 fill · /.test(document.querySelector("#chart-counts")?.textContent ?? ""), undefined, { timeout: 15_000 });
     await shot(page, "signals-fill");
   }
+  await screen(page, "Orders");
+  await page.getByRole("tab", { name: "Fills" }).click();
+  const fills = page.getByRole("table", { name: "Fills" });
+  assert.match(await fills.innerText(), /MSFT/);
+  assert.match(await fills.innerText(), /AAPL/);
+  assert.doesNotMatch(await fills.innerText(), /instrument:|position:|order:/);
+  await fitsWindow(page);
   await screen(page, "Models");
 
   // Intent: the captain's ask that the user sets the decision schedule as a cron schedule in a friendly
@@ -421,6 +521,24 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.deepEqual(layout, { clipped: 0, overlaps: [] });
   await shot(page, "narrow");
 
+  // A table can scroll inside a card even when the screen itself fits.
+  for (const [width, height] of [[760, 560], [1180, 760], [1280, 900]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(width => document.querySelector("[data-slot=sidebar-gap]")!.getBoundingClientRect().width === width, width === 760 ? 48 : 212);
+    for (const name of ["Overview", "Plans", "Orders", "Signals", "Models", "Schedule", "Risk", "Activity"]) {
+      await screen(page, name);
+      if (name === "Signals") await page.locator("#price-chart canvas").first().waitFor();
+      if (name === "Models") await page.locator("[data-role=manager]").waitFor();
+      if (name === "Schedule") await page.getByTestId("schedule-reading").waitFor();
+      if (name === "Orders") {
+        for (const tab of [/All orders/, /Fills/, /Not settled/]) {
+          await page.getByRole("tab", { name: tab }).click();
+          await fitsWindow(page);
+        }
+      } else await fitsWindow(page);
+    }
+  }
+
   // Closing the window stops the engine and lets data\engine.lock go.
   const engine = restarted.engine.pid as number;
   await app.quit();
@@ -430,8 +548,129 @@ test("desktop window drives every screen and control through its own engine", { 
   lock.release();
 });
 
-// Intent: the approved plan's isolation of the window: only its own panel files load, nothing outside
-// loads or opens, and only the panel's own top frame reaches the engine.
+test("desktop filters narrow Orders, Signals and Risk, and Plans keeps its filters while both markets are closed overnight", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-filters-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixtures.portfolio.positions = [];
+  fixtures.plan.marketView = "Apple and Microsoft above Friday's highs";
+  fixtures.plan.stocks.MSFT = { ...fixtures.plan.stocks.AAPL, symbol: "MSFT", rating: "Overweight", invalidation: "Below 405" };
+  fixtures.plan.ratings.MSFT = "Overweight";
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+  const { page } = await launch(t, root, run.args);
+  await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
+
+  for (const [view, label, column] of [["Orders", "All orders", 2], ["Signals", "Chart checks", 2], ["Risk", "Risk gates", 3]] as const) {
+    await screen(page, view);
+    const stocks = page.getByRole("table", { name: label }).locator(`tbody td:nth-child(${column})`);
+    assert.deepEqual((await stocks.allInnerTexts()).sort(), ["AAPL", "MSFT"], label);
+    const filter = page.getByLabel(`${label} stock`, { exact: true });
+    await filter.selectOption("MSFT");
+    assert.deepEqual(await stocks.allInnerTexts(), ["MSFT"], label);
+    await filter.selectOption("");
+    assert.deepEqual((await stocks.allInnerTexts()).sort(), ["AAPL", "MSFT"], label);
+  }
+
+  await screen(page, "Plans");
+  const sessions = ["UK session stocks", "US session stocks"];
+  for (const label of sessions) {
+    await page.getByLabel(`${label} stock`).selectOption("MSFT");
+    await page.getByLabel(`${label} rating`).selectOption("Overweight");
+  }
+  // The recorded clock is fixed at engine startup. The palette restarts it with Plans still visible.
+  const restartAt = async (now: string) => {
+    fixtures.now = now;
+    fixtures.plan.date = now.slice(0, 10);
+    fixtures.plan.generatedAt = now;
+    fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+    await page.keyboard.press("Control+K");
+    await page.locator('[data-command="restart"] button').click();
+    await idle(page);
+  };
+  await restartAt("2026-12-08T00:01:00.000Z");
+  for (const market of ["uk", "us"]) {
+    const plan = page.getByTestId(`plan-${market}`);
+    await plan.getByText("No plan for today yet.").waitFor();
+    assert.equal(await plan.getByRole("combobox").count(), 0);
+    assert.equal(await plan.getByText("No rows match").isVisible(), false);
+  }
+  await screen(page, "Overview");
+  const line = await page.getByTestId("status-line").innerText();
+  assert.match(line, /Watching/);
+  assert.match(line, /London closed · New York closed/);
+  assert.match(line, /Next plan: UK, Tue 8 Dec 07:30/);
+
+  await screen(page, "Plans");
+  await restartAt("2026-12-08T14:10:00.000Z");
+  for (const label of sessions) {
+    const table = page.getByRole("table", { name: label });
+    await table.waitFor();
+    assert.equal(await page.getByLabel(`${label} stock`).inputValue(), "MSFT");
+    assert.equal(await page.getByLabel(`${label} rating`).inputValue(), "Overweight");
+    assert.deepEqual(await table.locator("tbody td:first-child").allInnerTexts(), ["MSFT"], label);
+  }
+});
+
+test("Flatten shows the resting buy's stock and order number on its Cancel row", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-cancel-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  const buy = fixtures.openLookups[fixtures.firstOrderId];
+  const { page } = await launch(t, root, run.args);
+  await screen(page, "Orders");
+  const journal = page.getByRole("table", { name: "All orders" });
+  await journal.getByText(String(buy.orderId), { exact: true }).waitFor();
+
+  // Restart reconciles the buy immediately, so Flatten knows it is still resting.
+  buy.status = { id: 12, name: "PendingTriggeredRate", errorCode: 0 };
+  buy.positionExecutions = [];
+  fixtures.portfolio.heldOrders = [{ orderId: buy.orderId, cents: 1000 }];
+  fixtures.portfolio.cashCents -= 1000;
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+  await screen(page, "Models");
+  await page.click("#engine-restart");
+  await idle(page);
+  await screen(page, "Orders");
+  await journal.getByText("Waiting", { exact: true }).waitFor();
+  await page.click("#flatten");
+  await page.click("#flatten-confirm");
+  await page.locator("#flatten-dialog").waitFor({ state: "detached" });
+  await idle(page);
+
+  for (const name of ["All orders", "Not settled"]) {
+    await page.getByRole("tab", { name }).click();
+    const cancel = page.getByRole("table", { name }).getByRole("row").filter({ hasText: "Cancel order" });
+    await cancel.waitFor();
+    const cells = cancel.getByRole("cell");
+    assert.equal(await cells.nth(1).innerText(), "AAPL");
+    assert.equal(await cells.nth(3).innerText(), String(buy.orderId));
+  }
+});
+
+// A failed recorded plan leaves an error in Activity even after the check itself succeeds.
+test("the Overview error opens the recorded failure in Activity", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-error-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  delete fixtures.plan;
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+  const { page } = await launch(t, root, run.args);
+  const error = page.getByTestId("status-line").getByRole("button");
+  assert.match(await error.innerText(), /14:45:00.*Planner failed/);
+  await screen(page, "Activity");
+  const activity = page.locator("#screen-activity");
+  assert.match(await activity.innerText(), /The recorded answers hold no plan/);
+  assert.ok(await activity.locator('td [title="error"][data-variant="destructive"]').count() > 0);
+  const kind = activity.getByLabel("Loop events kind");
+  await kind.selectOption("planner");
+  assert.doesNotMatch(await activity.innerText(), /The recorded answers hold no plan/);
+  await screen(page, "Overview");
+  await error.click();
+  assert.equal(await kind.inputValue(), "planner");
+  assert.match(await activity.getByRole("alert").innerText(), /Planner failed[\s\S]*The recorded answers hold no plan/);
+  assert.equal(await activity.locator('td [title="error"]').count(), 0);
+});
+
 // Intent: the captain's ask that the decision schedule is twice a day by default and the user's to change,
 // with the Demo keeping its own cadence. A Real window reads and saves the schedule file it is given,
 // named here as the app would never name it itself, and leaves the Demo's file alone.
@@ -585,6 +824,8 @@ test("a saved update whose answer cannot be kept still asks for the restart that
   assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "09:00 New York" });
 });
 
+// Intent: the approved plan's isolation of the window: only its own panel files load, nothing outside
+// loads or opens, and only the panel's own top frame reaches the engine.
 test("the window loads only its own panel and only the panel reaches the engine", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
