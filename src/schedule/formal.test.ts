@@ -18,9 +18,11 @@ const CHANGES = [
   ['Africa/Lagos', '1908-07-01T00:00Z'],
 ];
 
-// Overlapping windows may share offsets, but each must still see every matching
-// minute of its own zone, including both occurrences of a repeated wall time.
-test('Formal verification (bounded, five zones and two overlapping windows around each of nine clock changes): cron fires agree with a minute scan', () => {
+// This check covers UTC day offsets shared between overlapping windows. Each window must
+// still see every matching minute, including both occurrences of a repeated wall time.
+// Outside these windows the forward scan has a separate limit in Pacific/Chatham, where
+// a step across a clock change can skip a fire such as 03:50 local time on 26 September 2027.
+test('Formal verification (bounded, five zones, two overlapping windows per date, eight clock changes and one control date): cron fires agree with a minute scan', () => {
   let compared = 0;
   for (const [, change] of CHANGES) for (const zone of ZONES) {
     for (const [shift, rule] of ['0,30 * * * *', '7,37 0-12 * * *'].entries()) {
