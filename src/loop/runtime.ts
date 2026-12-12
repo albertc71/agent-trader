@@ -78,8 +78,9 @@ export const REAL_LOCK_PORT = 47301;
 
 // The Real lock port a launch takes, from its --real-lock-port. Only a recorded Real run may move it:
 // it reads no key and sends nothing, so moving its lock cannot put two engines on one account's money,
-// and tests that start npm start then never meet another run's engine on the computer's port. Every
-// other start takes REAL_LOCK_PORT, and naming a port on one is refused rather than ignored.
+// and tests that start npm start then never meet another run's engine on the computer's port. A live
+// Real start always takes REAL_LOCK_PORT, a Demo start takes no Real lock, and naming a port on either
+// is refused rather than ignored.
 export function launchLockPort(given: string | undefined, environment: Environment, fixturesPath: string | undefined): number {
   if (given === undefined) return REAL_LOCK_PORT;
   if (environment !== 'real' || fixturesPath === undefined || fixturesPath.trim() === '') {
@@ -90,8 +91,9 @@ export function launchLockPort(given: string | undefined, environment: Environme
   return port;
 }
 
-// One Real engine per computer, whatever folder or Windows account starts it: a second would share
-// the account's money and the open cap without seeing the first one's orders. The lock is a listening
+// One live Real engine per computer, whatever folder or Windows account starts it: a second would share
+// the account's money and the open cap without seeing the first one's orders. A recorded Real run takes
+// the same lock unless its launcher moves it (launchLockPort). The lock is a listening
 // socket on a fixed local port, one namespace for every account on the computer, which the operating
 // system frees when its holder exits, crashes included. Nothing is served on it.
 async function acquireMachineLock(port: number): Promise<EngineLock> {

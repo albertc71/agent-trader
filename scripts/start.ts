@@ -6,7 +6,7 @@
 // reads the account and asks eToro's costs, but places, cancels, closes and edits no order unless it
 // is started with --arm-real-orders, which the pilot gives only after eToro has said yes.
 // --real-lock-port moves a recorded Real run's computer-wide lock off its fixed port, so test runs
-// that start this script side by side do not refuse each other; any other start refuses it.
+// that start this script side by side do not refuse each other; a live Real or Demo start refuses it.
 import { parseArgs } from 'node:util';
 import { createDashboardServer } from '../src/loop/dashboard.ts';
 import { assertFixturesDataDir, createRuntime, EngineLockedError, launchLockPort } from '../src/loop/runtime.ts';
@@ -49,8 +49,9 @@ assertFixturesDataDir(dataDir, defaults.dataDir, values.fixtures);
 const machineLockPort = launchLockPort(values['real-lock-port'], environment, values.fixtures);
 
 // Takes the data folder's engine.lock first, and for Real the computer's one Real lock: a second
-// engine on the same folder, such as the desktop app's, or a second Real engine anywhere, is refused
-// here, naming the process that holds the folder or, for the Real lock, its loopback port.
+// engine on the same folder, such as the desktop app's, or a second live Real engine anywhere, is
+// refused here, naming the process that holds the folder or, for the Real lock, its loopback port. A
+// recorded Real run given --real-lock-port takes its Real lock on that port instead.
 const runtime = await createRuntime({
   environment,
   dataDir,
