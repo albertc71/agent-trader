@@ -926,27 +926,44 @@ test("a crashed engine is started again by Restart engine, not by the panel's po
   assert.equal(log.match(/Watching the engine a person started on 2026-12-07/g)?.length, 2, log);
 });
 
-// The approved plan keeps HALT pressed before the engine is up. The first recorded tick would buy AAPL.
-test("HALT before the engine is up prevents even the first order intent", { timeout: 120_000 }, async (t) => {
+// The approved plan keeps an early HALT and defers trading until the panel asks. Otherwise boot
+// could run the first tick unnoticed because HALT alone blocks its recorded AAPL buy.
+test("The loop waits for the panel to start it and HALT before boot prevents the first order intent", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
-  const gate = restartGateFiles(run.data);
+  const boot = restartGateFiles(run.data);
+  const start = restartGateFiles(run.data, "start-hold");
   fs.mkdirSync(run.data);
-  fs.writeFileSync(gate.hold, "");
+  fs.writeFileSync(boot.hold, "");
+  fs.writeFileSync(start.hold, "");
+  const ticked = () => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--";
+  function assertNoIntents() {
+    const db = new DatabaseSync(path.join(run.data, "orders.sqlite"), { readOnly: true });
+    try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM intents").get()!.n, 0); }
+    finally { db.close(); }
+  }
   let page: Page;
   try {
     page = (await launch(t, root, run.args)).page;
-    await until("the engine to pause before boot", Date.now() + 30_000, () => fs.existsSync(gate.closing));
+    await until("the engine to pause before boot", Date.now() + 30_000, () => fs.existsSync(boot.closing));
     await page.click("#halt");
+    fs.rmSync(boot.hold);
+    await until("the panel to request the loop or a tick to finish", Date.now() + 30_000,
+      async () => fs.existsSync(start.closing) || await page.evaluate(ticked));
+    assert.equal(await page.locator("#last-tick").innerText(), "--");
+    assertNoIntents();
+    assert.match(await page.locator("[data-testid=positions-count] .metric").innerText(), /^-- \/ \d+$/);
+    assert.doesNotMatch(await page.locator("[data-testid=positions]").innerText(), /No open positions/);
   } finally {
-    fs.rmSync(gate.hold, { force: true });
-    fs.rmSync(gate.closing, { force: true });
+    for (const gate of [boot, start]) {
+      fs.rmSync(gate.hold, { force: true });
+      fs.rmSync(gate.closing, { force: true });
+    }
   }
-  await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
+  await page.waitForFunction(ticked);
+  await page.locator("[data-testid=positions] tbody tr", { hasText: "MSFT" }).waitFor();
   assert.equal(savedKillSwitch(run.data).on, true);
-  const db = new DatabaseSync(path.join(run.data, "orders.sqlite"), { readOnly: true });
-  try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM intents").get()!.n, 0); }
-  finally { db.close(); }
+  assertNoIntents();
 });
 
 // A restart waits for the tick in flight before the old engine closes; HALT pressed in that wait is not

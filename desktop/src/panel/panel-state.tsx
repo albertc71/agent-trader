@@ -75,26 +75,27 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
     if (trader?.status.running === false) void refresh("trader.start")
   }, [trader?.status.running, trader?.engine.startedAt, refresh])
 
-  // Positions can arrive before the first tick finishes.
+  // Positions can arrive before the first tick finishes, but a slow tick shouldn't keep polling fast.
   const status = trader?.status
-  const pollMs = status?.running && status.lastTickAt === null && status.lastError === null ? 250 : POLL_MS
+  const waitingForTick = status?.running && status.lastTickAt === null && status.lastError === null
   const initial = trader === null
   React.useEffect(() => {
-    let timer: ReturnType<typeof setInterval> | null = null
-    const schedule = (event?: Event) => {
-      if (timer) clearInterval(timer)
-      timer = null
+    const fastUntil = waitingForTick ? performance.now() + 5000 : 0
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = () => schedule(true)
+    function schedule(immediate: boolean) {
+      clearTimeout(timer)
       if (document.visibilityState !== "visible") return
-      if (initial || event) void refresh()
-      timer = setInterval(() => void refresh(), pollMs)
+      if (immediate) void refresh()
+      timer = setTimeout(poll, performance.now() < fastUntil ? 250 : POLL_MS)
     }
-    schedule()
-    document.addEventListener("visibilitychange", schedule)
+    schedule(initial)
+    document.addEventListener("visibilitychange", poll)
     return () => {
-      document.removeEventListener("visibilitychange", schedule)
-      if (timer) clearInterval(timer)
+      document.removeEventListener("visibilitychange", poll)
+      clearTimeout(timer)
     }
-  }, [refresh, initial, pollMs])
+  }, [refresh, initial, waitingForTick])
 
   // A control's request: its answer replaces the state at once rather than at the next poll, and its
   // refusal shows as the error.

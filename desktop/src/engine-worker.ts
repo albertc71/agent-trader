@@ -165,6 +165,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   "trader.state": state,
   async "trader.start"() {
     const { service } = await engine();
+    if (options.fixturesPath) await waitAtRestartGate(dataDir, "start-hold");
     const started = service.start().catch((error: unknown) => {
       refused = error instanceof Error ? error.message : String(error);
       throw error;
