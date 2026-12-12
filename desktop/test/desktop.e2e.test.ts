@@ -887,9 +887,18 @@ test("a crashed engine is started again by Restart engine, not by the panel's po
   const run = recordedRun(root);
   const { page } = await launch(t, root, run.args);
   const first = (await state(page)).engine.pid;
+  await page.locator("#engine-footer").getByText(`pid ${first}`).waitFor();
   process.kill(first, "SIGKILL");
   await page.locator("#engine-error").waitFor();
   assert.match(await page.locator("#engine-error").innerText(), /The agent-trader engine is stopped\. Restart engine starts it\./);
+  // The killed engine's last values stay on screen under the banner, but the Engine card and the sidebar's
+  // engine row say it is not answering instead of showing it Running with its process number.
+  const card = await page.getByTestId("engine").innerText();
+  assert.match(card, /Status\s+Not answering/);
+  assert.doesNotMatch(card, /\bRunning\b/);
+  const footer = await page.locator("#engine-footer").innerText();
+  assert.match(footer, /Not answering/);
+  assert.doesNotMatch(footer, /\bpid\b/);
   // Three polls later the engine is still down: the lock's process number is still the killed engine's,
   // which a new engine would have replaced.
   await new Promise((resolve) => setTimeout(resolve, 6_500));
@@ -901,6 +910,8 @@ test("a crashed engine is started again by Restart engine, not by the panel's po
   await page.locator("#engine-error").waitFor({ state: "detached" });
   const second = (await state(page)).engine.pid;
   assert.notEqual(second, first);
+  assert.match(await page.getByTestId("engine").innerText(), /Status\s+Running/);
+  assert.match(await page.locator("#engine-footer").innerText(), new RegExp(`pid ${second}\\b`));
   const log = fs.readFileSync(path.join(run.data, "watchdog.log"), "utf8");
   assert.equal(log.match(/Watching the engine a person started on 2026-12-07/g)?.length, 2, log);
 });

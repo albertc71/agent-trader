@@ -54,6 +54,7 @@ type ScreenProps = { t: TraderState; go: (view: View, linkedError?: ErrorLink) =
 
 function Overview({ t, go, engineError }: ScreenProps) {
   const a = t.account
+  const engine = engineStatus(t, engineError)
   const spendUsd = t.spend.dayMicros / 1e6
   return (
     <>
@@ -84,12 +85,13 @@ function Overview({ t, go, engineError }: ScreenProps) {
       </Section>
       <Section title="Engine" testId="engine">
         <div className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs [overflow-wrap:anywhere]">
-          <span className="text-muted-foreground">Status</span><span>{engineStatus(t, engineError)}</span>
+          <span className="text-muted-foreground">Status</span><span>{engine}</span>
           <span className="text-muted-foreground">Started</span><span>{time(t.status.startedAt, true)}</span>
           <span className="text-muted-foreground"><Term name="Last tick" /></span><span id="last-tick">{time(t.status.lastTickAt, true)}</span>
           <span className="text-muted-foreground"><Term name="Last reconcile" /></span><span>{time(t.status.lastReconcileAt, true)}</span>
           <span className="text-muted-foreground">Data folder</span><Mono>{t.engine.dataDir}</Mono>
-          <span className="text-muted-foreground"><Term name="Planner and Jev" /></span><span>{t.aiPausedFor ? <span title={t.aiPausedFor}>Paused · {pauseReason(t.aiPausedFor)}</span> : "Running"}</span>
+          {/* The planner and Jev run inside the engine, so while it is stopped or not answering they show its status, not their last known state. */}
+          <span className="text-muted-foreground"><Term name="Planner and Jev" /></span><span>{engine !== "Running" ? engine : t.aiPausedFor ? <span title={t.aiPausedFor}>Paused · {pauseReason(t.aiPausedFor)}</span> : "Running"}</span>
         </div>
       </Section>
     </>
