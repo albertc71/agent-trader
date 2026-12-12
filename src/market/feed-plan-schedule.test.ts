@@ -32,8 +32,9 @@ test('approved licensed-feed plan: scheduled US planning keeps its configured pr
 // loop starts the scheduled US plan only before New York opens. On 15 March 2027, when New York opens at
 // 13:30 London, a check at 13:29:50 London whose broker read returns at 13:30:05 starts no plan, nor does
 // one whose feed snapshots take until 13:30:01, since the window is read again as the planner starts; one
-// whose snapshots finish at 13:29:59 starts the planner then. The feed data is generated and the planner is
-// a stand-in, so no feed or model account is reached.
+// whose snapshots finish at 13:29:59 starts the planner then, and the planner's first read of the clock
+// gives 13:29:59 even once the clock has passed the open, while its later reads stay live. The feed data is
+// generated and the planner is a stand-in, so no feed or model account is reached.
 test('approved licensed-feed plan: a scheduled US plan whose broker read or feed snapshots reach the 13:30 London open on 15 Mar 2027 is not started, and one ready before it is', async t => {
   const daily: { fromDate: string; open: number; high: number; low: number; close: number; volume: number }[] = [];
   for (let day = Date.parse('2027-03-12T00:00:00Z'); daily.length < 300; day -= 86_400_000) {
@@ -52,6 +53,7 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
   const instrument = etoroKey(987654321);
   const binding = verifyDeploymentBinding(makeDeploymentBindingRecord('anthropic-api', 'personal', 'generated-key', 'Generated account proof'), 'generated-key');
 
+  const PAST_OPEN = '2027-03-15T13:30:01.000Z';
   const cases = [
     { readReturnsAt: null, builtAt: '2027-03-15T13:30:01.000Z', runs: 0 },
     { readReturnsAt: null, builtAt: '2027-03-15T13:29:59.000Z', runs: 1 },
@@ -78,6 +80,7 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
     const snapshotBars = feed.snapshotBars;
     feed.snapshotBars = (...args) => { if (armed && builtAt) { nowMs = Date.parse(builtAt); armed = false; } return snapshotBars(...args); };
     let plannerRuns = 0;
+    let plannerReads: string[] = [];
     const broker: BrokerAdapter = {
       ...ETORO_VENUE,
       async portfolio() { if (readReturnsAt) nowMs = Date.parse(readReturnsAt); return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
@@ -100,15 +103,22 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
       haltFile: join(dir, 'HALT'), clock: { now: () => nowMs, sleep: async () => {} }, readGbpUsdRate: async () => 1.25,
       feedPolicy: { source: 'tiingo', generation: 'generation-a' },
       feedPlanning: { store: feed, plans: plannerStore, binding },
-      runPlanner: async () => { plannerRuns++; throw new Error('The stand-in planner writes no plan'); },
+      // The stand-in planner reaches the clock after the open, as a slow start would, and reads it twice.
+      runPlanner: async options => {
+        plannerRuns++;
+        nowMs = Date.parse(PAST_OPEN);
+        plannerReads = [options.now!().toISOString(), options.now!().toISOString()];
+        throw new Error('The stand-in planner writes no plan');
+      },
     });
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     try {
       await service.tick();
       await service.flush();
       const label = readReturnsAt ? `read returns ${readReturnsAt}` : `snapshots built ${builtAt}`;
-      assert.equal(nowMs, Date.parse(readReturnsAt ?? builtAt), label);
       assert.equal(plannerRuns, runs, label);
+      if (runs) assert.deepEqual(plannerReads, [builtAt, PAST_OPEN], label);
+      else assert.equal(nowMs, Date.parse(readReturnsAt ?? builtAt), label);
       // Only a plan dispatched in the window and refused as the planner starts is logged as ended.
       const ended = loopStore.events(50).filter(event => event.summary === 'US planning window ended before the plan started');
       assert.deepEqual(ended.map(event => event.at), builtAt && runs === 0 ? [builtAt] : [], label);

@@ -5,4 +5,4 @@ data-real/
 *.sqlite-*
 .research-worktree
 desktop/intro/out/
-config/planner-time-update.json
+config/planner.json.time-update.json

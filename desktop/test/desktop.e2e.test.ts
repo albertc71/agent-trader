@@ -626,12 +626,24 @@ test("a kept planner.json with the old 14:00 London US time is offered 09:00 New
   await page.waitForFunction(() => document.querySelector("#planner-time") === null);
   assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "09:00 New York" });
 
-  // Keep 14:00 London: nothing changes, and the app does not ask again when it next opens.
+  // Keep 14:00 London: nothing changes, and the app does not ask again when it next opens. Before it, an
+  // update refused while planner.json still holds the old time, here for a setting the engine does not know,
+  // leaves the offer up to answer again.
   const kept = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
   const keptRun = recordedRun(kept);
-  fs.writeFileSync(path.join(keptRun.config, "planner.json"), oldCopy);
+  const keptPlanner = path.join(keptRun.config, "planner.json");
+  fs.writeFileSync(keptPlanner, oldCopy);
   const first = await launch(t, kept, keptRun.args);
   await first.page.locator("#planner-time").waitFor();
+  const unknownSetting = oldCopy.replace(/\n}\n$/, ',\n  "extra": 1\n}\n');
+  fs.writeFileSync(keptPlanner, unknownSetting);
+  await first.page.click("#planner-time-update");
+  await first.page.locator("#error").waitFor();
+  await idle(first.page);
+  assert.match(await first.page.locator("#error").innerText(), /Unknown planner setting extra/);
+  assert.equal(await first.page.locator("#planner-time-keep").isVisible(), true);
+  assert.equal(fs.readFileSync(keptPlanner, "utf8"), unknownSetting);
+  fs.writeFileSync(keptPlanner, oldCopy);
   await first.page.click("#planner-time-keep");
   await first.page.waitForFunction(() => document.querySelector("#planner-time") === null);
   assert.equal(await first.page.locator("#notice").innerText(), "The US plan keeps 14:00 London time. This is not asked again.");
@@ -641,6 +653,22 @@ test("a kept planner.json with the old 14:00 London US time is offered 09:00 New
   assert.deepEqual(await again.page.evaluate(() => (window as any).traderRequest("trader.planner.time")), { offered: false });
   assert.equal(await again.page.locator("#planner-time").count(), 0);
   assert.deepEqual((await state(again.page)).plans.times, { uk: "07:30 London", us: "14:00 London" });
+
+  // A schedule edited by hand while the offer is up is the person's own: Update is refused, the file keeps the
+  // edit and the offer is withdrawn rather than refused again on every press.
+  const edited = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
+  const editedRun = recordedRun(edited);
+  const editedPlanner = path.join(editedRun.config, "planner.json");
+  fs.writeFileSync(editedPlanner, oldCopy);
+  const editing = await launch(t, edited, editedRun.args);
+  await editing.page.locator("#planner-time").waitFor();
+  const handEdit = oldCopy.replace('"usTime": "14:00"', '"usTime": "14:30"');
+  fs.writeFileSync(editedPlanner, handEdit);
+  await editing.page.click("#planner-time-update");
+  await editing.page.locator("#error").waitFor();
+  await editing.page.waitForFunction(() => document.querySelector("#planner-time") === null);
+  assert.match(await editing.page.locator("#error").innerText(), /no longer holds the old 14:00 London US time/);
+  assert.equal(fs.readFileSync(editedPlanner, "utf8"), handEdit);
 });
 
 test("the window loads only its own panel and only the panel reaches the engine", { timeout: 120_000 }, async (t) => {

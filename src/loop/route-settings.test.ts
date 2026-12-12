@@ -108,8 +108,9 @@ test('a schedule edited by hand after the offer was shown is kept when Update is
 
 // The installed app's layout: planner.json in <home>/config and each engine's data folder beside it, as
 // desktop/src/main.ts passes them. A licensed-feed purge refuses while its data folder holds a file it does
-// not know, so the answer must not be kept there.
-test('the answer is kept beside its own planner.json: another planner.json is still offered, and a feed purge of either data folder completes', t => {
+// not know, so the answer must not be kept there. Each answer belongs to one planner config: planner.conf
+// beside planner.json shares its stem, and a planner.json in another folder shares its name.
+test('each answer is kept beside its own planner config: one beside it with the same stem or one in another folder is still offered, and a feed purge of either data folder completes', t => {
   const home = mkdtempSync(join(tmpdir(), 'agent-trader-installed-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const shipped = JSON.parse(readFileSync(new URL('planner.json', config), 'utf8'));
@@ -118,18 +119,24 @@ test('the answer is kept beside its own planner.json: another planner.json is st
     writeFileSync(path, `${JSON.stringify({ ...shipped, schedule: OLD }, null, 2)}\n`);
   };
   const installed = join(home, 'config', 'planner.json');
+  const sameStem = join(home, 'config', 'planner.conf');
   const other = join(home, 'other', 'planner.json');
-  write(installed);
-  write(other);
+  for (const path of [installed, sameStem, other]) write(path);
+  const kept = readFileSync(installed, 'utf8');
 
   answerPlannerTimeUpdate(installed, 'keep');
+  assert.equal(plannerTimeUpdateOffered(sameStem), true);
+  assert.deepEqual(answerPlannerTimeUpdate(sameStem, 'update'), { changed: [sameStem], schedule: shipped.schedule });
   for (const environment of ['demo', 'real'] as const) {
     const registry = openFeedCopyRegistry(join(home, ENVIRONMENT_DEFAULTS[environment].dataDir));
     registry.purge();
     assert.equal(registry.isDisabled(), true, environment);
   }
-  assert.equal(dirname(plannerTimeAnswerPath(installed)), dirname(installed));
-  assert.equal(existsSync(plannerTimeAnswerPath(installed)), true);
-  assert.equal(plannerTimeUpdateOffered(installed), false);
+  for (const path of [installed, sameStem]) {
+    assert.equal(dirname(plannerTimeAnswerPath(path)), dirname(installed), path);
+    assert.equal(existsSync(plannerTimeAnswerPath(path)), true, path);
+    assert.equal(plannerTimeUpdateOffered(path), false, path);
+  }
+  assert.equal(readFileSync(installed, 'utf8'), kept);
   assert.equal(plannerTimeUpdateOffered(other), true);
 });

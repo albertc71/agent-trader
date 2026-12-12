@@ -531,11 +531,21 @@ export function createTradingService(options: TradingServiceOptions) {
     plannerInFlight.set(market, p);
   }
 
-  function windowEnded(market: 'uk' | 'us', stillDue?: (at: Date) => boolean): boolean {
+  // The planner's clock, or null when the window has ended. Its first read, which the planner dates and
+  // stamps the plan with, is the instant the window was checked at, so a plan is never stamped after the
+  // window it was admitted in, such as after the market opened; its later reads stay live.
+  function plannerClock(market: 'uk' | 'us', stillDue?: (at: Date) => boolean): (() => Date) | null {
     const start = nowDate();
-    if (!stillDue || stillDue(start)) return false;
-    loopStore.logEvent(start.toISOString(), 'planner', null, `${market.toUpperCase()} planning window ended before the plan started`);
-    return true;
+    if (stillDue && !stillDue(start)) {
+      loopStore.logEvent(start.toISOString(), 'planner', null, `${market.toUpperCase()} planning window ended before the plan started`);
+      return null;
+    }
+    let started = false;
+    return () => {
+      if (started) return nowDate();
+      started = true;
+      return start;
+    };
   }
 
   async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: (at: Date) => boolean) {
@@ -548,10 +558,11 @@ export function createTradingService(options: TradingServiceOptions) {
       const barEnd = new Date(Math.floor(now.getTime() / 300_000) * 300_000);
       const feedSnapshots = marketStocks.map(stock => buildFeedSnapshot(context.store, stock.symbol, now, barEnd, false, marketStore));
       if (feedSnapshots.some(snapshot => !snapshot.planningReady)) return null;
-      if (windowEnded(market, stillDue)) return null;
+      const clock = plannerClock(market, stillDue);
+      if (!clock) return null;
       try {
         const plan = await runPlanner({ config: plannerConfig, market: 'us', trigger, snapshots: [], store: context.plans,
-          apiKey: anthropicApiKey, llmConfig, readLlmKey, spendCap, now: nowDate, date,
+          apiKey: anthropicApiKey, llmConfig, readLlmKey, spendCap, now: clock, date,
           licensedFeed: { binding: context.binding, generation, datasets: Object.keys(TIINGO_PRODUCTS) as FeedDataset[], snapshots: feedSnapshots } });
         if (!isFeedPlan(plan)) throw new Error('Unverified feed plan');
         feedActivePlan = plan;
@@ -563,7 +574,8 @@ export function createTradingService(options: TradingServiceOptions) {
       }
     }
     const snapshots = marketStocks.map(s => buildSnapshot(marketStore, s, now));
-    if (windowEnded(market, stillDue)) return null;
+    const clock = plannerClock(market, stillDue);
+    if (!clock) return null;
     try {
       const plan = await runPlanner({
         config: plannerConfig,
@@ -575,7 +587,7 @@ export function createTradingService(options: TradingServiceOptions) {
         llmConfig,
         readLlmKey,
         spendCap,
-        now: nowDate,
+        now: clock,
         date,
       });
       loopStore.logEvent(

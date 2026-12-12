@@ -4,7 +4,7 @@
 // writes. A save is checked with the same loaders npm start uses before any file is touched, and each
 // file is replaced whole by a rename.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { parseLlmConfig } from '../llm/config.ts';
 import { EFFORTS, PROVIDERS } from '../llm/models.ts';
 import { parsePlannerConfig, PLANNER_MODES, type ScheduleConfig } from '../planner/config.ts';
@@ -101,11 +101,12 @@ const PLANNER_TIME_UPDATE: Readonly<Pick<ScheduleConfig, 'usTime' | 'timeZone'>>
 
 export type PlannerTimeAnswer = 'update' | 'keep';
 
-// The answer is kept beside the planner.json it answers, named after it: a different planner.json is
-// offered on its own, and the engine's data folder, which a licensed-feed purge checks for unknown files,
-// holds none of it.
+// The answer is kept beside the planner config it answers, named after that config's whole file name,
+// extension included: a different config, in another folder or beside it under the same stem such as
+// planner.conf, is offered on its own, and the engine's data folder, which a licensed-feed purge checks
+// for unknown files, holds none of it.
 export function plannerTimeAnswerPath(plannerConfigPath: string): string {
-  return join(dirname(plannerConfigPath), `${basename(plannerConfigPath, extname(plannerConfigPath))}-time-update.json`);
+  return join(dirname(plannerConfigPath), `${basename(plannerConfigPath)}.time-update.json`);
 }
 
 // Only a schedule equal to the old shipped one in every field is offered the update: one changed by hand
