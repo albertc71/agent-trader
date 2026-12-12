@@ -357,10 +357,14 @@ export function openMarketStore(path: string) {
   const toRate = (row: Record<string, any>): StoredRate => ({ instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at, quotedAt: row.quoted_at });
 
   return {
-    // Other stores keep news IDs, so commit before yielding. A failed writer rolls back only to its savepoint.
+    // Other stores keep news IDs, so commit before yielding. Keep earlier writes only if the
+    // transaction survives the failed write.
     batch(run: () => undefined) {
       const failure = transaction(() => {
-        try { run(); } catch (error) { return { error }; }
+        try { run(); } catch (error) {
+          if (!db.isTransaction) throw error;
+          return { error };
+        }
       });
       if (failure) throw failure.error;
     },

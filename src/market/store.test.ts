@@ -249,7 +249,7 @@ test('Spec news de-dup: a file from before news aliases gets them once when it o
 
 const AAPL_1655 = { fromDate: '2026-12-04T16:55:00Z', open: 238.98, high: 239.66, low: 238.94, close: 239.4, volume: 374739 };
 
-// The owner's ruling is faster writes with full crash protection. Only the successful prefix may commit.
+// The owner's ruling requires full crash protection even while writes share a commit.
 test('a batch of up to three market writes publishes its successful prefix in one commit', () => {
   const { store, cleanup } = tempStore();
   const reader = new DatabaseSync(store.db.location()!, { readOnly: true });
@@ -274,10 +274,17 @@ test('a batch of up to three market writes publishes its successful prefix in on
     const version = reader.prepare('PRAGMA data_version');
     const expected = Object.fromEntries(writers.map(table => [table, 0]));
 
+    function assertDurability() {
+      assert.equal(store.db.prepare('PRAGMA synchronous').get()!.synchronous, 2);
+      assert.equal(store.db.prepare('PRAGMA journal_mode').get()!.journal_mode, 'wal');
+    }
+
     function check(sequence: Writer[]) {
       for (let end = sequence.length; end >= 0; end--) {
         const before = Number(version.get()!.data_version);
+        assertDurability();
         const batch = () => store.batch(() => {
+          assertDurability();
           for (const [i, writer] of sequence.entries()) {
             id++;
             write[writer](i === end ? 'invalid' : at);
@@ -296,6 +303,22 @@ test('a batch of up to three market writes publishes its successful prefix in on
     }
     check([]);
   } finally { reader.close(); cleanup(); }
+});
+
+test('a SQLite rollback preserves the original error and leaves no part of the batch committed', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const at = '2026-12-04T17:00:00.000Z';
+    store.db.exec(`CREATE TEMP TRIGGER disk_full AFTER INSERT ON news_symbols
+      BEGIN SELECT RAISE(ROLLBACK, 'database or disk is full'); END;`);
+    const before = store.counts();
+    assert.throws(() => store.batch(() => {
+      store.log('finnhub', 'company-news AAPL', true, '1 items', at);
+      store.putNews(fitch, 'AAPL', at);
+    }), { message: 'database or disk is full' });
+    assert.equal(store.db.isTransaction, false);
+    assert.deepEqual(store.counts(), before);
+  } finally { cleanup(); }
 });
 
 test('Spec replay: a bar read at 16:59:59.999 and stored after a 17:00 snapshot keeps its read time, stays unfinished and stays out of the snapshot', () => {
