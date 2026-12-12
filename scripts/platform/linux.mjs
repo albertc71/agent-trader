@@ -43,7 +43,7 @@ export async function linux(work, scratch, scope, candidate, signal) {
   const node = path.dirname(path.dirname(process.execPath));
   const npm = path.join(node, 'lib/node_modules/npm');
   assert(fs.existsSync(path.join(npm, 'bin/npm-cli.js')));
-  const args = ['--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv',
+  const args = ['--unshare-all', '--hostname', 'offline', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv',
     '--ro-bind', trace, '/usr/bin/strace', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/dev/shm', '--tmpfs', '/tmp', '--dir', '/run', '--dir', '/var/lib/xkb', '--dir', '/tmp/.X11-unix',
     '--bind', work, '/work', '--bind', scratch, '/scratch', '--chdir', '/work',
     '--ro-bind', process.execPath, '/usr/bin/node', '--ro-bind', npm, '/npm', '--symlink', '/npm/bin/npm-cli.js', '/usr/bin/npm',
@@ -56,8 +56,9 @@ export async function linux(work, scratch, scope, candidate, signal) {
     if (fs.existsSync(file)) args.push('--ro-bind', file, file);
   }
   fs.writeFileSync(path.join(scratch, 'passwd'), `tester:x:${process.getuid()}:${process.getgid()}::/scratch/home:/bin/sh\n`);
-  fs.writeFileSync(path.join(scratch, 'hosts'), '127.0.0.1 localhost\n::1 localhost\n');
-  for (const file of ['passwd', 'hosts']) args.push('--ro-bind', path.join(scratch, file), `/etc/${file}`);
+  fs.writeFileSync(path.join(scratch, 'hosts'), '127.0.0.1 localhost offline\n::1 localhost\n');
+  fs.writeFileSync(path.join(scratch, 'nsswitch.conf'), 'hosts: files\n');
+  for (const file of ['passwd', 'hosts', 'nsswitch.conf']) args.push('--ro-bind', path.join(scratch, file), `/etc/${file}`);
   fs.mkdirSync(path.join(scratch, 'home'));
   if (candidate) {
     const dir = path.dirname(candidate.exe);
