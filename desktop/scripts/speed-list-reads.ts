@@ -13,10 +13,13 @@ const date = (ms: number) => iso(ms).slice(0, 10);
 
 function seedOrders(db: DatabaseSync, days: number[]) {
   const intent = db.prepare(`INSERT INTO intents (id, kind, subject, payload, state, order_id, position_id, lookups, created_at, updated_at)
-    VALUES (?, ?, ?, ?, 'filled', ?, ?, 1, ?, ?)`);
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`);
   const event = db.prepare("INSERT INTO intent_events (intent_id, at, state) VALUES (?, ?, ?)");
   const fill = db.prepare(`INSERT INTO fills (intent_id, kind, order_id, position_id, instrument, price, units, conversion_rate,
     fees_usd, executed_at, slippage_bps, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, ?, ?, ?, 0.05, 1, 0, ?, 2.5, ?, ?)`);
+  const venue = db.prepare(`INSERT INTO venue_closes (position_id, open_intent_id, instrument, units, close_rate, closed_at, exit,
+    stop_loss_rate, take_profit_rate, net_profit_usd, fees_usd, realized_pnl_cents, recorded_at)
+    VALUES (?, ?, ?, 0.05, 201, ?, 'take-profit', 196, 201, 0.05, 0, 5, ?)`);
   const attribution = db.prepare(`INSERT INTO attributions (intent_id, strategy_id, plan_seq, entry_condition, conviction,
     git_head, risk_config_sha256, planner_config_sha256, recorded_at)
     VALUES (?, 'breakout', 1, 'breakout_above_prior_high', 0.8, 'abc', 'r', 'p', ?)`);
@@ -27,18 +30,37 @@ function seedOrders(db: DatabaseSync, days: number[]) {
       const symbol = symbols[(day + k) % symbols.length];
       const instrument = `etoro:${1000 + k}`;
       const position = 3_000_000_000 + n;
+      const openAt = start + k * 1_800_000;
+      const closeAt = openAt + 3_600_000;
+      const byVenue = k === 7;
       for (const kind of ["open", "close"]) {
         const open = kind === "open";
+        if (byVenue && !open) {
+          venue.run(position, `open-${n}`, instrument, iso(closeAt + 4000), iso(closeAt + 5000));
+          event.run(`open-${n}`, iso(closeAt + 5000), "filled-closed");
+          continue;
+        }
         const payload = JSON.stringify(open ? { symbol, instrument, amountCents: 1000 } : { positionId: position, instrument });
         const id = `${kind}-${n}`;
         const order = (open ? 10_000_000 : 20_000_000) + n + 1;
-        const at = start + k * 1_800_000 + (open ? 0 : 3_600_000);
-        intent.run(id, kind, open ? instrument : `position:${position}`, payload, order, position, iso(at), iso(at + 5000));
+        const at = open ? openAt : closeAt;
+        intent.run(id, kind, open ? instrument : `position:${position}`, payload, byVenue ? "filled-closed" : "filled",
+          order, position, iso(at), iso((byVenue ? closeAt : at) + 5000));
         for (const state of ["pending", "sent", "filled"]) event.run(id, iso(at), state);
         fill.run(id, kind, order, position, instrument, open ? 200 : 201, iso(at + 4000), open ? null : 5, iso(at + 5000));
         if (open) attribution.run(id, iso(at));
       }
     }
+  }
+
+  const unresolved = ["unknown", "accepted", "pending", "unknown", "pending"];
+  for (const [i, state] of unresolved.entries()) {
+    const at = iso(days[Math.floor(i * (days.length - 1) / (unresolved.length - 1))]);
+    const id = `unresolved-${i}`;
+    const instrument = `etoro:${2000 + i}`;
+    const payload = JSON.stringify({ symbol: symbols[i], instrument, amountCents: 1000 });
+    intent.run(id, "open", `instrument:${instrument}`, payload, state, state === "unknown" ? null : 30_000_000 + i, null, at, at);
+    event.run(id, at, state);
   }
 }
 

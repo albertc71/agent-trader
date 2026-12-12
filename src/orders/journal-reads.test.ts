@@ -12,6 +12,11 @@ import { openJournal, UNRESOLVED } from './journal.ts';
 import type { FillRow, Intent, IntentKind, IntentState, Journal } from './journal.ts';
 
 const placeholders = UNRESOLVED.map(() => '?').join(',');
+const dropJournalIndexes = `DROP INDEX intents_recent;
+  DROP INDEX intents_state;
+  DROP INDEX intents_open_position;
+  DROP INDEX fills_executed;
+  DROP INDEX venue_closes_closed;`;
 
 function toIntent(row: Record<string, any>): Intent {
   return { id: row.id, kind: row.kind, subject: row.subject, payload: JSON.parse(row.payload), state: row.state,
@@ -176,14 +181,7 @@ test("Formal verification (property, seeds 0x5eed to 0x6018, 300 histories): the
       const spent = spendDays.map(store.spentOn);
       const other = otherReads(journal);
 
-      db.exec(`BEGIN;
-        DROP INDEX intents_recent;
-        DROP INDEX intents_state;
-        DROP INDEX intents_open_position;
-        DROP INDEX fills_executed;
-        DROP INDEX venue_closes_closed;
-        DROP INDEX risk.ai_spend_day;
-        COMMIT`);
+      db.exec(`BEGIN; ${dropJournalIndexes} DROP INDEX risk.ai_spend_day; COMMIT`);
       const earlier = earlierReads(db);
       fillLimits.forEach((limit, i) => assert.deepEqual(actualFills[i], earlier.fills(limit), `${label}, fills(${limit})`));
       intentLimits.forEach((limit, i) => assert.deepEqual(actualRecent[i], earlier.recent(limit), `${label}, recent(${limit})`));
@@ -214,4 +212,58 @@ test("Formal verification (property, seeds 0x5eed to 0x6018, 300 histories): the
   assert.deepEqual(seen, new Set(states));
   t.diagnostic(JSON.stringify(counts));
   for (const [name, count] of Object.entries(counts)) assert.ok(count >= 10, `${name} reached in only ${count} histories`);
+});
+
+// Only a full page from one side exposes a short limit on that side. At the cutoff,
+// venue:9 must sort ahead of both venue:10 and open-10.
+test('Formal verification (bounded, own, venue and mixed pages): fills and recent keep the earlier order across a tie at row 40', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'journal-cutoff-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const page of ['own', 'venue', 'mixed']) {
+    const path = join(dir, `${page}.sqlite`);
+    const journal = openJournal(path);
+    const db = new DatabaseSync(path);
+    try {
+      const intent = db.prepare(`INSERT INTO intents (id, kind, subject, payload, state, order_id, position_id, created_at, updated_at)
+        VALUES (?, 'open', ?, ?, ?, ?, ?, ?, ?)`);
+      const fill = db.prepare(`INSERT INTO fills (intent_id, kind, order_id, position_id, instrument, price, units, conversion_rate, fees_usd, executed_at, recorded_at)
+        VALUES (?, 'open', ?, ?, ?, 100, 1, 1, 0, ?, ?)`);
+      const venue = db.prepare(`INSERT INTO venue_closes (position_id, open_intent_id, instrument, units, close_rate, closed_at, exit,
+        net_profit_usd, fees_usd, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, 1, 101, ?, 'other', 1, 0, 100, ?)`);
+      function add(position: number, at: string, byVenue: boolean) {
+        const id = `open-${position}`;
+        const instrument = `etoro:${1000 + position}`;
+        const payload = JSON.stringify({ instrument, symbol: `S${position}`, units: 1 });
+        const opened = byVenue ? times[0] : at;
+        intent.run(id, `instrument:${instrument}`, payload, byVenue ? 'filled-closed' : 'filled', position, position, times[0], at);
+        fill.run(id, position, position, instrument, opened, opened);
+        if (byVenue) venue.run(position, id, instrument, at, at);
+      }
+      db.exec('BEGIN');
+      for (let i = 0; i < 39; i++) add(100 + i, times[2], page === 'venue' || (page === 'mixed' && i % 2 === 1));
+      add(9, times[1], page !== 'own');
+      add(10, times[1], page === 'venue');
+      add(11, times[0], true);
+      db.exec('COMMIT');
+
+      const fills = journal.fills(40);
+      const recent = journal.recent(40);
+      db.exec(dropJournalIndexes);
+      const earlier = earlierReads(db);
+      const rows = earlier.fills(41);
+      const intents = earlier.recent(41);
+      assert.ok(rows.length > 40 && intents.length > 40, page);
+      assert.equal(rows[39].executedAt, rows[40].executedAt, page);
+      assert.equal(intents[39].updatedAt, intents[40].updatedAt, page);
+      assert.equal(intents[39].createdAt, intents[40].createdAt, page);
+      assert.deepEqual(rows.slice(39).map(r => r.positionId), [9, 10], page);
+      assert.equal(rows.slice(0, 40).filter(r => r.intentId === null).length, page === 'own' ? 0 : page === 'venue' ? 40 : 20, page);
+      if (page === 'mixed') assert.deepEqual(rows.slice(39).map(r => r.intentId), [null, 'open-10']);
+      assert.deepEqual(fills, earlier.fills(40), `${page} page, fills(40)`);
+      assert.deepEqual(recent, earlier.recent(40), `${page} page, recent(40)`);
+    } finally {
+      db.close();
+      journal.close();
+    }
+  }
 });
