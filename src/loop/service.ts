@@ -76,7 +76,7 @@ export interface TradingServiceOptions {
   edgar: Edgar | null;
   jevScreener: JevScreener | null;
   anthropicApiKey?: string | null;
-  // providers planner mode: config/llm.json and the Credential Manager reader for its keys.
+  // providers planner mode: config/llm.json and the key store reader for its keys.
   llmConfig?: LlmConfig;
   readLlmKey?: (route: Route) => string | null;
   stocks?: readonly WatchedStock[];

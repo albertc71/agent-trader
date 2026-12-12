@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { WATCHLIST } from '../src/watchlist.ts';
 import { openMarketStore } from '../src/market/store.ts';
 import { buildSnapshot } from '../src/market/snapshot.ts';

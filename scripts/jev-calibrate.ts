@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { readTypesafeKey } from '../src/secrets.ts';
 import { loadRiskConfig } from '../src/risk/config.ts';
 import { createJevClient, createJevScreener } from '../src/jev/client.ts';

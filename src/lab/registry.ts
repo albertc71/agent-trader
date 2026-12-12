@@ -1,6 +1,6 @@
 // registry/approved.json: the strategies an operator approved, each tied to the journal record whose
-// gates it passed. The whole list is signed with the operator's Ed25519 key, kept in Windows
-// Credential Manager beside this app's other keys and never in the repository. The signature shows
+// gates it passed. The whole list is signed with the operator's Ed25519 key, kept in the system's
+// key store beside this app's other keys and never in the repository. The signature shows
 // only that whoever holds that key signed this exact list: any later change to an entry, the order
 // or the length is refused when the registry is read. The trading loop does not read the registry
 // yet, so an approval does not let or stop a strategy trading.
@@ -8,7 +8,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { SERVICE } from '../keystore.ts';
+import { KEY_STORE, SERVICE } from '../keystore.ts';
 import type { EntryConstructor } from '../keystore.ts';
 import { readJournal } from './journal.ts';
 
@@ -52,7 +52,7 @@ export interface OperatorKeys {
 
 function readEntry(Entry: EntryConstructor, name: string): string {
   const value = new Entry(SERVICE, name).getPassword();
-  if (typeof value !== 'string' || value.trim() === '') throw new Error(`Credential Manager entry ${name} is missing: run the lab keygen first`);
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`${KEY_STORE} entry ${name} is missing: run the lab keygen first`);
   return value;
 }
 
@@ -64,7 +64,7 @@ export function credentialKeys(Entry: EntryConstructor): OperatorKeys {
 export function generateOperatorKey(Entry: EntryConstructor): { publicKeyPem: string } {
   for (const name of [SIGNING_ENTRY, PUBLIC_ENTRY]) {
     const existing = new Entry(SERVICE, name).getPassword();
-    if (typeof existing === 'string' && existing !== '') throw new Error(`Credential Manager entry ${name} already holds a key; it is never replaced`);
+    if (typeof existing === 'string' && existing !== '') throw new Error(`${KEY_STORE} entry ${name} already holds a key; it is never replaced`);
   }
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();

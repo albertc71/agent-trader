@@ -10,6 +10,7 @@ import type { CliProgram } from '../planner/cli-process.ts';
 import { isPlanCli, oneAtATime, PLAN_CLIS, sendPlanCli } from '../planner/subscription-clis.ts';
 import type { PlanCli, SendPlanCli } from '../planner/subscription-clis.ts';
 import type { Route } from './config.ts';
+import { KEY_STORE } from '../keystore.ts';
 import { costMicros, isFableModel, ModelPolicyError, worstCaseCallMicros } from './models.ts';
 import { HttpStatusError, sendChatCompletions, sendGemini, sendResponses, WireError } from './http.ts';
 import type { FetchLike, WireRequest, WireResult } from './http.ts';
@@ -43,7 +44,7 @@ export interface LlmCallerOptions {
   routes: Record<string, Route>;
   allowFableModels: boolean;
   spendCap?: SpendCap;
-  // Reads a route's key from Windows Credential Manager; null when none is stored.
+  // Reads a route's key from the key store; null when none is stored.
   readKey: (route: Route) => string | null;
   purposePrefix: string;
   timeoutMs: number;
@@ -94,7 +95,7 @@ export function createLlmCaller(options: LlmCallerOptions) {
     const key = options.readKey(route);
     if (!key) {
       const store = route.endpoint ? `openai-compatible ${route.endpoint}` : route.provider;
-      throw new LlmError(`No ${store} API key is stored in Credential Manager; run npm run keys:store-llm -- ${store}`);
+      throw new LlmError(`No ${store} API key is stored in ${KEY_STORE}; run npm run keys:store-llm -- ${store}`);
     }
     keys.set(route.role, key);
   }

@@ -6,6 +6,7 @@ import type { LlmPlannerMode, PlannerConfig, PlannerMode } from './config.ts';
 import { loadLlmConfig, requireRoutes } from '../llm/config.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import { createLlmCaller } from '../llm/caller.ts';
+import { KEY_STORE } from '../keystore.ts';
 import type { FetchLike } from '../llm/http.ts';
 import { isFableModel, ModelPolicyError } from '../llm/models.ts';
 import { claudeState, installedClaude, sendWithClaudeCli } from './claude-cli.ts';
@@ -314,7 +315,7 @@ async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'u
     throw new FeedClearanceError('Licensed feed data cannot use this model route');
   }
   if (!options.readLlmKey && Object.values(routes).some(route => route.needsKey)) {
-    throw new Error('No Credential Manager reader was given for provider keys');
+    throw new Error(`No ${KEY_STORE} reader was given for provider keys`);
   }
   const usesCli = Object.values(routes).some(route => route.provider === 'claude-cli');
   const claudeProgram = usesCli ? await readyClaude(options) : null;

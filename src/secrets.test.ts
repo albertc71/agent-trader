@@ -2,7 +2,7 @@
 // read and write pairs separate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkRealKeys, copyFinnhubKey, copyTypesafeKey, createVault, readFinnhubKey, readTypesafeKey, storeFinnhubKey, storeKeys, storeTypesafeKey } from './secrets.ts';
+import { checkRealKeys, copyFinnhubKey, copyTypesafeKey, createVault, KEY_STORE, readFinnhubKey, readTypesafeKey, storeFinnhubKey, storeKeys, storeTypesafeKey } from './secrets.ts';
 
 const NAMES = ['etoro-demo-read-api-key', 'etoro-demo-read-user-key', 'etoro-demo-write-api-key', 'etoro-demo-write-user-key'];
 
@@ -63,7 +63,7 @@ test('Spec Finnhub key: stored in its own agent-trader entry, read back, and an 
 // Intent: a fix to the Finnhub key copy (see copyFinnhubKey).
 test('Fix Finnhub key copy: a trailing line break is dropped, and each failure has its own exit code', () => {
   const { Entry, store } = memoryEntries();
-  assert.deepEqual(copyFinnhubKey(Entry, 'example-finnhub-key\r\n'), { code: 0, message: 'Stored Credential Manager entry finnhub-api-key under agent-trader' });
+  assert.deepEqual(copyFinnhubKey(Entry, 'example-finnhub-key\r\n'), { code: 0, message: `Stored ${KEY_STORE} entry finnhub-api-key under agent-trader` });
   assert.equal(store.get('agent-trader/finnhub-api-key'), 'example-finnhub-key');
   assert.equal(copyFinnhubKey(Entry, undefined).code, 2);
   assert.equal(copyFinnhubKey(Entry, '\n').code, 2);
@@ -93,7 +93,7 @@ test('Spec TypeSafe key: stored in its own agent-trader entry, read back, and an
   assert.equal(readTypesafeKey(Entry, { TYPESAFE_API_KEY: 'example-run-key' }), 'example-run-key');
   assert.deepEqual(copyTypesafeKey(Entry, 'example-copied-key\r\n'), {
     code: 0,
-    message: 'Stored Credential Manager entry typesafe-api-key under agent-trader',
+    message: `Stored ${KEY_STORE} entry typesafe-api-key under agent-trader`,
   });
   assert.equal(store.get('agent-trader/typesafe-api-key'), 'example-copied-key');
   assert.equal(copyTypesafeKey(Entry, undefined).code, 2);

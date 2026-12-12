@@ -1,10 +1,10 @@
 // Read-only eligibility check of research universe candidates against eToro Demo, with the Demo Read
-// key from Credential Manager. It sends no order. Run it in the main checkout, then pass its answer
+// key from the key store. It sends no order. Run it in the main checkout, then pass its answer
 // to the research worktree's universe command.
 //   npm run probe:universe -- <symbols.txt> --out <eligibility.json>
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { createVault } from '../src/secrets.ts';
 import { createTransport } from '../src/broker/adapters/etoro/transport.ts';
 import { createEtoroBroker } from '../src/broker/adapters/etoro/broker.ts';

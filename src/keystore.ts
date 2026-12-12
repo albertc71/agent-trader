@@ -1,8 +1,19 @@
-// The Credential Manager entries that are not broker keys: the LLM provider keys and the SEC contact
+// The key store entries that are not broker keys: the LLM provider keys and the SEC contact
 // User-Agent. Kept apart from src/secrets.ts, which also reads the eToro Write pair, so the offline
 // research plane can read its own keys without importing any code that can reach a broker key.
 
 export const SERVICE = 'agent-trader';
+
+// The entries (src/keyring.ts) live in the key store of the system they run on: Credential Manager on
+// Windows, the login Keychain on macOS, and on Linux the Secret Service keyring of the desktop session
+// (such as GNOME Keyring or KWallet), which must be running and unlocked to store or read a key.
+// Messages name that store, so a person on Linux is not sent looking for Credential Manager.
+export function keyStoreName(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return 'Credential Manager';
+  if (platform === 'darwin') return 'Keychain';
+  return 'keyring';
+}
+export const KEY_STORE = keyStoreName();
 
 export interface EntryLike {
   getPassword(): string | null;
@@ -22,7 +33,7 @@ export function storeKey(Entry: EntryConstructor, entryName: string, label: stri
 
 // A program given a secret may have its output kept private, so the exit code alone must say what
 // went wrong: 2 no value arrived, 3 the value has surrounding spaces (for the SEC contact, also one
-// that is not a name and an address), 4 the Credential Manager write
+// that is not a name and an address), 4 the key store write
 // failed. A key kept by pasting often ends in a line break, so trailing line breaks are dropped
 // before the value is checked; other surrounding spaces are still refused. No message carries the value.
 export interface CopyResult { code: 0 | 2 | 3 | 4; message: string }
@@ -32,15 +43,15 @@ export function copyKey(Entry: EntryConstructor, raw: string | undefined, envNam
   if (key === '') return { code: 2, message: `${envName} is empty or not set` };
   if (key !== key.trim()) return { code: 3, message: `The ${label} key has surrounding spaces` };
   try {
-    return { code: 0, message: `Stored Credential Manager entry ${storeKey(Entry, entryName, label, key)} under agent-trader` };
+    return { code: 0, message: `Stored ${KEY_STORE} entry ${storeKey(Entry, entryName, label, key)} under agent-trader` };
   } catch {
-    return { code: 4, message: 'The Credential Manager write failed' };
+    return { code: 4, message: `The ${KEY_STORE} write failed` };
   }
 }
 
 export const ANTHROPIC_ENTRY = 'anthropic-api-key';
 
-// Keys for the provider-agnostic LLM layer. These are read from Credential Manager only: an
+// Keys for the provider-agnostic LLM layer. These are read from the key store only: an
 // environment variable is copied in once by npm run keys:store-llm and never read at run time, so no
 // key lives in a shell profile or a dotenv file.
 export const LLM_KEY_ENTRIES = Object.freeze({
@@ -83,7 +94,7 @@ export function copyLlmKey(Entry: EntryConstructor, raw: string | undefined, pro
 
 // The SEC refuses www.sec.gov/Archives requests whose User-Agent names no contact (HTTP 403, seen on
 // 7 Dec 2026 with the generic agent data.sec.gov accepts). The contact is the person's own choice, so
-// it lives in Credential Manager rather than the repository, and is read only to send to the SEC.
+// it lives in the key store rather than the repository, and is read only to send to the SEC.
 export const SEC_CONTACT_ENTRY = 'sec-contact-user-agent';
 export const SEC_CONTACT_ENV = 'SEC_CONTACT_USER_AGENT';
 

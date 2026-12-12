@@ -1,4 +1,4 @@
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { copyTiingoKey } from '../src/market/tiingo.ts';
 
 const { code, message } = copyTiingoKey(Entry, process.env.TIINGO_API_KEY);
