@@ -155,7 +155,7 @@ function zoneClock(zone: string) {
   }
   // The end of the span of constant offset holding `ms`: the clock change later that UTC day, if
   // any, else the next UTC day, whose offset may differ from this one's from its first minute.
-  function offsetHoldsUntil(ms: number) {
+  function offsetHoldsUntil(ms: number): number {
     const day = Math.floor(ms / DAY_MS);
     const next = (day + 1) * DAY_MS;
     if (offsetAt(ms) !== null) return next;
@@ -165,12 +165,13 @@ function zoneClock(zone: string) {
       // and its last the later one, with the one change between them.
       const later = offsetMinutes(next - MINUTE_MS, zone);
       let before = day * DAY_MS;
-      change = next - MINUTE_MS;
-      while (change - before > MINUTE_MS) {
-        const middle = before + Math.floor((change - before) / MINUTE_MS / 2) * MINUTE_MS;
-        if (offsetMinutes(middle, zone) === later) change = middle;
+      let after = next - MINUTE_MS;
+      while (after - before > MINUTE_MS) {
+        const middle = before + Math.floor((after - before) / MINUTE_MS / 2) * MINUTE_MS;
+        if (offsetMinutes(middle, zone) === later) after = middle;
         else before = middle;
       }
+      change = after;
       if (changes.size >= 4096) changes.clear();
       changes.set(day, change);
     }
