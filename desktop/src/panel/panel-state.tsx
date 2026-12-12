@@ -87,8 +87,8 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
     }
   }, [refresh])
 
-  // A control's request: its answer replaces the state at once rather than at the next poll, and its
-  // refusal shows as the error.
+  // Show a running loop's reply without waiting for the next poll. If idle, ask the engine to start
+  // the loop and wait for a running state before updating the display. Show any refusal as the error.
   const run = React.useCallback(async (label: string, send: () => Promise<TraderState>, done?: string): Promise<boolean> => {
     set({ busy: label, error: null, notice: null })
     try {
