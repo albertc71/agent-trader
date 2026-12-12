@@ -303,6 +303,33 @@ test('a person\'s start of a crashed engine keeps the hour\'s restarts counted',
   assert.equal(h.watchdog.phase, 'halted');
 });
 
+test('after three restarts within an hour, an engine a person started again that hour is not restarted when it crashes; the person\'s next start is not held', async () => {
+  const h = harness(IN_SESSION, 'instant');
+  h.watchdog.ready(h.start(), h.wall());
+  for (let gap = 0; gap < 3; gap++) {
+    h.advance(120_000);
+    await h.watchdog.check();
+    h.watchdog.ready(h.current()!, h.wall());
+  }
+  assert.equal(h.watchdog.phase, 'halted');
+  // The third engine crashes; Try again starts it, and it crashes again 30 s after its ready report.
+  h.exit(h.current()!, 1);
+  h.watchdog.ready(h.start(), h.wall());
+  h.advance(30_000);
+  h.exit(h.current()!, 1);
+  h.advance(120_000);
+  await h.watchdog.check();
+  h.advance(30_000);
+  await h.watchdog.check();
+  assert.deepEqual(h.calls.filter(call => call.kind === 'launch').map(call => (call as { byPerson: boolean }).byPerson), [true, false, false, false, true]);
+  assert.equal(h.calls.filter(call => call.kind === 'alert').length, 3);
+  assert.deepEqual(h.calls.at(-1), { kind: 'gone', code: null });
+  assert.equal(h.watchdog.phase, 'halted');
+  h.watchdog.ready(h.start(), h.wall());
+  assert.equal(h.engines.length, 6);
+  assert.equal(h.watchdog.phase, 'watching');
+});
+
 test('an engine whose force-stop ends after the last session closes is not started until a session opens that day, which is none', async () => {
   // Monday 20:57 London: New York's session closes at 21:00.
   const h = harness(Date.parse('2026-12-07T20:57:00.000Z'), 'held');
@@ -428,6 +455,7 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
         if (previous?.kind !== 'alert') fail('a restart came without its notification just before it');
         x.restarts = x.restarts.filter(t => h.mono - t < 3_600_000);
         x.restarts.push(h.mono);
+        if (x.restarts.length > 3) fail('the engine was started again a fourth time within an hour');
         if (x.restarts.length >= 3) {
           const halt = fresh.slice(0, index).findLastIndex(c => c.kind === 'halt');
           if (halt < 0) fail('the third restart within an hour started the engine without HALT switched on first');
@@ -481,6 +509,11 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
     if (x.stopped) return { restart: false, stopKill: silent && alive() !== null, launch: false };
     const watching = x.armedDay !== null && !x.awaitingReady && !x.halted && !x.ended && !x.restartPending;
     if (!watching || !silent || !mayStart()) return { restart: false, stopKill: false, launch: false };
+    // Three restarts within the past hour end the restarts, a person's start since included.
+    if (x.restarts.filter(t => h.mono - t < 3_600_000).length >= 3) {
+      x.halted = true;
+      return { restart: false, stopKill: false, launch: false };
+    }
     return { restart: true, stopKill: false, launch: killMode === 'instant' || alive() === null };
   };
 

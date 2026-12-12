@@ -72,6 +72,4 @@ test('the notification names the engine, the restart count and, on the third, th
     title: 'agent-trader Real engine restarting',
     body: 'No heartbeat for 2 minutes. Restart 3 of 3 within an hour: HALT is now on and the engine is not restarted again.',
   });
-  // A person started the engine again after the third; the watchdog's next restart that hour is its fourth.
-  assert.equal(restartNotice('Demo', 4, true).body, 'No heartbeat for 2 minutes. Restart 4 within an hour: HALT is now on and the engine is not restarted again.');
 });

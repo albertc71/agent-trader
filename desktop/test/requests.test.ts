@@ -2,10 +2,11 @@
 // its heartbeat is missing for 2 minutes, with a notification, and only after a person started it that
 // day: the window's first request or Try again. The panel's own polling starts nothing, and closing the
 // app stops the watchdog. HALT, the panel's one-click stop, is never lost to a restart or to closing the
-// app before an engine confirmed it.
+// app before an engine confirmed it, and a saved HALT that cannot be written, read or removed is never
+// silently dropped: its answer says so, the engine waits, or Resume is refused.
 import { strict as assert } from "node:assert";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -54,6 +55,7 @@ function setup(haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-"))
   const alerts: string[] = [];
   const killed: number[] = [];
   const halts: string[] = [];
+  const logs: string[] = [];
   let quits = 0;
   const requests = createRequests({
     fork: (halt) => {
@@ -67,7 +69,7 @@ function setup(haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-"))
       monotonic: () => now,
       londonDay,
       inSession: inEngineSession,
-      log: () => {},
+      log: (line) => logs.push(line),
       halt: (reason) => halts.push(reason),
       alert: (label, restart, halted) => alerts.push(`${label} ${restart} ${halted}`),
       forceKill: (child) => {
@@ -77,7 +79,7 @@ function setup(haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-"))
     },
   });
   const settle = async () => { for (let turn = 0; turn < 8; turn++) await null; };
-  return { requests, forks, alerts, killed, halts, haltOwedPath, quits: () => quits, advance: (ms: number) => { now += ms; }, settle };
+  return { requests, forks, alerts, killed, halts, logs, haltOwedPath, quits: () => quits, advance: (ms: number) => { now += ms; }, settle };
 }
 
 test("the panel's first request starts the engine; a frozen engine is force-stopped and started again after 2 minutes", async () => {
@@ -195,6 +197,64 @@ test("closing the app stops the watchdog: a frozen engine is force-stopped after
   assert.equal(s.forks.length, 1);
   assert.deepEqual(s.alerts, []);
   assert.equal(s.quits(), 1);
+});
+
+// A folder's permissions hold back the writes and reads of a user other than root, on POSIX only.
+const permissionsHold = process.platform !== "win32" && process.getuid?.() !== 0;
+
+test("a HALT that cannot be saved is still kept for the engine started in its place, and its answer says closing the app first loses it", { skip: !permissionsHold && "folder permissions hold back only a POSIX user other than root" }, async (t) => {
+  const data = path.join(mkdtempSync(path.join(appHomes, "app-")), "data");
+  mkdirSync(data);
+  chmodSync(data, 0o500);
+  t.after(() => chmodSync(data, 0o700));
+  const s = setup(path.join(data, "desktop-halt-owed"));
+  await s.requests.request("trader.state", {});
+  s.forks[0].ready();
+  s.forks[0].frozen = true;
+  const halt = s.requests.request("trader.halt", {});
+  s.advance(120_000);
+  await s.requests.check();
+  await s.settle();
+  const answer = await halt;
+  assert.equal(answer.ok, false);
+  assert.match((answer as { message: string }).message, /HALT is kept: the next engine starts with it on\. It could not be saved for the next time agent-trader opens \(EACCES[^)]*\), so it is lost if agent-trader closes first\.$/);
+  assert.deepEqual(s.forks.map((fork) => fork.halt), [false, true]);
+});
+
+test("a saved HALT that cannot be read holds the engine's start; Try again starts it, with that HALT on, once it can be read", { skip: !permissionsHold && "folder permissions hold back only a POSIX user other than root" }, async (t) => {
+  const data = path.join(mkdtempSync(path.join(appHomes, "app-")), "data");
+  mkdirSync(data);
+  writeFileSync(path.join(data, "desktop-halt-owed"), "HALT pressed at 2026-12-07T14:44:00.000Z; no engine has confirmed it yet.\n");
+  chmodSync(data, 0o000);
+  t.after(() => chmodSync(data, 0o700));
+  const s = setup(path.join(data, "desktop-halt-owed"));
+  const held = await s.requests.request("trader.state", {});
+  assert.equal(held.ok, false);
+  assert.match((held as { message: string }).message, /^agent-trader cannot read .*desktop-halt-owed \(EACCES[^)]*\), where a HALT pressed before it last closed is saved, so the engine is not started\. Try again once it can be read\.$/);
+  assert.equal((await s.requests.request("trader.state", {})).ok, false);
+  assert.equal(s.forks.length, 0);
+  chmodSync(data, 0o700);
+  assert.equal((await s.requests.request("trader.restart", {})).ok, true);
+  assert.deepEqual(s.forks.map((fork) => fork.halt), [true]);
+});
+
+test("Resume is refused while a saved HALT that would turn HALT on at the next open cannot be removed", async () => {
+  const haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-")), "data", "desktop-halt-owed");
+  // A folder in place of the saved HALT stands for one the app cannot remove, such as a file another
+  // program holds open on Windows.
+  mkdirSync(haltOwedPath, { recursive: true });
+  const s = setup(haltOwedPath);
+  await s.requests.request("trader.state", {});
+  assert.deepEqual(s.forks.map((fork) => fork.halt), [true]);
+  s.forks[0].ready();
+  assert.ok(s.logs.some((line) => /^HALT could not be cleared from the next time the app opens: /.test(line)));
+  const refused = await s.requests.request("trader.resume", { confirm: "RESUME" });
+  assert.equal(refused.ok, false);
+  assert.match((refused as { message: string }).message, /^Resume refused: .*desktop-halt-owed holds a HALT saved for the next time agent-trader opens and cannot be removed \(.+\)\. Delete it first\.$/);
+  assert.deepEqual(s.forks[0].asked, ["trader.state"]);
+  rmSync(haltOwedPath, { recursive: true });
+  assert.equal((await s.requests.request("trader.resume", { confirm: "RESUME" })).ok, true);
+  assert.deepEqual(s.forks[0].asked, ["trader.state", "trader.resume"]);
 });
 
 test("Restart engine on a frozen engine leaves it watched: it is force-stopped and started again after 2 minutes", async () => {

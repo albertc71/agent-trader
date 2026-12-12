@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { engineMessage } from "../../src/watchdog/messages.ts";
 import { createWatchdog, type EngineHandle, type WatchdogHost } from "../../src/watchdog/supervisor.ts";
@@ -46,8 +46,27 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
   // starts the engine all hold before the next engine's first tick, and so does one the app was closed
   // on: the next time it opens, its first engine starts with HALT on. Once an engine has it on, its
   // store keeps it until Resume.
-  let haltOwed = existsSync(options.haltOwedPath);
+  let haltOwed = false;
   const halts = new Set<number>();
+  const why = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+  // A saved HALT that cannot be read could be one the app was closed on, so it holds the engine's start
+  // until it can be read, rather than starting the engine with HALT off.
+  let unread: string | null = null;
+  function readSaved(): void {
+    try {
+      statSync(options.haltOwedPath);
+      haltOwed = true;
+      unread = null;
+    } catch (error) {
+      unread = (error as NodeJS.ErrnoException).code === "ENOENT" ? null : why(error);
+    }
+  }
+  readSaved();
+
+  // Why the HALT owed now could not be saved for the next time the app opens; each answer that keeps it says so.
+  let unsaved: string | null = null;
+  const keptFor = (next: string) => `HALT is kept: ${next}.${unsaved === null ? "" : ` It could not be saved for the next time agent-trader opens (${unsaved}), so it is lost if agent-trader closes first.`}`;
 
   function owe(owed: boolean): void {
     haltOwed = owed;
@@ -56,8 +75,11 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
       if (owed) mkdirSync(path.dirname(options.haltOwedPath), { recursive: true });
       if (owed) writeFileSync(options.haltOwedPath, `HALT pressed at ${new Date().toISOString()}; no engine has confirmed it yet.\n`);
       else rmSync(options.haltOwedPath, { force: true });
+      unsaved = null;
     } catch (error) {
-      options.watchdog.log(`HALT could not be ${owed ? "kept for" : "cleared from"} the next time the app opens: ${error instanceof Error ? error.message : String(error)}.`);
+      if (owed) unsaved = why(error);
+      // A saved HALT left behind is removed again before Resume, which is refused while it stays.
+      options.watchdog.log(`HALT could not be ${owed ? "saved for" : "cleared from"} the next time the app opens: ${why(error)}.`);
     }
   }
 
@@ -111,7 +133,7 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
         watchdog.exit(engine, code);
         reaped();
         for (const id of [...pending.keys()]) {
-          const kept = halts.has(id) ? " HALT is kept: the next engine starts with it on." : "";
+          const kept = halts.has(id) ? ` ${keptFor("the next engine starts with it on")}` : "";
           settle(id, { ok: false, message: `The agent-trader engine stopped (exit code ${code}).${kept}` });
         }
       });
@@ -136,10 +158,23 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
       let asked = name;
       if (!worker && watchdog.phase === "restarting") {
         return Promise.resolve({ ok: false, message: name === "trader.halt"
-          ? "The agent-trader engine is being restarted by its watchdog. HALT is kept: the engine it starts has it on."
+          ? `The agent-trader engine is being restarted by its watchdog. ${keptFor("the engine it starts has it on")}`
           : "The agent-trader engine is being restarted by its watchdog." });
       }
+      // Resume turns HALT off for good only once no saved HALT can turn it on again when the app next opens.
+      if (name === "trader.resume" && !haltOwed) {
+        try {
+          rmSync(options.haltOwedPath, { force: true });
+        } catch (error) {
+          return Promise.resolve({ ok: false, message: `Resume refused: ${options.haltOwedPath} holds a HALT saved for the next time agent-trader opens and cannot be removed (${why(error)}). Delete it first.` });
+        }
+      }
       if (!worker && (!opened || STARTS_ENGINE.has(name))) {
+        if (unread !== null) readSaved();
+        if (unread !== null && !haltOwed) {
+          opened = true;
+          return Promise.resolve({ ok: false, message: `agent-trader cannot read ${options.haltOwedPath} (${unread}), where a HALT pressed before it last closed is saved, so the engine is not started. Try again once it can be read.` });
+        }
         worker = watchdog.start().child;
         // A newly started engine is already the restart asked for.
         if (name === "trader.restart") asked = "trader.state";

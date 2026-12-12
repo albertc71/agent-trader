@@ -57,7 +57,7 @@ export function restartNotice(label: string, restart: number, halted: boolean): 
   return {
     title: `agent-trader ${label} engine restarting`,
     body: halted
-      ? `${silence} Restart ${restart}${restart > RESTART_LIMIT ? '' : ` of ${RESTART_LIMIT}`} within an hour: HALT is now on and the engine is not restarted again.`
+      ? `${silence} Restart ${restart} of ${RESTART_LIMIT} within an hour: HALT is now on and the engine is not restarted again.`
       : `${silence} Restart ${restart} of ${RESTART_LIMIT} within an hour, on the same account, data folder and port.`,
   };
 }

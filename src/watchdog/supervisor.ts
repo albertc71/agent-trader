@@ -58,7 +58,8 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
   let lastAt = 0;
   let lastAtMono = 0;
   // The watchdog's own launches within the past hour, on the monotonic clock. A person's start or
-  // Restart engine adds none and clears none: the limit is the engine's, not one watch's.
+  // Restart engine adds none and clears none: the limit is the engine's, not one watch's, so after three
+  // the watchdog starts it no more that hour even when a person has started it since.
   let restarts: number[] = [];
   let waitLogged = false;
   // Whether the host has been told that this engine is gone for good; a launch clears it.
@@ -206,6 +207,12 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
         return;
       }
       if (phase !== 'watching' || !mayStart()) return;
+      if (restarts.filter(t => now - t < RESTART_WINDOW_MS).length >= RESTART_LIMIT) {
+        phase = 'halted';
+        host.log(`No heartbeat for ${seconds(silent)} s, but the watchdog has started this engine again ${RESTART_LIMIT} times within the past hour, so it does not start it again; only a person's start does.`);
+        if (!engine) gone(null);
+        return;
+      }
       phase = 'restarting';
       waitLogged = false;
       host.log(`No heartbeat for ${seconds(silent)} s: force-stopping the engine to start it again.`);
