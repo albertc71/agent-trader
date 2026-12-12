@@ -181,7 +181,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       const statuses: IbOrderStatus[] = [...open, ...completed];
       const executions = validatedExecutions(await gateway.executions());
       session.assertCurrent(token);
-      bindOwnOrders(ledger, statuses);
+      bindOwnOrders(ledger, statuses, executions);
       return reconcileOwn(options.account, executions, ledger);
     }
 

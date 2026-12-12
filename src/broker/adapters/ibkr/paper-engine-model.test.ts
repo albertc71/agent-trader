@@ -54,37 +54,9 @@ function feedFixture() {
   return { binding, datasets, feed, at, now, snapshot };
 }
 
-// Rule: IBKR's contract ids, asks and executions never reach a model request; planning in the licensed-feed
-// mode takes only feed snapshots and refuses any other source, whichever model route it would use.
-test('Approved offline paper plan: IBKR-sourced snapshots never reach a model in switched planning', async () => {
-  const { binding, datasets, feed, now, snapshot } = feedFixture();
-  const ib = createGatewayStandIn({ contracts: [{ conId: 265598, symbol: 'ACME', currency: 'USD', exchange: 'SMART' }] });
-  const quote = await ib.gateway.quote(265598);
-  let sends = 0, cases = 0;
-  try {
-    for (const mode of ['claude-api', 'claude-cli', 'providers', 'jev-only'] as const) {
-      for (const trigger of ['scheduled', 'manual', 'jev-escalation'] as const) {
-        for (const marker of [quote.conId, 987654321, 2147483647]) {
-          const config = { ...loadPlannerConfig(), mode, fallbackToJev: true, jevFallbackCanPermitBuys: true };
-          const fromIbkr = { symbol: 'ACME', market: 'US', instrumentId: marker, venue: 'ibkr', session: 'open', indicators: { price: marker } } as unknown as Snapshot;
-          await assert.rejects(runSessionPlan({ config, market: 'us', trigger, snapshots: [fromIbkr],
-            licensedFeed: { binding, generation: 'generated-generation', datasets, snapshots: [snapshot] }, now: () => now,
-            sendApi: async () => { sends++; throw new Error('unexpected model call'); } }), /complete, current US feed snapshots/);
-          cases++;
-        }
-      }
-    }
-  } finally { feed.close(); }
-  assert.equal(cases, 36);
-  assert.equal(sends, 0);
-});
-
-// Intent: finding "composed-invariant-checks" - the guard above is not a blanket refusal. The same planning run with only feed snapshots reaches a permitted provider request, and the request carries the feed's symbol and none of IBKR's identifiers.
-test('Approved offline paper plan: switched planning with feed snapshots only sends a provider request with no IBKR identifier in it', async t => {
-  const { binding, datasets, feed, now, snapshot } = feedFixture();
-  t.after(() => feed.close());
-  const risk = openRiskStore(':memory:');
-  t.after(() => risk.close());
+// One permitted provider route for both the control and the adverse cases: a stubbed transport that answers the
+// planner's requests and records each body, so a refusal is shown by zero requests on the route that works.
+function stubProvider(t: { after(fn: () => void): void }) {
   const requests: string[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
@@ -97,6 +69,46 @@ test('Approved offline paper plan: switched planning with feed snapshots only se
     return new Response(JSON.stringify({ id: 'generated', type: 'message', role: 'assistant', model: parsed.model, content: [{ type: 'text', text: JSON.stringify(text) }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 20 } }), { headers: { 'content-type': 'application/json' } });
   };
   t.after(() => { globalThis.fetch = originalFetch; });
+  return requests;
+}
+
+// Rule: IBKR's contract ids, asks and executions never reach a model request; planning in the licensed-feed
+// mode takes only feed snapshots and refuses any other source, whichever model route it would use.
+test('Approved offline paper plan: IBKR-sourced snapshots never reach a model in switched planning', async t => {
+  const { binding, datasets, feed, now, snapshot } = feedFixture();
+  t.after(() => feed.close());
+  const risk = openRiskStore(':memory:');
+  t.after(() => risk.close());
+  const requests = stubProvider(t);
+  const spendCap = createSpendCap({ config: loadRiskConfig(), store: risk, now: () => now });
+  const ib = createGatewayStandIn({ contracts: [{ conId: 265598, symbol: 'ACME', currency: 'USD', exchange: 'SMART' }] });
+  const quote = await ib.gateway.quote(265598);
+  let cases = 0;
+  for (const mode of ['claude-api', 'claude-cli', 'providers', 'jev-only'] as const) {
+    for (const trigger of ['scheduled', 'manual', 'jev-escalation'] as const) {
+      for (const marker of [quote.conId, 987654321, 2147483647]) {
+        const config = { ...loadPlannerConfig(), mode, fallbackToJev: true, jevFallbackCanPermitBuys: true };
+        const fromIbkr = { symbol: 'ACME', market: 'US', instrumentId: marker, venue: 'ibkr', session: 'open', indicators: { price: marker } } as unknown as Snapshot;
+        const licensedFeed = { binding, generation: 'generated-generation', datasets, snapshots: [snapshot] };
+        // Alone, and mixed with the feed snapshot that would otherwise be permitted: both are refused before any request.
+        for (const snapshots of [[fromIbkr], [fromIbkr, snapshot as unknown as Snapshot]]) {
+          await assert.rejects(runSessionPlan({ config, market: 'us', trigger, snapshots, licensedFeed, apiKey: 'generated-key', spendCap, now: () => now }), /complete, current US feed snapshots/);
+          cases++;
+        }
+      }
+    }
+  }
+  assert.equal(cases, 72);
+  assert.deepEqual(requests, [], 'the route that carries the feed-only control sent nothing for any IBKR-sourced input');
+});
+
+// the guard above is not a blanket refusal. The same planning run with only feed snapshots reaches a permitted provider request, and the request carries the feed's symbol and none of IBKR's identifiers.
+test('Approved offline paper plan: switched planning with feed snapshots only sends a provider request with no IBKR identifier in it', async t => {
+  const { binding, datasets, feed, now, snapshot } = feedFixture();
+  t.after(() => feed.close());
+  const risk = openRiskStore(':memory:');
+  t.after(() => risk.close());
+  const requests = stubProvider(t);
   const config = { ...loadPlannerConfig(), mode: 'claude-api' as const, fallbackToJev: false, jevFallbackCanPermitBuys: false };
   const spendCap = createSpendCap({ config: loadRiskConfig(), store: risk, now: () => now });
   const plan = await runSessionPlan({ config, market: 'us', trigger: 'scheduled', snapshots: [], apiKey: 'generated-key', spendCap, now: () => now, licensedFeed: { binding, generation: 'generated-generation', datasets, snapshots: [snapshot] } });

@@ -1,3 +1,4 @@
+import { NotSentError } from '../../errors.ts';
 import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPriceIncrement, IbQuote, IbWhatIf } from './gateway.ts';
 
 // Marks a Gateway that answers from a script and opens no socket. Only such a gateway may be given
@@ -44,16 +45,26 @@ export function createGatewayStandIn(script: {
     async contract(conId) { return note('contract', contracts.find(item => item.conId === conId) ?? null); },
     async contractBySymbol(symbol) { return note('contractBySymbol', contracts.find(item => item.symbol === symbol) ?? null); },
     async quote(conId): Promise<IbQuote> { return note('quote', script.quotes?.[conId] ?? { conId, ask: null, bid: null, marketDataType: null, tickType: null, sourceTimeMs: null }); },
-    async place(contract, orders) {
+    async place(contract, orders, expect) {
       if (script.placeFails) { calls.push('place'); throw script.placeFails; }
+      // The lot as the gateway holds it right now: a sale sized to an older reading of it is refused here, at dispatch.
+      if (expect) {
+        const mine = state.executions.filter(item => expect.lot.orders.some(order => order.clientId === item.clientId && order.orderId === item.orderId));
+        const left = mine.reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
+        if (left !== expect.lot.units) { calls.push('place-refused'); throw new NotSentError('The lot changed after the sale was sized'); }
+      }
       placed.push({ contract, orders: [...orders] });
       note('place', undefined);
     },
     async whatIf() { return note('whatIf', script.whatIf ?? { commission: null, commissionCurrency: null }); },
     // A cancel moves the order to Cancelled the way Gateway reports it, unless the check scripted otherwise.
-    async cancel(orderId, clientId) {
-      cancelled.push(orderId);
+    async cancel(orderId, clientId, expect) {
       const status = state.statuses.find(item => item.orderId === orderId && item.clientId === clientId);
+      if (expect && (!status || status.permId !== expect.permId || status.conId !== expect.conId || status.account !== expect.account || status.action !== expect.action)) {
+        calls.push('cancel-refused');
+        throw new NotSentError('The order now carrying that number is not the one that was checked');
+      }
+      cancelled.push(orderId);
       if (status && status.status !== 'Filled') status.status = 'Cancelled';
       note('cancel', undefined);
     },

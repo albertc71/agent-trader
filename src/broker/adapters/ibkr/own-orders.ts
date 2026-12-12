@@ -48,16 +48,16 @@ function relatedRows(ledger: LotLedger, statuses: readonly IbOrderStatus[], inte
   // Before the first binding the candidate permanent id is the one the order's own row names; another pair
   // claiming it makes the identity ambiguous, so that row is related and is a conflict.
   const permId = bound?.permId ?? own.find(item => item.permId > 0)?.permId;
-  const related = statuses.filter(item => own.includes(item) || (permId !== undefined && item.permId === permId && (bound !== undefined || !item.completed)));
-  return { bound, related };
+  const related = statuses.filter(item => own.includes(item) || (permId !== undefined && item.permId === permId));
+  return { permId, related };
 }
 
 // The one status of an own order: found by the full identity, never by the bare order number. Every row
 // that claims the order has to agree on identity, permanent id, status and fill, and no fill may exceed the
 // units the intent was saved for; otherwise the order is unknown, whichever source the rows came from.
 export function statusOf(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent): IbOrderStatus | undefined {
-  const { bound, related } = relatedRows(ledger, statuses, intent);
-  if (related.some(item => !statusMatches(item, intent, bound?.permId))) return undefined;
+  const { permId, related } = relatedRows(ledger, statuses, intent);
+  if (related.some(item => !statusMatches(item, intent, permId))) return undefined;
   if (related.some(item => item.status !== related[0].status || item.filled !== related[0].filled || item.permId !== related[0].permId)) return undefined;
   if (related.some(item => !Number.isFinite(item.filled) || item.filled < 0 || item.filled > intent.units)) return undefined;
   return related[0];
@@ -80,7 +80,7 @@ export function validatedExecutions(executions: readonly IbExecution[]): IbExecu
   const first = new Map<string, IbExecution>();
   for (const item of executions) {
     // A non-finite commission is a conflicting report, not a fee that has not arrived (that one is null).
-    if (typeof item.commission === 'number' && !Number.isFinite(item.commission)) throw new Error('IBKR reported conflicting commissions for one execution');
+    if (typeof item.commission === 'number' && !Number.isFinite(item.commission)) throw new Error('IBKR reported an unreadable or conflicting commission for one execution');
     const earlier = first.get(item.execId);
     if (earlier && JSON.stringify(earlier) !== JSON.stringify(item)) throw new Error('IBKR execution id was reported with different content');
     if (!earlier) first.set(item.execId, item);
@@ -90,7 +90,7 @@ export function validatedExecutions(executions: readonly IbExecution[]): IbExecu
 
 // The executions of one own order never add up to more than the units its intent was saved for, trusted or
 // newly reported alike, so a size that cannot be this order's never enters the ledger.
-function checkSizes(ledger: LotLedger, reported: readonly RecordedExecution[]): void {
+export function checkSizes(ledger: LotLedger, reported: readonly RecordedExecution[]): void {
   const rows = new Map<string, RecordedExecution>();
   for (const item of [...ledger.trustedExecutions(), ...reported]) rows.set(item.execId, item);
   for (const intent of ledger.intents()) {
@@ -105,10 +105,17 @@ export function ownIntent(ledger: LotLedger, clientId: number, orderId: number):
 }
 
 // Gives each own order Gateway has named a permanent id its lot binding, protective orders included, so
-// a stop or target that sells shows up as a sale of the lot it protects.
-export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatus[]): void {
+// a stop or target that sells shows up as a sale of the lot it protects. Nothing is kept until the whole
+// answer holds together: every order row that claims an own order agrees on identity, and the executions
+// reported with it, when given, add up to no more than each intent was saved for.
+export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatus[], executions?: readonly IbExecution[]): void {
+  if (executions) checkSizes(ledger, validatedExecutions(executions).map(toRecorded));
+  const intents = ledger.intents();
+  for (const intent of intents) {
+    if (relatedRows(ledger, statuses, intent).related.length > 0 && statusOf(ledger, statuses, intent) === undefined) throw new Error('IBKR order rows disagree about one of this app\'s orders');
+  }
   const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
-  for (const intent of ledger.intents()) {
+  for (const intent of intents) {
     if (bound.has(`${intent.clientId}:${intent.orderId}`)) continue;
     const status = statusOf(ledger, statuses, intent);
     if (!status || !(status.permId > 0)) continue;
@@ -121,9 +128,11 @@ export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatu
 export function checkAgainstTrusted(account: string, executions: readonly IbExecution[], ledger: LotLedger): void {
   const reported = validatedExecutions(executions).map(toRecorded);
   const present = new Set(reported.map(item => item.execId));
-  const trusted = ledger.trustedExecutions().filter(item => present.has(item.execId));
+  const trusted = ledger.trustedExecutions();
   const own = new Set(ledger.intents().map(item => `${item.clientId}:${item.orderId}`));
-  projectRecordedLots(account, ledger.bindings(), reported, trusted);
+  // Gateway's window is short, so a trusted execution it no longer lists still counts: the replay is of what
+  // Gateway lists plus what was trusted before, and a lot sold after its buy aged out is not an oversell.
+  projectRecordedLots(account, ledger.bindings(), [...reported, ...trusted.filter(item => !present.has(item.execId))], trusted);
   checkSizes(ledger, reported);
   const known = new Set(trusted.map(item => item.execId));
   if (reported.some(item => own.has(`${item.clientId}:${item.orderId}`) && !known.has(item.execId))) throw new Error('IBKR execution is not reconciled yet');

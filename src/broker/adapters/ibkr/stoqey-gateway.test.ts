@@ -341,7 +341,7 @@ test('Approved offline paper plan: an open order with no status, a contradictory
   assert.equal((await read(bus => { row(bus); status(bus); })).length, 1);
 });
 
-// Review finding sdk-order-ids: a what-if is answered only by the reserving client's own reply.
+// a what-if is answered only by the reserving client's own reply.
 test('Approved offline paper plan: a what-if ignores a sibling client\'s same-number reply and waits for the reply of its own client', async () => {
   let bus!: EventEmitter;
   const t = await ready({ placeOrder: (id, _contract, order) => queueMicrotask(() => {
@@ -360,7 +360,7 @@ test('Approved offline paper plan: an execution with an unknown side or an unusa
   await assert.rejects(() => bad({ price: Number.NaN }), /no usable size or price/);
 });
 
-// Intent: finding "sdk-request-correlation" - a snapshot is what stood at its end marker, and one order that named two permanent ids fails the read even when the later status looks fine.
+// a snapshot is what stood at its end marker, and one order that named two permanent ids fails the read even when the later status looks fine.
 test('Approved offline paper plan: rows after the open-order end marker are not in the snapshot, and an order that changed its permanent id fails the read', async () => {
   const read = async (feed: (bus: EventEmitter) => void) => {
     let bus!: EventEmitter;
@@ -377,8 +377,8 @@ test('Approved offline paper plan: rows after the open-order end marker are not 
   assert.equal(progressed[0].status, 'Submitted', 'a status that moves on under the same permanent id is not a conflict');
 });
 
-// Intent: finding "execution-replay-siblings" - a commission reported two ways stays a conflict, not a missing fee.
-test('Approved offline paper plan: two different commission reports for one execution read as a conflict, and a missing report as a pending fee', async () => {
+// a commission reported two ways stays a conflict, not a missing fee.
+test('Approved offline paper plan: two different commission reports, or one unreadable report, read as a conflict, and a missing report as a pending fee', async () => {
   const run = async (reports: { commission: number; currency: string }[]) => {
     let bus!: EventEmitter;
     const t = await ready({ reqExecutions: id => queueMicrotask(() => {
@@ -392,4 +392,7 @@ test('Approved offline paper plan: two different commission reports for one exec
   assert.equal(await run([]), null);
   assert.equal(await run([{ commission: 1.4, currency: 'USD' }, { commission: 1.4, currency: 'USD' }]), 1.4);
   assert.ok(Number.isNaN(await run([{ commission: 1.4, currency: 'USD' }, { commission: 2.8, currency: 'USD' }]) as number));
+  // One report with no readable figure is malformed, not a fee still to come, so it cannot pass for a missing report.
+  assert.ok(Number.isNaN(await run([{ commission: Number.NaN, currency: 'USD' }]) as number));
+  assert.ok(Number.isNaN(await run([{ commission: undefined as unknown as number, currency: 'USD' }]) as number));
 });

@@ -12,6 +12,7 @@ import { createPaperSession } from './paper-session.ts';
 import type { IbOrder, IbExecution, IbGateway, IbOrderStatus } from './gateway.ts';
 import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
 import { bindOwnOrders, reconcileOwn } from './own-orders.ts';
+import type { LotLedger } from './own-orders.ts';
 import { ibkrKey } from './venue.ts';
 
 const ACCOUNT = 'DU1234567';
@@ -26,14 +27,14 @@ const status = (patch: Partial<IbOrderStatus>): IbOrderStatus => ({ orderId: 100
 // A completed order is known by permanent id alone: the pinned decoder reads no order or client id for it.
 const completedRow = (patch: Partial<IbOrderStatus>): IbOrderStatus => { const { clientId: _client, ...rest } = status(patch); return { ...rest, orderId: 0, completed: true }; };
 
-function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified', baseCurrency = 'USD', path = ':memory:') {
+function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified', baseCurrency = 'USD', path = ':memory:', wrap: (ledger: LotLedger) => LotLedger = ledger => ledger) {
   const standIn = createGatewayStandIn({ contracts: [AAPL, VOD], ...script });
   const session = createPaperSession(ACCOUNT);
   standIn.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
   standIn.gateway.onDisconnect(() => session.onDisconnect());
   const lots = openRecordedJournal(path);
   const ledger = asLotLedger(lots);
-  const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger, clientId: 3, baseCurrency, protection });
+  const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger: wrap(ledger), clientId: 3, baseCurrency, protection });
   // What an engine reconcile does: bind the orders Gateway has named, then trust what it reports of them.
   const reconcile = () => { bindOwnOrders(ledger, standIn.state.statuses); return reconcileOwn(ACCOUNT, standIn.state.executions, ledger); };
   return { ...standIn, session, ledger, lots, broker, reconcile };
@@ -523,8 +524,8 @@ test('Approved offline paper plan: a sale cancels nothing until the buy has ende
   for (const [name, patch, message] of [
     ['buy still working', (list: IbOrderStatus[]) => [{ ...list[0], status: 'Submitted' as const, filled: 0, remaining: 4 }, list[1], list[2]], /not confirmed that the buy ended/],
     ['buy not listed', (list: IbOrderStatus[]) => [list[1], list[2]], /not confirmed that the buy ended/],
-    ['stop listed under another client', (list: IbOrderStatus[]) => [list[0], { ...list[1], clientId: 9 }, list[2]], /not corroborated/],
-    ['target on another contract', (list: IbOrderStatus[]) => [list[0], list[1], { ...list[2], conId: 1 }], /not corroborated/],
+    ['stop listed under another client', (list: IbOrderStatus[]) => [list[0], { ...list[1], clientId: 9 }, list[2]], /not corroborated|disagree about/],
+    ['target on another contract', (list: IbOrderStatus[]) => [list[0], list[1], { ...list[2], conId: 1 }], /not corroborated|disagree about/],
   ] as const) {
     const t = await heldLot();
     t.state.statuses = rows(patch);
@@ -572,7 +573,7 @@ test('Approved offline paper plan: one execution id reported with different cont
 
 const CASH = { summary: [{ tag: 'TotalCashValue', value: '10000', currency: 'USD' }] };
 
-// Review finding terminal-and-fill-recovery: lookup, settlement and history are one durable result.
+// lookup, settlement and history are one durable result.
 test('Approved offline paper plan: a buy that left Gateway\'s execution window and a split exit are still one lot with its fills and dollar result', async () => {
   const t = await heldLot(CASH);
   // The buy's execution ages out of Gateway's answer; the trusted copy keeps the lot and its fill.
@@ -593,7 +594,7 @@ test('Approved offline paper plan: a buy that left Gateway\'s execution window a
   assert.deepEqual((await t.broker.portfolio()).positions, []);
 });
 
-// Review finding execution-replay-siblings: one comparison for the append and the read, price, time and commission included.
+// one comparison for the append and the read, price, time and commission included.
 test('Approved offline paper plan: a trusted execution read again with another price, time or commission is refused on every read path, a pending fee is not, and an unknown side is not a sale', async () => {
   for (const patch of [{ price: 239 }, { at: '2026-12-09T15:00:02Z' }, { commission: 9 }, { commissionCurrency: 'EUR' }]) {
     const t = await heldLot(CASH);
@@ -612,7 +613,7 @@ test('Approved offline paper plan: a trusted execution read again with another p
   await assert.rejects(() => t.broker.portfolio(), /Invalid recorded execution/);
 });
 
-// Review finding close-once-after-protection: known quantities are checked before the first cancel.
+// known quantities are checked before the first cancel.
 test('Approved offline paper plan: a protective fill Gateway reports but has not listed stops the close before anything is cancelled', async () => {
   const t = await heldLot(CASH);
   t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 1, remaining: 3 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
@@ -627,7 +628,7 @@ test('Approved offline paper plan: a cancel names the client it is for, so the s
   assert.deepEqual(standIn.state.statuses.map(item => [item.clientId, item.status]), [[5, 'Cancelled'], [3, 'Submitted']]);
 });
 
-// Intent: finding "paper-session-epoch" - a request whose connection ended starts no further Gateway call and writes no binding.
+// a request whose connection ended starts no further Gateway call and writes no binding.
 test('Approved offline paper plan: a request whose connection ended during a read uses none of its answers and binds nothing', async () => {
   let armed = false, fired = false;
   const t = build({ afterCall: call => { if (armed && !fired && call === 'openOrderStatuses') { fired = true; t.disconnect(); t.managedAccounts(ACCOUNT); } } });
@@ -642,13 +643,13 @@ test('Approved offline paper plan: a request whose connection ended during a rea
   assert.deepEqual(t.ledger.bindings(), [], 'nothing was bound from the old connection');
 });
 
-// Intent: finding "lot-origin-and-identity" - a permanent id another order also claims is ambiguous before the first binding, and executions above the saved size never enter the ledger.
+// a permanent id another order also claims is ambiguous before the first binding, and executions above the saved size never enter the ledger.
 test('Approved offline paper plan: a permanent id claimed by two orders is bound to neither, and executions above the saved units are refused before the ledger keeps them', async () => {
   const t = build();
   t.managedAccounts(ACCOUNT);
   await t.broker.open(order, 'a');
   t.state.statuses = [status({}), status({ orderId: 55, clientId: 9, permId: 7100, status: 'Submitted', filled: 0, remaining: 3 })];
-  t.reconcile();
+  assert.throws(() => t.reconcile(), /disagree about/);
   assert.deepEqual(t.ledger.bindings(), [], 'two pairs under one permanent id bind nothing');
   const u = await heldLot(CASH);
   u.state.executions = [exec({}), exec({ execId: '0000e0d5.65a12345.02.01', shares: 1 })];
@@ -657,11 +658,13 @@ test('Approved offline paper plan: a permanent id claimed by two orders is bound
   assert.equal(u.ledger.trustedExecutions().length, 1, 'only the first, size-fitting execution stays trusted');
 });
 
-// Intent: finding "execution-replay-siblings" - a commission reported two ways is a conflict, a missing one is a fee still pending, and a repeat is dropped only when it is the same row.
+// a commission reported two ways is a conflict, a missing one is a fee still pending, and a repeat is dropped only when it is the same row.
 test('Approved offline paper plan: a conflicting commission is refused where a pending one waits, and a repeated row with other economics is a conflict', async () => {
   const t = await heldLot(CASH);
   t.state.executions = [exec({ commission: NaN })];
-  assert.throws(() => t.reconcile(), /conflicting commissions/);
+  assert.throws(() => t.reconcile(), /unreadable or conflicting commission/);
+  // A trusted fill read again with a malformed fee is refused by the broker's own read, not taken for a fee still to come.
+  await assert.rejects(() => t.broker.portfolio(), /unreadable or conflicting commission/);
   t.state.executions = [exec({ commission: null, commissionCurrency: null })];
   assert.equal(t.reconcile(), 0, 'a fee that has not arrived is not a correction');
   await t.broker.portfolio();
@@ -669,8 +672,8 @@ test('Approved offline paper plan: a conflicting commission is refused where a p
   assert.throws(() => projectRecordedLots(ACCOUNT, t.ledger.bindings(), rows.map(item => ({ ...item, contractId: item.conId })) as never, t.ledger.trustedExecutions()), /Conflicting recorded execution/);
 });
 
-// Intent: finding "close-once-after-protection" - a protective fill delivered while the sale's order id is allocated is seen before the sale is sized.
-test('Approved offline paper plan: a protective fill that arrives while the sale\'s order id is taken shrinks the sale instead of selling the old remainder', async () => {
+// a protective fill delivered while the sale's order id is allocated is seen before the sale is sized: the sale is refused, not sent for the old remainder.
+test('Approved offline paper plan: a protective fill that arrives while the sale\'s order id is taken stops the sale and releases the lot', async () => {
   let armed = false;
   const t = await heldLot({ afterCall: call => {
     if (armed && call === 'nextOrderId') {
@@ -680,12 +683,90 @@ test('Approved offline paper plan: a protective fill that arrives while the sale
     }
   } });
   armed = true;
-  const sale = await t.broker.close(100, order.instrument, 'c').then(() => 'sent', (error: Error) => error.message);
-  const placedSale = t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].action === 'SELL' && item.orders[0].orderType === 'MKT');
-  assert.ok(placedSale.every(item => item.orders[0].totalQuantity <= 3), `no sale of the old 4 shares (${sale})`);
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /not in the trusted executions yet|not reconciled/);
+  assert.deepEqual(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT'), [], 'no sale left');
+  assert.deepEqual(t.cancelled, [], 'nothing was cancelled on a reading that was already stale');
 });
 
-// Intent: finding "caps-use-trusted-inputs" - the parent order carries the price the caps judged; a limit off the tick is refused, not rounded a second time.
+// a sale is sized from the last execution read; a fill that lands after that read is refused where the sale is dispatched.
+test('Approved offline paper plan: a protective fill after the last execution read refuses the sale at dispatch, and a current close is sent whole', async () => {
+  const control = await heldLot();
+  await control.broker.close(100, order.instrument, 'c');
+  const sold = control.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT');
+  assert.equal(sold.length, 1);
+  assert.equal(sold[0].orders[0].totalQuantity, 4, 'the control sells the lot as it stood');
+
+  let reads = 0;
+  const t = await heldLot({ afterCall: call => {
+    if (call !== 'executions') return;
+    reads += 1;
+    // The fourth read of the close is the one the sale is sized from; the fill follows it.
+    if (reads === 4) t.state.executions = [...t.state.executions, exec({ orderId: 101, permId: 7101, execId: '0000e0d5.65a12501.01.01', side: 'SLD', shares: 1, price: 233.74, at: '2026-12-10T15:30:00Z' })];
+  } });
+  reads = 0;
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), error => error instanceof NotSentError && /lot changed after the sale was sized/.test(error.message));
+  assert.equal(reads, 4);
+  assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 0, 'the stale sale never left');
+  assert.ok(t.calls.includes('place-refused'));
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Filled', filled: 1, remaining: 0 }), status({ orderId: 102, permId: 7102, status: 'Cancelled', filled: 0, remaining: 4 })];
+  t.reconcile();
+  await t.broker.close(100, order.instrument, 'c');
+  assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').at(-1)!.orders[0].totalQuantity, 3, 'the lot was released, and the next close sells what is left');
+});
+
+// the second protective order is cancelled only if it is still the one that was checked.
+test('Approved offline paper plan: a protective order replaced after the first cancel is not cancelled, and the sale is not sent', async () => {
+  let t: Awaited<ReturnType<typeof heldLot>>;
+  t = await heldLot({ afterCall: call => {
+    if (call !== 'cancel') return;
+    // Another order now carries the second child's number, under another permanent id.
+    t.state.statuses = t.state.statuses.map(item => item.orderId === 102 ? { ...item, permId: 9102 } : item);
+  } });
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), error => error instanceof NotSentError && /not the one that was checked/.test(error.message));
+  assert.deepEqual(t.cancelled, [101], 'only the first child was cancelled');
+  assert.equal(t.state.statuses.find(item => item.orderId === 102)!.status, 'Submitted', 'the replacement is untouched');
+  assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 0);
+});
+
+// an answer read before a reconnect is not written after it, even when the reconnect lands after the last read check.
+test('Approved offline paper plan: a reconnect between the last read and the binding write keeps the binding out of the ledger', async () => {
+  let armed = false;
+  let t: ReturnType<typeof build>;
+  t = build({}, 'verified', 'USD', ':memory:', ledger => ({ ...ledger, trustedExecutions: () => { if (armed) { armed = false; t.disconnect(); } return ledger.trustedExecutions(); } }));
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({})];
+  t.state.executions = [exec({})];
+  armed = true;
+  await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /changed/);
+  assert.deepEqual(t.ledger.bindings(), [], 'nothing was bound from the old connection');
+  assert.deepEqual(t.ledger.trustedExecutions(), []);
+});
+
+// an answer is judged whole before any identity or fill in it is kept.
+test('Approved offline paper plan: an over-size execution, a contradicting completed row or a conflicting order row keeps no binding and no fill', async () => {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({})];
+  t.state.executions = [exec({}), exec({ execId: '0000e0d5.65a12345.02.01', shares: 1 })];
+  await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /exceed the units/);
+  assert.deepEqual(t.ledger.bindings(), [], 'the over-size answer bound nothing');
+  t.state.executions = [exec({})];
+  t.state.statuses = [status({}), completedRow({ permId: 7100, conId: 1 })];
+  assert.throws(() => t.reconcile(), /disagree about/);
+  assert.deepEqual(t.ledger.bindings(), [], 'a completed row that names another contract blocks the first binding');
+  assert.deepEqual(t.ledger.trustedExecutions(), []);
+
+  const held = await heldLot();
+  const trusted = held.ledger.trustedExecutions().length;
+  held.state.statuses = [...held.state.statuses, status({ orderId: 55, clientId: 9, permId: 7100, status: 'Submitted', filled: 0, remaining: 3 })];
+  held.state.executions = [exec({}), exec({ execId: '0000e0d5.65a12345.09.01', orderId: 101, permId: 7101, side: 'SLD', shares: 1 })];
+  assert.throws(() => held.reconcile(), /disagree about/);
+  assert.equal(held.ledger.trustedExecutions().length, trusted, 'an already bound pair is not trusted while its rows conflict');
+});
+
+// the parent order carries the price the caps judged; a limit off the tick is refused, not rounded a second time.
 test('Approved offline paper plan: an order whose limit is not on a tick is refused at the parent order instead of being rounded again', async () => {
   const t = build({ increments: [{ lowEdge: 0, increment: 0.7 }] });
   t.managedAccounts(ACCOUNT);

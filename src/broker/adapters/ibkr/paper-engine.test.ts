@@ -508,7 +508,7 @@ test('Approved offline paper plan: the limit band is checked on the tick-rounded
   assert.match(outcomes['rounds outside the band'], /outside 10% of the ask/);
 });
 
-// Intent: finding "caps-use-trusted-inputs" - a working row that shares an own order's permId under another client is a conflict, so no buy goes out on a reading that could not tell the two orders apart.
+// a working row that shares an own order's permId under another client is a conflict, so no buy goes out on a reading that could not tell the two orders apart.
 test('Approved offline paper plan: a buy is refused when a working row of another client shares the permId of one of this journal\'s own orders', async t => {
   const { proposal } = ibkrInputs();
   const outcomes: Record<string, boolean> = {};
@@ -523,7 +523,7 @@ test('Approved offline paper plan: a buy is refused when a working row of anothe
   assert.deepEqual(outcomes, { 'no sibling': true, 'sibling under another client': false });
 });
 
-// Intent: finding "composed-invariant-checks" - a bounded event order, not a proof of every interleaving. A reconnect lands after each of the first 14 Gateway calls of a tick that settles two buys; whichever call it follows, each saved intent is either as it was or wholly settled with one opening fill, and the next tick settles both exactly once and sends nothing twice.
+// a bounded event order, not a proof of every interleaving. A reconnect lands after each of the first 14 Gateway calls of a tick that settles two buys; whichever call it follows, each saved intent is either as it was or wholly settled with one opening fill, and the next tick settles both exactly once and sends nothing twice.
 test('Approved offline paper plan: a reconnect after any one of the first fourteen calls of a tick that settles two buys leaves each saved intent whole, and the next tick settles each exactly once', async t => {
   const MSFT_ASK = { ...MSFT_QUOTE, ask: 400, bid: 399.9 };
   let torn = 0, wholly = 0;
@@ -566,7 +566,7 @@ test('Approved offline paper plan: a reconnect after any one of the first fourte
   assert.ok(torn > 0 && wholly > 0, 'the bound reaches both an untouched and a settled outcome');
 });
 
-// Intent: finding "terminal-and-fill-recovery" - when protection sells part of a lot and the app sells the rest, the saved journal records each exit once, with its own units, fees and reason.
+// when protection sells part of a lot and the app sells the rest, the saved journal records each exit once, with its own units, fees and reason.
 test('Approved offline paper plan: a stop that sold part of the lot and a sale of the rest are two recorded exits, once each, and a second tick adds nothing', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-split-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -592,17 +592,57 @@ test('Approved offline paper plan: a stop that sold part of the lot and a sale o
   assert.equal(sale.totalQuantity, units - 1, 'the sale takes only what the stop left');
   standIn.state.statuses = [...standIn.state.statuses, { orderId: sale.orderId, permId: 7103, status: 'Filled', filled: units - 1, remaining: 0, avgFillPrice: 235, ...SELL_IDENTITY }];
   standIn.state.executions = [...standIn.state.executions, exec(sale.orderId, 7103, 'SLD', units - 1, 235, '2026-12-04T15:20:00Z', '03')];
+  // Gateway stops listing the earlier executions; the journal and the lot ledger keep what they saved.
+  standIn.state.executions = standIn.state.executions.filter(item => item.side === 'SLD');
   await runtime.tick();
-  const saved = () => journal.fills().filter(row => row.kind === 'close').map(row => [row.units, row.price, row.exitReason ?? null]);
+  // Worked from the fills: 20 bought at 238.5 with a fee of 1; the stop sold 1 at 233.7 (fee 1, plus one twentieth of the
+  // buy's fee), the app sold 19 at 235 (fee 1, plus nineteen twentieths of the buy's fee). Both sum to the lot's -74.30.
+  const saved = () => journal.fills().filter(row => row.kind === 'close').map(row => [row.units, row.price, row.feesUsd, row.exitReason, row.realizedPnlCents]);
   const exits = saved();
-  assert.deepEqual(exits.map(row => row[0]).sort((a, b) => Number(a) - Number(b)), [1, units - 1], 'each exit is recorded with its own units');
-  assert.equal(journal.fills().filter(row => row.kind === 'open').reduce((sum, row) => sum + row.units, 0), units);
+  assert.deepEqual(exits, [[19, 235, 1, null, -6845], [1, 233.7, 1.05, 'venue-stop-loss', -585]], 'each exit is recorded once, with its own units, fee, reason and result, after the buy left the window');
+  assert.equal(exits.reduce((sum, row) => sum + Number(row[4]), 0), -7430);
   await runtime.tick();
   assert.deepEqual(saved(), exits, 'a second tick records nothing again');
   assert.equal(journal.unresolved().length, 0);
 });
 
-// Intent: finding "paper-session-epoch" - a round pinned to a connection that has ended starts no Gateway call and writes nothing to the journal or the lot ledger.
+// a sale that fills part of the lot and is then cancelled is looked at once more only while its fee is missing; its fill is saved exactly once.
+test('Approved offline paper plan: a sale cancelled after a partial fill saves that fill once, after its fee has been reported', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-partial-sale-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE } });
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
+  t.after(() => runtime.stop());
+  standIn.managedAccounts(ACCOUNT);
+  const { proposal } = ibkrInputs();
+  const { journal, broker } = runtime.engine.standIn!;
+  assert.equal((await runtime.engine.buy(proposal, BUY_CONTEXT())).admitted, true);
+  const parent = standIn.placed[0].orders[0], units = parent.totalQuantity;
+  const exec = (orderId: number, permId: number, side: 'BOT' | 'SLD', shares: number, price: number, at: string, serial: string, commission: number | null): IbExecution => ({ execId: `0000e0d5.65a12${serial}.01.01`, orderId, permId, clientId: 3, conId: 265598, account: ACCOUNT, side, shares, price, at, commission, commissionCurrency: commission === null ? null : 'USD' });
+  standIn.state.statuses = [
+    { orderId: parent.orderId, permId: 7100, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY },
+    { orderId: parent.orderId + 1, permId: 7101, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0, ...SELL_IDENTITY },
+    { orderId: parent.orderId + 2, permId: 7102, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0, ...SELL_IDENTITY },
+  ];
+  standIn.state.executions = [exec(parent.orderId, 7100, 'BOT', units, 238.5, '2026-12-04T15:00:01Z', '01', 1)];
+  await runtime.tick();
+  assert.equal((await journal.submitClose(broker, parent.orderId, proposal.instrument)).state, 'accepted');
+  const sale = standIn.placed.at(-1)!.orders[0];
+  standIn.state.statuses = [...standIn.state.statuses, { orderId: sale.orderId, permId: 7103, status: 'Cancelled', filled: 5, remaining: units - 5, avgFillPrice: 235, ...SELL_IDENTITY }];
+  const closes = () => journal.fills().filter(row => row.kind === 'close').map(row => [row.units, row.price, row.feesUsd, row.realizedPnlCents]);
+  standIn.state.executions = [...standIn.state.executions, exec(sale.orderId, 7103, 'SLD', 5, 235, '2026-12-04T15:20:00Z', '03', null)];
+  await runtime.tick();
+  assert.deepEqual(closes(), [], 'a fill whose fee has not come is not saved, and the close is still looked up');
+  standIn.state.executions = standIn.state.executions.map(item => item.side === 'SLD' ? { ...item, commission: 1, commissionCurrency: 'USD' } : item);
+  await runtime.tick();
+  // 5 sold at 235 against a cost of 238.5: -17.50, less the sale's fee of 1 and a quarter of the buy's fee of 1.
+  assert.deepEqual(closes(), [[5, 235, 1, -1875]]);
+  await runtime.tick();
+  assert.deepEqual(closes(), [[5, 235, 1, -1875]], 'a later tick does not save it again');
+  assert.deepEqual(journal.unresolved().map(item => item.state), ['terminal-partial']);
+});
+
+// a round pinned to a connection that has ended starts no Gateway call and writes nothing to the journal or the lot ledger.
 test('Approved offline paper plan: a reconcile or settle round pinned to an expired token starts no Gateway call and leaves the saved rows untouched', async t => {
   const { engine, state, calls, placed, disconnect, managedAccounts } = ready(t, { summary: SUMMARY });
   assert.equal((await engine.buy(ibkrInputs().proposal, BUY_CONTEXT())).admitted, true);

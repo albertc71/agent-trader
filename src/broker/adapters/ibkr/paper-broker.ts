@@ -91,7 +91,21 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       contractBySymbol: symbol => read(() => gateway.contractBySymbol(symbol)),
       whatIf: (contract, order) => read(() => gateway.whatIf(contract, order)),
     };
-    return { token, g, check: () => session.assertCurrent(token) };
+    // The journal as this request sees it: every write checks the connection first, in the same synchronous
+    // step as the write, so an answer that arrived before a reconnect is never recorded after it. Releasing a
+    // reservation or dropping an unsent intent stays open, since a request that ended must still clean up.
+    const guarded = <A extends unknown[], R>(write: (...args: A) => R) => (...args: A): R => { session.assertCurrent(token); return write(...args); };
+    const ledgerOf: LotLedger = {
+      bindings: () => ledger.bindings(), trustedExecutions: () => ledger.trustedExecutions(), intents: () => ledger.intents(),
+      bind: guarded(binding => ledger.bind(binding)),
+      addIntents: guarded(intents => ledger.addIntents(intents)),
+      reserveSale: guarded(lotId => ledger.reserveSale(lotId)),
+      markSale: guarded((lotId, intent) => ledger.markSale(lotId, intent)),
+      appendTrusted: guarded((account, seen, own) => ledger.appendTrusted(account, seen, own)),
+      releaseSale: lotId => ledger.releaseSale(lotId),
+      dropIntents: intents => ledger.dropIntents(intents),
+    };
+    return { token, g, ledger: ledgerOf, check: () => session.assertCurrent(token) };
   }
   type Request = ReturnType<typeof begin>;
 
@@ -119,10 +133,10 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   // only has to agree with what is trusted; a new or changed execution of our own orders blocks until
   // it is reconciled.
   async function lotsNow(r: Request, statuses: IbOrderStatus[]) {
-    r.check();
-    bindOwnOrders(ledger, statuses);
     const executions: IbExecution[] = await r.g.executions();
-    checkAgainstTrusted(session.account, executions, ledger);
+    // Order rows and executions are judged together before any binding is kept.
+    bindOwnOrders(r.ledger, statuses, executions);
+    checkAgainstTrusted(session.account, executions, r.ledger);
     const trusted = ledger.trustedExecutions();
     return { executions, trusted, lots: projectRecordedLots(session.account, ledger.bindings(), trusted, trusted) };
   }
@@ -151,7 +165,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const lotId = `lot-${parentId}`;
     const intent = (orderId: number, role: OwnIntent['role'], side: OwnIntent['side']): OwnIntent => ({ clientId, orderId, role, lotId, account: session.account, contractId: contract.conId, side, units: order.units });
     const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: Math.ceil(limit * order.units * 100) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
-    ledger.addIntents(intents);
+    r.ledger.addIntents(intents);
     // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
     try { beforeWrite?.(); r.check(); } catch (error) { ledger.dropIntents(intents); throw error; }
     try { await gateway.place(contract, orders); } catch (error) {
@@ -187,8 +201,6 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const statuses = await allStatuses(r);
     const status = statusOf(ledger, statuses, intent);
     if (!status) return { state: 'unknown' };
-    r.check();
-    bindOwnOrders(ledger, statuses);
     // The state, what is left and the fill all come from one validated read checked against the trusted
     // executions; a read that cannot be reconciled fails the lookup, and no answer is taken from the first read.
     const now = await lotsNow(r, statuses);
@@ -232,9 +244,10 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const contract = await contractOf(r, instrument);
     // The first reservation is the lot's one durable owner, so a second close, or a restart, cannot sell it
     // twice. Whoever holds it releases it on every path that ends before a sale intent is written.
-    try { ledger.reserveSale(opened.lotId); } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open'); }
+    try { r.ledger.reserveSale(opened.lotId); } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open'); }
     let orderId: number;
     let sale: OwnIntent;
+    let lotOrders: { clientId: number; orderId: number }[];
     try {
       // The protective orders go first so a sale and a stop cannot both sell the lot, and the sale waits
       // until Gateway has said each one ended.
@@ -244,23 +257,24 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       // Each child and the parent are corroborated before anything is cancelled, and the parent has to have ended.
       const parentNow = statusOf(ledger, statuses, opened);
       if (!parentNow || !TERMINAL.includes(parentNow.status)) throw new Error('IBKR has not confirmed that the buy ended');
-      const live = guards.filter(guard => { const status = statusOf(ledger, statuses, guard); if (!status) throw new Error('IBKR protective order is not corroborated'); return !TERMINAL.includes(status.status); });
+      const live = guards.flatMap(guard => { const status = statusOf(ledger, statuses, guard); if (!status) throw new Error('IBKR protective order is not corroborated'); return TERMINAL.includes(status.status) ? [] : [{ guard, status }]; });
       // What Gateway reports as filled has to be in the trusted executions, for the parent and each child, before
       // the first cancel and again before the sale: a fill already reported must not be hidden by a cancel.
       const verifyFills = async (rows: IbOrderStatus[]) => {
-        r.check();
-        bindOwnOrders(ledger, rows);
-        reconcileOwn(session.account, await r.g.executions(), ledger);
+        const reported = await r.g.executions();
+        bindOwnOrders(r.ledger, rows, reported);
+        reconcileOwn(session.account, reported, r.ledger);
         for (const item of [opened, ...guards]) {
           const status = statusOf(ledger, rows, item);
           if (status && unitsOf(trustedFor(ledger.trustedExecutions(), item)) !== status.filled) throw new Error('IBKR reported a fill that is not in the trusted executions yet');
         }
       };
-      // The sale's order id is taken now, ahead of the last corroboration: nothing is awaited between that
-      // corroboration and the sale intent, so a fill delivered while the id was allocated is seen before sizing.
+      // The sale's order id is taken now, ahead of the last corroboration, so nothing awaited between that
+      // corroboration and the sale intent can change what the sale is sized to.
       orderId = await r.g.nextOrderId();
       await verifyFills(statuses);
-      for (const guard of live) { r.check(); await gateway.cancel(guard.orderId, clientId); }
+      // Each cancel names the order it checked; a changed order under that number is refused where it is dispatched.
+      for (const { guard, status } of live) { r.check(); await gateway.cancel(guard.orderId, clientId, { permId: status.permId, conId, account: session.account, action: 'SELL' }); }
       statuses = await allStatuses(r);
       const ended = [opened, ...guards].map(item => ({ item, status: statusOf(ledger, statuses, item) }));
       for (const { status } of ended) {
@@ -271,13 +285,14 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       const lot = after.lots.find(item => item.lotId === opened.lotId);
       if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
       sale = { clientId, orderId, role: 'sale', lotId: opened.lotId, account: session.account, contractId: conId, side: 'SLD', units: lot.remaining };
-      ledger.markSale(opened.lotId, sale);
+      r.ledger.markSale(opened.lotId, sale);
+      lotOrders = [opened, ...guards].map(item => ({ clientId: item.clientId, orderId: item.orderId }));
     } catch (error) { ledger.releaseSale(opened.lotId); throw error; }
     const lotUnits = sale.units;
     try {
       beforeWrite?.();
       r.check();
-      await gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }]);
+      await gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], { lot: { orders: lotOrders, units: lotUnits } });
     } catch (error) {
       if (error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
       throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
@@ -301,7 +316,14 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     switch (status.status) {
       case 'PendingSubmit': case 'PreSubmitted': case 'PendingCancel': case 'Submitted': return { state: executed > 0 ? 'partial' : 'pending' };
       case 'Inactive': return executed > 0 ? { state: 'unknown' } : { state: 'rejected', executed: false };
-      case 'Cancelled': case 'ApiCancelled': return executed > 0 ? { state: 'terminal-partial' } : { state: 'cancelled', executed: false };
+      case 'Cancelled': case 'ApiCancelled': {
+        if (executed === 0) return { state: 'cancelled', executed: false };
+        // The shared journal never looks at a terminal-partial close again, so its one chance to record what the
+        // sale filled is this answer; a fill that cannot be valued yet (a fee still to come) stays unknown and is asked again.
+        const contract = await r.g.contract(intent.contractId);
+        const fill = contract ? fillOf(own, contract) : undefined;
+        return fill ? { state: 'terminal-partial', fill } : { state: 'unknown' };
+      }
       case 'Filled': {
         const opening = ledger.intents().find(item => item.lotId === intent.lotId && item.role === 'open');
         if (!opening || executed !== intent.units) return { state: 'unknown' };

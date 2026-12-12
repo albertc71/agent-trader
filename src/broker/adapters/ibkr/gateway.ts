@@ -26,6 +26,9 @@ export interface IbOrder {
 export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitted' | 'Submitted' | 'ApiCancelled' | 'Cancelled' | 'Filled' | 'Inactive';
 
 // Identity fields come from the order's own report (openOrder, completedOrder); orderStatus alone carries none.
+export interface IbPlaceExpectation { lot: { orders: readonly { clientId: number; orderId: number }[]; units: number } }
+export interface IbCancelExpectation { permId: number; conId: number; account: string; action: IbSide }
+
 export interface IbOrderStatus {
   orderId: number;
   // A completed order arrives with no order id or client id (the pinned decoder reads none): it is known by
@@ -80,11 +83,15 @@ export interface IbGateway {
   contract(conId: number): Promise<IbContract | null>;
   contractBySymbol(symbol: string): Promise<IbContract | null>;
   quote(conId: number): Promise<IbQuote>;
-  // Sends the orders in one placement; the last must carry transmit true.
-  place(contract: IbContract, orders: readonly IbOrder[]): Promise<void>;
+  // Sends the orders in one placement; the last must carry transmit true. A sale of a lot names, in expect, the
+  // orders of that lot and the units the caller sized it to, so the gateway refuses it at the moment of
+  // dispatch if the lot has changed since the caller read it.
+  place(contract: IbContract, orders: readonly IbOrder[], expect?: IbPlaceExpectation): Promise<void>;
   whatIf(contract: IbContract, order: IbOrder): Promise<IbWhatIf>;
   // Gateway cancels only an order the named API client placed, so the client travels with the number.
-  cancel(orderId: number, clientId: number): Promise<void>;
+  // The expectation is the identity the caller corroborated; the gateway refuses the cancel at dispatch if the
+  // order now carrying that number is a different one.
+  cancel(orderId: number, clientId: number, expect?: IbCancelExpectation): Promise<void>;
   onDisconnect(listener: () => void): void;
   onManagedAccounts(listener: (accountsList: string) => void): void;
 }

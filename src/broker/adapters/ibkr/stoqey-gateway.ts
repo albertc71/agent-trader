@@ -118,7 +118,8 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   });
   listen('commissionReport', (report: { execId?: string; commission?: number; currency?: string }) => {
     if (!report.execId) return;
-    const next = { commission: Number.isFinite(report.commission) ? report.commission! : null, currency: report.currency ?? null };
+    // A report with no usable number is malformed, never a fee still to come: NaN, while null is only for no report at all.
+    const next = { commission: Number.isFinite(report.commission) ? report.commission! : NaN, currency: report.currency ?? null };
     const earlier = reports.get(report.execId);
     // A second report that disagrees marks the commission as conflicting instead of replacing the first.
     // The conflict is NaN, never null: null means the fee has not arrived, and a conflict must not pass for that.
