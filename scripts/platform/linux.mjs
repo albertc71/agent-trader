@@ -57,8 +57,10 @@ export async function linux(work, scratch, scope, candidate, signal) {
   }
   fs.writeFileSync(path.join(scratch, 'passwd'), `tester:x:${process.getuid()}:${process.getgid()}::/scratch/home:/bin/sh\n`);
   fs.writeFileSync(path.join(scratch, 'hosts'), '127.0.0.1 localhost offline\n::1 localhost\n');
-  fs.writeFileSync(path.join(scratch, 'nsswitch.conf'), 'hosts: files\n');
-  for (const file of ['passwd', 'hosts', 'nsswitch.conf']) args.push('--ro-bind', path.join(scratch, file), `/etc/${file}`);
+  fs.writeFileSync(path.join(scratch, 'nsswitch.conf'), 'hosts: files dns\n');
+  // Unknown names must reach a traced denial, not disappear as a caught hosts-file miss.
+  fs.writeFileSync(path.join(scratch, 'resolv.conf'), 'nameserver 127.0.0.1\noptions attempts:1 timeout:1\n');
+  for (const file of ['passwd', 'hosts', 'nsswitch.conf', 'resolv.conf']) args.push('--ro-bind', path.join(scratch, file), `/etc/${file}`);
   fs.mkdirSync(path.join(scratch, 'home'));
   if (candidate) {
     const dir = path.dirname(candidate.exe);
@@ -82,7 +84,7 @@ export async function linux(work, scratch, scope, candidate, signal) {
       HOME: '/scratch/home', PATH: '/usr/bin', LANG: 'C.UTF-8', USER: 'tester', TMPDIR: '/tmp',
       XDG_CONFIG_HOME: '/scratch/config', XDG_CACHE_HOME: '/scratch/cache', XDG_DATA_HOME: '/scratch/data',
       GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
-      npm_config_cache: '/scratch/npm', npm_config_offline: 'true', electron_config_cache: '/scratch/electron',
+      npm_config_update_notifier: 'false', npm_config_cache: '/scratch/npm', npm_config_offline: 'true', electron_config_cache: '/scratch/electron',
       PLATFORM_NPM: '/npm/bin/npm-cli.js', PLATFORM_PROBE: String(server.address().port), PLATFORM_SCOPE: scope,
       ...Object.fromEntries(['net', 'pid', 'mnt', 'ipc'].map(name => [`PLATFORM_HOST_${name}`, fs.readlinkSync(`/proc/self/ns/${name}`)])),
       ...(candidate && { PLATFORM_EXE: `/candidate/${path.basename(candidate.exe)}`, PLATFORM_SHA: candidate.sha }),
