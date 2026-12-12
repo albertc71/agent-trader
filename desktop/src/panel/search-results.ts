@@ -16,14 +16,16 @@ export function searchResults(answer: SearchResults, query: string) {
     const units = p.units === null ? "" : ` · ${p.units} units`
     add({ kind: "positions", key: p.positionId }, stockName(p.symbol), `Position ${p.positionId}${units}`, p.instrument ?? `position:${p.positionId}`)
   }
-  const words = searchWords(query)
+  const words: string[] = searchWords(query)
   for (const { seq, plan } of answer.plans.rows) {
     const shared = searchWords(planText(plan))
     const required = words.filter(word => !shared.some(w => w.startsWith(word)))
-    const stock = required.length ? Object.values(plan.stocks).find(s => {
+    const stocks = Object.values(plan.stocks)
+    const exact = stocks.find(s => searchWords(s.symbol).every(word => words.includes(word)))
+    const stock = exact ?? (required.length ? stocks.find(s => {
       const fields = searchWords(stockText(s))
       return required.every(word => fields.some(w => w.startsWith(word)))
-    }) : undefined
+    }) : undefined)
     const title = `${plan.market.toUpperCase()} · ${plan.date} · ${stock ? `${stock.symbol} · ${stock.rating}` : modes[plan.mode]}`
     const detail = stock ? `${entries[stock.entryCondition]} · ${stock.thesis}` : plan.marketView
     add({ kind: "plans", key: seq, symbol: stock?.symbol }, title, `${time(plan.generatedAt)} · ${triggers[plan.trigger]} · ${detail}`,

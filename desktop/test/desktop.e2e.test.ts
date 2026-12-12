@@ -567,7 +567,20 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
 
   const stock = (label: string) => page.getByRole("combobox", { name: label + " stock", exact: true });
-  const marked = (view: string) => page.locator(`#screen-${view} tr[aria-current="true"]:visible`);
+  async function marked(view: string, table?: string) {
+    const selector = `#screen-${view} ${table ? `table[aria-label="${table}"] ` : ""}tr[aria-current="true"]`;
+    await page.waitForFunction(selector => {
+      const row = document.querySelector(selector);
+      const screen = row?.closest('[id^="screen-"]');
+      if (!row || !screen) return false;
+      const box = row.getBoundingClientRect();
+      const bounds = screen.getBoundingClientRect();
+      return box.height > 0 && box.width > 0
+        && box.top >= Math.max(0, bounds.top) && box.bottom <= Math.min(innerHeight, bounds.top + screen.clientHeight)
+        && box.left >= Math.max(0, bounds.left) && box.right <= Math.min(innerWidth, bounds.left + screen.clientWidth);
+    }, selector);
+    return page.locator(selector).innerText();
+  }
   const back = async (label: string) => {
     await page.getByRole("button", { name: "Back to newest" }).click();
     assert.equal(await stock(label).inputValue(), "MSFT");
@@ -611,21 +624,28 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
     }
   }
   await page.locator('[data-command="positions:3384520391"] button').click();
-  assert.match(await marked("overview").innerText(), /3384520391[\s\S]*AAPL/);
+  assert.match(await marked("overview"), /3384520391[\s\S]*AAPL/);
 
   await screen(page, "Plans");
   await stock("US session stocks").selectOption("MSFT");
   await open("aapl");
   await page.locator('[data-command^="plans:"] button').filter({ hasText: "US ·" }).first().click();
-  assert.match(await marked("plans").innerText(), /AAPL[\s\S]*Breakout above Friday/);
+  assert.match(await marked("plans"), /AAPL[\s\S]*Breakout above Friday/);
   await page.getByRole("button", { name: "Back to today" }).click();
   assert.equal(await stock("US session stocks").inputValue(), "MSFT");
 
   await screen(page, "Risk");
   await stock("Risk gates").selectOption("MSFT");
-  await open("aapl");
-  await page.locator('[data-command="risk:89"] button').click();
-  assert.match(await marked("risk").innerText(), /10 Sep.*16:00:00[\s\S]*AAPL[\s\S]*churn brakes/);
+  const size = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  try {
+    await page.setViewportSize({ width: 1180, height: 360 });
+    assert.ok(await page.getByRole("table", { name: "Risk gates" }).evaluate(table => table.getBoundingClientRect().top >= innerHeight));
+    await open("aapl churn");
+    await page.locator('[data-command="risk:89"] button').click();
+    assert.match(await marked("risk"), /10 Sep.*16:00:00[\s\S]*AAPL[\s\S]*churn brakes/);
+  } finally {
+    await page.setViewportSize(size);
+  }
   await back("Risk gates");
   await oldest("risk-events", 90, /3 Jan.*15:00:00[\s\S]*AAPL[\s\S]*US\$400\.00/);
 
@@ -646,12 +666,12 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   assert.deepEqual(await found.evaluateAll(items => items.map(item => item.getAttribute("data-command"))), ["orders:buy-0", "fills:buy-0"]);
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
-  assert.match(await page.getByRole("table", { name: "Fills" }).locator('tr[aria-current="true"]').innerText(), /AAPL/);
+  assert.match(await marked("orders", "Fills"), /AAPL/);
   await back("Fills");
   await oldest("fills", 180, /3 Jan.*15:00:00[\s\S]*Buy[\s\S]*AAPL/);
   await open("13900000");
   await page.keyboard.press("Enter");
-  assert.match(await orders.locator('tr[aria-current="true"]').innerText(), /13900000/);
+  assert.match(await marked("orders", "All orders"), /13900000/);
   assert.equal(await stock("All orders").inputValue(), "");
   await back("All orders");
   assert.equal(await rows.count(), 80);
@@ -667,7 +687,7 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   await open("auction");
   assert.equal(await found.count(), 1);
   await page.keyboard.press("Enter");
-  assert.match(await marked("activity").innerText(), /Opening auction/);
+  assert.match(await marked("activity"), /Opening auction/);
   await back("Loop events");
   assert.doesNotMatch(await page.getByTestId("loop-events").innerText(), /Opening auction/);
   await oldest("loop-events", 90, /Opening auction/);

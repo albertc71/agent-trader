@@ -244,20 +244,28 @@ test("R1 A search returns, for each kind, the newest stored rows that contain ev
   }
 });
 
-// Review — wrong-plan-stock. Only a stock matching every remaining prefix can be marked.
+// Review — wrong-plan-stock. An exact ticker takes priority over a market-wide match.
 test("A plan hit names the matching stock or the plan itself for a market-wide match", async t => {
   const { search, rows, stores } = generated(t, 0x511, 1);
   const base = rows.plans[0].plan;
   const stock = Object.values(base.stocks)[0];
-  stores.plannerStore.savePlan({ ...base, market: "us", marketView: "Retail demand improving", stocks: {
+  stores.plannerStore.savePlan({ ...base, market: "us", marketView: "Retail demand improving for AAPL", stocks: {
     AAPL: { ...stock, symbol: "AAPL", thesis: "Earnings in line, unsurprising outlook" },
     MSFT: { ...stock, symbol: "MSFT", thesis: "Earnings surprise in cloud services" },
   }, ratings: { AAPL: "Overweight", MSFT: "Overweight" } });
+  stores.plannerStore.savePlan({ ...base, market: "uk", noTradeReasons: ["BARC.L awaits earnings"], stocks: {
+    "BARC.L": { ...stock, symbol: "BARC.L", rating: "Hold", entryCondition: "none", positionSharePct: 0 },
+  }, ratings: { "BARC.L": "Hold" } });
   search.read({ query: "" });
   await search.ready();
-  function hit(query: string) {
-    return searchResults(search.read({ query }), query).find(r => r.target.kind === "plans" && r.target.key === 2)!;
+  function hit(query: string, seq = 2) {
+    return searchResults(search.read({ query }), query).find(r => r.target.kind === "plans" && r.target.key === seq)!;
   }
+  assert.equal(hit("aapl").target.symbol, "AAPL");
+  assert.match(hit("retail AAPL").title, /AAPL/);
+  assert.equal(hit("barc.l", 3).target.symbol, "BARC.L");
+  assert.match(hit("barc.l", 3).title, /BARC\.L/);
+  assert.equal(hit("barc", 3).target.symbol, undefined);
   assert.equal(hit("earnings surprise").target.symbol, "MSFT");
   assert.match(hit("RETAIL earn surp").title, /MSFT/);
   assert.equal(hit("retail demand").target.symbol, undefined);
