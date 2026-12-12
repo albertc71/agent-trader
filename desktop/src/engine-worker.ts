@@ -5,7 +5,8 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
-import { readRouteSettings, saveRouteSettings, type RouteEdit } from "../../src/loop/route-settings.ts";
+import { answerPlannerTimeUpdate, plannerTimeUpdateOffered, readRouteSettings, saveRouteSettings, type PlannerTimeAnswer, type RouteEdit } from "../../src/loop/route-settings.ts";
+import { planningTime } from "../../src/planner/scheduler.ts";
 import { createDashboardServer } from "../../src/loop/dashboard.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
@@ -180,6 +181,21 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   async "trader.routes.save"(input) {
     const saved = saveRouteSettings(paths, input as RouteEdit);
     return { ...readRouteSettings(paths), changed: saved.changed.map((file) => path.basename(file)) };
+  },
+  // Whether planner.json still holds the old 14:00 London US planning time, unanswered.
+  "trader.planner.time"() {
+    return { offered: plannerTimeUpdateOffered(paths.plannerConfigPath) };
+  },
+  // usTime is the US planning time planner.json now holds, as trader.plans.times reads it once an engine
+  // has started from it. The answer is what was saved and nothing read after it, so a saved update is
+  // answered as saved and the panel asks for the restart that applies it.
+  "trader.planner.time.answer"(input) {
+    const saved = answerPlannerTimeUpdate(paths.plannerConfigPath, (input as { answer?: unknown } | null)?.answer as PlannerTimeAnswer);
+    return {
+      changed: saved.changed.map((file) => path.basename(file)),
+      usTime: planningTime(saved.schedule, "US"),
+      answerError: saved.answerError,
+    };
   },
   // The schedule file as saved, which may differ from the running engine's until a restart, with its
   // check: reading, next runs, warnings, and errors for a file the engine would refuse.

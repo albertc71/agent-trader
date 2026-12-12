@@ -119,8 +119,9 @@ function recordedRun(root: string) {
   const config = path.join(root, "config");
   fs.mkdirSync(config, { recursive: true });
   for (const file of ["risk.json", "llm.json", "schedule.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
-  // The recorded clock stands still at 14:45, after the US plan's 14:00-14:30 window, so the scratch
-  // planner config widens that window to an hour for the first tick to write the plan.
+  // The recorded clock stands still at 14:45, after the US plan's 09:00-09:30 New York window (14:00-14:30
+  // London in December), so the scratch planner config widens that window to an hour for the first tick to
+  // write the plan.
   const planner = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
   fs.writeFileSync(path.join(config, "planner.json"), JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }, null, 2));
   const fixturesPath = path.join(root, "fixtures.json");
@@ -581,6 +582,118 @@ test("a Real window reads and saves the schedule file it is given and leaves the
   await page.click("#schedule-restart");
   await idle(page);
   await page.waitForFunction(() => (document.querySelector("[data-testid=schedule-running]")?.textContent ?? "").startsWith("At 14:30, Monday to Friday"), undefined, { timeout: 30_000 });
+});
+
+// Intent: the captain's choice for an installed app that kept the planner.json an earlier version shipped,
+// whose US plan at 14:00 London starts after New York opens in the weeks the US and UK clocks change on
+// different dates: offer once to start it at 09:00 New York time, change nothing until the person answers,
+// and keep the answer.
+test("a kept planner.json with the old 14:00 London US time is offered 09:00 New York time once", { timeout: 300_000 }, async (t) => {
+  const shipped = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
+  const oldCopy = `${JSON.stringify({ ...shipped, schedule: { ukTime: "07:30", usTime: "14:00", timeZone: "Europe/London", windowMinutes: 30 } }, null, 2)}\n`;
+  const ticked = (page: Page) => page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { timeout: 60_000 });
+
+  // Start it at 09:00 New York time: saved at once, used by the engine after a restart. The reminder to
+  // restart stays while the engine still reads 14:00 London, a restart that failed included, and ends once
+  // an engine restarted from any control reads 09:00 New York.
+  const updated = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
+  const updatedRun = recordedRun(updated);
+  fs.writeFileSync(path.join(updatedRun.config, "planner.json"), oldCopy);
+  const { page } = await launch(t, updated, updatedRun.args);
+  await page.locator("#planner-time").waitFor();
+  await ticked(page);
+  assert.match(await page.locator("#planner-time").innerText(), /^The US plan starts at 14:00 London time\n/);
+  assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "14:00 London" });
+  await shot(page, "planner-time-offer");
+  await page.click("#planner-time-update");
+  await page.locator("#planner-time-restart").waitFor();
+  assert.equal(await page.locator("#notice").innerText(), "Saved planner.json. Restart the engine to use it.");
+  assert.match(await page.locator("#planner-time").innerText(), /^The US plan starts at 09:00 New York time once the engine restarts\n/);
+  assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "14:00 London" });
+  await shot(page, "planner-time-saved");
+  // A risk.json the engine refuses makes the reminder's own restart fail.
+  const riskPath = path.join(updatedRun.config, "risk.json");
+  const risk = fs.readFileSync(riskPath, "utf8");
+  fs.writeFileSync(riskPath, "{");
+  await page.click("#planner-time-restart");
+  await page.locator("#error").waitFor();
+  await page.locator("#engine-error").waitFor();
+  assert.equal(await page.locator("#planner-time-restart").isVisible(), true);
+  fs.writeFileSync(riskPath, risk);
+  await screen(page, "Models");
+  await page.click("#engine-restart");
+  await idle(page);
+  await page.waitForFunction(() => document.querySelector("#planner-time") === null);
+  assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "09:00 New York" });
+
+  // Keep 14:00 London: nothing changes, and the app does not ask again when it next opens. Before it, an
+  // update refused while planner.json still holds the old time, here for a setting the engine does not know,
+  // leaves the offer up to answer again.
+  const kept = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
+  const keptRun = recordedRun(kept);
+  const keptPlanner = path.join(keptRun.config, "planner.json");
+  fs.writeFileSync(keptPlanner, oldCopy);
+  const first = await launch(t, kept, keptRun.args);
+  await first.page.locator("#planner-time").waitFor();
+  const unknownSetting = oldCopy.replace(/\n}\n$/, ',\n  "extra": 1\n}\n');
+  fs.writeFileSync(keptPlanner, unknownSetting);
+  await first.page.click("#planner-time-update");
+  await first.page.locator("#error").waitFor();
+  await idle(first.page);
+  assert.match(await first.page.locator("#error").innerText(), /Unknown planner setting extra/);
+  assert.equal(await first.page.locator("#planner-time-keep").isVisible(), true);
+  assert.equal(fs.readFileSync(keptPlanner, "utf8"), unknownSetting);
+  fs.writeFileSync(keptPlanner, oldCopy);
+  await first.page.click("#planner-time-keep");
+  await first.page.waitForFunction(() => document.querySelector("#planner-time") === null);
+  assert.equal(await first.page.locator("#notice").innerText(), "The US plan keeps 14:00 London time. This is not asked again.");
+  await first.quit();
+  const again = await launch(t, kept, keptRun.args);
+  await ticked(again.page);
+  assert.deepEqual(await again.page.evaluate(() => (window as any).traderRequest("trader.planner.time")), { offered: false });
+  assert.equal(await again.page.locator("#planner-time").count(), 0);
+  assert.deepEqual((await state(again.page)).plans.times, { uk: "07:30 London", us: "14:00 London" });
+
+  // A schedule edited by hand while the offer is up is the person's own: Update is refused, the file keeps the
+  // edit and the offer is withdrawn rather than refused again on every press.
+  const edited = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
+  const editedRun = recordedRun(edited);
+  const editedPlanner = path.join(editedRun.config, "planner.json");
+  fs.writeFileSync(editedPlanner, oldCopy);
+  const editing = await launch(t, edited, editedRun.args);
+  await editing.page.locator("#planner-time").waitFor();
+  const handEdit = oldCopy.replace('"usTime": "14:00"', '"usTime": "14:30"');
+  fs.writeFileSync(editedPlanner, handEdit);
+  await editing.page.click("#planner-time-update");
+  await editing.page.locator("#error").waitFor();
+  await editing.page.waitForFunction(() => document.querySelector("#planner-time") === null);
+  assert.match(await editing.page.locator("#error").innerText(), /no longer holds the old 14:00 London US time/);
+  assert.equal(fs.readFileSync(editedPlanner, "utf8"), handEdit);
+});
+
+// Intent: an Update the person chose is saved to planner.json and still needs a restart, so the app keeps
+// asking for that restart even when the answer cannot be kept beside planner.json. A link someone left at the
+// answer's place, here into a missing folder, makes that one write fail; Windows needs Developer Mode to make
+// such a link.
+test("a saved update whose answer cannot be kept still asks for the restart that applies it", { timeout: 120_000, skip: process.platform === "win32" && "a file link needs Developer Mode on Windows" }, async (t) => {
+  const shipped = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
+  const oldCopy = `${JSON.stringify({ ...shipped, schedule: { ukTime: "07:30", usTime: "14:00", timeZone: "Europe/London", windowMinutes: 30 } }, null, 2)}\n`;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-planner-time-"));
+  const run = recordedRun(root);
+  const planner = path.join(run.config, "planner.json");
+  fs.writeFileSync(planner, oldCopy);
+  fs.symlinkSync(path.join(run.config, "missing", "answer.json"), path.join(run.config, "planner.json.time-update.json"));
+  const { page } = await launch(t, root, run.args);
+  await page.locator("#planner-time").waitFor();
+  await page.click("#planner-time-update");
+  await page.locator("#planner-time-restart").waitFor();
+  assert.equal(await page.locator("#notice").innerText(), "Saved planner.json. Restart the engine to use it.");
+  assert.match(await page.locator("#error").innerText(), /^The answer could not be kept beside planner\.json: EEXIST/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(planner, "utf8")), shipped);
+  await page.click("#planner-time-restart");
+  await idle(page);
+  await page.waitForFunction(() => document.querySelector("#planner-time") === null);
+  assert.deepEqual((await state(page)).plans.times, { uk: "07:30 London", us: "09:00 New York" });
 });
 
 test("the window loads only its own panel and only the panel reaches the engine", { timeout: 120_000 }, async (t) => {

@@ -89,7 +89,8 @@ test('Spec config: default config/planner.json uses 5.5 API models, jevFallbackC
     manager: 'claude-opus-5-5',
   });
   assert.equal(cfg.schedule.ukTime, '07:30');
-  assert.equal(cfg.schedule.usTime, '14:00');
+  assert.equal(cfg.schedule.usTime, '09:00');
+  assert.equal(cfg.schedule.timeZone, 'market');
   assert.throws(() => parsePlannerConfig({ ...cfg, mode: 'unknown' }), /Planner mode/);
   assert.throws(() => parsePlannerConfig({ ...cfg, schedule: { ...cfg.schedule, ukTime: '25:00' } }), /HH:MM/);
 });
@@ -420,7 +421,7 @@ test('Spec TradingAgents pipeline: runs 3 analysts + bull/bear + research manage
   walk(sessionPlanJsonSchema(['AAPL', 'MSFT']), 'sessionPlanJsonSchema');
 });
 
-test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule, schedules 07:30 UK / 14:00 US, and CLI refuses out-of-window scheduled runs', async () => {
+test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule, schedules 07:30 London UK / 09:00 New York US, and CLI refuses out-of-window scheduled runs', async () => {
   await withTempDir(async (dir) => {
     const cfg = loadPlannerConfig();
     const store = openPlannerStore(path.join(dir, 'planner.sqlite'));

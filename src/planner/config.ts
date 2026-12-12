@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { assertModelAllowed } from '../llm/models.ts';
+import { MARKET_TIME } from '../schedule/config.ts';
 
 export const DEFAULT_PLANNER_CONFIG_PATH = fileURLToPath(new URL('../../config/planner.json', import.meta.url));
 
@@ -25,6 +26,8 @@ export interface RoleTokens {
 export interface ScheduleConfig {
   ukTime: string;
   usTime: string;
+  // 'market' reads ukTime in London time and usTime in New York time; any other value is an IANA time
+  // zone both times are read in.
   timeZone: string;
   windowMinutes: number;
 }
@@ -97,10 +100,10 @@ function parseSchedule(value: unknown): ScheduleConfig {
     throw new RangeError('schedule.usTime must be HH:MM (24-hour)');
   }
   if (typeof obj.timeZone !== 'string' || obj.timeZone.trim() === '') {
-    throw new TypeError('schedule.timeZone must be an IANA time zone name');
+    throw new TypeError(`schedule.timeZone must be "${MARKET_TIME}" or an IANA time zone name`);
   }
   // Validate the time zone with Intl so an unknown zone fails at load time.
-  new Intl.DateTimeFormat('en-GB', { timeZone: obj.timeZone });
+  if (obj.timeZone !== MARKET_TIME) new Intl.DateTimeFormat('en-GB', { timeZone: obj.timeZone });
   if (typeof obj.windowMinutes !== 'number' || !Number.isInteger(obj.windowMinutes) || obj.windowMinutes < 1 || obj.windowMinutes > 180) {
     throw new RangeError('schedule.windowMinutes must be a whole number from 1 to 180');
   }

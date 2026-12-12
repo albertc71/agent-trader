@@ -14,7 +14,7 @@ import { ETORO_VENUE, etoroKey } from '../broker/adapters/etoro/venue.ts';
 import { NotSentError } from '../broker/errors.ts';
 import { createJevScreener } from '../jev/client.ts';
 import { openJevStore } from '../jev/store.ts';
-import { openMarketStore } from '../market/store.ts';
+import { openMarketStore, type MarketStore } from '../market/store.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { openJournal } from '../orders/journal.ts';
 import { runSessionPlan } from '../planner/agents.ts';
@@ -71,6 +71,36 @@ function vodBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: nu
     async rates() { return [{ instrumentId: 7078, ask: 68.2, bid: 68.0, lastExecution: 68.1, date: new Date(state.nowMs - 5_000).toISOString() }]; },
     async candles() { return { bars: [], rejected: 0 }; },
   };
+}
+
+// Apple on eToro Demo with an empty book, its rate read 5 s before the clock. onPortfolio runs as the tick's
+// portfolio read is answered, which comes before planning in a tick.
+function aaplBroker(state: { nowMs: number; exchangeOpen: boolean; closeCalls: number; refuseNextClose: boolean }, onPortfolio = () => {}): BrokerAdapter {
+  return {
+    ...vodBroker(state),
+    async portfolio() { onPortfolio(); return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
+    async search() { return [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isCurrentlyTradable: false, currentRate: 205 }]; },
+    async instruments() { return [{ instrumentId: 1001, symbol: 'AAPL' }]; },
+    async rates() { return [{ instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: new Date(state.nowMs - 5_000).toISOString() }]; },
+  };
+}
+
+// Stands in for slow market-store reads while a scheduled plan's snapshots are built: once arm() is called
+// from the broker's portfolio read, the next market-store read moves the clock to builtAt.
+function slowSnapshots(state: { nowMs: number }) {
+  let armed = false;
+  const slow = {
+    builtAt: 0,
+    arm: () => { armed = true; },
+    install(marketStore: MarketStore) {
+      const observations = marketStore.observations.bind(marketStore);
+      marketStore.observations = (...args) => {
+        if (armed) { state.nowMs = slow.builtAt; armed = false; }
+        return observations(...args);
+      };
+    },
+  };
+  return slow;
 }
 
 function openStores(dir: string, now: () => number) {
@@ -219,69 +249,158 @@ test('Spec escalation: a second escalating item while the US re-plan it started 
   });
 });
 
-// Intent: no scheduled US plan is written for a day the New York Stock Exchange is closed. A US window
-// that ends at London midnight admits 24 Dec, an early close; the planner run it starts reads the clock
-// after midnight, and still writes 24 Dec's plan rather than one for Christmas, when NYSE is closed.
-test('Spec schedule: a US plan admitted just before London midnight on 24 Dec is written for 24 Dec, not Christmas', async () => {
-  const state = { nowMs: Date.parse('2026-12-24T23:59:00.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+// Intent: no scheduled US plan is written for a day the New York Stock Exchange is closed. A US window set
+// at 18:45 New York runs 23:45 to 00:15 London in December, so it admits 24 Dec, an early close, at 23:59:50
+// London; its snapshots take until 00:00:10 on Christmas Day, still inside the window, and the planner it
+// starts then still writes 24 Dec's plan rather than one for Christmas, when NYSE is closed.
+test('Spec schedule: a US plan admitted just before London midnight on 24 Dec and started after it is written for 24 Dec, not Christmas', async () => {
+  const state = { nowMs: Date.parse('2026-12-24T23:59:50.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
   const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
-  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, usTime: '23:30' } };
+  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, usTime: '18:45', timeZone: 'America/New_York' } };
+  const slow = slowSnapshots(state);
+  slow.builtAt = Date.parse('2026-12-25T00:00:10.000Z');
   let plannerRuns = 0;
-  const runPlanner: TradingServiceOptions['runPlanner'] = async options => {
-    plannerRuns++;
-    state.nowMs = Date.parse('2026-12-25T00:00:30.000Z');
-    return runSessionPlan(options);
-  };
-  const broker: BrokerAdapter = {
-    ...vodBroker(state),
-    async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; },
-    async search() { return [{ instrumentId: 1001, symbol: 'AAPL', displayName: 'Apple Inc', exchangeId: 4, isCurrentlyTradable: false, currentRate: 205 }]; },
-    async instruments() { return [{ instrumentId: 1001, symbol: 'AAPL' }]; },
-    async rates() { return [{ instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: new Date(state.nowMs - 5_000).toISOString() }]; },
-  };
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => { plannerRuns++; return runSessionPlan(options); };
   await withService({
-    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+    nowMs: () => state.nowMs, broker: aaplBroker(state, slow.arm), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
     extra: { plannerConfig, runPlanner },
-  }, async ({ service, plannerStore }) => {
+  }, async ({ service, plannerStore, marketStore }) => {
+    slow.install(marketStore);
     await service.tick();
     await service.flush();
     assert.equal(plannerRuns, 1);
-    assert.equal(plannerStore.latestPlan('2026-12-24', 'us')?.trigger, 'scheduled');
+    assert.equal(plannerStore.latestPlan('2026-12-24', 'us')?.generatedAt, '2026-12-25T00:00:10.000Z');
     assert.equal(plannerStore.latestPlan('2026-12-25', 'us'), null);
   });
 });
 
-// Intent: each scheduled UK plan is written for the London session it was started for, so the scheduler,
-// which looks plans up under that date, never takes it for another session's. A UK window that ends at
-// London midnight admits Tuesday 8 Dec at 23:59; the planner run it starts reads the clock after midnight
-// and still writes 8 Dec's plan, so Wednesday's window still starts Wednesday's plan.
-test('Spec schedule: a UK plan admitted just before London midnight is written for that date, and the next day still gets its own', async () => {
-  const state = { nowMs: Date.parse('2026-12-08T23:59:00.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
-  const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
-  // A 30-minute window from 23:30 ends at London midnight, so 23:59 is its last minute.
-  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, ukTime: '23:30', windowMinutes: 30 } };
+// Intent (README: before London and New York open, AI analysts write the day's plan): the US plan starts
+// before New York opens, also on 15 March 2027, when New York is on daylight time and London is not, so the
+// 09:00 to 09:30 New York window is 13:00 to 13:30 London. A check that begins inside the window but whose
+// broker read returns after the 13:30 open starts no plan then; one whose read returns before it starts the
+// plan at that moment. Its dashboard state names the window in New York time.
+test('Spec schedule: a check whose broker read crosses the 13:30 London open on 15 Mar 2027 starts no US plan, and one that returns before it does', async () => {
+  const state = { nowMs: 0, exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  // The moment the portfolio read returns, standing for a slow answer from the broker.
+  let portfolioReturnsAt = 0;
   let plannerRuns = 0;
-  const runPlanner: TradingServiceOptions['runPlanner'] = async options => {
-    plannerRuns++;
-    if (plannerRuns === 1) state.nowMs = Date.parse('2026-12-09T00:00:30.000Z');
-    return runSessionPlan(options);
-  };
-  const broker: BrokerAdapter = { ...vodBroker(state), async portfolio() { return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => { plannerRuns++; return runSessionPlan(options); };
+  const broker = aaplBroker(state, () => { state.nowMs = portfolioReturnsAt; });
   await withService({
-    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25,
-    extra: { plannerConfig, runPlanner },
+    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+    extra: { runPlanner },
   }, async ({ service, plannerStore }) => {
+    state.nowMs = Date.parse('2027-03-15T13:29:45.000Z');
+    portfolioReturnsAt = Date.parse('2027-03-15T13:30:05.000Z');
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerRuns, 0);
+    assert.equal(plannerStore.latestPlan('2027-03-15', 'us'), null);
+    assert.deepEqual(service.getState().plans.times, { uk: '07:30 London', us: '09:00 New York' });
+  });
+  await withService({
+    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+    extra: { runPlanner },
+  }, async ({ service, plannerStore }) => {
+    state.nowMs = Date.parse('2027-03-15T13:29:30.000Z');
+    portfolioReturnsAt = Date.parse('2027-03-15T13:29:50.000Z');
     await service.tick();
     await service.flush();
     assert.equal(plannerRuns, 1);
-    assert.equal(plannerStore.latestPlan('2026-12-08', 'uk')?.trigger, 'scheduled');
+    assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, '2027-03-15T13:29:50.000Z');
+  });
+});
+
+// Intent (README: before London and New York open, AI analysts write the day's plan): the window is read
+// again as the planner starts, after the plan's market snapshots are built, so on 15 March 2027 a check
+// admitted at 13:29:50 London whose snapshots take until after the 13:30 open starts no plan, and one whose
+// snapshots finish at 13:29:59 starts the plan then.
+test('Spec schedule: a US plan whose snapshots are still being built at the 13:30 London open on 15 Mar 2027 is not started, and one built before it is', async () => {
+  const state = { nowMs: 0, exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  const slow = slowSnapshots(state);
+  let plannerRuns = 0;
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => { plannerRuns++; return runSessionPlan(options); };
+  for (const [builtAt, runs] of [['2027-03-15T13:30:01.000Z', 0], ['2027-03-15T13:29:59.000Z', 1]] as const) {
+    await withService({
+      nowMs: () => state.nowMs, broker: aaplBroker(state, slow.arm), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+      extra: { runPlanner },
+    }, async ({ service, plannerStore, marketStore, loopStore }) => {
+      slow.install(marketStore);
+      plannerRuns = 0;
+      state.nowMs = Date.parse('2027-03-15T13:29:50.000Z');
+      slow.builtAt = Date.parse(builtAt);
+      await service.tick();
+      await service.flush();
+      assert.equal(state.nowMs, Date.parse(builtAt), 'the snapshots were built');
+      assert.equal(plannerRuns, runs, builtAt);
+      const ended = loopStore.events(50).filter(event => event.summary === 'US planning window ended before the plan started');
+      if (runs === 0) {
+        assert.equal(plannerStore.latestPlan('2027-03-15', 'us'), null);
+        assert.deepEqual(ended.map(event => event.at), [builtAt]);
+      } else {
+        assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, builtAt);
+        assert.deepEqual(ended, []);
+      }
+    });
+  }
+});
+
+// Intent (README: before London and New York open, AI analysts write the day's plan): a US plan is stamped
+// with the moment its window was last checked, as the planner starts, never later. On 15 March 2027 a plan
+// checked in its window at 13:29:59 London whose planner first reads the clock after the 13:30 open is still
+// stamped 13:29:59, and the planner's later reads of the clock stay live.
+test('Spec schedule: a US plan checked in its window at 13:29:59 on 15 Mar 2027 is stamped then, though its planner reads the clock after the 13:30 open', async () => {
+  const state = { nowMs: Date.parse('2027-03-15T13:29:59.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  let laterRead: string | null = null;
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => {
+    // A planner that reaches its first read of the clock after the open, as a slow start would.
+    state.nowMs = Date.parse('2027-03-15T13:30:01.000Z');
+    const plan = await runSessionPlan(options);
+    laterRead = options.now!().toISOString();
+    return plan;
+  };
+  await withService({
+    nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+    extra: { runPlanner },
+  }, async ({ service, plannerStore }) => {
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, '2027-03-15T13:29:59.000Z');
+    assert.equal(laterRead, '2027-03-15T13:30:01.000Z');
+  });
+});
+
+// Intent: each scheduled UK plan is written for the London session it was started for, so the scheduler,
+// which looks plans up under that date, never takes it for another session's. A UK window set at 22:45
+// Azores time runs 23:45 to 00:15 London in December, so it admits Tuesday 8 Dec at 23:59:50; its snapshots
+// take until 00:00:10, still inside the window, and the planner it starts then still writes 8 Dec's plan,
+// so Wednesday's window still starts Wednesday's plan.
+test('Spec schedule: a UK plan admitted just before London midnight and started after it is written for that date, and the next day still gets its own', async () => {
+  const state = { nowMs: Date.parse('2026-12-08T23:59:50.000Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
+  const plannerConfig = { ...shipped, mode: 'jev-only' as const, schedule: { ...shipped.schedule, ukTime: '22:45', timeZone: 'Atlantic/Azores' } };
+  const slow = slowSnapshots(state);
+  slow.builtAt = Date.parse('2026-12-09T00:00:10.000Z');
+  let plannerRuns = 0;
+  const runPlanner: TradingServiceOptions['runPlanner'] = async options => { plannerRuns++; return runSessionPlan(options); };
+  const broker: BrokerAdapter = { ...vodBroker(state), async portfolio() { slow.arm(); return { cashCents: 1_000_000, heldOrders: [], positions: [] }; } };
+  await withService({
+    nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25,
+    extra: { plannerConfig, runPlanner },
+  }, async ({ service, plannerStore, marketStore }) => {
+    slow.install(marketStore);
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerRuns, 1);
+    assert.equal(plannerStore.latestPlan('2026-12-08', 'uk')?.generatedAt, '2026-12-09T00:00:10.000Z');
     assert.equal(plannerStore.latestPlan('2026-12-09', 'uk'), null);
 
-    state.nowMs = Date.parse('2026-12-09T23:35:00.000Z');
+    state.nowMs = Date.parse('2026-12-09T23:50:00.000Z');
+    slow.builtAt = state.nowMs;
     await service.tick();
     await service.flush();
     assert.equal(plannerRuns, 2);
-    assert.equal(plannerStore.latestPlan('2026-12-09', 'uk')?.generatedAt, '2026-12-09T23:35:00.000Z');
+    assert.equal(plannerStore.latestPlan('2026-12-09', 'uk')?.generatedAt, '2026-12-09T23:50:00.000Z');
   });
 });
 

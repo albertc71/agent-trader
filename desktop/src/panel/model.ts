@@ -48,6 +48,8 @@ type Requests = {
   "trader.config": [undefined, Routes]
   "trader.routes.save": [{ mode: string; roles: Record<string, { provider: string; model: string; effort: string }> }, Routes]
   "trader.chart": [{ symbol: string }, ChartData]
+  "trader.planner.time": [undefined, { offered: boolean }]
+  "trader.planner.time.answer": [{ answer: "update" | "keep" }, { changed: string[]; usTime: string; answerError: string | null }]
   "trader.schedule": [undefined, ScheduleFile]
   "trader.schedule.check": [DecisionSchedule, ScheduleReview]
   "trader.schedule.save": [DecisionSchedule, ScheduleFile]
@@ -64,7 +66,7 @@ export const signedUsd = (cents: number | null | undefined) => (cents == null ? 
 
 export const microsUsd = (micros: number) => `US$${(micros / 1e6).toFixed(4)}`
 
-// Times show in London time, which the planner's schedule and the loss day are kept in.
+// Times show in London time, which the loss day and each plan's date are kept in.
 export function time(iso: string | null | undefined, withDate = false): string {
   if (!iso) return "--"
   const date = new Date(iso)
