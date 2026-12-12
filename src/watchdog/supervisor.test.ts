@@ -309,7 +309,7 @@ test('a person\'s start of a crashed engine keeps the hour\'s restarts counted',
     await h.watchdog.check();
     h.watchdog.ready(h.current()!, h.wall());
   }
-  // The engine crashes and Try again starts it before the watchdog does.
+  // The engine crashes and Restart engine starts it before the watchdog does.
   h.exit(h.current()!, 1);
   h.watchdog.ready(h.start(), h.wall());
   h.advance(120_000);
@@ -328,7 +328,7 @@ test('after three restarts within an hour, an engine a person started again that
     h.watchdog.ready(h.current()!, h.wall());
   }
   assert.equal(h.watchdog.phase, 'halted');
-  // The third engine crashes; Try again starts it, and it crashes again 30 s after its ready report.
+  // The third engine crashes; Restart engine starts it, and it crashes again 30 s after its ready report.
   h.exit(h.current()!, 1);
   h.watchdog.ready(h.start(), h.wall());
   h.advance(30_000);

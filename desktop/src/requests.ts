@@ -22,8 +22,8 @@ export type WatchdogSetup = Omit<WatchdogHost<EngineHandle>, "launch" | "gone" |
   forceKill(child: EngineProcess): void;
 };
 
-// A person's own clicks that start the engine when none runs: Try again or Restart engine, and HALT,
-// which never waits on anything. The panel's polling for the engine's state starts nothing.
+// A person's own clicks that start the engine when none runs: Restart engine, and HALT, which never
+// waits on anything. The panel's polling for the engine's state starts nothing.
 const STARTS_ENGINE = new Set(["trader.restart", "trader.halt"]);
 
 // How long a killed engine may take to be reaped before the watchdog gives up on it.
@@ -63,8 +63,8 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
     }
   }
   readSaved();
-  // Every answer while the engine waits on that read says why, until Try again finds it readable.
-  const unreadAnswer = (): Answer => ({ ok: false, message: `agent-trader cannot read ${options.haltOwedPath} (${unread}), where a HALT pressed before it last closed is saved, so the engine is not started. Try again once it can be read.` });
+  // Every answer while the engine waits on that read says why, until Restart engine finds it readable.
+  const unreadAnswer = (): Answer => ({ ok: false, message: `agent-trader cannot read ${options.haltOwedPath} (${unread}), where a HALT pressed before it last closed is saved, so the engine is not started. Press Restart engine once it can be read.` });
 
   // Why the HALT owed now could not be saved for the next time the app opens; each answer that keeps it says so.
   let unsaved: string | null = null;
@@ -182,7 +182,7 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
         if (name === "trader.restart") asked = "trader.state";
       } else if (worker && name === "trader.restart") watchdog.restartedByPerson();
       opened = true;
-      if (!worker) return Promise.resolve(unread !== null && !haltOwed ? unreadAnswer() : { ok: false, message: "The agent-trader engine is stopped. Try again starts it." });
+      if (!worker) return Promise.resolve(unread !== null && !haltOwed ? unreadAnswer() : { ok: false, message: "The agent-trader engine is stopped. Restart engine starts it." });
       const id = nextId++;
       const answer = new Promise<Answer>((resolve) => pending.set(id, resolve));
       if (name === "trader.halt") halts.add(id);

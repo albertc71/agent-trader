@@ -136,7 +136,7 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
     get phase(): WatchdogPhase { return phase; },
     get engine(): E | null { return engine; },
 
-    // A person starts the engine: npm start, or the desktop app's first request or its Try again.
+    // A person starts the engine: npm start, or the desktop app's first request or its Restart engine while no engine runs.
     start(): E {
       if (engine || phase === 'restarting' || phase === 'stopped') throw new Error('The engine is already running or was stopped on purpose');
       phase = 'starting';

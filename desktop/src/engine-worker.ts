@@ -79,7 +79,7 @@ function boot(): Promise<void> {
     try {
       const next = await createRuntime(options);
       // An engine that cannot serve its approvals or turn on a HALT it owes does not start, and lets its
-      // stores, lock and approval port go, so Try again can start one.
+      // stores, lock and approval port go, so Restart engine can start one.
       try {
         await serveApprovals(next);
         if (haltOnStart) next.service.setKillSwitch(true, "desktop");

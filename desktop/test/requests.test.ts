@@ -1,6 +1,6 @@
 // Intent: the approved plan's engine watchdog in the desktop app - the app's engine is started again when
 // its heartbeat is missing for 2 minutes, with a notification, and only after a person started it that
-// day: the window's first request or Try again. The panel's own polling starts nothing, and closing the
+// day: the window's first request or Restart engine while no engine runs. The panel's own polling starts nothing, and closing the
 // app stops the watchdog. HALT, the panel's one-click stop, is never lost to a restart or to closing the
 // app before an engine confirmed it, and a saved HALT that cannot be written, read or removed is never
 // silently dropped: its answer says so at once, the engine waits and every answer says why, or Resume is
@@ -107,13 +107,13 @@ test("the panel's first request starts the engine; a frozen engine is force-stop
   assert.equal(answer.ok && (answer.value as { pid: number }).pid, s.forks[1].pid);
 });
 
-test("a crashed engine is not started by the panel's polling, and Try again starts it without a second restart", async () => {
+test("a crashed engine is not started by the panel's polling, and Restart engine starts it without a second restart", async () => {
   const s = setup();
   await s.requests.request("trader.state", {});
   s.forks[0].ready();
   s.forks[0].crash();
   for (let poll = 0; poll < 3; poll++) {
-    assert.deepEqual(await s.requests.request("trader.state", {}), { ok: false, message: "The agent-trader engine is stopped. Try again starts it." });
+    assert.deepEqual(await s.requests.request("trader.state", {}), { ok: false, message: "The agent-trader engine is stopped. Restart engine starts it." });
   }
   assert.equal(s.forks.length, 1);
   const answer = await s.requests.request("trader.restart", {});
@@ -209,7 +209,7 @@ test("closing the app stops the watchdog: a frozen engine is force-stopped after
 // A folder's permissions hold back the writes and reads of a user other than root, on POSIX only.
 const permissionsHold = process.platform !== "win32" && process.getuid?.() !== 0;
 
-test("a HALT that cannot be saved is answered at once, while the frozen engine has not answered, saying closing the app first loses it; it is still kept for the engine Try again starts in its place", { skip: !permissionsHold && "folder permissions hold back only a POSIX user other than root" }, async (t) => {
+test("a HALT that cannot be saved is answered at once, while the frozen engine has not answered, saying closing the app first loses it; it is still kept for the engine Restart engine starts in its place", { skip: !permissionsHold && "folder permissions hold back only a POSIX user other than root" }, async (t) => {
   const data = path.join(mkdtempSync(path.join(appHomes, "app-")), "data");
   mkdirSync(data);
   chmodSync(data, 0o500);
@@ -236,7 +236,7 @@ test("a HALT that cannot be saved is answered at once, while the frozen engine h
   assert.deepEqual(s.forks.map((fork) => fork.halt), [false, true]);
 });
 
-test("a saved HALT that cannot be read holds the engine's start, and the panel's polling is answered why until Try again starts it, with that HALT on, once it can be read", { skip: !permissionsHold && "folder permissions hold back only a POSIX user other than root" }, async (t) => {
+test("a saved HALT that cannot be read holds the engine's start, and the panel's polling is answered why until Restart engine starts it, with that HALT on, once it can be read", { skip: !permissionsHold && "folder permissions hold back only a POSIX user other than root" }, async (t) => {
   const data = path.join(mkdtempSync(path.join(appHomes, "app-")), "data");
   mkdirSync(data);
   writeFileSync(path.join(data, "desktop-halt-owed"), "HALT pressed at 2026-12-07T14:44:00.000Z; no engine has confirmed it yet.\n");
@@ -245,7 +245,7 @@ test("a saved HALT that cannot be read holds the engine's start, and the panel's
   const s = setup(path.join(data, "desktop-halt-owed"));
   const held = await s.requests.request("trader.state", {});
   assert.equal(held.ok, false);
-  assert.match((held as { message: string }).message, /^agent-trader cannot read .*desktop-halt-owed \(EACCES[^)]*\), where a HALT pressed before it last closed is saved, so the engine is not started\. Try again once it can be read\.$/);
+  assert.match((held as { message: string }).message, /^agent-trader cannot read .*desktop-halt-owed \(EACCES[^)]*\), where a HALT pressed before it last closed is saved, so the engine is not started\. Press Restart engine once it can be read\.$/);
   assert.deepEqual(await s.requests.request("trader.state", {}), held);
   assert.equal(s.forks.length, 0);
   chmodSync(data, 0o700);
