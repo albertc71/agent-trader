@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import type { MarketCosts } from '../src/broker/adapter.ts';
 import { ETORO } from '../src/broker/adapters/etoro/venue.ts';
+import { refuseRecordedIbkrStores } from '../src/environment.ts';
 import { costLegs } from '../src/lab/backtest.ts';
 import { importDataset, loadDataset } from '../src/lab/data.ts';
 import type { Dataset } from '../src/lab/data.ts';
@@ -60,8 +61,9 @@ async function keyring() {
 
 // The approved strategy replayed beside the live fills the order journal attributes to it.
 async function parityOf(entry: ApprovedEntry, dataset: Dataset) {
+  const path = join(values.data as string, 'orders.sqlite');
   const { openJournal } = await import('../src/orders/journal.ts');
-  const orders = openJournal(join(values.data as string, 'orders.sqlite'), undefined, { recoverSaved: false });
+  const orders = openJournal(path, undefined, { recoverSaved: false });
   const fills = orders.fills(1_000_000);
   orders.close();
   const saved = entry.costs as { venue: string; notionalCents: number; assumed: Record<string, Partial<MarketCosts>> };
@@ -91,6 +93,7 @@ switch (command) {
   }
   case 'export-market': {
     if (!values.out) throw new Error('--out names the dataset folder to write');
+    refuseRecordedIbkrStores([values.db]);
     const { openMarketStore } = await import('../src/market/store.ts');
     const { WATCHLIST } = await import('../src/watchlist.ts');
     const store = openMarketStore(values.db);
@@ -166,6 +169,7 @@ switch (command) {
   case 'parity': {
     const strategyId = rest[0];
     if (!strategyId || !values.dataset) throw new Error('Name the strategy id and --dataset');
+    refuseRecordedIbkrStores([join(values.data, 'orders.sqlite')]);
     const entry = loadRegistry(values.registry as string, credentialKeys(await keyring()).publicKeyPem()).find(e => e.strategyId === strategyId);
     if (!entry) throw new Error(`${strategyId} is not in the signed registry`);
     const report = await parityOf(entry, loadDataset(values.dataset));

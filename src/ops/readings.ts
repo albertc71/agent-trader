@@ -3,6 +3,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { assertLegacyStore, ForeignStoreOwnerError } from '../environment.ts';
 import { stuckReason, UNRESOLVED } from '../orders/journal.ts';
 import type { IntentKind, IntentState } from '../orders/journal.ts';
 import type { CheckId, OpsConfig } from './monitor.ts';
@@ -16,8 +17,16 @@ function readOnly<T>(path: string, read: (db: DatabaseSync) => T): T | null {
   if (!existsSync(path)) return null;
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    db.exec('PRAGMA busy_timeout = 5000');
-    return read(db);
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN');
+    try {
+      assertLegacyStore(db, path);
+      const result = read(db);
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   } finally {
     db.close();
   }
@@ -27,7 +36,10 @@ export function readOps(dataDir: string, config: OpsConfig, at: Date): Failing[]
   const since = new Date(at.getTime() - config.windowMinutes * 60_000).toISOString();
   const failing: Failing[] = [];
   const attempt = (name: string, read: () => void) => {
-    try { read(); } catch (error) { failing.push({ check: 'unreadable', detail: `${name}: ${(error as Error).message}` }); }
+    try { read(); } catch (error) {
+      if (error instanceof ForeignStoreOwnerError) throw error;
+      failing.push({ check: 'unreadable', detail: `${name}: ${(error as Error).message}` });
+    }
   };
 
   attempt('market.sqlite', () => {

@@ -1,0 +1,462 @@
+import { NotSentError, BrokerUnconfirmedError } from '../../errors.ts';
+import type { BrokerAdapter, CloseState, CostQuote, Eligibility, InstrumentKey, OpenOrder, OpenState, Portfolio, VenueCapabilities } from '../../adapter.ts';
+import type { IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPlaceExpectation, IbPriceIncrement } from './gateway.ts';
+import { isGatewayStandIn } from './gateway-stand-in.ts';
+import { IBKR, IBKR_CAPABILITIES, IBKR_COSTS, ibkrContractId, ibkrKey } from './venue.ts';
+import { projectRecordedLots } from './execution-reconciliation.ts';
+import type { RecordedExecution } from './execution-reconciliation.ts';
+import { bindOwnOrders, checkAgainstTrusted, prepareBindings, isoExecutionTime, ownIntent, reconcileOwn, statusOf, TERMINAL, validatedExecutions } from './own-orders.ts';
+import type { LotLedger } from './own-orders.ts';
+import type { OwnIntent } from './recorded-stores.ts';
+import type { PaperSession } from './paper-session.ts';
+
+export interface PaperBrokerOptions {
+  gateway: IbGateway;
+  session: PaperSession;
+  ledger: LotLedger;
+  clientId: number;
+  // The currency of the account's cash; a buy in another currency pays the 0.03% conversion charge.
+  baseCurrency: string;
+  // Whether a paper run has shown IBKR accepts an IOC parent with linked stop and target. Nothing offline
+  // can show it, so it starts unverified and the broker then refuses every write; only a stand-in gateway
+  // may be given verified, since a real connection has no such run yet.
+  protection?: 'unverified' | 'verified';
+}
+
+// IBKR sets no minimum order value, so one whole share is the floor; the per-order share cap is this engine's own.
+export const MAX_UNITS_PER_ORDER = 10_000;
+const FX_BPS = 3;
+const STAMP_DUTY_BPS = 50;
+
+const VERIFIED_CAPABILITIES: VenueCapabilities = Object.freeze({
+  ...IBKR_CAPABILITIES,
+  orderTypes: Object.freeze(['limit-ioc'] as const),
+  attachedStops: true,
+  rateBudgets: Object.freeze({ trading: 60, data: 60, costs: 30 }),
+});
+
+// Tick size at a price comes from the contract's market rule: increments listed by the price they start at.
+export function roundToTick(price: number, increments: readonly IbPriceIncrement[], mode: 'down' | 'up'): number {
+  if (!Number.isFinite(price) || price <= 0 || increments.length === 0) throw new NotSentError('No readable tick size for the price');
+  const rule = [...increments].sort((a, b) => a.lowEdge - b.lowEdge).filter(item => item.lowEdge <= price).pop();
+  if (!rule || !(rule.increment > 0)) throw new NotSentError('No readable tick size for the price');
+  const ticks = price / rule.increment;
+  const whole = mode === 'down' ? Math.floor(ticks + 1e-9) : Math.ceil(ticks - 1e-9);
+  const rounded = Number((whole * rule.increment).toFixed(10));
+  // A rounded price can cross into another rule band; the band that holds it must agree.
+  const band = [...increments].sort((a, b) => a.lowEdge - b.lowEdge).filter(item => item.lowEdge <= rounded).pop();
+  if (!band || Math.abs(Math.round(rounded / band.increment) * band.increment - rounded) > 1e-9 || rounded <= 0) throw new NotSentError('Price does not land on a tick');
+  return rounded;
+}
+
+
+export type { LotLedger };
+
+type Reads = Pick<IbGateway, 'nextOrderId' | 'accountSummary' | 'positions' | 'openOrderStatuses' | 'completedOrders' | 'executions' | 'priceIncrements' | 'contract' | 'contractBySymbol' | 'whatIf'>;
+
+// One reconciled reading of the account: cash, the holds of working buys, the journal's lots, the venue's own
+// positions and the open-order rows, all taken inside one request on one connection.
+export interface PaperReading {
+  cashCents: number;
+  heldOrders: { orderId: number; cents: number }[];
+  positions: Portfolio['positions'];
+  venuePositions: { account: string; conId: number; pos: number; avgCost: number }[];
+  working: IbOrderStatus[];
+  // Net liquidation in US dollars from the same account read as the cash, or null when it is not readable.
+  equityDollars: number | null;
+}
+
+export type PaperBroker = BrokerAdapter & { reading(): Promise<PaperReading> };
+
+export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker {
+  const { gateway, session, ledger, clientId, baseCurrency } = options;
+  const verified = options.protection === 'verified';
+  if (verified && !isGatewayStandIn(gateway)) throw new Error('IBKR protection is not verified on a real connection; only a stand-in gateway may be given it');
+
+  // One request, one connection: reads answer only while the epoch the request began in still stands, so a
+  // reconnect between two steps ends the request instead of letting it finish on the new connection.
+  function begin() {
+    const token = session.begin();
+    // The call starts only while the epoch stands, and its answer is used only if it still does.
+    const read = async <T>(call: () => Promise<T>): Promise<T> => { session.assertCurrent(token); const value = await call(); session.assertCurrent(token); return value; };
+    const g: Reads = {
+      nextOrderId: () => read(() => gateway.nextOrderId()),
+      accountSummary: tags => read(() => gateway.accountSummary(tags)),
+      positions: () => read(() => gateway.positions()),
+      openOrderStatuses: () => read(() => gateway.openOrderStatuses()),
+      completedOrders: () => read(() => gateway.completedOrders()),
+      executions: () => read(() => gateway.executions().then(validatedExecutions)),
+      priceIncrements: conId => read(() => gateway.priceIncrements(conId)),
+      contract: conId => read(() => gateway.contract(conId)),
+      contractBySymbol: symbol => read(() => gateway.contractBySymbol(symbol)),
+      whatIf: (contract, order) => read(() => gateway.whatIf(contract, order)),
+    };
+    // The journal as this request sees it: every write checks the connection first, in the same synchronous
+    // step as the write, so an answer that arrived before a reconnect is never recorded after it. Releasing a
+    // reservation or dropping an unsent intent stays open, since a request that ended must still clean up.
+    const guarded = <A extends unknown[], R>(write: (...args: A) => R) => (...args: A): R => { session.assertCurrent(token); return write(...args); };
+    const ledgerOf: LotLedger = {
+      bindings: () => ledger.bindings(), trustedExecutions: () => ledger.trustedExecutions(), intents: () => ledger.intents(),
+      bind: guarded(binding => ledger.bind(binding)),
+      addIntents: guarded(intents => ledger.addIntents(intents)),
+      reserveSale: guarded(lotId => ledger.reserveSale(lotId)),
+      markSale: guarded((lotId, intent) => ledger.markSale(lotId, intent)),
+      appendTrusted: guarded((account, seen, own) => ledger.appendTrusted(account, seen, own)),
+      releaseSale: lotId => ledger.releaseSale(lotId),
+      dropIntents: intents => ledger.dropIntents(intents),
+    };
+    return { token, g, ledger: ledgerOf, check: () => session.assertCurrent(token) };
+  }
+  type Request = ReturnType<typeof begin>;
+
+  const refuseUnverified = () => { if (!verified) throw new NotSentError('IBKR IOC protection is not verified; orders are not sent'); };
+
+  const contractOf = async (r: Request, instrument: InstrumentKey): Promise<IbContract> => {
+    const conId = ibkrContractId(instrument);
+    if (conId === null) throw new NotSentError('Not an IBKR instrument');
+    const contract = await r.g.contract(conId);
+    if (!contract || contract.conId !== conId) throw new NotSentError('IBKR contract is not readable');
+    return contract;
+  };
+
+  // Open and completed orders together: Gateway stops listing an order as open once it is terminal. An order
+  // is one (client, order number) pair, never the bare number, which another client can reuse.
+  async function allStatuses(r: Request): Promise<IbOrderStatus[]> {
+    const open = await r.g.openOrderStatuses();
+    const completed = await r.g.completedOrders();
+    // Every row is kept: statusOf refuses a pair whose rows disagree, so one source cannot hide another.
+    return [...open, ...completed];
+  }
+
+  // Lots come from the executions this app already trusted, never from a fresh Gateway answer alone:
+  // Gateway's execution window is short, so a lot held longer would otherwise vanish. Gateway's answer
+  // only has to agree with what is trusted; a new or changed execution of our own orders blocks until
+  // it is reconciled.
+  async function lotsNow(r: Request, statuses: IbOrderStatus[]) {
+    const executions: IbExecution[] = await r.g.executions();
+    // This read appends nothing, so what it refuses is refused before a binding is kept: an own execution that is
+    // not trusted yet would otherwise leave its first permanent id behind to block a corrected answer.
+    const pending = prepareBindings(r.ledger, statuses, executions);
+    checkAgainstTrusted(session.account, executions, r.ledger);
+    for (const binding of pending) r.ledger.bind(binding);
+    const trusted = ledger.trustedExecutions();
+    return { executions, trusted, lots: projectRecordedLots(session.account, ledger.bindings(), trusted, trusted) };
+  }
+
+  async function open(order: OpenOrder, requestId: string, beforeWrite?: () => void) {
+    refuseUnverified();
+    const r = begin();
+    if (!Number.isSafeInteger(order.units) || order.units < 1 || order.units > MAX_UNITS_PER_ORDER) throw new NotSentError('IBKR buys are whole shares within the per-order maximum');
+    if (!(order.stopLossRate > 0 && order.stopLossRate < order.limitRate && order.limitRate < order.takeProfitRate)) throw new NotSentError('Stop, limit and target are out of order');
+    const contract = await contractOf(r, order.instrument);
+    const increments = await r.g.priceIncrements(contract.conId);
+    const limit = roundToTick(order.limitRate, increments, 'down');
+    // The caps judged this limit; the one the parent carries must be the same price, never a second rounding of it.
+    if (limit !== order.limitRate) throw new NotSentError('IBKR order limit is not on a tick, so it is not the price the caps judged');
+    const stop = roundToTick(order.stopLossRate, increments, 'up');
+    const target = roundToTick(order.takeProfitRate, increments, 'up');
+    if (!(stop < limit && limit < target)) throw new NotSentError('Rounded stop, limit and target are out of order');
+    const parentId = await r.g.nextOrderId();
+    const base = { account: session.account, totalQuantity: order.units, orderRef: requestId.slice(0, 64) };
+    const orders: IbOrder[] = [
+      { ...base, orderId: parentId, action: 'BUY', orderType: 'LMT', lmtPrice: limit, tif: 'IOC', transmit: false },
+      { ...base, orderId: parentId + 1, parentId, action: 'SELL', orderType: 'STP', auxPrice: stop, tif: 'GTC', transmit: false },
+      { ...base, orderId: parentId + 2, parentId, action: 'SELL', orderType: 'LMT', lmtPrice: target, tif: 'GTC', transmit: true },
+    ];
+    // The intents are durable before anything is written, so a restart still knows these orders are ours.
+    const lotId = `lot-${parentId}`;
+    const intent = (orderId: number, role: OwnIntent['role'], side: OwnIntent['side']): OwnIntent => ({ clientId, orderId, role, lotId, account: session.account, contractId: contract.conId, side, units: order.units });
+    const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: Math.ceil(limit * order.units * 100) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
+    r.ledger.addIntents(intents);
+    // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
+    try { beforeWrite?.(); r.check(); } catch (error) { ledger.dropIntents(intents); throw error; }
+    try { await gateway.place(contract, orders); } catch (error) {
+      // Refused before anything left: the intents describe orders that were never sent, so they go.
+      if (error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
+      throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
+    }
+    return { orderId: parentId };
+  }
+
+  // The fill only when every execution is in dollars (contract and commission) and carries a readable time.
+  // Only the trusted executions are valued, so what a lookup, a close and the history report is one durable
+  // result and does not move with the next Gateway read.
+  function fillOf(executions: readonly RecordedExecution[], contract: IbContract) {
+    if (contract.currency !== 'USD' || executions.length === 0) return undefined;
+    const rows = executions.map(item => ({ shares: item.shares, price: item.price, at: isoExecutionTime(item.at ?? ''), commission: item.commission, currency: item.commissionCurrency }));
+    if (rows.some(item => item.commission === null || item.commission === undefined || !Number.isFinite(item.commission) || item.currency !== 'USD' || item.price === undefined || !Number.isFinite(item.price) || !(item.price > 0) || !Number.isFinite(item.shares) || !(item.shares > 0) || item.at === null)) return undefined;
+    const units = rows.reduce((sum, item) => sum + item.shares, 0);
+    const price = rows.reduce((sum, item) => sum + item.price! * item.shares, 0) / units;
+    const times = rows.map(item => item.at!).sort();
+    const fees = rows.reduce((sum, item) => sum + item.commission!, 0);
+    if (![units, price, fees].every(Number.isFinite)) return undefined;
+    return { price, units, at: times[times.length - 1], conversionRate: 1, feesUsd: fees };
+  }
+  const trustedFor = (trusted: readonly RecordedExecution[], intent: OwnIntent) => trusted.filter(item => item.clientId === intent.clientId && item.orderId === intent.orderId);
+  const unitsOf = (rows: readonly RecordedExecution[]) => rows.reduce((sum, item) => sum + item.shares, 0);
+
+  async function lookupOpen(expected: { orderId: number; instrument: InstrumentKey; symbol?: string }): Promise<OpenState> {
+    const r = begin();
+    const conId = ibkrContractId(expected.instrument);
+    const intent = ownIntent(ledger, clientId, expected.orderId);
+    if (conId === null || !intent || intent.role !== 'open' || intent.contractId !== conId || intent.account !== session.account) return { state: 'unknown' };
+    const statuses = await allStatuses(r);
+    const status = statusOf(ledger, statuses, intent);
+    if (!status) return { state: 'unknown' };
+    // The state, what is left and the fill all come from one validated read checked against the trusted
+    // executions; a read that cannot be reconciled fails the lookup, and no answer is taken from the first read.
+    const now = await lotsNow(r, statuses);
+    const own = trustedFor(now.trusted, intent);
+    const executed = unitsOf(own);
+    // The status and the trusted executions are two reports of one fact; when they differ the state stays unknown.
+    if (executed !== status.filled) return { state: 'unknown' };
+    switch (status.status) {
+      case 'PendingSubmit': case 'PreSubmitted': case 'PendingCancel': case 'Submitted':
+        return executed > 0 ? { state: 'partial' } : { state: 'pending', waitingForMarket: false };
+      case 'Inactive': return executed > 0 ? { state: 'unknown' } : { state: 'rejected', executed: false };
+      case 'Cancelled': case 'ApiCancelled': case 'Filled': {
+        if (executed === 0) return { state: 'cancelled', executed: false };
+        const lot = now.lots.find(item => item.lotId === intent.lotId);
+        if (!lot) return { state: 'unknown' };
+        const contract = await r.g.contract(conId);
+        const fill = contract ? fillOf(own, contract) : undefined;
+        if (lot.bought > 0 && lot.remaining === 0) return { state: 'filled-closed', positionId: expected.orderId, ...(fill ? { fill } : {}) };
+        return status.status === 'Filled'
+          ? { state: 'filled', orderId: expected.orderId, positionId: expected.orderId, ...(fill ? { fill } : {}) }
+          : { state: 'partial-terminal', orderId: expected.orderId, positionId: expected.orderId, ...(fill ? { fill } : {}) };
+      }
+      default: return { state: 'unknown' };
+    }
+  }
+
+  const protective = (lotId: string) => ledger.intents().filter(item => item.lotId === lotId && (item.role === 'stop' || item.role === 'target'));
+
+  async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void) {
+    refuseUnverified();
+    const r = begin();
+    const conId = ibkrContractId(instrument);
+    if (conId === null) throw new NotSentError('Not an IBKR instrument');
+    const opened = ownIntent(ledger, clientId, positionId);
+    if (!opened || opened.role !== 'open' || opened.contractId !== conId || opened.account !== session.account) throw new NotSentError('The journal owns no such lot');
+    let statuses = await allStatuses(r);
+    const first = await lotsNow(r, statuses);
+    const firstLot = first.lots.find(item => item.lotId === opened.lotId);
+    if (!firstLot || firstLot.contractId !== conId) throw new NotSentError('The journal owns no such lot');
+    if (firstLot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
+    const contract = await contractOf(r, instrument);
+    // The first reservation is the lot's one durable owner, so a second close, or a restart, cannot sell it
+    // twice. Whoever holds it releases it on every path that ends before a sale intent is written.
+    try { r.ledger.reserveSale(opened.lotId); } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open'); }
+    let orderId: number;
+    let sale: OwnIntent;
+    let expectation: IbPlaceExpectation;
+    try {
+      // The protective orders go first so a sale and a stop cannot both sell the lot, and the sale waits
+      // until Gateway has said each one ended.
+      const guards = protective(opened.lotId);
+      // Exactly this lot's saved stop and target: a ledger that lost one must not let an empty set pass.
+      if (guards.length !== 2 || guards.filter(item => item.role === 'stop').length !== 1 || guards.filter(item => item.role === 'target').length !== 1) throw new Error('IBKR protective orders of this lot are not both saved');
+      // Each child and the parent are corroborated before anything is cancelled, and the parent has to have ended.
+      const parentNow = statusOf(ledger, statuses, opened);
+      if (!parentNow || !TERMINAL.includes(parentNow.status)) throw new Error('IBKR has not confirmed that the buy ended');
+      const live = guards.flatMap(guard => { const status = statusOf(ledger, statuses, guard); if (!status) throw new Error('IBKR protective order is not corroborated'); return TERMINAL.includes(status.status) ? [] : [{ guard, status }]; });
+      // What Gateway reports as filled has to be in the trusted executions, for the parent and each child, before
+      // the first cancel and again before the sale: a fill already reported must not be hidden by a cancel.
+      const verifyFills = async (rows: IbOrderStatus[]) => {
+        const reported = await r.g.executions();
+        bindOwnOrders(r.ledger, rows, reported);
+        reconcileOwn(session.account, reported, r.ledger);
+        for (const item of [opened, ...guards]) {
+          const status = statusOf(ledger, rows, item);
+          if (status && unitsOf(trustedFor(ledger.trustedExecutions(), item)) !== status.filled) throw new Error('IBKR reported a fill that is not in the trusted executions yet');
+        }
+      };
+      // The sale's order id is taken now, ahead of the last corroboration, so nothing awaited between that
+      // corroboration and the sale intent can change what the sale is sized to.
+      orderId = await r.g.nextOrderId();
+      await verifyFills(statuses);
+      // Each cancel names the order it checked; a changed order under that number is refused where it is dispatched.
+      for (const { guard, status } of live) { r.check(); await gateway.cancel(guard.orderId, clientId, { permId: status.permId, conId, account: session.account, action: 'SELL' }); }
+      statuses = await allStatuses(r);
+      const ended = [opened, ...guards].map(item => ({ item, status: statusOf(ledger, statuses, item) }));
+      for (const { status } of ended) {
+        if (!status || !TERMINAL.includes(status.status)) throw new Error('IBKR has not confirmed that the protective orders ended');
+      }
+      await verifyFills(statuses);
+      const after = await lotsNow(r, statuses);
+      const lot = after.lots.find(item => item.lotId === opened.lotId);
+      if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
+      sale = { clientId, orderId, role: 'sale', lotId: opened.lotId, account: session.account, contractId: conId, side: 'SLD', units: lot.remaining };
+      r.ledger.markSale(opened.lotId, sale);
+      // The dispatch is held to what this sizing rested on: the orders as corroborated just now (the buy and
+      // both protective orders ended, each with the fill count checked) and the lot's validated executions, trusted ones included.
+      const members = [opened, ...guards];
+      expectation = { lot: {
+        units: lot.remaining,
+        orders: ended.map(({ item, status }) => ({ clientId: item.clientId, orderId: item.orderId, permId: status!.permId, filled: status!.filled, conId, account: session.account, action: item.side === 'BOT' ? 'BUY' as const : 'SELL' as const })),
+        executions: after.trusted.filter(item => members.some(entry => entry.clientId === item.clientId && entry.orderId === item.orderId)),
+      } };
+    } catch (error) { ledger.releaseSale(opened.lotId); throw error; }
+    const lotUnits = sale.units;
+    try {
+      beforeWrite?.();
+      r.check();
+      await gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], expectation!);
+    } catch (error) {
+      if (error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
+      throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
+    }
+    return { orderId };
+  }
+
+  async function lookupClose(orderId: number): Promise<CloseState> {
+    const r = begin();
+    const intent = ownIntent(ledger, clientId, orderId);
+    if (!intent || intent.role !== 'sale' || intent.side !== 'SLD' || intent.account !== session.account) return { state: 'unknown' };
+    const statuses = await allStatuses(r);
+    const status = statusOf(ledger, statuses, intent);
+    if (!status) return { state: 'unknown' };
+    // The sale joins the lot only once Gateway has given it a permanent id; what it filled is then read from
+    // the trusted executions of one reconciled read, never from the first answer.
+    const now = await lotsNow(r, statuses);
+    const own = trustedFor(now.trusted, intent);
+    const executed = unitsOf(own);
+    if (executed !== status.filled) return { state: 'unknown' };
+    switch (status.status) {
+      case 'PendingSubmit': case 'PreSubmitted': case 'PendingCancel': case 'Submitted': return { state: executed > 0 ? 'partial' : 'pending' };
+      case 'Inactive': return executed > 0 ? { state: 'unknown' } : { state: 'rejected', executed: false };
+      case 'Cancelled': case 'ApiCancelled': {
+        if (executed === 0) return { state: 'cancelled', executed: false };
+        // The shared journal never looks at a terminal-partial close again, so its one chance to record what the
+        // sale filled is this answer; a fill that cannot be valued yet (a fee still to come) stays unknown and is asked again.
+        const contract = await r.g.contract(intent.contractId);
+        const fill = contract ? fillOf(own, contract) : undefined;
+        return fill ? { state: 'terminal-partial', fill } : { state: 'unknown' };
+      }
+      case 'Filled': {
+        const opening = ledger.intents().find(item => item.lotId === intent.lotId && item.role === 'open');
+        if (!opening || executed !== intent.units) return { state: 'unknown' };
+        // What is left of the lot comes from the reconciled ledger; a lot that cannot be read leaves it unknown.
+        const lot = now.lots.find(item => item.lotId === intent.lotId);
+        if (!lot) return { state: 'unknown' };
+        const contract = await r.g.contract(intent.contractId);
+        const fill = contract ? fillOf(own, contract) : undefined;
+        // Neither the journal's history nor a later lookup of a settled close repairs a missing fill, so a fill that
+        // cannot be read keeps the close unresolved and asked again.
+        if (!fill) return { state: 'unknown' };
+        return { state: 'filled', positionId: opening.orderId, remainingUnits: lot.remaining > 0 ? 1 as const : 0 as const, fill };
+      }
+      default: return { state: 'unknown' };
+    }
+  }
+
+  async function cancel(orderId: number, _requestId: string, beforeWrite?: () => void) {
+    refuseUnverified();
+    const r = begin();
+    const intent = ownIntent(ledger, clientId, orderId);
+    if (!intent || intent.account !== session.account) throw new NotSentError('IBKR order is not one this engine sent');
+    const row = statusOf(ledger, await allStatuses(r), intent);
+    if (!row) throw new NotSentError('IBKR order is not one this engine sent');
+    beforeWrite?.();
+    r.check();
+    // The cancel names the order that was checked, and the gateway refuses it if another now carries the number.
+    await gateway.cancel(orderId, clientId, { permId: row.permId, conId: intent.contractId, account: session.account, action: intent.side === 'BOT' ? 'BUY' : 'SELL' });
+    return { accepted: true as const };
+  }
+
+  async function quoteCosts(order: OpenOrder): Promise<CostQuote> {
+    const r = begin();
+    const contract = await contractOf(r, order.instrument);
+    const whatIf = await r.g.whatIf(contract, { orderId: 0, action: 'BUY', orderType: 'LMT', totalQuantity: order.units, lmtPrice: order.limitRate, tif: 'IOC', transmit: false, whatIf: true, account: session.account, orderRef: 'what-if' });
+    if (whatIf.commission === null || whatIf.commissionCurrency === null) throw new Error('IBKR gave no commission for the order');
+    const notional = order.units * order.limitRate;
+    const charges = [{ kind: 'commission', amount: whatIf.commission, currency: whatIf.commissionCurrency }];
+    if (contract.currency !== baseCurrency) charges.push({ kind: 'fx', amount: notional * FX_BPS / 10_000, currency: contract.currency });
+    if (contract.exchange === 'LSE' && contract.currency === 'GBP') charges.push({ kind: 'sdrt', amount: notional * STAMP_DUTY_BPS / 10_000, currency: contract.currency });
+    return { charges };
+  }
+
+  const unavailable = async (): Promise<never> => { throw new NotSentError('IBKR data stays code-only; this call is not served here'); };
+
+  async function reading(): Promise<PaperReading> {
+    const r = begin();
+    if (baseCurrency !== 'USD') throw new Error('IBKR cash is read in US dollars only');
+    const rows = await r.g.accountSummary(['TotalCashValue', 'NetLiquidation']);
+    const cash = rows.filter(row => row.tag === 'TotalCashValue' && row.currency === 'USD');
+    const dollars = cash.length === 1 && cash[0].value.trim() !== '' ? Number(cash[0].value) : NaN;
+    if (!Number.isFinite(dollars) || dollars < 0) throw new Error('IBKR cash is not readable');
+    const net = rows.filter(row => row.tag === 'NetLiquidation' && row.currency === 'USD');
+    const equity = net.length === 1 && net[0].value.trim() !== '' ? Number(net[0].value) : NaN;
+    const statuses = await allStatuses(r);
+    const { lots } = await lotsNow(r, statuses);
+    const venuePositions = (await r.g.positions()).filter(item => item.account === session.account && item.pos !== 0);
+    // A buy still working holds its limit value, so the cash left is what a new order may spend.
+    const heldOrders = ledger.intents()
+      .filter(item => item.role === 'open' && item.limitCents !== undefined && !TERMINAL.includes(statusOf(ledger, statuses, item)?.status ?? 'PendingSubmit'))
+      .map(item => ({ orderId: item.orderId, cents: item.limitCents! }));
+    const held = heldOrders.reduce((sum, item) => sum + item.cents, 0);
+    const positions = lots.filter(lot => lot.remaining > 0).map(lot => {
+      const opening = ledger.intents().find(item => item.lotId === lot.lotId && item.role === 'open')!;
+      return { positionId: opening.orderId, instrument: ibkrKey(lot.contractId), units: lot.remaining, openRate: null, stopLossRate: null, takeProfitRate: null };
+    });
+    r.check();
+    return { cashCents: Math.max(0, Math.floor(dollars * 100) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed), equityDollars: Number.isFinite(equity) ? equity : null };
+  }
+
+  return Object.freeze({
+    venue: IBKR,
+    capabilities: verified ? VERIFIED_CAPABILITIES : IBKR_CAPABILITIES,
+    costs: IBKR_COSTS,
+    key: ibkrKey,
+    native: ibkrContractId,
+    async portfolio(): Promise<Portfolio> {
+      const { cashCents, heldOrders, positions } = await reading();
+      return { cashCents, heldOrders, positions };
+    },
+    reading,
+    // Whole shares only; a stock can open only once protection is verified, so unverified answers canOpen false.
+    async eligibility(symbols: readonly string[]): Promise<Eligibility[]> {
+      const r = begin();
+      return Promise.all(symbols.map(async symbol => {
+        const contract = await r.g.contractBySymbol(symbol);
+        const found = contract !== null;
+        return { symbol, instrument: found ? ibkrKey(contract.conId) : null, canOpen: found && verified, canClose: found && verified, allowOpenPosition: found, allowEntryOrders: found,
+          fractionalUnits: false, maxUnits: found ? MAX_UNITS_PER_ORDER : null, minimumCents: found ? 0 : null, allowedOrderQuantityType: null, unitsQuantityType: 'shares' };
+      }));
+    },
+    open, lookupOpen, close, lookupClose, cancel,
+    // The exits the app did not send itself, valued from the trusted executions of one reconciled read. An exit
+    // the app sent is recorded by its own sale's lookup, so a lot sold in part by protection and in part by a sale
+    // reports only the protective part here, and each exit is recorded once with its own units, fees and reason.
+    async closedPositions(since: string) {
+      const r = begin();
+      const statuses = await allStatuses(r);
+      const { lots, trusted } = await lotsNow(r, statuses);
+      const out = [];
+      for (const lot of lots.filter(item => item.bought > 0 && item.remaining === 0)) {
+        const bound = ledger.bindings().filter(item => item.lotId === lot.lotId);
+        const mine = trusted.filter(item => bound.some(entry => entry.clientId === item.clientId && entry.orderId === item.orderId));
+        const roleOf = (item: RecordedExecution) => ledger.intents().find(entry => entry.clientId === item.clientId && entry.orderId === item.orderId)?.role;
+        const buys = mine.filter(item => item.side === 'BOT'), exits = mine.filter(item => item.side === 'SLD' && roleOf(item) !== 'sale');
+        if (exits.length === 0) continue;
+        const contract = await r.g.contract(lot.contractId);
+        if (!contract || contract.currency !== 'USD') continue;
+        const buyFill = fillOf(buys, contract), exitFill = fillOf(exits, contract);
+        if (!buyFill || !exitFill) continue;
+        const closedAt = exitFill.at;
+        if (closedAt.slice(0, 10) < since) continue;
+        const opening = ledger.intents().find(item => item.lotId === lot.lotId && item.role === 'open')!;
+        const roles = new Set(exits.map(roleOf));
+        // The buy's fee is shared out by units, so the exits of one lot add up to the lot's whole result.
+        const fees = buyFill.feesUsd * exitFill.units / buyFill.units + exitFill.feesUsd;
+        out.push({ positionId: opening.orderId, instrument: ibkrKey(lot.contractId), units: exitFill.units, closeRate: exitFill.price, closedAt, stopLossRate: null, takeProfitRate: null,
+          exit: roles.size === 1 && roles.has('stop') ? 'stop-loss' as const : roles.size === 1 && roles.has('target') ? 'take-profit' as const : 'other' as const,
+          netProfitUsd: (exitFill.price - buyFill.price) * exitFill.units - fees, feesUsd: fees });
+      }
+      return out;
+    },
+    editStops: async () => { throw new NotSentError('IBKR protective orders are not edited; cancel and replace is a later step'); },
+    search: unavailable, instruments: unavailable, rates: unavailable, candles: unavailable,
+    quoteCosts,
+  } as PaperBroker);
+}

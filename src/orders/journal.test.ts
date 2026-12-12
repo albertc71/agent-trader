@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { inspect } from 'node:util';
 import { claimStore } from '../environment.ts';
-import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from './journal.ts';
+import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED, stuckReason } from './journal.ts';
 import type { Intent, Journal, Lookups } from './journal.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { documentedHistoryTrade } from '../broker/adapters/etoro/documented-history.ts';
@@ -1409,4 +1409,80 @@ test(`Formal verification (bounded, every order of ${SPLIT_DEPTH} events over ${
   };
   await walk([]);
   assert.equal(run, SPLIT_STEPS.length ** SPLIT_DEPTH);
+});
+
+// Intent: a caller that pins a reconcile round to one connection (the IBKR paper engine) stops it as soon as the connection changes, and Demo/eToro callers, which pass no guard, are unchanged.
+test('a reconcile round with a failing guard writes nothing, including when its lookup threw, and an unguarded round still records the lookup failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'journal-guard-'));
+  try {
+    const journal = openJournal(join(dir, 'orders.sqlite'));
+    const sent = await journal.submitOpen({ open: async () => ({ orderId: 41 }) }, AAPL);
+    const lookups = (fail: boolean): Lookups => ({
+      lookupOpen: async () => { if (fail) throw new Error('Gateway went away'); return { state: 'pending' } as never; },
+      lookupClose: async () => ({ state: 'unknown' }) as never,
+      portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+      closedPositions: async () => [],
+    });
+    const stale = () => { throw new Error('connection changed'); };
+    for (const fail of [false, true]) {
+      const before = journal.get(sent.id)!;
+      await assert.rejects(journal.reconcile(lookups(fail), stale), /connection changed/);
+      const after = journal.get(sent.id)!;
+      assert.deepEqual([after.detail, after.lookups, after.state], [before.detail, before.lookups, before.state], fail ? 'a stale failure path is not logged as a lookup failure' : 'a stale success path writes nothing');
+    }
+    await journal.reconcile(lookups(true));
+    assert.match(journal.get(sent.id)!.detail ?? '', /Lookup failed: Gateway went away/);
+    journal.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Intent: an IBKR close's fill is saved before the state that stops its lookups, so a stop between the two leaves the close unresolved with its fill already saved, never a settled close without it.
+test('an IBKR close that ended part-filled saves its fill before its state, so a stop between the two leaves it unresolved and a rerun saves it once', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'), undefined, { owner: 'ibkr-recorded' });
+  const fill = { price: 235, units: 5, at: '2026-12-04T15:20:00.000Z', conversionRate: 1, feesUsd: 1 };
+  const lookups: Lookups = {
+    lookupOpen: async () => ({ state: 'unknown' }), lookupClose: async () => ({ state: 'terminal-partial', fill }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [],
+  };
+  const close = await journal.submitClose({ close: async () => ({ orderId: 77 }) }, 100, 'ibkr:265598');
+  const closeFills = () => journal.fills().filter(row => row.kind === 'close').map(row => [row.units, row.price]);
+  let writes = 0;
+  await assert.rejects(journal.reconcile(lookups, () => { writes += 1; if (writes >= 2) throw new Error('stopped before the state'); }), /stopped before the state/);
+  assert.equal(journal.get(close.id)!.state, 'accepted', 'the close is still looked up');
+  assert.deepEqual(closeFills(), [[5, 235]], 'its fill was saved first');
+  await journal.reconcile(lookups);
+  assert.equal(journal.get(close.id)!.state, 'terminal-partial');
+  assert.deepEqual(closeFills(), [[5, 235]], 'the rerun saved nothing twice');
+  assert.match(stuckReason({ kind: 'close', state: 'terminal-partial', orderId: 77 }, 'ibkr-recorded')!, /IBKR is not asked again/);
+  assert.match(stuckReason({ kind: 'close', state: 'terminal-partial', orderId: 77 })!, /eToro is not asked again/);
+  journal.close();
+});
+
+// Intent: the same ordering holds across a restart: a stop between the fill and the state, then the journal file opened again, leaves one saved fill and the close looked up again until it settles, for a full close as for a part-filled one.
+test('an IBKR close stopped between its fill and its state is looked up again after the journal is reopened, and saves its fill once', async t => {
+  const file = join(tempDir(t), 'journal.sqlite');
+  const fill = { price: 235, units: 5, at: '2026-12-04T15:20:00.000Z', conversionRate: 1, feesUsd: 1 };
+  for (const [name, answer, settled] of [
+    ['part-filled', { state: 'terminal-partial', fill } as const, 'terminal-partial'],
+    ['filled', { state: 'filled', positionId: 100, remainingUnits: 0, fill } as const, 'closed'],
+  ] as const) {
+    const path = `${file}.${name}`;
+    const lookups: Lookups = {
+      lookupOpen: async () => ({ state: 'unknown' }), lookupClose: async () => answer,
+      portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [],
+    };
+    let journal = openJournal(path, undefined, { owner: 'ibkr-recorded' });
+    const close = await journal.submitClose({ close: async () => ({ orderId: 77 }) }, 100, 'ibkr:265598');
+    let writes = 0;
+    await assert.rejects(journal.reconcile(lookups, () => { writes += 1; if (writes >= 2) throw new Error('stopped before the state'); }), /stopped before the state/, name);
+    journal.close();
+    journal = openJournal(path, undefined, { owner: 'ibkr-recorded' });
+    const closeFills = () => journal.fills().filter(row => row.kind === 'close').map(row => [row.units, row.price]);
+    assert.equal(journal.get(close.id)!.state, 'accepted', `${name}: still looked up after the reopen`);
+    assert.deepEqual(closeFills(), [[5, 235]], `${name}: its fill survived the stop`);
+    await journal.reconcile(lookups);
+    assert.equal(journal.get(close.id)!.state, settled, name);
+    assert.deepEqual(closeFills(), [[5, 235]], `${name}: the rerun saved nothing twice`);
+    journal.close();
+  }
 });

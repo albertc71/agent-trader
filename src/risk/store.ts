@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { initializeLegacyStore } from '../environment.ts';
 import type { InstrumentKey } from '../broker/adapter.ts';
 
 // The risk engine's own SQLite record: the dashboard's kill switch, the loss-rule state, the clamp
@@ -82,10 +83,11 @@ CREATE INDEX IF NOT EXISTS equity_readings_day ON equity_readings (day, at);
 // blocks instead of reading it as off or clear.
 export class UnreadableStateError extends Error {}
 
-export function openRiskStore(path: string) {
+export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-  db.exec(SCHEMA);
+  db.exec('PRAGMA busy_timeout = 5000;');
+  initializeLegacyStore(db, path, SCHEMA, owner);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   // reserved rows hold a planning call's most it may cost until its charge is known.
   if (!(db.prepare('PRAGMA table_info(ai_spend)').all() as { name: string }[]).some(column => column.name === 'state')) {
     db.exec("ALTER TABLE ai_spend ADD COLUMN state TEXT NOT NULL DEFAULT 'charged' CHECK (state IN ('charged', 'reserved'))");

@@ -31,17 +31,15 @@ export function parseEnvironment(value: unknown): Environment {
 }
 
 export class EnvironmentMismatchError extends Error {}
+export class ForeignStoreOwnerError extends EnvironmentMismatchError {}
 
-// The engine a store belongs to: Demo, Real trading the account, or Real on recorded answers.
-export type StoreOwner = Environment | 'real-recorded';
-const OWNER_LABELS: Record<string, string> = { demo: 'Demo', real: 'Real', 'real-recorded': 'recorded Real' };
+// The engine a store belongs to, including isolated recorded-answer runs.
+export type StoreOwner = Environment | 'real-recorded' | 'ibkr-recorded';
+const OWNER_LABELS: Record<string, string> = { demo: 'Demo', real: 'Real', 'real-recorded': 'recorded Real', 'ibkr-recorded': 'recorded IBKR' };
 
-// A Real engine's SQLite stores carry a one-row stamp naming their owner, so a Demo engine never
-// trades on a Real engine's journal or risk state, the other way round, and a live Real engine never
-// counts the simulated orders of a recorded Real run as its own. A Demo store carries no stamp: every
-// store written before Real existed is Demo, and leaving them unstamped keeps a running Demo folder
-// exactly as it was. So a Demo engine refuses a stamped store, and a Real engine refuses a store
-// that holds tables without its own stamp; a missing or empty file becomes the Real engine's.
+// Guarded entry points check a non-Demo store's one-row owner stamp before opening it. Older Demo
+// stores have no stamp, so an unstamped nonempty store is treated as Demo. A missing or empty store
+// can be stamped for its owner; callers must use this guard before opening their stores.
 //
 // Every file is checked, reading only, before any is stamped: a folder with one refused store is
 // left exactly as it was found.
@@ -54,7 +52,7 @@ export function claimStore(path: string, owner: StoreOwner): void {
   claimStores([path], owner);
 }
 
-// Throws when the store belongs to another owner; true when a Real store still needs its stamp.
+// Throws when the store belongs to another owner; true when a non-Demo store needs its stamp.
 function checkStore(path: string, owner: StoreOwner): boolean {
   if (!existsSync(path)) return owner !== 'demo';
   const db = new DatabaseSync(path, { readOnly: true });
@@ -83,7 +81,7 @@ function stampStore(path: string, owner: StoreOwner): void {
       const stamped = stampOf(db);
       if (stamped === null) {
         if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
-        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded')))");
+        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded')))");
         db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
       } else if (stamped !== owner) {
         throw mismatch(path, stamped, owner);
@@ -98,7 +96,8 @@ function stampStore(path: string, owner: StoreOwner): void {
   }
 }
 
-const tableCount = (db: DatabaseSync) => (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").get() as { n: number }).n;
+// Counts every user schema object, not tables alone: a file holding only a view, index or trigger is not empty.
+const tableCount = (db: DatabaseSync) => (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get() as { n: number }).n;
 
 // The owner a store's stamp names, Demo for an unstamped store, or null when there is no file. Reads only.
 export function storeOwner(path: string): string | null {
@@ -110,6 +109,47 @@ export function storeOwner(path: string): string | null {
   } finally {
     db.close();
   }
+}
+
+export function assertLegacyStore(db: DatabaseSync, path: string): void {
+  const owner = stampOf(db);
+  if (owner === 'ibkr-recorded') throw new ForeignStoreOwnerError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
+  if (owner !== null && owner !== 'real' && owner !== 'real-recorded') throw new EnvironmentMismatchError(`${path} has an unreadable store owner`);
+}
+
+// owner is only the offline IBKR engine: it stamps an empty store, or accepts its own stamp, in the
+// same write that creates the schema, so no other engine can claim the file between the two steps.
+export function initializeLegacyStore(db: DatabaseSync, path: string, schema: string, owner?: 'ibkr-recorded'): void {
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (owner === undefined) assertLegacyStore(db, path);
+      else claimOpenStore(db, path, owner);
+      db.exec(schema);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+export function refuseRecordedIbkrStores(paths: readonly string[]): void {
+  for (const path of paths) {
+    if (storeOwner(path) === 'ibkr-recorded') throw new EnvironmentMismatchError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
+  }
+}
+
+export function claimOpenStore(db: DatabaseSync, path: string, owner: StoreOwner): void {
+  const stamped = stampOf(db);
+  if (stamped === owner) return;
+  if (stamped !== null) throw mismatch(path, stamped, owner);
+  if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
+  db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded')))");
+  db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
 }
 
 function stampOf(db: DatabaseSync): string | null {

@@ -16,6 +16,10 @@
     "keys:store": "node scripts/store-keys.ts",
     "probe:demo": "node scripts/demo-probe.ts",
     "probe:real-read": "node scripts/real-read-probe.ts",
+    "ibkr:recorded-read": "node scripts/ibkr-recorded-read.ts",
+    "ibkr:offline": "node scripts/ibkr-offline.ts",
+    "ibkr:sdk-read": "node scripts/ibkr-sdk-read.ts",
+    "ibkr:paper": "node scripts/ibkr-paper.ts",
     "probe:universe": "node scripts/universe-probe.ts",
     "risk": "node scripts/risk.ts",
     "orders": "node scripts/orders.ts",
@@ -39,6 +43,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
     "@napi-rs/keyring": "2.1.2",
+    "@stoqey/ib": "1.6.15",
     "@typesafe-ai/sdk": "^0.7.0"
   },
   "devDependencies": {

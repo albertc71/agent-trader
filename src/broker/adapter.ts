@@ -104,7 +104,9 @@ export type OpenState =
   | { state: 'filled-closed'; positionId: number; fill?: Fill };
 
 export type CloseState =
-  | { state: 'pending' | 'partial' | 'terminal-partial' | 'unknown' }
+  | { state: 'pending' | 'partial' | 'unknown' }
+  // The fill is what the close did fill before it ended; an adapter that has none leaves it out.
+  | { state: 'terminal-partial'; fill?: Fill }
   | { state: 'rejected' | 'cancelled'; executed: false }
   | { state: 'filled'; positionId: number; remainingUnits: 0 | 1; fill?: Fill };
 

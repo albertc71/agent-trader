@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { initializeLegacyStore } from '../environment.ts';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { londonDate } from '../risk/store.ts';
@@ -57,8 +58,9 @@ CREATE TABLE IF NOT EXISTS legacy_screen_fences (generation TEXT PRIMARY KEY, la
 export function openJevStore(dbPath: string, legacyGeneration?: string | null) {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
-  db.exec(SCHEMA);
+  db.exec('PRAGMA busy_timeout = 5000;');
+  initializeLegacyStore(db, dbPath, SCHEMA);
+  db.exec('PRAGMA journal_mode = WAL;');
   if (legacyGeneration) db.prepare('INSERT OR IGNORE INTO legacy_screen_fences SELECT ?, (SELECT COALESCE(MAX(id), 0) FROM news_screens), (SELECT COALESCE(MAX(id), 0) FROM chart_screens)').run(legacyGeneration);
   const fence = legacyGeneration ? db.prepare('SELECT last_news, last_chart FROM legacy_screen_fences WHERE generation = ?').get(legacyGeneration) as { last_news: number; last_chart: number } : { last_news: 0, last_chart: 0 };
 

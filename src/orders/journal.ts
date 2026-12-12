@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { initializeLegacyStore } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
@@ -208,9 +209,11 @@ function toIntent(row: Record<string, any>): Intent {
 
 // Why an intent cannot be settled by lookup, or null when a lookup can still settle it. Only these
 // may be resolved by a person.
-export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>): string | null {
+export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: 'ibkr-recorded'): string | null {
   if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) return 'unknown with no order number to look up';
-  if (intent.kind === 'close' && intent.state === 'terminal-partial') return 'close ended part-filled; eToro is not asked again';
+  if (intent.kind === 'close' && intent.state === 'terminal-partial') {
+    return owner === 'ibkr-recorded' ? 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person' : 'close ended part-filled; eToro is not asked again';
+  }
   return null;
 }
 
@@ -221,10 +224,11 @@ type OpenedFill = { price: number; units: number; conversion_rate: number; fees_
 // engine's loss limits hold buys until every own result is known, so it recovers what eToro can
 // still tell it - an opening fill missing from the first answer, a close recorded before that fill,
 // and the rest of a position eToro closed after the bot's own partial close. Demo does none of it.
-export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean } = {}) {
+export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: 'ibkr-recorded' } = {}) {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
-  db.exec(SCHEMA);
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+  initializeLegacyStore(db, path, SCHEMA, options.owner);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   // Gives pre-key open subjects their eToro key, so a new intent for the same instrument finds them.
   // Payloads stay as they were saved; intentInstrument reads both spellings.
   db.exec('BEGIN IMMEDIATE');
@@ -269,7 +273,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       const row = getRow.get(intentId) as Record<string, any> | undefined;
       if (!row) throw new Error(`No intent ${intentId}`);
       const intent = toIntent(row);
-      if (!stuckReason(intent)) {
+      if (!stuckReason(intent, options.owner)) {
         const why = UNRESOLVED.includes(intent.state) ? 'a lookup can still settle it' : 'it is already settled';
         throw new Error(`Intent ${intentId} is ${intent.state}${intent.orderId ? ` with order ${intent.orderId}` : ''}; ${why}, so it is not resolved by hand`);
       }
@@ -409,13 +413,14 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // A filled buy whose position the venue reports closed and that has no close record: no close
   // fill, no venue close, and no close the app is still sending (saved) or a lookup can still settle.
   // Such a position was closed by the venue itself, at its stop loss or take profit or in the venue's
-  // own app, or by a close the app sent whose answer was lost or whose lookup carried no fill; it
+  // own app (at IBKR, by a protective order), or by a close the app sent whose answer was lost or whose lookup carried no fill; it
   // waits for the venue's history to list it, and its exit reason is then read from the close rate.
   // A close mid-send blocks it so that its own fill, should it come, is the only record.
   // With recoverOwnBook, a position the bot closed in part, whose recorded close fills leave units of
-  // its opening fill unvalued, waits for its remainder too: eToro closed the rest. Its history entry is
-  // taken only when it names exactly those remaining units and closed after every one of the bot's
-  // own close fills, so the row for a sale already recorded is never counted again.
+  // its opening fill unvalued, waits for its remainder too: the venue closed the rest. Its history entry is
+  // taken only when it names exactly those remaining units. At eToro it must also have closed after every one
+  // of the bot's own close fills, so the row for a sale already recorded is never counted again; the IBKR
+  // adapter lists only exits the app did not send, so it has no such row and its protective exit may come first.
   const AWAITING = `SELECT o.* FROM intents o WHERE o.kind = 'open' AND o.state = 'filled-closed' AND o.position_id IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM venue_closes v WHERE v.position_id = o.position_id)
     AND (NOT EXISTS (SELECT 1 FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id)${options.recoverOwnBook ? `
@@ -436,6 +441,9 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // at the same time or earlier, or a time that cannot be read, may be a sale already recorded.
   function closedAfterOwnCloses(positionId: number, closedAt: string): boolean {
     const at = Date.parse(closedAt);
+    // The IBKR engine's history lists only exits the app did not send, so no sale of its own can be counted twice,
+    // and its protection can fill before the app's sale; only a time that cannot be read is refused.
+    if (options.owner === 'ibkr-recorded') return Number.isFinite(at);
     const own = (ownCloseTimes.all(positionId) as { executed_at: string }[]).map(row => Date.parse(row.executed_at));
     return Number.isFinite(at) && own.every(time => Number.isFinite(time) && at > time);
   }
@@ -577,9 +585,17 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Settles each unresolved intent by lookup. It never sends an order. An unknown open or close
   // without an order number cannot be looked up, and a terminal-partial close is not looked up
-  // again; both stay unresolved and keep their stock or position locked until a person checks them
-  // in eToro and releases them with operatorResolve.
-  async function reconcile(broker: Lookups): Promise<Intent[]> {
+  // again (the lookup that reports it is the one that saves its fill, when the adapter returns one: the
+  // IBKR adapter's fill is saved before the state, eToro's returns none); both stay unresolved and keep
+  // their stock or position locked until a person checks them at the venue and releases them with
+  // operatorResolve.
+  async function reconcile(broker: Lookups, guard?: () => void): Promise<Intent[]> {
+    // A caller that pins the round to one connection passes its check here: it runs before every write below,
+    // the failure path included, so a round that outlived its connection stops instead of recording a lookup.
+    const checked = guard ?? (() => {});
+    const write = (...args: Parameters<typeof update>) => { checked(); return update(...args); };
+    const writeFill = (...args: Parameters<typeof recordFill>) => { checked(); return recordFill(...args); };
+    const writeClose = (...args: Parameters<typeof recordVenueClose>) => { checked(); return recordVenueClose(...args); };
     let portfolio: Awaited<ReturnType<Lookups['portfolio']>> | null = null;
     const loadPortfolio = async () => portfolio ??= await broker.portfolio();
     for (const intent of unresolved()) {
@@ -589,30 +605,40 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         if (intent.kind === 'open' && intent.orderId) {
           const result = await lookupOwnOpen(broker, intent.orderId, payload);
           const positionId = 'positionId' in result ? result.positionId : undefined;
-          update(intent.id, result.state === 'unknown' ? intent.state : result.state, { positionId, detail: null, lookup: true });
-          if ('fill' in result && result.fill && positionId) recordFill(get(intent.id)!, positionId, result.fill);
+          write(intent.id, result.state === 'unknown' ? intent.state : result.state, { positionId, detail: null, lookup: true });
+          if ('fill' in result && result.fill && positionId) writeFill(get(intent.id)!, positionId, result.fill);
         } else if (intent.kind === 'close' && intent.orderId) {
           const result = await broker.lookupClose(intent.orderId);
           if (result.state === 'filled' && result.positionId !== payload.positionId) {
-            update(intent.id, intent.state, { detail: `Close order ${intent.orderId} reports position ${result.positionId}`, lookup: true });
+            write(intent.id, intent.state, { detail: `Close order ${intent.orderId} reports position ${result.positionId}`, lookup: true });
           } else if (result.state === 'filled') {
-            update(intent.id, result.remainingUnits === 0 ? 'closed' : 'partial', { positionId: result.positionId, detail: null, lookup: true });
-            if (result.fill) recordFill(get(intent.id)!, result.positionId, result.fill);
-          } else update(intent.id, result.state === 'unknown' ? intent.state : result.state, { detail: null, lookup: true });
+            // The IBKR adapter's close is settled by this one lookup, so its fill goes in first: a stop between the two
+            // writes leaves the close unresolved and the next round saves the same fill again, which is ignored.
+            const savedFirst = options.owner === 'ibkr-recorded' && !!result.fill;
+            if (savedFirst) writeFill(intent, result.positionId, result.fill!);
+            write(intent.id, result.remainingUnits === 0 ? 'closed' : 'partial', { positionId: result.positionId, detail: null, lookup: true });
+            if (result.fill && !savedFirst) writeFill(get(intent.id)!, result.positionId, result.fill);
+          } else {
+            // A close that ended part-filled is never looked up again, so what it did fill is saved first, once, and
+            // only then is the state that stops the lookups committed.
+            if (result.state === 'terminal-partial' && result.fill && typeof payload.positionId === 'number') writeFill(intent, payload.positionId, result.fill);
+            write(intent.id, result.state === 'unknown' ? intent.state : result.state, { detail: null, lookup: true });
+          }
         } else if (intent.kind === 'cancel') {
           // A cancel is settled by its order's own lookup: once that order ends, the cancel is done.
           const result = await lookupOwnOpen(broker, payload.orderId, payload);
           const settled = !['pending', 'partial', 'unknown'].includes(result.state);
-          update(intent.id, settled ? 'done' : intent.state, { detail: settled ? `Order ${result.state}` : null, lookup: true });
+          write(intent.id, settled ? 'done' : intent.state, { detail: settled ? `Order ${result.state}` : null, lookup: true });
         } else if (intent.kind === 'edit') {
           const position = (await loadPortfolio()).positions.find(item => item.positionId === payload.positionId);
-          if (!position) update(intent.id, 'done', { detail: 'Position no longer open', lookup: true });
+          if (!position) write(intent.id, 'done', { detail: 'Position no longer open', lookup: true });
           else if ((payload.stopLossRate === undefined || position.stopLossRate === payload.stopLossRate) &&
-                   (payload.takeProfitRate === undefined || position.takeProfitRate === payload.takeProfitRate)) update(intent.id, 'done', { detail: 'Stops applied', lookup: true });
-          else update(intent.id, intent.state, { detail: null, lookup: true });
+                   (payload.takeProfitRate === undefined || position.takeProfitRate === payload.takeProfitRate)) write(intent.id, 'done', { detail: 'Stops applied', lookup: true });
+          else write(intent.id, intent.state, { detail: null, lookup: true });
         }
       } catch (error) {
-        update(intent.id, intent.state, { detail: `Lookup failed: ${error instanceof Error ? error.message : 'unknown'}`, lookup: true });
+        checked();
+        write(intent.id, intent.state, { detail: `Lookup failed: ${error instanceof Error ? error.message : 'unknown'}`, lookup: true });
       }
     }
     // A filled open whose position the portfolio does not show may be one eToro has not listed yet
@@ -627,13 +653,13 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         const result = await lookupOwnOpen(broker, intent.orderId, payload);
         if (listed) {
           if ((result.state === 'filled' || result.state === 'partial-terminal') && result.fill && result.positionId === intent.positionId) {
-            recordFill(intent, result.positionId, result.fill);
+            writeFill(intent, result.positionId, result.fill);
           }
         } else if (result.state === 'filled-closed') {
-          update(intent.id, 'filled-closed', { positionId: result.positionId, detail: null, lookup: true });
-          if (result.fill) recordFill(get(intent.id)!, result.positionId, result.fill);
+          write(intent.id, 'filled-closed', { positionId: result.positionId, detail: null, lookup: true });
+          if (result.fill) writeFill(get(intent.id)!, result.positionId, result.fill);
         }
-      } catch { /* it stays filled, and stays counted, until a later round */ }
+      } catch { checked(); /* it stays filled, and stays counted, until a later round */ }
     }
     // An own buy found closed before its opening fill was readable keeps being looked up until the
     // fill is recorded; then any close of it recorded meanwhile is valued.
@@ -641,10 +667,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       for (const intent of closedOpensWithoutFill()) {
         try {
           const result = await lookupOwnOpen(broker, intent.orderId!, intent.payload as Record<string, any>);
-          if (result.state === 'filled-closed' && result.fill && result.positionId === intent.positionId) recordFill(intent, result.positionId, result.fill);
-        } catch { /* it keeps its unknown cost until a later round */ }
+          if (result.state === 'filled-closed' && result.fill && result.positionId === intent.positionId) writeFill(intent, result.positionId, result.fill);
+        } catch { checked(); /* it keeps its unknown cost until a later round */ }
       }
-      valueClosesFromSavedFills();
+      checked(); valueClosesFromSavedFills();
     }
     // The venue's history is read only while a position it closed lacks its close record, or with
     // recoverOwnBook the record of the rest after the bot's own partial close, and is matched by
@@ -654,8 +680,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       try {
         const waiting = new Set(awaiting.map(intent => intent.positionId));
         const listed = (await broker.closedPositions(historySince(awaiting))).filter(closed => waiting.has(closed.positionId));
-        for (const closed of options.recoverOwnBook ? oneClosePerPosition(listed) : listed) recordVenueClose(closed);
-      } catch { /* the positions keep waiting, and orders list names them, until a later round reads the history */ }
+        for (const closed of options.recoverOwnBook ? oneClosePerPosition(listed) : listed) writeClose(closed);
+      } catch { checked(); /* the positions keep waiting, and orders list names them, until a later round reads the history */ }
     }
     return unresolved();
   }

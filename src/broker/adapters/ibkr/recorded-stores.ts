@@ -1,0 +1,131 @@
+import { DatabaseSync } from 'node:sqlite';
+import { claimOpenStore } from '../../../environment.ts';
+import { executionIdentity, projectRecordedLots, sameEconomics } from './execution-reconciliation.ts';
+import type { RecordedExecution, RecordedOrderBinding } from './execution-reconciliation.ts';
+import type { LotLedger } from './own-orders.ts';
+
+// One own order this engine sent, written before the write: the role it plays, the lot it belongs to and
+// the instrument and size it was sent for. Gateway's later answers must match it to count.
+export interface OwnIntent {
+  clientId: number;
+  orderId: number;
+  role: 'open' | 'stop' | 'target' | 'sale';
+  lotId: string;
+  account: string;
+  contractId: number;
+  side: 'BOT' | 'SLD';
+  units: number;
+  // The whole-cent price a working buy is held at, for the cash it ties up.
+  limitCents?: number;
+}
+
+const parse = <T>(row: { json: string }) => JSON.parse(row.json) as T;
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+// The journal's lot ledger for the offline IBKR engine: order bindings, own order intents, the one sale
+// reserved per lot and the executions already trusted. Opening claims or accepts only an ibkr-recorded
+// stamp, in the same write that creates the tables.
+export function openRecordedJournal(path: string) {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+    try {
+      claimOpenStore(db, path, 'ibkr-recorded');
+      db.exec(`CREATE TABLE IF NOT EXISTS recorded_lot_bindings (client_id INTEGER NOT NULL, order_id INTEGER NOT NULL, perm_id INTEGER NOT NULL UNIQUE, binding TEXT NOT NULL, PRIMARY KEY (client_id, order_id));
+        CREATE TABLE IF NOT EXISTS recorded_trusted_executions (exec_id TEXT PRIMARY KEY, execution TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS recorded_order_intents (client_id INTEGER NOT NULL, order_id INTEGER NOT NULL, intent TEXT NOT NULL, PRIMARY KEY (client_id, order_id));
+        CREATE TABLE IF NOT EXISTS recorded_sales (lot_id TEXT PRIMARY KEY, client_id INTEGER, order_id INTEGER)`);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  const inTransaction = <T>(work: () => T): T => {
+    db.exec('BEGIN IMMEDIATE');
+    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+  };
+  const allBindings = () => (db.prepare('SELECT binding AS json FROM recorded_lot_bindings ORDER BY rowid').all() as { json: string }[]).map(row => parse<RecordedOrderBinding>(row));
+  const allTrusted = () => (db.prepare('SELECT execution AS json FROM recorded_trusted_executions ORDER BY rowid').all() as { json: string }[]).map(row => parse<RecordedExecution>(row));
+  return Object.freeze({
+    // Orders this engine sent, bound to the lot each one opens or sells. The pair and the permanent id are
+    // each unique, so one order identity never joins two lots.
+    addBinding: (binding: RecordedOrderBinding) => {
+      db.prepare('INSERT INTO recorded_lot_bindings (client_id, order_id, perm_id, binding) VALUES (?, ?, ?, ?)')
+        .run(binding.clientId, binding.orderId, binding.permId, JSON.stringify(binding));
+    },
+    bindings: allBindings,
+    addIntents: (intents: readonly OwnIntent[]) => inTransaction(() => {
+      const insert = db.prepare('INSERT INTO recorded_order_intents (client_id, order_id, intent) VALUES (?, ?, ?)');
+      for (const intent of intents) insert.run(intent.clientId, intent.orderId, JSON.stringify(intent));
+    }),
+    intents: () => (db.prepare('SELECT intent AS json FROM recorded_order_intents ORDER BY rowid').all() as { json: string }[]).map(row => parse<OwnIntent>(row)),
+    // One sale per lot, kept across restarts: the first reservation owns the lot until it is released, so a
+    // second close is refused whether or not the first has an order yet.
+    reserveSale: (lotId: string) => inTransaction(() => {
+      const row = db.prepare('SELECT order_id FROM recorded_sales WHERE lot_id = ?').get(lotId) as { order_id: number | null } | undefined;
+      if (row) throw new Error('A sale of this lot is already open');
+      db.prepare('INSERT INTO recorded_sales (lot_id) VALUES (?)').run(lotId);
+    }),
+    markSale: (lotId: string, intent: OwnIntent) => inTransaction(() => {
+      const claimed = db.prepare('UPDATE recorded_sales SET client_id = ?, order_id = ? WHERE lot_id = ? AND order_id IS NULL').run(intent.clientId, intent.orderId, lotId);
+      if (Number(claimed.changes) !== 1) throw new Error('The sale reservation is not held for this lot');
+      db.prepare('INSERT INTO recorded_order_intents (client_id, order_id, intent) VALUES (?, ?, ?)').run(intent.clientId, intent.orderId, JSON.stringify(intent));
+    }),
+    // Intents of an order refused before it left are removed; a bound one is never dropped.
+    dropIntents: (intents: readonly OwnIntent[]) => inTransaction(() => {
+      const bound = db.prepare('SELECT 1 FROM recorded_lot_bindings WHERE client_id = ? AND order_id = ?');
+      const drop = db.prepare('DELETE FROM recorded_order_intents WHERE client_id = ? AND order_id = ?');
+      for (const intent of intents) if (!bound.get(intent.clientId, intent.orderId)) drop.run(intent.clientId, intent.orderId);
+    }),
+    // A sale refused before it left stays unsent: its reservation and intent go so the lot can be sold again.
+    releaseSale: (lotId: string) => inTransaction(() => {
+      const row = db.prepare('SELECT client_id, order_id FROM recorded_sales WHERE lot_id = ?').get(lotId) as { client_id: number | null; order_id: number | null } | undefined;
+      if (row?.order_id != null) db.prepare('DELETE FROM recorded_order_intents WHERE client_id = ? AND order_id = ?').run(row.client_id, row.order_id);
+      db.prepare('DELETE FROM recorded_sales WHERE lot_id = ?').run(lotId);
+    }),
+    // Trusts executions Gateway reported once they are consistent with every earlier trusted one. Reading,
+    // checking and writing share one write lock, so two engines cannot each trust a half of a correction.
+    // seen is everything Gateway reported, the whole set the projection must replay; own is the part that
+    // belongs to this engine's orders and is stored.
+    appendTrustedExecutions: (account: string, seen: readonly RecordedExecution[], own: readonly RecordedExecution[]) => inTransaction(() => {
+      const stored = allTrusted();
+      const known = new Map(stored.map(item => [item.execId, item]));
+      // Every raw row is checked before an exact duplicate collapses: a later row with the same id as an
+      // earlier one, trusted or not, must be identical to it.
+      const firstSeen = new Map<string, RecordedExecution>();
+      for (const item of seen) {
+        const trustedBefore = known.get(item.execId);
+        // A stored execution read again with its commission not reported yet is a pending fee, not a correction.
+        if (trustedBefore && !(executionIdentity(trustedBefore) === executionIdentity(item) && sameEconomics(trustedBefore, item))) throw new Error('IBKR execution id was reported with different content');
+        const earlier = trustedBefore ?? firstSeen.get(item.execId);
+        if (!trustedBefore && earlier && !same(earlier, item)) throw new Error('IBKR execution id was reported with different content');
+        firstSeen.set(item.execId, earlier ?? item);
+      }
+      const fresh: RecordedExecution[] = [];
+      for (const item of own) {
+        const earlier = known.get(item.execId) ?? firstSeen.get(item.execId);
+        if (earlier && !same(earlier, item)) throw new Error('Trusted execution changed');
+        if (!known.has(item.execId) && !fresh.some(other => other.execId === item.execId)) fresh.push(item);
+      }
+      const all = [...stored, ...fresh];
+      const everything = [...seen.filter(item => !all.some(other => other.execId === item.execId)), ...all];
+      projectRecordedLots(account, allBindings(), everything, all);
+      const insert = db.prepare('INSERT INTO recorded_trusted_executions (exec_id, execution) VALUES (?, ?)');
+      for (const item of fresh) insert.run(item.execId, JSON.stringify(item));
+      return fresh.length;
+    }),
+    trustedExecutions: allTrusted,
+    close: () => db.close(),
+  });
+}
+
+export type RecordedJournal = ReturnType<typeof openRecordedJournal>;
+
+export const asLotLedger = (lots: RecordedJournal): LotLedger => ({
+  bindings: lots.bindings, trustedExecutions: lots.trustedExecutions, bind: lots.addBinding, intents: lots.intents, addIntents: lots.addIntents,
+  reserveSale: lots.reserveSale, markSale: lots.markSale, releaseSale: lots.releaseSale, dropIntents: lots.dropIntents, appendTrusted: lots.appendTrustedExecutions,
+});
