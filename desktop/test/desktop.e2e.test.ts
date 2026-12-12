@@ -964,13 +964,17 @@ test("HALT pressed while a restart waits for a tick leaves the restarted engine 
 });
 
 // The approved plan says closing the window stops the engine, even while the window's start request
-// is waiting for the first positions to arrive.
+// is waiting for the first positions to arrive. The window must not call a starting engine stopped.
 test("closing the window before the first valuation stops the engine and releases its lock", { timeout: 360_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
   const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
   fs.writeFileSync(run.fixturesPath, JSON.stringify({ ...fixtures, portfolioDelayMs: 3000 }));
   const app = await launch(t, root, run.args);
+  const count = app.page.getByTestId("positions-count");
+  await count.waitFor();
+  assert.equal(await app.page.locator('[data-slot="trader-brand"] [data-slot="badge"]').innerText(), "Trading");
+  assert.match(await count.locator(".metric").innerText(), /^-- \/ \d+$/);
   let starting: any;
   await until("the loop to start before the first valuation", Date.now() + 30_000, async () => {
     starting = await state(app.page);
