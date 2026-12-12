@@ -10,21 +10,35 @@ export function createActivation<State extends { engine: { startedAt: string | n
 ) {
   const activated = new Set<string | null>()
   let pending: Promise<State> | undefined
+  // The engine last asked to start, and the one whose first check time has arrived.
+  let latest: string | null = null
+  let checked: string | null = null
 
-  async function awaitFirstCheck(state: State) {
+  function noteCheck(state: State) {
+    if (state.status.lastTickAt !== null) checked = state.engine.startedAt
+  }
+
+  // The reads belong to one engine: a restart or a poll that already brought its check time ends them.
+  async function awaitFirstCheck(startedAt: string | null) {
+    const wanted = () => latest === startedAt && checked !== startedAt
     for (const delay of CHECK_READ_DELAYS_MS) {
-      if (!state.status.running || state.status.lastTickAt !== null) return
+      if (!wanted()) return
       await wait(delay)
-      state = await request("trader.state")
-      if (state.status.running) show(state)
+      if (!wanted()) return
+      const state = await request("trader.state")
+      if (!wanted() || state.engine.startedAt !== startedAt || !state.status.running) return
+      noteCheck(state)
+      show(state)
     }
   }
 
   return (next: State) => {
+    noteCheck(next)
     if (next.status.running) return show(next)
     const { startedAt } = next.engine
     if (activated.has(startedAt)) return
     activated.add(startedAt)
+    latest = startedAt
 
     // The loop runs while start waits for positions. A late state reply must not replace them or hide a start error.
     const start = request("trader.start")
@@ -34,8 +48,9 @@ export function createActivation<State extends { engine: { startedAt: string | n
         if (pending !== start) return
         pending = undefined
         if (!state.status.running) return
+        noteCheck(state)
         show(state)
-        void awaitFirstCheck(state).catch(failed)
+        void awaitFirstCheck(startedAt).catch(error => { if (latest === startedAt) failed(error) })
       },
       error => {
         if (pending !== start) return
