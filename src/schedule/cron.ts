@@ -200,6 +200,9 @@ export function fireTimes(cron: Cron, zone: string, from: number, to: number, li
   const clock = clockFor(zone);
   const minutes = [...cron.minutes].sort((a, b) => a - b);
   let ms = Math.ceil(from / MINUTE_MS) * MINUTE_MS;
+  // The end of the span of constant offset that held at the last skip. Every later moment before it
+  // lies in the same span, so the clock is asked again only once the scan passes it.
+  let holdsUntil = -Infinity;
   while (ms < to && out.length < limit) {
     const at = clock.read(ms);
     if (matches(cron, at)) { out.push(ms); ms += MINUTE_MS; continue; }
@@ -214,7 +217,8 @@ export function fireTimes(cron: Cron, zone: string, from: number, to: number, li
       const next = minutes.find(m => m > at.minute);
       step = next === undefined ? 60 - at.minute : next - at.minute;
     }
-    ms = Math.min(ms + step * MINUTE_MS, clock.offsetHoldsUntil(ms));
+    if (ms >= holdsUntil) holdsUntil = clock.offsetHoldsUntil(ms);
+    ms = Math.min(ms + step * MINUTE_MS, holdsUntil);
   }
   return out;
 }
