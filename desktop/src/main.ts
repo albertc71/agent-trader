@@ -8,7 +8,7 @@ import { performance } from "node:perf_hooks";
 import { app, BrowserWindow, ipcMain, nativeTheme, Notification, session, utilityProcess } from "electron";
 import { createRequests, type EngineProcess } from "./requests.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
-import { inEngineSession, londonDay, restartNotice, watchdogFiles } from "../../src/watchdog/local.ts";
+import { inEngineSession, londonDay, notifyRestart, restartNotice, watchdogFiles } from "../../src/watchdog/local.ts";
 import { CHECK_EVERY_MS } from "../../src/watchdog/supervisor.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
@@ -89,7 +89,7 @@ const watchdogLog = (line: string) => {
   }
 };
 const requests = createRequests({
-  fork: () => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), engineArgs, { serviceName: "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
+  fork: (halt) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), halt ? [...engineArgs, "--halt-on-start"] : engineArgs, { serviceName: "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
   quit: () => app.quit(),
   watchdog: {
     monotonic: () => performance.now(),
@@ -98,6 +98,13 @@ const requests = createRequests({
     log: watchdogLog,
     halt: (reason) => watchdogStore.halt(reason),
     alert(label, restart, halted) {
+      // Windows shows a notification only for an app id a Start menu shortcut registers. The installer
+      // registers the packaged app's; run from the repository, the app has none, so its notification is
+      // npm start's, shown under Windows PowerShell's registered id.
+      if (process.platform === "win32" && !app.isPackaged) {
+        notifyRestart(restartNotice(label, restart, halted), watchdogLog);
+        return;
+      }
       if (!Notification.isSupported()) {
         watchdogLog("This computer shows no notifications; the restart goes ahead without one.");
         return;
@@ -158,9 +165,8 @@ function createWindow(): void {
   void window.loadURL(panelUrl);
 }
 
-// Windows shows a notification only for the app id of a Start menu shortcut: the installer's, or in
-// development the Electron executable's.
-if (process.platform === "win32") app.setAppUserModelId(app.isPackaged ? "dev.agent-trader.desktop" : process.execPath);
+// The installer's Start menu shortcut carries this app id, which Windows needs to show the app's notifications.
+if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId("dev.agent-trader.desktop");
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {

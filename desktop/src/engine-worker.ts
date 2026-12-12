@@ -28,6 +28,8 @@ const { values } = parseArgs({
     "max-order-cents": { type: "string" },
     fixtures: { type: "string" },
     "arm-real-orders": { type: "boolean" },
+    // A HALT pressed that no engine confirmed, such as one an ended engine never answered.
+    "halt-on-start": { type: "boolean" },
   },
 });
 const environment = parseEnvironment(values.env);
@@ -56,7 +58,7 @@ let restarting: Promise<void> | null = null;
 // The engine being closed; its stores stay open until the work it has in flight finishes.
 let closingRuntime: Runtime | null = null;
 // HALT pressed while no engine was up; the next engine turns its switch on before its loop starts.
-let haltOnStart = false;
+let haltOnStart = values["halt-on-start"] === true;
 // The Real engine's first orders are approved on its local dashboard, which checks each answer's
 // Origin, CSRF token and single-use approval token; the panel only links to it.
 let approvals: { url: string; close(): Promise<void> } | null = null;

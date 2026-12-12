@@ -1,7 +1,7 @@
 // Intent: the approved plan's engine watchdog in the desktop app - the app's engine is started again when
 // its heartbeat is missing for 2 minutes, with a notification, and only after a person started it that
 // day: the window's first request or Try again. The panel's own polling starts nothing, and closing the
-// app stops the watchdog.
+// app stops the watchdog. HALT, the panel's one-click stop, is never lost to a restart.
 import { strict as assert } from "node:assert";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
@@ -12,13 +12,20 @@ import { inEngineSession, londonDay } from "../../src/watchdog/local.ts";
 const AT = Date.parse("2026-12-07T14:45:00.000Z");
 
 // A stand-in for Electron's utility process running the engine worker: it reports ready as the worker
-// does once its engine is up, and answers each request with its own process number.
+// does once its engine is up, and answers each request with its own process number unless it is frozen.
 class StandIn extends EventEmitter implements EngineProcess {
   static next = 5000;
   readonly pid = StandIn.next++;
   readonly asked: string[] = [];
+  frozen = false;
+  readonly halt: boolean;
+  constructor(halt: boolean) {
+    super();
+    this.halt = halt;
+  }
   postMessage(message: { id: number; name: string }): void {
     this.asked.push(message.name);
+    if (this.frozen) return;
     queueMicrotask(() => this.emit("message", { id: message.id, ok: true, value: { pid: this.pid, name: message.name } }));
   }
   kill(): boolean {
@@ -41,8 +48,8 @@ function setup() {
   const halts: string[] = [];
   let quits = 0;
   const requests = createRequests({
-    fork: () => {
-      const child = new StandIn();
+    fork: (halt) => {
+      const child = new StandIn(halt);
       forks.push(child);
       return child;
     },
@@ -98,26 +105,77 @@ test("a crashed engine is not started by the panel's polling, and Try again star
   assert.equal(answer.ok, true);
 });
 
-test("HALT starts an engine that is not running, so it never fails", async () => {
+test("HALT starts an engine that is not running, with HALT on before its first tick", async () => {
   const s = setup();
   await s.requests.request("trader.state", {});
   s.forks[0].crash();
   await s.requests.request("trader.halt", {});
   assert.deepEqual(s.forks[1]?.asked, ["trader.halt"]);
+  assert.deepEqual(s.forks.map((fork) => fork.halt), [false, true]);
 });
 
-test("closing the app stops the watchdog: a frozen engine is not started again", async () => {
+test("HALT sent to a frozen engine is kept: the engine started in its place has HALT on, and the one after does not", async () => {
   const s = setup();
   await s.requests.request("trader.state", {});
   s.forks[0].ready();
+  s.forks[0].frozen = true;
+  const halt = s.requests.request("trader.halt", {});
+  s.advance(120_000);
+  await s.requests.check();
+  await s.settle();
+  assert.deepEqual(await halt, { ok: false, message: "The agent-trader engine stopped (exit code 137). HALT is kept: the next engine starts with it on." });
+  assert.deepEqual(s.forks.map((fork) => fork.halt), [false, true]);
+  // Its ready report says HALT is on in its store, which every later engine on that data folder reads.
+  s.forks[1].ready();
+  s.forks[1].crash();
+  s.advance(120_000);
+  await s.requests.check();
+  assert.deepEqual(s.forks.map((fork) => fork.halt), [false, true, false]);
+});
+
+test("HALT an engine answered is not carried to the next one", async () => {
+  const s = setup();
+  await s.requests.request("trader.state", {});
+  s.forks[0].ready();
+  assert.equal((await s.requests.request("trader.halt", {})).ok, true);
+  s.forks[0].crash();
+  s.advance(120_000);
+  await s.requests.check();
+  assert.deepEqual(s.forks.map((fork) => fork.halt), [false, false]);
+});
+
+test("closing the app stops the watchdog: a frozen engine is force-stopped after 2 minutes, not started again, and the app quits", async () => {
+  const s = setup();
+  await s.requests.request("trader.state", {});
+  s.forks[0].ready();
+  s.forks[0].frozen = true;
   assert.equal(s.requests.beginQuit(), true);
   assert.deepEqual(s.forks[0].asked, ["trader.state", "trader.stop"]);
-  s.advance(600_000);
+  s.advance(119_999);
   await s.requests.check();
+  await s.settle();
+  assert.deepEqual([s.killed, s.quits()], [[], 0]);
+  s.advance(1);
+  await s.requests.check();
+  await s.settle();
+  assert.deepEqual(s.killed, [s.forks[0].pid]);
   assert.equal(s.forks.length, 1);
   assert.deepEqual(s.alerts, []);
-  await s.settle();
   assert.equal(s.quits(), 1);
+});
+
+test("Restart engine on a frozen engine leaves it watched: it is force-stopped and started again after 2 minutes", async () => {
+  const s = setup();
+  await s.requests.request("trader.state", {});
+  s.forks[0].ready();
+  s.forks[0].frozen = true;
+  void s.requests.request("trader.restart", {});
+  s.advance(120_000);
+  await s.requests.check();
+  await s.settle();
+  assert.deepEqual(s.killed, [s.forks[0].pid]);
+  assert.equal(s.forks.length, 2);
+  assert.deepEqual(s.alerts, ["Demo 1 false"]);
 });
 
 test("Restart engine starts a new watch for the day, with no restarts counted from before it", async () => {

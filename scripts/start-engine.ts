@@ -92,29 +92,31 @@ console.log(`agent-trader ${defaults.label} dashboard listening on ${address.url
 console.log(`Kill switch off code for this run: ${dashboard.offCode}`);
 if (environment === 'real') console.log(values['arm-real-orders'] ? 'Real order writes are ARMED for this run' : 'Real order writes are held: this run reads the account and places no order');
 
-let stopping = false;
-async function shutdown(reason: string) {
-  stopping = true;
-  console.log(`Stopping agent-trader (${reason})...`);
-  await service.stop();
-  await dashboard.close();
-  await runtime.close();
+// One stop, however many ask for it: Ctrl+C reaches this process and the launcher, which then asks too.
+let stopped: Promise<void> | null = null;
+function shutdown(reason: string): Promise<void> {
+  stopped ??= (async () => {
+    console.log(`Stopping agent-trader (${reason})...`);
+    await service.stop();
+    await dashboard.close();
+    await runtime.close();
+  })().finally(() => process.exit(0));
+  return stopped;
 }
 
 // A second Ctrl+C or SIGTERM forces the exit; the launcher's stop never does, however often it comes.
+let signals = 0;
 function onSignal(signal: string) {
-  if (stopping) {
+  if (signals++ > 0) {
     console.log(`Force exiting (${signal})...`);
     process.exit(1);
   }
   tell({ type: 'stopping' });
-  shutdown(signal).finally(() => process.exit(0));
+  void shutdown(signal);
 }
 process.on('SIGINT', () => onSignal('SIGINT'));
 process.on('SIGTERM', () => onSignal('SIGTERM'));
-stopNow = reason => {
-  if (!stopping) shutdown(reason).finally(() => process.exit(0));
-};
+stopNow = reason => { void shutdown(reason); };
 if (stopAsked !== null) stopNow(stopAsked);
 else {
   tell({ type: 'ready', at: runtime.now(), dataDir: resolve(dataDir), label: defaults.label, port: address.port });

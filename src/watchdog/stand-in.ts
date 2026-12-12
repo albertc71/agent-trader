@@ -24,5 +24,6 @@ process.on('message', (message: unknown) => {
   if (command.do === 'crash') process.exit(1);
   // As the real engine does on its own Ctrl+C: it says so, then leaves with 0.
   if (command.do === 'stop-self') process.send!({ type: 'stopping' }, () => process.exit(0));
-  if (command.do === 'hang') for (;;);
+  // It says it hangs once the message has left, so a test knows the heartbeat has stopped.
+  if (command.do === 'hang') process.send!({ type: 'hanging' }, () => { for (;;); });
 });

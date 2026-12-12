@@ -80,6 +80,26 @@ test('Ctrl+C stops npm start and its engine once, gracefully, and the watchdog w
   assert.match(run.log(), /Stopped on purpose; the watchdog stops\.\n/);
 });
 
+test('the launcher\'s stop reaching the engine before the same Ctrl+C does stops it once, gracefully', { skip: !posix && 'Ctrl+C reaches a process group on POSIX' }, async t => {
+  const run = await npmStart(t);
+  // Held still, the engine takes the launcher's stop first once it runs again: Node handles a signal
+  // after the channel's message that was waiting with it.
+  process.kill(run.engine, 'SIGSTOP');
+  process.kill(run.child.pid!, 'SIGINT');
+  for (let wait = 0; !/watchdog: Stopped on purpose/.test(run.output()); wait++) {
+    if (wait === 200) assert.fail(`npm start did not stop: ${run.output()}`);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  process.kill(run.engine, 'SIGINT');
+  process.kill(run.engine, 'SIGCONT');
+  const [code] = await run.exited();
+  assert.equal(code, 0, run.output());
+  await gone(run.engine);
+  assert.equal(run.output().match(/Stopping agent-trader/g)?.length, 1, run.output());
+  assert.doesNotMatch(run.output(), /Force exiting/);
+  assert.equal(existsSync(join(run.data, 'engine.lock.pid')), false);
+});
+
 test('an engine stopped on its own ends npm start with it, and is not started again', { skip: !posix && 'SIGTERM is handled on POSIX' }, async t => {
   const run = await npmStart(t);
   process.kill(run.engine, 'SIGTERM');

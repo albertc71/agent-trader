@@ -23,11 +23,6 @@ const checks = setInterval(() => {
 launcher.start();
 
 // Ctrl+C reaches the engine too; the engine's own second Ctrl+C forces its exit, and so does a second
-// stop sent to this process alone.
-let stops = 0;
-const stop = () => {
-  if (stops++ === 0) launcher.stop();
-  else launcher.forceStop();
-};
-process.on('SIGINT', stop);
-process.on('SIGTERM', stop);
+// press sent to this process alone.
+process.on('SIGINT', () => launcher.signal());
+process.on('SIGTERM', () => launcher.signal());

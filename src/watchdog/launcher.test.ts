@@ -47,14 +47,22 @@ function setup(t: { after(fn: () => Promise<void>): void }, tail: string[] = ['-
     advance(ms: number) { now += ms; },
     child: (): ChildProcess => launcher.watchdog.engine!.child,
     // The engine's next ready report; asked for as soon as it is started, before any message can arrive.
-    ready: async (child: ChildProcess) => {
-      for (;;) {
-        const [message] = await once(child, 'message') as [{ type?: string }];
-        if (message.type === 'ready') return;
-      }
+    ready: (child: ChildProcess) => next(child, 'ready'),
+    // Freezes the engine and waits until it says it is frozen, so no heartbeat can follow.
+    hang: (child: ChildProcess) => {
+      const hanging = next(child, 'hanging');
+      child.send({ do: 'hang' });
+      return hanging;
     },
     log: () => readFileSync(join(data, 'watchdog.log'), 'utf8'),
   };
+}
+
+async function next(child: ChildProcess, type: string): Promise<void> {
+  for (;;) {
+    const [message] = await once(child, 'message') as [{ type?: string }];
+    if (message.type === type) return;
+  }
 }
 
 const exitOf = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : once(child, 'exit').then(() => undefined);
@@ -63,7 +71,7 @@ test('a hung engine is force-stopped and started again on its data folder and fi
   const s = setup(t);
   const first = s.launcher.start().child;
   await s.ready(first);
-  first.send({ do: 'hang' });
+  await s.hang(first);
   s.advance(119_000);
   await s.launcher.check();
   assert.equal(s.starts().length, 1);
@@ -78,7 +86,58 @@ test('a hung engine is force-stopped and started again on its data folder and fi
   // The first engine was started on port 0 and reported the port it took; the restart asks for that port.
   assert.deepEqual(starts.map(start => start.args), [['--port', '0'], ['--port', '43210']]);
   assert.deepEqual(s.notices.map(notice => notice.title), ['agent-trader Demo engine restarting']);
-  assert.match(s.log(), /No heartbeat for 120 s: force-stopping the engine for restart 1 of 3 within an hour\.\n.*Started the engine again \(restart 1 of 3 within an hour\)\.\n$/);
+  assert.match(s.log(), /No heartbeat for 120 s: force-stopping the engine to start it again\.\n.*Started the engine again \(restart 1 of 3 within an hour\)\.\n$/);
+});
+
+test('heartbeats every 30 seconds from the engine keep it from being restarted', async t => {
+  const s = setup(t);
+  const engine = s.launcher.start().child;
+  await s.ready(engine);
+  for (let beat = 1; beat <= 10; beat++) {
+    s.advance(30_000);
+    const delivered = next(engine, 'beat');
+    engine.send({ do: 'beat', at: READY_AT + beat * 30_000 });
+    await delivered;
+    await s.launcher.check();
+  }
+  assert.equal(s.starts().length, 1);
+  assert.deepEqual(s.notices, []);
+});
+
+test('a restart keeps the arguments after the port, and a trailing -- stays last', async t => {
+  const s = setup(t, ['--port', '0', '--env', 'demo', '--']);
+  const first = s.launcher.start().child;
+  await s.ready(first);
+  await s.hang(first);
+  s.advance(120_000);
+  await s.launcher.check();
+  await s.ready(s.child());
+  assert.deepEqual(s.starts().map(start => start.args), [['--port', '0', '--env', 'demo', '--'], ['--env', 'demo', '--port', '43210', '--']]);
+});
+
+test('one Ctrl+C that npm also passes on within a millisecond stops the engine once, in its own time', async t => {
+  const s = setup(t);
+  const engine = s.launcher.start().child;
+  await s.ready(engine);
+  s.launcher.signal();
+  s.advance(0.1);
+  s.launcher.signal();
+  assert.equal(engine.killed, false, 'the engine was not force-stopped');
+  assert.equal(await s.goneCode, 0);
+  assert.equal(engine.exitCode, 0);
+});
+
+test('a second Ctrl+C a moment after the first force-stops an engine that has not stopped', async t => {
+  const s = setup(t);
+  const engine = s.launcher.start().child;
+  await s.ready(engine);
+  await s.hang(engine);
+  s.launcher.signal();
+  s.advance(250);
+  s.launcher.signal();
+  assert.equal(engine.killed, true, 'the engine was force-stopped');
+  assert.equal(await s.goneCode, null);
+  assert.equal(engine.signalCode, 'SIGKILL');
 });
 
 test('an engine that crash-loops is restarted three times, HALT on before the third start, and not a fourth', async t => {
@@ -137,7 +196,7 @@ test('an engine silent on a London day after the day it was started is left alon
   // The engine ran on past midnight into Tuesday, still in session there, then hung.
   engine.send({ do: 'beat', at: READY_AT + 24 * 3_600_000 });
   await once(engine, 'message');
-  engine.send({ do: 'hang' });
+  await s.hang(engine);
   s.advance(150_000);
   await s.launcher.check();
   assert.equal(s.starts().length, 1);

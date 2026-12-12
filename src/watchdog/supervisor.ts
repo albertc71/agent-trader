@@ -26,23 +26,32 @@ export interface WatchdogHost<E extends EngineHandle> {
   inSession(at: number): boolean;
   alert(restart: number, halted: boolean): void;
   log(line: string): void;
-  // Switches HALT on in the engine's data folder, where every engine started on that folder reads it.
+  // Switches HALT on in the engine's data folder, where every engine started on that folder reads it;
+  // throws when it cannot.
   halt(reason: string): void;
   // The engine has exited and no restart will follow.
   gone(code: number | null): void;
 }
 
-// idle: nobody has started the engine, or a person's start failed before the engine was ready.
+// idle: nobody has started the engine, or a person's start failed before the engine was ready, or a
+// restart could not start it.
 // starting: a person started it; it is watched once it reports ready, and not started again if it fails first.
-// halted: the restart limit was reached; ended: its heartbeat went missing on a day nobody started it.
-// Neither restarts it again; only a person's start does.
+// halted: the restart limit was reached, or HALT went on because a restart could not go ahead; ended:
+// its heartbeat went missing on a day nobody started it. Neither restarts it again; only a person's start does.
+// stopped: stopped on purpose; an engine still running then is only ever ended, once silent.
 export type WatchdogPhase = 'idle' | 'starting' | 'watching' | 'restarting' | 'halted' | 'ended' | 'stopped';
 
 export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
   let phase: WatchdogPhase = 'idle';
   let engine: E | null = null;
-  // The London day of the person's start this watch belongs to, read on the engine's clock when it was ready.
+  // The London day of the person's start this watch belongs to, on the engine's clock.
   let day = '';
+  // When that start was asked for, on the monotonic clock: the engine reports its clock only once it is
+  // ready, which can be after London midnight, so the day is read at the start, carried back from there.
+  let startedMono = 0;
+  // A running engine a person restarted inside its own process: until its ready report confirms the
+  // restart, the watch it had goes on, so a frozen engine asked to restart is still restarted.
+  let renewing: E | null = null;
   let lastAlive = 0;
   // The engine clock's last reading and the monotonic time it came, so the engine's time can be
   // carried forward while it is silent.
@@ -61,6 +70,7 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
 
   function launch(): E {
     goneTold = false;
+    renewing = null;
     engine = host.launch();
     lastAlive = host.monotonic();
     return engine;
@@ -75,6 +85,17 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
   }
 
   const seconds = (ms: number) => Math.round(ms / 1000);
+  const why = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+  function switchHalt(reason: string): boolean {
+    try {
+      host.halt(reason);
+      return true;
+    } catch (error) {
+      host.log(`HALT could not be switched on: ${why(error)}.`);
+      return false;
+    }
+  }
 
   return {
     get phase(): WatchdogPhase { return phase; },
@@ -84,6 +105,7 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
     start(): E {
       if (engine || phase === 'restarting' || phase === 'stopped') throw new Error('The engine is already running or was stopped on purpose');
       phase = 'starting';
+      startedMono = host.monotonic();
       return launch();
     },
 
@@ -91,15 +113,18 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
     // does: its next ready report starts a new watch for that day, with no restarts counted yet.
     restartedByPerson(): void {
       if (!engine || phase === 'restarting' || phase === 'stopped') return;
-      phase = 'starting';
+      renewing = engine;
+      startedMono = host.monotonic();
     },
 
     ready(from: E, at: number): void {
       if (from !== engine) return;
       alive(at);
-      if (phase !== 'starting') return;
+      if (phase !== 'starting' && from !== renewing) return;
+      if (phase === 'restarting' || phase === 'stopped') return;
+      renewing = null;
       phase = 'watching';
-      day = host.londonDay(at);
+      day = host.londonDay(at - (host.monotonic() - startedMono));
       restarts = [];
       host.log(`Watching the engine a person started on ${day}: it is started again when its heartbeat is missing for ${seconds(MISSING_AFTER_MS)} s during its sessions that day.`);
     },
@@ -118,6 +143,7 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
     exit(from: E, code: number | null): void {
       if (from !== engine) return;
       engine = null;
+      renewing = null;
       if (phase === 'restarting') return;
       if (phase === 'watching') {
         // An engine leaves with 0 only from a stop asked for: its signals, the launcher's or a closed channel.
@@ -146,10 +172,17 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
     },
 
     async check(): Promise<void> {
-      if (phase !== 'watching') return;
       const now = host.monotonic();
       const silent = now - lastAlive;
       if (silent < MISSING_AFTER_MS) return;
+      // A stop on purpose finishes even when the engine can no longer stop itself, and starts nothing.
+      if (phase === 'stopped') {
+        if (!engine) return;
+        host.log(`No heartbeat for ${seconds(silent)} s while the engine stops on purpose: force-stopping it, and nothing is started.`);
+        await engine.kill().catch((error: unknown) => host.log(`The engine could not be stopped (${why(error)}).`));
+        return;
+      }
+      if (phase !== 'watching') return;
       const at = lastAt + (now - lastAtMono);
       const today = host.londonDay(at);
       if (today !== day) {
@@ -163,28 +196,47 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
         waitLogged = true;
         return;
       }
-      restarts = restarts.filter(t => now - t < RESTART_WINDOW_MS);
-      restarts.push(now);
-      const count = restarts.length;
-      const last = count >= RESTART_LIMIT;
       phase = 'restarting';
-      host.log(`No heartbeat for ${seconds(silent)} s: force-stopping the engine for restart ${count} of ${RESTART_LIMIT} within an hour.`);
+      host.log(`No heartbeat for ${seconds(silent)} s: force-stopping the engine to start it again.`);
       const old = engine;
       if (old) {
         try {
           await old.kill();
         } catch (error) {
-          if (phase === 'restarting') phase = 'halted';
-          host.halt('the engine watchdog could not stop an engine whose heartbeat was missing');
-          host.log(`The engine could not be stopped (${error instanceof Error ? error.message : String(error)}); HALT is on and nothing is started.`);
+          host.log(`The engine could not be stopped (${why(error)}).`);
+          // A stop on purpose while the old engine was ending wins, and leaves HALT as it was.
+          if (phase !== 'restarting') return;
+          phase = 'halted';
+          if (switchHalt('the engine watchdog could not stop an engine whose heartbeat was missing')) host.log('HALT is on and nothing is started.');
           return;
         }
       }
-      // A stop on purpose while the old engine was ending wins.
       if (phase !== 'restarting') return;
-      if (last) host.halt(`the engine watchdog restarted this engine ${count} times within an hour`);
-      host.alert(count, last);
-      launch();
+      // The hour counts restarts at their launches, so a slow force-stop moves none across its edge.
+      const launchAt = host.monotonic();
+      restarts = restarts.filter(t => launchAt - t < RESTART_WINDOW_MS);
+      const count = restarts.length + 1;
+      const last = count >= RESTART_LIMIT;
+      if (last && !switchHalt(`the engine watchdog restarted this engine ${count} times within an hour`)) {
+        phase = 'halted';
+        host.log(`Restart ${count} within an hour needs HALT on first, so the engine is not started again.`);
+        gone(null);
+        return;
+      }
+      try {
+        host.alert(count, last);
+      } catch (error) {
+        host.log(`The restart notification could not be shown (${why(error)}); the restart goes ahead.`);
+      }
+      try {
+        launch();
+      } catch (error) {
+        phase = last ? 'halted' : 'idle';
+        host.log(`The engine could not be started again (${why(error)}); only a person's start starts it now.`);
+        gone(null);
+        return;
+      }
+      restarts.push(launchAt);
       waitLogged = false;
       phase = last ? 'halted' : 'watching';
       host.log(last
