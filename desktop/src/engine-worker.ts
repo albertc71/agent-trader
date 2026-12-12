@@ -8,6 +8,7 @@ import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { answerPlannerTimeUpdate, plannerTimeUpdateOffered, readRouteSettings, saveRouteSettings, type PlannerTimeAnswer, type RouteEdit } from "../../src/loop/route-settings.ts";
 import { planningTime } from "../../src/planner/scheduler.ts";
 import { createDashboardServer } from "../../src/loop/dashboard.ts";
+import { waitAtRestartGate } from "./restart-gate.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
 
@@ -95,17 +96,22 @@ function boot(): Promise<void> {
   return starting;
 }
 
-async function shutdown(): Promise<void> {
+async function shutdown(restart = false): Promise<void> {
   await starting;
   closingRuntime = runtime;
   runtime = null;
   const closingApprovals = approvals;
   approvals = null;
   try {
-    await closingApprovals?.close();
-    await closingRuntime?.close();
+    // A recorded restart, not a quit, may be held here by its test; the old engine closes even if the hold fails.
+    if (restart && options.fixturesPath && closingRuntime) await waitAtRestartGate(dataDir);
   } finally {
-    closingRuntime = null;
+    try {
+      await closingApprovals?.close();
+      await closingRuntime?.close();
+    } finally {
+      closingRuntime = null;
+    }
   }
 }
 
@@ -221,7 +227,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   async "trader.restart"() {
     restarting ??= (async () => {
       try {
-        await shutdown();
+        await shutdown(true);
         await boot();
       } finally {
         restarting = null;

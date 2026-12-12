@@ -14,12 +14,14 @@ import net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
+import { restartGateFiles } from "../src/restart-gate.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repo = path.resolve(desktop, "..");
@@ -281,6 +283,17 @@ async function until(what: string, deadline: number, done: () => boolean | Promi
   }
 }
 
+// The kill switch as the engine's risk store saved it, read beside the engine that holds the store open.
+function savedKillSwitch(data: string): { on: boolean } {
+  const db = new DatabaseSync(path.join(data, "risk.sqlite"), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT value FROM risk_state WHERE key = 'killSwitch'").get() as { value: string } | undefined;
+    return row ? JSON.parse(row.value) : { on: false };
+  } finally {
+    db.close();
+  }
+}
+
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
@@ -434,15 +447,26 @@ test("desktop window drives every screen and control through its own engine", { 
   const enginePid = (await state(page)).engine.pid;
   // While the restart runs, every other control waits, but HALT stays one click away, and pressing it
   // then leaves the restarted engine halted (the approved plan's one-click HALT).
-  const during = await page.evaluate(async () => {
-    (document.querySelector("#engine-restart") as HTMLButtonElement).click();
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const disabled = (selector: string) => (document.querySelector(selector) as HTMLButtonElement).disabled;
-    const seen = { tick: disabled("#tick"), halt: disabled("#halt") };
-    (document.querySelector("#halt") as HTMLButtonElement).click();
-    return seen;
-  });
-  assert.deepEqual(during, { tick: true, halt: false });
+  // A restart can be over before the window shows it, so the test holds it where the old engine is set
+  // aside with its stores still open and the new one has not started, and lets it go only once the closing
+  // engine has saved HALT. A HALT the panel holds back until the restart answers, or one only the new
+  // engine is given, fails here.
+  const gate = restartGateFiles(run.data);
+  fs.writeFileSync(gate.hold, "");
+  try {
+    await page.click("#engine-restart");
+    await until("the restart to stop with the old engine closing", Date.now() + 30_000, () => fs.existsSync(gate.closing));
+    await page.locator("#app[aria-busy=true]").waitFor();
+    const during = await page.evaluate(() => {
+      const disabled = (selector: string) => (document.querySelector(selector) as HTMLButtonElement).disabled;
+      return { tick: disabled("#tick"), halt: disabled("#halt") };
+    });
+    assert.deepEqual(during, { tick: true, halt: false });
+    await page.click("#halt");
+    await until("HALT to reach the closing engine", Date.now() + 30_000, () => savedKillSwitch(run.data).on);
+  } finally {
+    fs.rmSync(gate.hold, { force: true });
+  }
   await idle(page);
   await page.locator("#halt-banner").waitFor();
   assert.equal(await page.locator("#error").count(), 0);
