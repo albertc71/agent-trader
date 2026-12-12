@@ -39,27 +39,25 @@ async function panelTimings() {
 
   await pause();
   const shortcut = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true });
-  const listed = (id: string) => document.querySelector(`[data-command="${id}"]`) !== null;
+  const screenIds = screens.map((name) => name.toLowerCase());
+  const listed = (id: string) => document.querySelector(`[data-command="view:${id}"]`) !== null;
   const open = await time(() => window.dispatchEvent(shortcut), () =>
-    document.querySelector("#palette-search") !== null && screens.every((name) => listed(`view:${name.toLowerCase()}`)));
+    document.querySelector("#palette-search") !== null && screenIds.every(listed));
   const input = document.querySelector<HTMLInputElement>("#palette-search");
   if (!input) throw new Error("Missing palette search input");
-  // Check only the original options so a search can add results of its own.
-  const options = [...document.querySelectorAll<HTMLElement>("[data-command]")].map((item) => {
-    const [title, subtitle] = item.querySelectorAll("button > div > div");
-    return { id: item.dataset.command!, text: `${title.textContent} ${subtitle.textContent}`.toLowerCase() };
-  });
   // Use the native setter so React sees a changed value on each input event.
   const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
   const keystrokes: Record<string, number> = {};
   let query = "";
   for (const letter of "overview") {
     query += letter;
+    // These matches follow the screen names and subtitles in desktop/src/panel/shell.tsx.
+    const expected = query === "o" ? ["overview", "plans", "orders", "models", "risk", "activity"] : ["overview"];
     const event = new Event("input", { bubbles: true });
     keystrokes[query] = await time(() => {
       setValue.call(input, query);
       input.dispatchEvent(event);
-    }, () => options.every(({ id, text }) => listed(id) === text.includes(query)));
+    }, () => screenIds.every((id) => listed(id) === expected.includes(id)));
   }
   return { screenSwitchMs, open, keystrokes };
 }
@@ -201,6 +199,30 @@ async function measure() {
   }
 }
 
+async function stopXvfb(tmp: string) {
+  const pids = fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid));
+  await Promise.all(pids.map(async (pid) => {
+    const belongsToRun = () => {
+      try {
+        return fs.readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`TMPDIR=${tmp}`);
+      } catch {
+        return false;
+      }
+    };
+    if (!belongsToRun()) return;
+    try {
+      process.kill(Number(pid), "SIGTERM");
+      for (let i = 0; i < 20; i++) {
+        await delay(50);
+        if (!belongsToRun()) return;
+      }
+      process.kill(Number(pid), "SIGKILL");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  }));
+}
+
 if (linux && process.argv[2] !== "--under-xvfb") {
   // xvfb-run can leave its authority file on interruption. Keep Chromium's socket paths short.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-xvfb-"));
@@ -209,26 +231,42 @@ if (linux && process.argv[2] !== "--under-xvfb") {
   delete env.ELECTRON_OZONE_PLATFORM_HINT;
   delete env.OZONE_PLATFORM;
   delete env.WAYLAND_DISPLAY;
+  let interrupted: number | undefined;
+  let report: unknown;
+  let closed: Promise<void> | undefined;
   try {
     const child = spawn("xvfb-run", [
       "-a", "-s", "-screen 0 1280x900x24", "env", ...restore, process.execPath, import.meta.filename, "--under-xvfb",
     ], { env, stdio: ["inherit", "inherit", "inherit", "ipc"] });
-    let interrupted: number | undefined;
+    child.once("message", (value) => { report = value; });
+    if (child.pid !== undefined) closed = new Promise<void>((resolve) => child.once("close", resolve));
     const interrupt = (signal: NodeJS.Signals) => {
       interrupted ??= signal === "SIGINT" ? 130 : 143;
       if (child.connected) child.send("stop", () => {});
     };
     process.on("SIGINT", interrupt);
     process.on("SIGTERM", interrupt);
-    // The inner Node process inherits the IPC channel, so close waits even if the shell exits first.
-    const [status] = await once(child, "close");
-    process.exitCode = interrupted ?? status ?? 1;
+    // A stranded Xvfb holds the IPC channel open, so cleanup must start at the shell's exit.
+    await once(child, "exit");
+    process.exitCode = child.exitCode ?? 1;
   } catch (error) {
     throw new Error("Could not start xvfb-run, required for desktop speed measurements on Linux", { cause: error });
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    await stopXvfb(tmp);
+    await closed;
+    await fs.promises.rm(tmp, { recursive: true, force: true });
+  }
+  if (interrupted) process.exitCode = interrupted;
+  else if (process.exitCode === 0) {
+    if (!report) throw new Error("The desktop speed command returned no report");
+    console.log(JSON.stringify(report));
   }
 } else {
   const report = await measure();
-  if (report && !process.exitCode) console.log(JSON.stringify(report));
+  if (report && !process.exitCode) {
+    if (linux) await new Promise<void>((resolve, reject) => {
+      process.send!(report, (error) => error ? reject(error) : resolve());
+    });
+    else console.log(JSON.stringify(report));
+  }
 }
