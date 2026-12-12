@@ -27,9 +27,9 @@ function seedOrders(db: DatabaseSync, days: number[]) {
       const symbol = symbols[(day + k) % symbols.length];
       const instrument = `etoro:${1000 + k}`;
       const position = 3_000_000_000 + n;
-      const payload = JSON.stringify({ symbol, instrument, amountCents: 1000 });
       for (const kind of ["open", "close"]) {
         const open = kind === "open";
+        const payload = JSON.stringify(open ? { symbol, instrument, amountCents: 1000 } : { positionId: position, instrument });
         const id = `${kind}-${n}`;
         const order = (open ? 10_000_000 : 20_000_000) + n + 1;
         const at = start + k * 1_800_000 + (open ? 0 : 3_600_000);

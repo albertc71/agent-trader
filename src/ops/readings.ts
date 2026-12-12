@@ -51,7 +51,7 @@ export function readOps(dataDir: string, config: OpsConfig, at: Date): Failing[]
     if (count !== null && count >= config.maxLoopErrors) failing.push({ check: 'loop-errors', detail: `${count} loop errors in the last ${config.windowMinutes} minutes` });
   });
   attempt('orders.sqlite', () => {
-    const rows = readOnly(join(dataDir, 'orders.sqlite'), db => db.prepare(`SELECT id, kind, state, order_id FROM intents WHERE state IN (${UNRESOLVED.map(() => '?').join(', ')})`).all(...UNRESOLVED) as { id: string; kind: IntentKind; state: IntentState; order_id: number | null }[]);
+    const rows = readOnly(join(dataDir, 'orders.sqlite'), db => db.prepare(`SELECT id, kind, state, order_id FROM intents WHERE state IN (${UNRESOLVED.map(() => '?').join(', ')}) ORDER BY rowid`).all(...UNRESOLVED) as { id: string; kind: IntentKind; state: IntentState; order_id: number | null }[]);
     const stuck = (rows ?? []).filter(r => stuckReason({ kind: r.kind, state: r.state, orderId: r.order_id }));
     if (stuck.length > 0) failing.push({ check: 'stuck-orders', detail: `${stuck.length} order intents no lookup can settle: ${stuck.map(r => r.id).join(', ')}` });
   });
