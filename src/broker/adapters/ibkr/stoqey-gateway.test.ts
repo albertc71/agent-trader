@@ -59,7 +59,15 @@ async function ready(patch: Partial<IbApiLike> = {}, details: Record<string, unk
 }
 
 test('Approved offline paper plan: the SDK wrapper turns documented Gateway callbacks into the engine gateway answers for the one paper account', async () => {
-  const bare = fakeApi();
+  const bare = fakeApi({ reqAllOpenOrders: () => queueMicrotask(() => {
+    // Statuses count only when they arrive during the read that reports them.
+    bare.bus.emit('orderStatus', 100, 'Filled', 4, 0, 238.5, 7100, 0, 238.5, 3, '', 0);
+    bare.bus.emit('orderStatus', 101, 'SomethingNew', 0, 4, 0, 7101, 0, 0, 3, '', 0);
+    // Another client's order 100 is a different order: its status never lands on this client's row.
+    bare.bus.emit('orderStatus', 100, 'Cancelled', 0, 4, 0, 7300, 0, 0, 9, '', 0);
+    bare.bus.emit('openOrder', 100, { conId: 265598 }, { clientId: 3, account: ACCOUNT, action: 'BUY' }, {});
+    bare.bus.emit('openOrderEnd');
+  }) });
   const gateway = createStoqeyGateway(bare.api, { account: ACCOUNT, timeoutMs: 200 });
   const accounts: string[] = [];
   gateway.onManagedAccounts(list => accounts.push(list));
@@ -76,10 +84,6 @@ test('Approved offline paper plan: the SDK wrapper turns documented Gateway call
   assert.deepEqual(await gateway.executions(), [{ execId: '0000e0d5.65a12345.01.01', orderId: 100, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 4, price: 238.5, at: '2026-12-09T15:00:01.000Z', commission: 1.4, commissionCurrency: 'USD' }]);
   assert.deepEqual(await gateway.contract(265598), contract);
   assert.deepEqual(await gateway.priceIncrements(265598), [{ lowEdge: 0, increment: 0.01 }]);
-  bare.bus.emit('orderStatus', 100, 'Filled', 4, 0, 238.5, 7100, 0, 238.5, 3, '', 0);
-  bare.bus.emit('orderStatus', 101, 'SomethingNew', 0, 4, 0, 7101, 0, 0, 3, '', 0);
-  // Another client's order 100 is a different order: its status never lands on this client's row.
-  bare.bus.emit('orderStatus', 100, 'Cancelled', 0, 4, 0, 7300, 0, 0, 9, '', 0);
   assert.deepEqual(await gateway.openOrderStatuses(), [
     { orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, conId: 265598, clientId: 3, account: ACCOUNT, action: 'BUY' },
     { orderId: 100, permId: 7300, status: 'Cancelled', filled: 0, remaining: 4, avgFillPrice: 0, clientId: 9 },
@@ -224,12 +228,14 @@ test('Approved offline paper plan: the pinned @stoqey/ib 1.6.15 has every call a
     assert.match(seen.answers.errorEnds, /IBKR error 200/);
     assert.match(seen.refused, /not a paper port/);
     assert.match(seen.writeRefused, /orders are off/);
-    // orderStatus carries its client id through the real decoder, and two orders sharing a number stay apart.
+    // The managed-account, order-status, open-order, completed-order and error messages all pass through the pinned
+    // decoder: two orders sharing a number stay apart by client, and the completed order carries no client or order id.
     assert.deepEqual(seen.answers.open, [
       { orderId: 100, clientId: 3, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, conId: 265598, account: ACCOUNT, action: 'BUY' },
+      { orderId: 100, clientId: 9, permId: 7300, status: 'Cancelled', filled: 0, remaining: 4, avgFillPrice: 0, conId: 777, account: ACCOUNT, action: 'SELL' },
     ]);
     assert.deepEqual(seen.answers.completed, [{ orderId: 0, completed: true, permId: 7101, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 0, conId: 265598, account: ACCOUNT, action: 'SELL' }]);
-    assert.deepEqual(seen.answers.summary, { account: ACCOUNT, cashDollars: 2500.5, positions: [{ conId: 265598, units: 4 }], workingOrders: 1, completedOrders: 1, executions: 0 });
+    assert.deepEqual(seen.answers.summary, { account: ACCOUNT, cashDollars: 2500.5, positions: [{ conId: 265598, units: 4 }], workingOrders: 2, completedOrders: 1, executions: 0 });
   } finally { rmSync(folder, { recursive: true, force: true }); }
 });
 
@@ -287,4 +293,34 @@ test('Approved offline paper plan: a read queued before a disconnect never start
   await first.catch(() => {});
   await queuedAssertion;
   assert.ok(!t.sent.includes('reqAllOpenOrders'));
+});
+
+test('Approved offline paper plan: an open-order read reports only the rows it brought back, and order ids never reach the request-id range', async () => {
+  const t = await ready();
+  t.bus.emit('orderStatus', 55, 'Submitted', 0, 4, 0, 7055, 0, 0, 3, '', 0);
+  assert.deepEqual(await t.gateway.openOrderStatuses(), []);
+  t.bus.emit('nextValidId', 999_999_994);
+  assert.equal(await t.gateway.nextOrderId(), 999_999_994);
+  assert.equal(await t.gateway.nextOrderId(), 999_999_997);
+  await assert.rejects(() => t.gateway.nextOrderId(), /exhausted/);
+});
+
+test('Approved offline paper plan: an order id reserved before an account change is not spent after it', async () => {
+  const t = await ready();
+  const id = await t.gateway.nextOrderId();
+  const base = { action: 'BUY' as const, orderType: 'LMT' as const, totalQuantity: 1, lmtPrice: 1, tif: 'IOC' as const, account: ACCOUNT, orderRef: 'r', transmit: true };
+  await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: id }]), /orders are off/);
+  const second = await t.gateway.nextOrderId();
+  t.bus.emit('managedAccounts', ACCOUNT);
+  await assert.rejects(() => t.gateway.place(contract, [{ ...base, orderId: second }]), /not reserved/);
+});
+
+test('Approved offline paper plan: an account-summary read cut off by an account change does not send its cleanup to the new epoch', async () => {
+  let cancelled = 0;
+  const t = await ready({ reqAccountSummary: () => {}, cancelAccountSummary: () => { cancelled += 1; } }, {}, 40);
+  const read = t.gateway.accountSummary(['TotalCashValue']).then(() => 'answered', (error: Error) => error.message);
+  await new Promise(resolve => setImmediate(resolve));
+  t.bus.emit('managedAccounts', ACCOUNT);
+  assert.match(await read, /account list changed/);
+  assert.equal(cancelled, 0);
 });

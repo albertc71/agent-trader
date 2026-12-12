@@ -1,4 +1,6 @@
 import type { IbGateway } from './gateway.ts';
+import { createPaperGatewayClient } from './stoqey-gateway.ts';
+import type { IbApiLike } from './stoqey-gateway.ts';
 
 // The read-only surface of a Gateway for a later one-shot read: it names no order, cancel, what-if or
 // connect method, so code holding it cannot send anything.
@@ -25,4 +27,48 @@ export async function readPaperSummary(gateway: ReadOnlyGateway, expectedAccount
   const completed = await gateway.completedOrders();
   const executions = await gateway.executions();
   return { account, cashDollars: Number.isFinite(dollars) ? dollars : null, positions, workingOrders: working.length, completedOrders: completed.length, executions: executions.length };
+}
+
+// The read methods and nothing else, copied by name: a caller holding this cannot place, cancel, price a
+// what-if or reach the SDK object behind it.
+export const readOnlyOf = (gateway: IbGateway): ReadOnlyGateway => Object.freeze({
+  managedAccounts: () => gateway.managedAccounts(), accountSummary: tags => gateway.accountSummary(tags), positions: () => gateway.positions(),
+  openOrderStatuses: () => gateway.openOrderStatuses(), completedOrders: () => gateway.completedOrders(), executions: () => gateway.executions(),
+});
+
+// Recorded replies for one one-shot read: for each request method, the events Gateway answered it with, in
+// the documented callback shape. "$id" stands for the request id the adapter chose.
+export interface ReplayScript { account: string; replies: Partial<Record<keyof IbApiLike, unknown[][]>> }
+
+// A stand-in for the SDK object that answers each request from the recording. It has no connect and no write:
+// placing or cancelling an order throws here as well.
+export function replayApi(script: ReplayScript): new (options: { host: string; port: number; clientId: number }) => IbApiLike {
+  return class implements IbApiLike {
+    private listeners = new Map<string, ((...args: any[]) => void)[]>();
+    on(event: string, listener: (...args: any[]) => void) { this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]); return this; }
+    private answer(method: keyof IbApiLike, id?: number) {
+      queueMicrotask(() => { for (const [event, ...args] of script.replies[method] ?? []) for (const listener of this.listeners.get(String(event)) ?? []) listener(...args.map(item => item === '$id' ? id : item)); });
+    }
+    reqManagedAccts() { this.answer('reqManagedAccts'); }
+    reqAccountSummary(reqId: number) { this.answer('reqAccountSummary', reqId); }
+    cancelAccountSummary() {}
+    reqPositions() { this.answer('reqPositions'); }
+    cancelPositions() {}
+    reqAllOpenOrders() { this.answer('reqAllOpenOrders'); }
+    reqCompletedOrders() { this.answer('reqCompletedOrders'); }
+    reqExecutions(reqId: number) { this.answer('reqExecutions', reqId); }
+    reqContractDetails(reqId: number) { this.answer('reqContractDetails', reqId); }
+    reqMarketRule() { throw new Error('This read-only replay answers no market-rule request'); }
+    reqMktData() { throw new Error('This read-only replay answers no market-data request'); }
+    placeOrder(): never { throw new Error('This read-only replay sends no order'); }
+    cancelOrder(): never { throw new Error('This read-only replay cancels no order'); }
+  };
+}
+
+// One pass over a recording through the same adapter a live read would use; the connect call is not written.
+export async function readFromReplay(script: ReplayScript): Promise<PaperSummary> {
+  const { gateway } = createPaperGatewayClient(replayApi(script), { host: '127.0.0.1', port: 4002, clientId: 7, account: script.account, timeoutMs: 2_000 });
+  (gateway as IbGateway & { handshake(): void }).handshake();
+  await new Promise(resolve => setImmediate(resolve));
+  return readPaperSummary(readOnlyOf(gateway), script.account);
 }

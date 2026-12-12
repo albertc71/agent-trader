@@ -17,6 +17,11 @@ export interface RecordedExecution {
   execId: string;
   side: 'BOT' | 'SLD';
   shares: number;
+  // The economics are part of what is trusted: the same execution id with other price, time or commission is a correction.
+  price?: number;
+  at?: string;
+  commission?: number | null;
+  commissionCurrency?: string | null;
 }
 
 export interface RecordedLot {

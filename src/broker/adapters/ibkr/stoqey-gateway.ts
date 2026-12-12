@@ -93,7 +93,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   listen('nextValidId', (id: number) => { if (Number.isSafeInteger(id) && id > 0 && id < REQUEST_ID_BASE - ORDER_ID_STEP) nextValid = nextValid === null ? id : Math.max(nextValid, id); });
   // Only a disconnect resets the transport; an account change aborts waiting reads but leaves their kinds
   // refused, since their old streams may still answer.
-  listen('managedAccounts', (list: string) => { accounts = list; epoch += 1; abortAll('IBKR account list changed during the request'); for (const item of accountListeners) item(list); });
+  listen('managedAccounts', (list: string) => { accounts = list; epoch += 1; reserved.clear(); abortAll('IBKR account list changed during the request'); for (const item of accountListeners) item(list); });
   listen('disconnected', () => { nextValid = null; accounts = ''; epoch += 1; poisoned.clear(); reserved.clear(); reports.clear(); statuses = new Map(); identities.clear(); abortAll('IBKR connection ended during the request'); for (const item of disconnectListeners) item(); });
   // The pinned decoder gives orderStatus its client id as the ninth argument.
   listen('orderStatus', (orderId: number, status: string, filled: number, remaining: number, avgFillPrice: number, permId: number, _parentId: number, _lastFill: number, clientId: number) => {
@@ -103,7 +103,11 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     identities.set(keyOf(order?.clientId, orderId), { conId: contract?.conId, account: order?.account, action: order?.action === 'BUY' || order?.action === 'SELL' ? order.action : undefined });
   });
   listen('commissionReport', (report: { execId?: string; commission?: number; currency?: string }) => {
-    if (report.execId) reports.set(report.execId, { commission: Number.isFinite(report.commission) ? report.commission! : null, currency: report.currency ?? null });
+    if (!report.execId) return;
+    const next = { commission: Number.isFinite(report.commission) ? report.commission! : null, currency: report.currency ?? null };
+    const earlier = reports.get(report.execId);
+    // A second report that disagrees leaves the commission unreadable instead of replacing the first.
+    reports.set(report.execId, earlier && (earlier.commission !== next.commission || earlier.currency !== next.currency) ? { commission: null, currency: null } : next);
   });
   for (const event of LISTENED_EVENTS) if (!['nextValidId', 'managedAccounts', 'disconnected', 'orderStatus', 'openOrder', 'commissionReport'].includes(event)) listen(event);
 
@@ -173,6 +177,8 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   // Order ids come from one sequence for every request that names an order, what-if included.
   const takeOrderId = (): number => {
     if (nextValid === null) throw new NotSentError('IBKR order id is not known on this connection');
+    // The whole reserved block has to stay below the request ids, not only the id Gateway announced.
+    if (nextValid + ORDER_ID_STEP > REQUEST_ID_BASE) throw new NotSentError('IBKR order ids are exhausted on this connection');
     const id = nextValid; nextValid += ORDER_ID_STEP; for (let step = 0; step < ORDER_ID_STEP; step++) reserved.add(id + step); return id;
   };
 
@@ -183,6 +189,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     async managedAccounts() { return accounts; },
     async accountSummary(tags) {
       const mine = account();
+      const asked = epoch;
       const id = ++reqId;
       try {
         const rows = await gather<IbAccountRow & { account: string }>(() => api.reqAccountSummary(id, 'All', tags.join(',')), (event, args, sink) => {
@@ -190,7 +197,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
           return event === 'accountSummaryEnd' && args[0] === id;
         }, [], [id]);
         return rows.filter(row => row.account === mine).map(({ tag, value, currency }) => ({ tag, value, currency }));
-      } finally { api.cancelAccountSummary(id); }
+      } finally { if (asked === epoch) api.cancelAccountSummary(id); }
     },
     async positions() {
       const mine = account();
@@ -208,6 +215,9 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     async openOrderStatuses() {
       account();
       return serial('open', async () => {
+        // reqAllOpenOrders re-lists every working order, so rows kept from earlier answers are dropped first and only
+        // what this read brought back is reported.
+        statuses = new Map(); identities.clear();
         await gather<never>(() => api.reqAllOpenOrders(), event => event === 'openOrderEnd');
         return statusList();
       });

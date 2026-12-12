@@ -34,14 +34,14 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
 
   async function runTick(): Promise<void> {
     const at = now().toISOString();
-    publishedToken = null;
     const cleared = { readings: 'none' as const, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
-    if (!engine.session.isConfirmed()) { status = { ...status, ...cleared, connection: 'unconfirmed', lastTickAt: at, error: null }; return; }
+    if (!engine.session.isConfirmed()) { publishedToken = null; status = { ...status, ...cleared, connection: 'unconfirmed', lastTickAt: at, error: null }; return; }
     try {
       const { token, added, unresolved, account } = await engine.tick();
       publishedToken = token;
       status = { ...status, connection: 'confirmed', readings: 'current', lastTickAt: at, cashCents: account.cashCents, heldOrders: account.heldOrders.length, unresolvedIntents: unresolved, positions: account.positions.length, trustedExecutionsAdded: status.trustedExecutionsAdded + added, error: null };
     } catch (error) {
+      publishedToken = null;
       status = { ...status, ...cleared, connection: engine.session.isConfirmed() ? 'confirmed' : 'unconfirmed', lastTickAt: at, error: error instanceof Error ? error.message : 'unreadable' };
       log(`IBKR paper tick failed: ${status.error}`);
     }

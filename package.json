@@ -18,6 +18,7 @@
     "probe:real-read": "node scripts/real-read-probe.ts",
     "ibkr:recorded-read": "node scripts/ibkr-recorded-read.ts",
     "ibkr:offline": "node scripts/ibkr-offline.ts",
+    "ibkr:sdk-read": "node scripts/ibkr-sdk-read.ts",
     "ibkr:paper": "node scripts/ibkr-paper.ts",
     "probe:universe": "node scripts/universe-probe.ts",
     "risk": "node scripts/risk.ts",

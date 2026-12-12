@@ -133,9 +133,11 @@ test('Approved offline paper plan: a filled buy becomes one journal-owned lot, r
   const execution: IbExecution = { execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: units, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' };
   state.statuses = [status, { orderId: parent.orderId + 1, permId: 7101, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0, ...SELL_IDENTITY }, { orderId: parent.orderId + 2, permId: 7102, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0, ...SELL_IDENTITY }];
   state.executions = [execution];
-  assert.equal((await engine.standIn!.broker.lookupOpen({ orderId: parent.orderId, instrument: proposal.instrument })).state, 'filled');
+  const lookup = () => engine.standIn!.broker.lookupOpen({ orderId: parent.orderId, instrument: proposal.instrument });
+  await assert.rejects(lookup, /not reconciled|lacks trusted baseline/);
   await assert.rejects(() => engine.standIn!.broker.portfolio(), /not reconciled|lacks trusted baseline/);
   assert.equal(await engine.reconcile(), 1);
+  assert.equal((await lookup()).state, 'filled');
   const portfolio = await engine.standIn!.broker.portfolio();
   assert.deepEqual(portfolio.positions, [{ positionId: parent.orderId, instrument: proposal.instrument, units, openRate: null, stopLossRate: null, takeProfitRate: null }]);
   const sale = await engine.standIn!.broker.close(parent.orderId, proposal.instrument, 'close-1');
@@ -155,7 +157,6 @@ test('Approved offline paper plan: a trusted execution Gateway later reports dif
   const execution: IbExecution = { execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: units, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' };
   state.statuses = [{ orderId: parent.orderId, permId: 7100, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY }];
   state.executions = [execution];
-  await engine.standIn!.broker.lookupOpen({ orderId: parent.orderId, instrument: proposal.instrument });
   await engine.reconcile();
   state.executions = [{ ...execution, shares: units - 1 }];
   await assert.rejects(() => engine.standIn!.broker.portfolio(), /changed since it was trusted|lacks trusted baseline/);
@@ -322,14 +323,15 @@ test('Approved offline paper plan: a second engine on a folder in use is refused
 test('Approved offline paper plan: through the runnable buy, each cap refuses alone, and the passing case sends one order', async t => {
   const { proposal, input } = ibkrInputs();
   const context = { conId: 265598, ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock };
-  const cases: [string, Parameters<typeof createGatewayStandIn>[0], Partial<Proposal>][] = [
-    ['cash below one share', { summary: [{ tag: 'TotalCashValue', value: '100', currency: 'USD' }, SUMMARY[1]] }, {}],
-    ['equity too small for one share', { summary: [SUMMARY[0], { tag: 'NetLiquidation', value: '100', currency: 'USD' }] }, {}],
+  const cases: [string, Parameters<typeof createGatewayStandIn>[0], Partial<Proposal>, RegExp][] = [
+    ['cash below one share', { summary: [{ tag: 'TotalCashValue', value: '100', currency: 'USD' }, SUMMARY[1]] }, {}, /cash left after unsettled orders/],
+    ['equity too small for one share', { summary: [SUMMARY[0], { tag: 'NetLiquidation', value: '100', currency: 'USD' }] }, {}, /5% of equity per stock/],
   ];
-  for (const [name, script, change] of cases) {
+  for (const [name, script, change, limit] of cases) {
     const { engine, placed } = ready(t, { ...script });
-    const outcome = await engine.buy({ ...proposal, ...change }, context).catch(() => ({ admitted: false as const }));
-    assert.ok(!outcome.admitted || ('verdict' in outcome && !outcome.verdict.approved), name);
+    const outcome = await engine.buy({ ...proposal, ...change }, context);
+    assert.ok(outcome.admitted && 'verdict' in outcome && !outcome.verdict.approved, name);
+    assert.match(JSON.stringify(outcome.verdict), limit, name);
     assert.deepEqual(placed, [], name);
   }
   const { engine, placed } = ready(t, { summary: SUMMARY });
@@ -360,9 +362,9 @@ test('Approved offline paper plan: a runtime tick settles an order in the shared
 });
 
 test('Approved offline paper plan: a held lot is valued at a live mark and its units must match Gateway, or a further buy is refused', async t => {
-  const mark = { conId: 265598, ask: 240, bid: 239.9, marketDataType: 1, tickType: 2, sourceTimeMs: null };
+  const mark = { conId: 265598, ask: 240, bid: 239.9, marketDataType: 1, tickType: 2, sourceTimeMs: NOW.getTime() - 1000 };
   const outcomes: Record<string, boolean> = {};
-  for (const [name, quote, positionUnits] of [['live mark', mark, 4], ['no mark', undefined, 4], ['delayed mark', { ...mark, marketDataType: 3 }, 4], ['units differ', mark, 7]] as const) {
+  for (const [name, quote, positionUnits] of [['live mark', mark, 4], ['no mark', undefined, 4], ['delayed mark', { ...mark, marketDataType: 3 }, 4], ['mark without source time', { ...mark, sourceTimeMs: null }, 4], ['mark for another contract', { ...mark, conId: 1 }, 4], ['units differ', mark, 7]] as const) {
     const { engine, placed, state } = ready(t, { summary: SUMMARY, quotes: quote ? { 265598: quote } : {}, positions: [{ account: ACCOUNT, conId: 265598, pos: positionUnits, avgCost: 238.5 }] });
     const { proposal, input } = ibkrInputs(238.53, 10_000_000);
     const context = { conId: 265598, ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock };
@@ -375,7 +377,7 @@ test('Approved offline paper plan: a held lot is valued at a live mark and its u
     // The Demo caps still deny a second AAPL buy once the mark reads, so no case sends an order.
     assert.equal(placed.length, 0, name);
   }
-  assert.deepEqual(outcomes, { 'live mark': true, 'no mark': false, 'delayed mark': false, 'units differ': false });
+  assert.deepEqual(outcomes, { 'live mark': true, 'no mark': false, 'delayed mark': false, 'mark without source time': false, 'mark for another contract': false, 'units differ': false });
 });
 
 test('Approved offline paper plan: a refused account or config stamps nothing, and a file the engine does not own is inspected but never claimed', t => {
@@ -396,4 +398,30 @@ test('Approved offline paper plan: a refused account or config stamps nothing, a
   foreign.exec('CREATE TABLE decisions (id INTEGER PRIMARY KEY)');
   foreign.close();
   assert.throws(() => createIbkrPaperEngine({ dataDir: data, gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW }), /other\.sqlite belongs to a Demo engine/);
+});
+
+// One bounded event order: the connection drops and is confirmed again between two lookups of one journal round, so each later broker call would pass on its own. It is not a proof for every interleaving.
+test('Approved offline paper plan: a reconnect during the journal round leaves the intent unresolved, and the status never shows the old figures as current while the next tick is pending', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-reconnect-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let reads = 0, armed = false, pendingStatus: ReturnType<typeof runtime.status> | null = null;
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, afterCall: call => { if (armed && call === 'openOrderStatuses' && ++reads === 2) { standIn.disconnect(); pendingStatus = runtime.status(); standIn.managedAccounts(ACCOUNT); } } });
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
+  t.after(() => runtime.stop());
+  standIn.managedAccounts(ACCOUNT);
+  const { proposal, input } = ibkrInputs();
+  assert.equal((await runtime.engine.buy(proposal, { conId: 265598, ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock })).admitted, true);
+  const parent = standIn.placed[0].orders[0];
+  await runtime.tick();
+  assert.equal(runtime.status().readings, 'current');
+  standIn.state.statuses = [{ orderId: parent.orderId, permId: 7100, status: 'Filled', filled: parent.totalQuantity, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY }];
+  standIn.state.executions = [{ execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: parent.totalQuantity, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' }];
+  armed = true;
+  await runtime.tick();
+  assert.deepEqual([pendingStatus!.readings, pendingStatus!.cashCents, pendingStatus!.connection], ['none', null, 'unconfirmed'], 'old figures are gone while the replacement tick is still pending');
+  assert.match(runtime.status().error ?? '', /changed during/);
+  assert.equal(runtime.engine.standIn!.journal.unresolved().length, 1, 'the stale round wrote nothing to the journal');
+  armed = false;
+  await runtime.tick();
+  assert.equal(runtime.engine.standIn!.journal.unresolved().length, 0, 'the next round on the new connection settles it');
 });

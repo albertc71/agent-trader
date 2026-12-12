@@ -21,6 +21,7 @@ export interface LotLedger {
 export const toRecorded = (execution: IbExecution): RecordedExecution => ({
   account: execution.account, clientId: execution.clientId, orderId: execution.orderId, permId: execution.permId,
   contractId: execution.conId, execId: execution.execId, side: execution.side, shares: execution.shares,
+  price: execution.price, at: execution.at, commission: execution.commission, commissionCurrency: execution.commissionCurrency,
 });
 
 export const TERMINAL = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'];
@@ -94,7 +95,8 @@ export function reconcileOwn(account: string, executions: readonly IbExecution[]
   // Only a bound pair is trusted: an execution of an intended order with no permanent id yet stays untrusted
   // and keeps blocking reads, rather than entering the ledger without a corroborated identity.
   const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
-  return ledger.appendTrusted(account, reported, reported.filter(item => bound.has(`${item.clientId}:${item.orderId}`)));
+  // An execution whose commission has not been reported stays untrusted until it has, so what is stored is final.
+  return ledger.appendTrusted(account, reported, reported.filter(item => bound.has(`${item.clientId}:${item.orderId}`) && item.commission !== null && item.commission !== undefined && Number.isFinite(item.price) && !!item.commissionCurrency));
 }
 
 // Gateway's time for an execution as an ISO string, or null when it names no zone this engine can read.

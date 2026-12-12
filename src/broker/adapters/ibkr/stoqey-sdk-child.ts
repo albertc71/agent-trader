@@ -19,43 +19,51 @@ const api = captured as object;
 const eventNames = Object.values(sdk.EventName) as string[];
 const records = api as unknown as Record<string, unknown> & { emit(event: string, ...args: unknown[]): boolean };
 const answers: Record<string, unknown> = {};
-// Messages the pinned decoder itself turns into events: the fields below are what Gateway's wire protocol
-// carries, so the adapter sees the real argument order, not one this fixture invented.
+// Every callback below is produced by the pinned decoder from wire-shaped tokens, never emitted by hand. The
+// open-order and completed-order messages are all-zero tokens with the fields the adapter reads set at the
+// positions the decoder's own read order gives them, so a change in what the pinned decoder reports for a
+// field shows up here. Which of them a real Gateway sends, and when, is still unverified.
 const { Decoder } = await import('@stoqey/ib/dist/core/io/decoder.js') as { Decoder: new (callback: unknown) => { enqueueMessage(tokens: string[]): void; process(): void } };
-const decode = (tokens: string[]): [string, unknown[]][] => {
-  const events: [string, unknown[]][] = [];
-  const decoder = new Decoder({ get serverVersion() { return 176; }, emitEvent: (name: string, ...args: unknown[]) => events.push([name, args]), emitError: (message: string) => { throw new Error(message); } });
+const feed = (tokens: string[]) => {
+  const decoder = new Decoder({
+    get serverVersion() { return 176; },
+    emitEvent: (name: string, ...args: unknown[]) => records.emit(name, ...args),
+    // The SDK's controller turns a decoder error into this 'error' event: (Error, code, reqId, advancedOrderReject).
+    emitError: (message: string, code: number, reqId?: number, advanced?: unknown) => records.emit('error', new Error(message), code, reqId ?? -1, advanced),
+  });
   decoder.enqueueMessage(tokens);
   decoder.process();
-  return events;
 };
-const feed = (tokens: string[]) => { for (const [name, args] of decode(tokens)) records.emit(name, ...args); };
-records.emit('nextValidId', 100);
-records.emit('managedAccounts', 'DU1234567');
+const message = (id: string, length: number, fields: Record<number, string>) => { const tokens = [id, ...Array<string>(length - 1).fill('0')]; for (const [at, value] of Object.entries(fields)) tokens[Number(at)] = value; return tokens; };
+const openOrder = (orderId: number, conId: number, action: string, clientId: number, permId: number, status: string) => message('5', 138, { 1: String(orderId), 2: String(conId), 13: action, 14: '4', 20: 'DU1234567', 24: String(clientId), 25: String(permId), 96: status });
+const completedOrder = (conId: number, action: string, permId: number, status: string) => message('101', 102, { 1: String(conId), 12: action, 13: '4', 19: 'DU1234567', 23: String(permId), 78: status, 88: '4', 96: status });
+feed(['9', '1', '100']);
+feed(['15', '1', 'DU1234567']);
 answers.managed = await gateway.managedAccounts();
-// A recorded orderStatus message (id 3) for order 100 of client 3, then the openOrder identity that goes with it.
+// Order 100 of client 3 and a same-numbered order of client 9, each as an orderStatus and an openOrder message.
 (api as Record<string, unknown>).reqAllOpenOrders = () => queueMicrotask(() => {
   feed(['3', '100', 'Filled', '4', '0', '238.5', '7100', '0', '238.5', '3', '', '0']);
-  records.emit('openOrder', 100, { conId: 265598 }, { clientId: 3, account: 'DU1234567', action: 'BUY' }, {});
-  records.emit('openOrder', 100, { conId: 777 }, { clientId: 9, account: 'DU1234567', action: 'SELL' }, {});
-  records.emit('openOrderEnd');
+  feed(openOrder(100, 265598, 'BUY', 3, 7100, 'Filled'));
+  feed(['3', '100', 'Cancelled', '0', '4', '0', '7300', '0', '0', '9', '', '0']);
+  feed(openOrder(100, 777, 'SELL', 9, 7300, 'Cancelled'));
+  feed(['53', '1']);
 });
 answers.open = await gateway.openOrderStatuses();
 // The SDK reports a failed request as (error, code, reqId): the wrapper must end that request with it.
 const pending = gateway.contract(265598).then(() => 'answered', (error: Error) => error.message);
-records.emit('error', new Error('No security definition'), 200, 1_000_000_001);
+feed(['4', '2', '1000000001', '200', 'No security definition', '']);
 answers.errorEnds = await pending;
 let writeRefused = '';
 const orderId = await gateway.nextOrderId();
 try { await gateway.place({ conId: 1, symbol: 'AAPL', currency: 'USD', exchange: 'NASDAQ' } as never, [{ orderId, action: 'BUY', orderType: 'LMT', totalQuantity: 1, lmtPrice: 1, tif: 'IOC', transmit: true, account: 'DU1234567', orderRef: 'r' }] as never); } catch (error) { writeRefused = (error as Error).message; }
 // The read-only reader over the pinned adapter: the decoder shape of a completed order carries no order or client id.
-(api as Record<string, unknown>).reqAccountSummary = (id: number) => queueMicrotask(() => { records.emit('accountSummary', id, 'DU1234567', 'TotalCashValue', '2500.50', 'USD'); records.emit('accountSummaryEnd', id); });
+(api as Record<string, unknown>).reqAccountSummary = (id: number) => queueMicrotask(() => { feed(['63', '1', String(id), 'DU1234567', 'TotalCashValue', '2500.50', 'USD']); feed(['64', '1', String(id)]); });
 (api as Record<string, unknown>).cancelAccountSummary = () => {};
 (api as Record<string, unknown>).reqPositions = () => queueMicrotask(() => { records.emit('position', 'DU1234567', { conId: 265598 }, 4, 238.5); records.emit('positionEnd'); });
 (api as Record<string, unknown>).cancelPositions = () => {};
 (api as Record<string, unknown>).reqCompletedOrders = () => queueMicrotask(() => {
-  records.emit('completedOrder', { conId: 265598 }, { permId: 7101, account: 'DU1234567', action: 'SELL', totalQuantity: 4, filledQuantity: 4 }, { status: 'Filled' });
-  records.emit('completedOrdersEnd');
+  feed(completedOrder(265598, 'SELL', 7101, 'Filled'));
+  feed(['102']);
 });
 (api as Record<string, unknown>).reqExecutions = (id: number) => queueMicrotask(() => records.emit('execDetailsEnd', id));
 answers.completed = await gateway.completedOrders();

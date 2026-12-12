@@ -133,44 +133,51 @@ test('Approved offline paper plan: tick sizes follow the market rule band of eac
 });
 
 test('Approved offline paper plan: Gateway order states map to terminal, partial and unknown buy states for this engine\'s own order only', async () => {
-  const t = build();
-  t.managedAccounts(ACCOUNT);
-  await t.broker.open(order, 'r');
+  let t = build();
   const ask = () => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument });
-  const set = (statuses: IbOrderStatus[], executions: IbExecution[], completed: IbOrderStatus[] = []) => { t.state.statuses = statuses; t.state.executions = executions; t.state.completed = completed; };
+  // Each case starts from a fresh journal, since a trusted execution is never replaced by a different one; the
+  // reconcile is what a tick runs before the journal round asks.
+  const set = async (statuses: IbOrderStatus[], executions: IbExecution[], completed: IbOrderStatus[] = []) => {
+    t = build(); t.managedAccounts(ACCOUNT); await t.broker.open(order, 'r');
+    t.state.statuses = statuses; t.state.executions = executions; t.state.completed = completed;
+    try { t.reconcile(); } catch { /* a conflicting report stays unreconciled */ }
+  };
   const at = '2026-12-09T15:00:01.000Z';
-  set([], []);
+  await set([], []);
   assert.deepEqual(await ask(), { state: 'unknown' });
-  set([status({ status: 'PreSubmitted', filled: 0, remaining: 4, permId: 0 })], []);
+  await set([status({ status: 'PreSubmitted', filled: 0, remaining: 4, permId: 0 })], []);
   assert.deepEqual(await ask(), { state: 'pending', waitingForMarket: false });
-  set([status({ status: 'Submitted', filled: 2, remaining: 2 })], [exec({ shares: 2 })]);
+  await set([status({ status: 'Submitted', filled: 2, remaining: 2 })], [exec({ shares: 2 })]);
   assert.deepEqual(await ask(), { state: 'partial' });
-  set([status({ status: 'Cancelled', filled: 2, remaining: 2 })], [exec({ shares: 2 })]);
+  await set([status({ status: 'Cancelled', filled: 2, remaining: 2 })], [exec({ shares: 2 })]);
   assert.deepEqual(await ask(), { state: 'partial-terminal', orderId: 100, positionId: 100, fill: { price: 238.5, units: 2, at, conversionRate: 1, feesUsd: 1.4 } });
-  set([status({ status: 'Cancelled', filled: 0, remaining: 4 })], []);
+  await set([status({ status: 'Cancelled', filled: 0, remaining: 4 })], []);
   assert.deepEqual(await ask(), { state: 'cancelled', executed: false });
-  set([status({ status: 'Inactive', filled: 0, remaining: 4 })], []);
+  await set([status({ status: 'Inactive', filled: 0, remaining: 4 })], []);
   assert.deepEqual(await ask(), { state: 'rejected', executed: false });
-  set([status({ status: 'Filled' })], [exec({ shares: 3 })]);
+  await set([status({ status: 'Filled' })], [exec({ shares: 3 })]);
   assert.deepEqual(await ask(), { state: 'unknown' });
-  set([status({ status: 'Filled' })], [exec({ account: 'DU7654321' })]);
+  await set([status({ status: 'Filled' })], [exec({ account: 'DU7654321' })]);
   assert.deepEqual(await ask(), { state: 'unknown' });
-  set([status({ status: 'Filled' })], [exec({ side: 'SLD' })]);
+  await set([status({ status: 'Filled' })], [exec({ side: 'SLD' })]);
   assert.deepEqual(await ask(), { state: 'unknown' });
-  set([status({ status: 'Filled', clientId: 9 })], [exec({})]);
+  await set([status({ status: 'Filled', clientId: 9 })], [exec({})]);
   assert.deepEqual(await ask(), { state: 'unknown' });
-  set([status({ status: 'Filled' })], [exec({ commission: null, commissionCurrency: null })]);
-  assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100 });
-  set([status({ status: 'Filled' })], [exec({ at: '20261209 15:00:01 UTC' })]);
+  // An execution whose commission is not reported yet is not trusted, so the lookup waits instead of answering.
+  await set([status({ status: 'Filled' })], [exec({ commission: null, commissionCurrency: null })]);
+  await assert.rejects(ask, /not reconciled|lacks trusted baseline/);
+  await set([status({ status: 'Filled' })], [exec({ at: '20261209 15:00:01 UTC' })]);
   assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100, fill: { price: 238.5, units: 4, at, conversionRate: 1, feesUsd: 1.4 } });
-  set([status({ status: 'Filled' })], [exec({ at: '20261209 15:00:01 US/Eastern' })]);
+  await set([status({ status: 'Filled' })], [exec({ at: '20261209 15:00:01 US/Eastern' })]);
   assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100 });
   // Gateway stops listing a finished order as open; the completed list still answers for it.
-  set([status({ status: 'Submitted', filled: 0, remaining: 4 })], []);
+  await set([status({ status: 'Submitted', filled: 0, remaining: 4 })], []);
   assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: ibkrKey(4082345) }), { state: 'unknown' });
-  set([status({ status: 'Submitted', filled: 0, remaining: 4, action: 'SELL' })], []);
+  await set([status({ status: 'Submitted', filled: 0, remaining: 4, action: 'SELL' })], []);
   assert.deepEqual(await ask(), { state: 'unknown' });
-  set([], [exec({})], [completedRow({ status: 'Filled' })]);
+  // The open row was seen once, so the journal bound its permanent id; the completed row then stands in for it.
+  await set([status({})], [exec({})]);
+  t.state.statuses = []; t.state.completed = [completedRow({ status: 'Filled' })];
   assert.deepEqual(await ask(), { state: 'filled', orderId: 100, positionId: 100, fill: { price: 238.5, units: 4, at, conversionRate: 1, feesUsd: 1.4 } });
   // An order id nobody here sent is not this engine's, whatever Gateway says of it.
   assert.deepEqual(await t.broker.lookupOpen({ orderId: 555, instrument: order.instrument }), { state: 'unknown' });
@@ -183,6 +190,7 @@ test('Approved offline paper plan: a fill in another currency than dollars carri
   await t.broker.open({ ...order, symbol: 'VOD', instrument: ibkrKey(4082345), limitRate: 0.72, stopLossRate: 0.7, takeProfitRate: 0.75 }, 'r');
   t.state.statuses = [status({ conId: 4082345 })];
   t.state.executions = [exec({ conId: 4082345 })];
+  t.reconcile();
   assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: ibkrKey(4082345) }), { state: 'filled', orderId: 100, positionId: 100 });
 });
 
@@ -512,6 +520,30 @@ test('Approved offline paper plan: a sale cancels nothing until the buy has ende
     assert.deepEqual(t.cancelled, [], name);
     assert.equal(t.placed.length, 1, name);
   }
+});
+
+test('Approved offline paper plan: a sale refuses a lot whose saved protection is incomplete, and a same-numbered order of another client is never cancelled', async () => {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  t.ledger.addIntents([{ clientId: 3, orderId: 100, role: 'open', lotId: 'lot-100', account: ACCOUNT, contractId: 265598, side: 'BOT', units: 4 }]);
+  t.state.statuses = [status({})];
+  t.state.executions = [exec({})];
+  t.reconcile();
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /not both saved/);
+  assert.deepEqual(t.cancelled, []);
+  const held = await heldLot();
+  const sibling = status({ orderId: 101, permId: 7999, clientId: 9, status: 'Submitted', filled: 0, remaining: 4 });
+  held.state.statuses = [sibling, ...held.state.statuses.map(item => item.orderId === 100 ? item : { ...item, status: 'Submitted' as const })];
+  await held.broker.close(100, order.instrument, 'c');
+  assert.equal(sibling.status, 'Submitted');
+  assert.deepEqual(held.state.statuses.filter(item => item.clientId === 3 && [101, 102].includes(item.orderId)).map(item => item.status), ['Cancelled', 'Cancelled']);
+});
+
+test('Approved offline paper plan: an open row of another client with the same permanent id does not hide this engine\'s completed row', async () => {
+  const t = await heldLot();
+  t.state.statuses = [status({ clientId: 9, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.completed = [completedRow({})];
+  assert.equal((await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument })).state, 'filled');
 });
 
 test('Approved offline paper plan: one execution id reported with different content is refused as a whole, and an exact repeat counts once', async () => {

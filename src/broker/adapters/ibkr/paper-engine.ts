@@ -130,7 +130,11 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       const here = positions.filter(item => item.account === options.account && item.pos !== 0);
       if (here.some(item => !ownLots.has(ibkrKeyOf(item.conId)))) return refuse('IBKR holds a position this journal did not open');
       // The journal's units and the venue's must agree for every lot, or the exposure is not known.
-      if (portfolio.positions.some(item => here.find(row => ibkrKeyOf(row.conId) === item.instrument)?.pos !== item.units)) return refuse('IBKR position units differ from this journal');
+      // Lots of one contract add up against the venue's one position for it.
+      if (portfolio.positions.some(item => item.instrument === null || item.units === null)) return refuse('IBKR position units are not readable');
+      const lotUnits = new Map<string, number>();
+      for (const item of portfolio.positions) lotUnits.set(item.instrument!, (lotUnits.get(item.instrument!) ?? 0) + item.units!);
+      if (here.some(row => lotUnits.get(ibkrKeyOf(row.conId)) !== row.pos)) return refuse('IBKR position units differ from this journal');
       if (!eligibility.canOpen || eligibility.minimumCents === null || !Number.isSafeInteger(eligibility.minimumCents) || eligibility.minimumCents < 0 ||
           eligibility.maxUnits === null || !Number.isSafeInteger(eligibility.maxUnits) || eligibility.maxUnits < 1 || eligibility.maxUnits > MAX_UNITS_PER_ORDER) return refuse('IBKR eligibility is not usable');
       const net = summary.filter(row => row.tag === 'NetLiquidation' && row.currency === 'USD');
@@ -142,8 +146,10 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
         const row = here.find(item => ibkrKeyOf(item.conId) === position.instrument)!;
         const mark = await step(gateway.quote(row.conId));
         const price = mark.ask !== null && mark.ask > 0 ? mark.ask : mark.bid;
-        if (mark.marketDataType !== 1 || price === null || !(price > 0)) return refuse('IBKR has no live mark for a held position');
-        held.push({ positionId: position.positionId, instrument: position.instrument, symbol: String(position.instrument), valueCents: Math.round(Math.abs(row.pos * price) * 100) });
+        // The mark has to be for this contract, finite, live and verified fresh by the same gate as the buy's ask.
+        if (mark.conId !== row.conId || mark.marketDataType !== 1 || price === null || !Number.isFinite(price) || !(price > 0) ||
+            mark.sourceTimeMs === null || !askGate({ marketDataType: mark.marketDataType, tickType: mark.tickType ?? -1, ask: price, sourceTimeMs: mark.sourceTimeMs }, now().getTime())) return refuse('IBKR has no live mark for a held position');
+        held.push({ positionId: position.positionId, instrument: position.instrument, symbol: String(position.instrument), valueCents: Math.round(Math.abs(position.units! * price) * 100) });
       }
       const input = {
         account: { at: now().toISOString(), equityCents: Math.floor(equity * 100), cashCents: portfolio.cashCents, heldOrders: portfolio.heldOrders, positions: held },
@@ -164,7 +170,8 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       session.assertCurrent(token);
       const completed = await gateway.completedOrders();
       session.assertCurrent(token);
-      const statuses: IbOrderStatus[] = [...open, ...completed.filter(item => !open.some(other => other.permId > 0 && other.permId === item.permId))];
+      // Every row is kept: statusOf refuses a pair whose rows disagree, so one source cannot hide another.
+      const statuses: IbOrderStatus[] = [...open, ...completed];
       const executions = validatedExecutions(await gateway.executions());
       session.assertCurrent(token);
       bindOwnOrders(ledger, statuses);
@@ -173,7 +180,20 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
 
     // The shared order journal's own reconcile round, run against this engine's broker: it moves each unresolved
     // intent to what the lookups now say. Returns how many intents are still unresolved.
-    async function settle(): Promise<number> { return (await journal.reconcile(broker)).length; }
+    // Every call and its result stay inside one connection: a lookup that returns after a reconnect throws before
+    // the journal can write what it says, so a stale round changes nothing.
+    const pinTo = (token: number) => Object.fromEntries(Object.entries(broker).map(([name, member]) => [name, typeof member !== 'function' ? member : async (...args: unknown[]) => {
+      if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
+      const result = await (member as (...inner: unknown[]) => unknown)(...args);
+      if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
+      return result;
+    }])) as typeof broker;
+    async function settle(pinnedToken?: number): Promise<number> {
+      const token = pinnedToken ?? session.begin();
+      const left = (await journal.reconcile(pinTo(token))).length;
+      session.assertCurrent(token);
+      return left;
+    }
 
     // One tick under one connection token: every step starts only while it stands, and the result is handed
     // back with the token so a caller publishes it only while the same connection still stands.
@@ -181,7 +201,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       const token = session.begin();
       const added = await reconcile(token);
       session.assertCurrent(token);
-      const unresolved = await settle();
+      const unresolved = await settle(token);
       session.assertCurrent(token);
       const account = await broker.portfolio();
       session.assertCurrent(token);
