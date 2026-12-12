@@ -280,11 +280,15 @@ test('Spec approvals: the dashboard takes an answer only from its own page, with
 
 // A Real lock port held for the whole check, as an engine holds it, so a start that wrongly takes the
 // live path on it stops at the lock, before it reads any key or reaches eToro. Answers false when
-// another program already holds the port.
+// another program already holds the port, read as the engine's own lock reads it (EADDRINUSE, or EACCES
+// on Windows); any other bind error fails the check, since it is the check's setup that is broken.
 async function holdPort(t: { after(fn: () => Promise<void>): void }, port: number): Promise<boolean> {
   const server = createServer(socket => socket.destroy());
-  const held = await new Promise<boolean>(resolve => {
-    server.once('error', () => resolve(false));
+  const held = await new Promise<boolean>((resolve, reject) => {
+    server.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'EADDRINUSE' || error.code === 'EACCES') resolve(false);
+      else reject(error);
+    });
     server.listen({ port, host: '127.0.0.1', exclusive: true }, () => resolve(true));
   });
   t.after(() => new Promise<void>(resolve => { if (server.listening) server.close(() => resolve()); else resolve(); }));
@@ -322,7 +326,7 @@ function missingRiskConfig(dir: string): string {
 
 test('Spec recorded runs: a fixtures path given empty is refused before anything starts, in the runtime and in npm start', async t => {
   const { dir } = scratch(t);
-  const machineLockPort = await freePort();
+  const machineLockPort = await leasedLockPort(t);
   await holdPort(t, machineLockPort);
   for (const fixturesPath of ['', '  ']) {
     await assert.rejects(createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort, fixturesPath, log: () => {}, armRealOrders: true,
@@ -393,7 +397,11 @@ test('Spec stores: a folder with one store of another engine is refused whole, w
   assert.equal(existsSync(join(dir, 'new.sqlite')), false);
 });
 
-// A free local port for a test's machine lock, so it never meets a Real engine running here.
+// The computer's one Real lock port, as the README's Real engine section names it to the people who
+// run an engine, typed here rather than read from the code so a change to it fails these checks.
+const DOCUMENTED_LOCK_PORT = 47301;
+
+// A port the system finds free on loopback at this moment, for leasedLockPort to lease.
 async function freePort(): Promise<number> {
   const server = createServer();
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -402,18 +410,22 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-// A free port leased to one check for every npm start it makes. Each engine needs the port free to
-// bind it, so before the first one binds and between one engine and the next, another run of these
-// checks could be handed the same port. A lease file, created only where none exists and removed when
-// the check ends, keeps every run that takes one off a port another run holds. A run left no lease
-// file only if it was killed, and that port is then passed over. Programs that take no lease are kept
-// off only by the system's choice of ports.
+// A Real lock port leased to one check for every engine it starts on it; every Real lock port these
+// checks name comes from here. Each engine needs the port free to bind it, so before the first one
+// binds and between one engine and the next, another run of these checks could be handed the same
+// port. A lease file, created only where none exists and removed when the check ends, keeps every run
+// that takes one off a port another run holds. A run that is killed leaves its lease file behind, and
+// later runs pass that port over. The computer's own Real lock port is never leased, though the system
+// may offer it while it is free: a live Real engine, or the check below that holds it, could take it
+// before the leased engine binds. Programs that take no lease are kept off only by the system's choice
+// of ports.
 async function leasedLockPort(t: { after(fn: () => void): void }): Promise<number> {
   for (let tries = 0; tries < 20; tries++) {
     const port = await freePort();
+    if (port === DOCUMENTED_LOCK_PORT) continue;
     const lease = join(tmpdir(), `agent-trader-real-lock-port-${port}.lease`);
     try {
-      writeFileSync(lease, `${process.pid}\n`, { flag: 'wx' });
+      writeFileSync(lease, '', { flag: 'wx' });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
       throw error;
@@ -428,7 +440,7 @@ test('Spec engines: a second Real engine on one computer is refused, and a Real 
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
   writeFileSync(fixturesPath, JSON.stringify({ now: '2026-12-07T10:00:00.000Z', portfolio: { cashCents: 25_000, heldOrders: [], positions: [] } }));
-  const machineLockPort = await freePort();
+  const machineLockPort = await leasedLockPort(t);
   const options = (data: string, environment: 'demo' | 'real') => ({ environment, dataDir: join(dir, data), machineLockPort, fixturesPath, log: () => {},
     riskConfigPath: environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : 'config/risk.json', plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json' });
   const first = await createRuntime(options('data-real', 'real'));
@@ -489,7 +501,7 @@ test('Spec approvals: a Real engine asks before its first buy, sends nothing unt
   const plannerConfigPath = 'config/planner.json';
   // A person may choose to decide on every check; the approval of a buy a cron fire decided has its own check below.
   const scheduleConfigPath = everyCheckSchedule(dir);
-  const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await freePort(), fixturesPath, log: () => {},
+  const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await leasedLockPort(t), fixturesPath, log: () => {},
     riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath, llmConfigPath: 'config/llm.json', scheduleConfigPath, armRealOrders: true });
   try {
     const { service } = runtime;
@@ -559,7 +571,7 @@ test('Spec schedule: a schedule saved for the Real engine applies when it starts
   copyFileSync('config/schedule-real.json', realFile);
   copyFileSync('config/schedule.json', demoFile);
   const demoBefore = readFileSync(demoFile, 'utf8');
-  const machineLockPort = await freePort();
+  const machineLockPort = await leasedLockPort(t);
   const launch = (environment: 'demo' | 'real', scheduleConfigPath: string) => createRuntime({ environment, dataDir: join(dir, `data-${environment}`), machineLockPort, fixturesPath,
     log: () => {}, riskConfigPath: environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : 'config/risk.json', plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json', scheduleConfigPath });
   const custom = { mode: 'cron', cron: '30 14 * * 1-5', timeZone: 'market' };
@@ -615,7 +627,7 @@ const opens = (state: any) => state.orders.recentIntents.filter((intent: any) =>
 
 test('Spec schedule approvals: a buy a cron fire decided and a person approved is sent once, after every gate and the costs check run again', async t => {
   const { dir } = scratch(t);
-  const runtime = await cronApprovalWaiting(dir, '2026-12-07T16:05:00.000Z', await freePort());
+  const runtime = await cronApprovalWaiting(dir, '2026-12-07T16:05:00.000Z', await leasedLockPort(t));
   try {
     const { service } = runtime;
     const waiting = service.getState();
@@ -643,7 +655,7 @@ test('Spec schedule approvals: a buy a cron fire decided and a person approved i
 
 test('Spec schedule approvals: a buy a cron fire decided is not sent once its approval expired', async t => {
   const { dir } = scratch(t);
-  const machineLockPort = await freePort();
+  const machineLockPort = await leasedLockPort(t);
   const first = await cronApprovalWaiting(dir, '2026-12-07T16:05:00.000Z', machineLockPort);
   try {
     const [request] = first.service.getState().real!.approvals;
@@ -672,7 +684,7 @@ test('Spec schedule approvals: a buy a cron fire decided is not sent once its ap
 test('Spec schedule approvals: after a restart with another schedule, only the decision a person approved is sent on its approval, once', async t => {
   for (const name of ['every check', 'a fire at 11:05'] as const) {
     const { dir } = scratch(t);
-    const machineLockPort = await freePort();
+    const machineLockPort = await leasedLockPort(t);
     const first = await cronApprovalWaiting(dir, '2026-12-07T16:05:00.000Z', machineLockPort);
     let approved: number;
     try {
@@ -793,7 +805,7 @@ test('Spec recorded runs: recorded answers with no plan fail the planning run on
   // The live planner is set to its Jev-only mode, which plans on this computer: should the recorded
   // run fall through to it again, this check fails on the plan it makes, and no model is reached.
   writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, mode: 'jev-only', schedule: { ...planner.schedule, windowMinutes: 60 } }));
-  const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await freePort(), fixturesPath, log: () => {},
+  const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await leasedLockPort(t), fixturesPath, log: () => {},
     riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath, llmConfigPath: 'config/llm.json', armRealOrders: true });
   try {
     await runtime.service.tick();
@@ -937,10 +949,6 @@ test('Spec engines: npm start that fails after it took the Real lock is stopped,
   }
 });
 
-// The computer's one Real lock port, as the README's Real engine section names it to the people who
-// run an engine, typed here rather than read from the code so a change to it fails these checks.
-const DOCUMENTED_LOCK_PORT = 47301;
-
 // Intent: one live Real engine per computer (the README's Real engine section), kept whole now that
 // the checks that start npm start give it their own lock port, so they pass beside another run holding
 // the computer's. A Real start takes the computer's lock port unless it is a recorded run, one given a
@@ -974,7 +982,7 @@ test('Spec engines: npm start refuses --real-lock-port on a live Real start and 
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
   writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
-  const lockPort = String(await freePort());
+  const lockPort = String(await leasedLockPort(t));
   for (const [name, launch] of [['live-real', ['--env', 'real']], ['demo', ['--env', 'demo', '--fixtures', fixturesPath]]] as const) {
     const data = join(dir, name);
     mkdirSync(data);
