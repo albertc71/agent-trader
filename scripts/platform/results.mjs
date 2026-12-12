@@ -81,9 +81,9 @@ const desktopIds = new Map([
   [packages[1], 'config'],
 ]);
 const rootIds = new Map([
-  ['/work/src/orders/journal.test.ts', 'journal'],
-  ['/work/src/real/real.test.ts', 'real'],
-  ['/work/src/broker/adapters/ibkr/paper-engine.test.ts', 'paper-engine'],
+  ['/work/src/orders/journal', 'journal'],
+  ['/work/src/real/real', 'real'],
+  ['/work/src/broker/adapters/ibkr/paper-engine', 'paper-engine'],
 ]);
 const classes = ['AssertionError', 'TypeError', 'RangeError', 'SyntaxError', 'TimeoutError', 'Error'];
 
@@ -103,8 +103,12 @@ export function failedSuite(stage, tap, exit) {
     ids.add(desktopIds.get(title));
     for (const line of lines) {
       if (line === '  ...' || /^ok \d+ - /.test(line)) break;
-      const location = /^  location: '([^']+):\d+:\d+'$/.exec(line);
-      if (location) ids.add(rootIds.get(location[1]));
+      const location = /^  location: '(\/work\/src\/[a-z/-]+)\.test\.ts:\d+:\d+'$/.exec(line);
+      if (location) {
+        for (const [prefix, id] of rootIds) {
+          if (location[1] === prefix || location[1].startsWith(`${prefix}-`)) ids.add(id);
+        }
+      }
       const name = /^  name: '([^']+)'$/.exec(line);
       if (name) errors.add(name[1]);
     }

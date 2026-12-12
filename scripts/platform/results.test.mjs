@@ -131,6 +131,11 @@ not ok 999 - ${secret}
     const details = failedSuite(stage, tap, 1);
     assert.deepEqual(details, { ids, errors: ['AssertionError', 'TimeoutError'], exit: 1 });
   }
+  for (const [file, id] of [['orders/journal-closes', 'journal'], ['orders/journal-split-closes', 'journal'],
+    ['broker/adapters/ibkr/paper-engine-model', 'paper-engine'], ['real/real', 'real']]) {
+    const split = tap.replace('orders/journal.test.ts', `${file}.test.ts`);
+    assert.deepEqual(failedSuite('root', split, 1).ids, [id]);
+  }
   for (const stage of ['source', 'root', secret]) {
     for (const exit of [0, 1, 255, 256, -1, null, 1.5, secret]) {
       for (const bad of [secret, null, { private: secret }, Array(1000).fill(secret)]) {
