@@ -25,13 +25,12 @@ async function setup(display: string): Promise<number> {
   }
 }
 
-test("a test display takes the first number from 1000 that no lock file, shared socket or listening socket names", () => {
+test("a test display takes the first number from 1000 that no lock file or listening socket names", () => {
   // Read on a Linux desktop while another test display held :1000. Hyprland's Xwayland serves :1 on path
-  // sockets alone, the app's Xvfb on :0 had lost its X0 file, and test displays had left lock files.
+  // sockets alone, another program's Xvfb on :0 had lost its X0 file, and test displays had left lock files.
   const readings = {
     tmp: [".ICE-unix", ".X0-lock", ".X1-lock", ".X100-lock", ".X101-lock", ".X102-lock", ".X103-lock", ".X11-unix",
       ".X2-lock", ".X3-lock", ".X4-lock", ".X5-lock", ".X99-lock", ".XIM-unix", ".font-unix"],
-    sockets: ["X1", "X102", "X1_"],
     unix: [
       "Num       RefCount Protocol Flags    Type St Inode Path",
       "000000003f099d98: 00000003 00000000 00000000 0001 03 32640692 /tmp/.X11-unix/X1_",

@@ -15,21 +15,16 @@ const FIRST = 1000;
 // Room for the largest window the journeys set, 1280 by 900.
 const SCREEN = "1280x900x24";
 
-export type Readings = { tmp: string[]; sockets: string[]; unix: string };
+export type Readings = { tmp: string[]; unix: string };
 export type PrivateDisplay = { env: NodeJS.ProcessEnv; stop: () => Promise<void> };
 
-// Every display number an X server names where another server or client would look: a lock file in /tmp,
-// a socket in /tmp/.X11-unix (all Hyprland's Xwayland has), or a socket listed in /proc/net/unix, abstract
-// or bound in some other mount namespace.
-export function namedDisplays({ tmp, sockets, unix }: Readings): Set<number> {
+// Every display number an X server on this computer holds: a lock file in /tmp, which a server takes before
+// it listens, or a socket in /proc/net/unix, abstract or bound by path in any mount namespace.
+export function namedDisplays({ tmp, unix }: Readings): Set<number> {
   const named = new Set<number>();
   for (const name of tmp) {
     const lock = /^\.X(\d+)-lock$/.exec(name);
     if (lock) named.add(Number(lock[1]));
-  }
-  for (const name of sockets) {
-    const socket = /^X(\d+)/.exec(name);
-    if (socket) named.add(Number(socket[1]));
   }
   for (const [, number] of unix.matchAll(/ @?\/tmp\/\.X11-unix\/X(\d+)/g)) named.add(Number(number));
   return named;
@@ -42,17 +37,9 @@ export function freeDisplay(readings: Readings): number {
   return number;
 }
 
-// X servers keep their lock files and sockets in /tmp whatever TMPDIR says.
+// X servers keep their lock files in /tmp whatever TMPDIR says.
 function readings(): Readings {
-  const list = (folder: string) => {
-    try {
-      return fs.readdirSync(folder);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
-  };
-  return { tmp: list("/tmp"), sockets: list("/tmp/.X11-unix"), unix: fs.readFileSync("/proc/net/unix", "utf8") };
+  return { tmp: fs.readdirSync("/tmp"), unix: fs.readFileSync("/proc/net/unix", "utf8") };
 }
 
 export async function privateDisplay(): Promise<PrivateDisplay> {
