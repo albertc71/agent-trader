@@ -900,8 +900,10 @@ test("a crashed engine is started again by Restart engine, not by the panel's po
   const first = (await state(page)).engine.pid;
   await page.locator("#engine-footer").getByText(`pid ${first}`).waitFor();
   process.kill(first, "SIGKILL");
-  await page.locator("#engine-error").waitFor();
-  assert.match(await page.locator("#engine-error").innerText(), /The agent-trader engine is stopped\. Restart engine starts it\./);
+  // A request in flight at the kill, such as the panel's start, puts its own failure in the banner until the
+  // next poll.
+  const stopped = page.locator("#engine-error", { hasText: /The agent-trader engine is stopped\. Restart engine starts it\./ });
+  await stopped.waitFor();
   // The killed engine's last values stay on screen under the banner, but the Engine card and the sidebar's
   // engine row say it is not answering instead of showing it Running with its process number.
   const card = await page.getByTestId("engine").innerText();
