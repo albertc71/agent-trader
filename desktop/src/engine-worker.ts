@@ -187,11 +187,11 @@ const handlers: Record<string, (input: unknown) => unknown> = {
     return { offered: plannerTimeUpdateOffered(paths.plannerConfigPath) };
   },
   // usTime is the US planning time planner.json now holds, as trader.plans.times reads it once an engine
-  // has started from it.
+  // has started from it. The answer is what was saved and nothing read after it, so a saved update is
+  // answered as saved and the panel asks for the restart that applies it.
   "trader.planner.time.answer"(input) {
     const saved = answerPlannerTimeUpdate(paths.plannerConfigPath, (input as { answer?: unknown } | null)?.answer as PlannerTimeAnswer);
     return {
-      offered: plannerTimeUpdateOffered(paths.plannerConfigPath),
       changed: saved.changed.map((file) => path.basename(file)),
       usTime: planningTime(saved.schedule, "US"),
       answerError: saved.answerError,

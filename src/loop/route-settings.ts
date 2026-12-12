@@ -3,7 +3,7 @@
 // time below. Risk limits and the AI spend cap live in config/risk.json, which nothing here reads or
 // writes. A save is checked with the same loaders npm start uses before any file is touched, and each
 // file is replaced whole by a rename.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseLlmConfig } from '../llm/config.ts';
 import { EFFORTS, PROVIDERS } from '../llm/models.ts';
@@ -117,8 +117,19 @@ const holdsOldSchedule = (planner: Record<string, any>) => {
     && Object.entries(OLD_PLANNER_SCHEDULE).every(([key, value]) => schedule[key] === value);
 };
 
+// Only a whole answer counts: a file left empty or cut short by an interrupted write, or one that cannot be
+// read, holds none, so the offer stands and can be answered again.
+function answered(answerPath: string): boolean {
+  try {
+    const kept = JSON.parse(readFileSync(answerPath, 'utf8')) as { answer?: unknown } | null;
+    return kept?.answer === 'update' || kept?.answer === 'keep';
+  } catch {
+    return false;
+  }
+}
+
 export function plannerTimeUpdateOffered(plannerConfigPath: string): boolean {
-  return !existsSync(plannerTimeAnswerPath(plannerConfigPath)) && holdsOldSchedule(readJson(plannerConfigPath));
+  return !answered(plannerTimeAnswerPath(plannerConfigPath)) && holdsOldSchedule(readJson(plannerConfigPath));
 }
 
 // update rewrites usTime and timeZone and nothing else; keep writes nothing to planner.json. Either answer
@@ -132,7 +143,7 @@ export function answerPlannerTimeUpdate(plannerConfigPath: string, answer: Plann
   // the offer was shown is refused here rather than overwritten. A write landing between this read and the
   // rename below is not guarded against.
   const planner = readJson(plannerConfigPath);
-  if (existsSync(answerPath) || !holdsOldSchedule(planner)) {
+  if (answered(answerPath) || !holdsOldSchedule(planner)) {
     throw new RangeError('planner.json no longer holds the old 14:00 London US time, or the offer was answered; nothing changed');
   }
   const changed: string[] = [];

@@ -124,6 +124,21 @@ test('an update whose answer cannot be kept is still saved and answered with the
   assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
 });
 
+// Intent: only a whole answer uses up the one-time offer. An interrupted write of a Keep, as on a full disk,
+// can leave the answer file empty or cut short; then the offer still stands, planner.json is unchanged, and
+// Keep can be answered again.
+test('an answer left empty or cut short by an interrupted write does not use up the offer, which can be answered again', t => {
+  for (const left of ['', '{"answer":"ke']) {
+    const { plannerConfigPath } = installedCopy(t, OLD);
+    const before = readFileSync(plannerConfigPath, 'utf8');
+    writeFileSync(plannerTimeAnswerPath(plannerConfigPath), left);
+    assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true, JSON.stringify(left));
+    assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'keep'), { changed: [], schedule: OLD, answerError: null }, JSON.stringify(left));
+    assert.equal(readFileSync(plannerConfigPath, 'utf8'), before, JSON.stringify(left));
+    assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false, JSON.stringify(left));
+  }
+});
+
 // The installed app's layout: planner.json in <home>/config and each engine's data folder beside it, as
 // desktop/src/main.ts passes them. A licensed-feed purge refuses while its data folder holds a file it does
 // not know, so the answer must not be kept there. Each answer belongs to one planner config: planner.conf
