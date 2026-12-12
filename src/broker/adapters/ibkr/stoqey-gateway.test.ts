@@ -359,3 +359,37 @@ test('Approved offline paper plan: an execution with an unknown side or an unusa
   await assert.rejects(() => bad({ side: 'SHORT' }), /no known side/);
   await assert.rejects(() => bad({ price: Number.NaN }), /no usable size or price/);
 });
+
+// Intent: finding "sdk-request-correlation" - a snapshot is what stood at its end marker, and one order that named two permanent ids fails the read even when the later status looks fine.
+test('Approved offline paper plan: rows after the open-order end marker are not in the snapshot, and an order that changed its permanent id fails the read', async () => {
+  const read = async (feed: (bus: EventEmitter) => void) => {
+    let bus!: EventEmitter;
+    const t = await ready({ reqAllOpenOrders: () => queueMicrotask(() => feed(bus)) });
+    bus = t.bus;
+    return t.gateway.openOrderStatuses();
+  };
+  const row = (bus: EventEmitter, id = 100) => bus.emit('openOrder', id, { conId: 265598 }, { clientId: 3, account: ACCOUNT, action: 'BUY', permId: 7100 }, {});
+  const status = (bus: EventEmitter, permId: number, state = 'Submitted', id = 100) => bus.emit('orderStatus', id, state, 0, 4, 0, permId, 0, 0, 3, '', 0);
+  const late = await read(bus => { row(bus); status(bus, 7100); bus.emit('openOrderEnd'); row(bus, 101); });
+  assert.deepEqual(late.map(item => item.orderId), [100], 'an asynchronous row after the end marker is not part of this read');
+  await assert.rejects(() => read(bus => { row(bus); status(bus, 7100); status(bus, 7999); bus.emit('openOrderEnd'); }), /two different ways/);
+  const progressed = await read(bus => { row(bus); status(bus, 7100, 'PreSubmitted'); status(bus, 7100, 'Submitted'); bus.emit('openOrderEnd'); });
+  assert.equal(progressed[0].status, 'Submitted', 'a status that moves on under the same permanent id is not a conflict');
+});
+
+// Intent: finding "execution-replay-siblings" - a commission reported two ways stays a conflict, not a missing fee.
+test('Approved offline paper plan: two different commission reports for one execution read as a conflict, and a missing report as a pending fee', async () => {
+  const run = async (reports: { commission: number; currency: string }[]) => {
+    let bus!: EventEmitter;
+    const t = await ready({ reqExecutions: id => queueMicrotask(() => {
+      for (const report of reports) bus.emit('commissionReport', { execId: '0000e0d5.65a12345.01.01', ...report });
+      bus.emit('execDetails', id, { conId: 265598 }, { execId: '0000e0d5.65a12345.01.01', orderId: 100, permId: 7100, clientId: 3, acctNumber: ACCOUNT, side: 'BOT', shares: 4, price: 238.5, time: '20261209 15:00:01 UTC' });
+      bus.emit('execDetailsEnd', id);
+    }) });
+    bus = t.bus;
+    return (await t.gateway.executions())[0].commission;
+  };
+  assert.equal(await run([]), null);
+  assert.equal(await run([{ commission: 1.4, currency: 'USD' }, { commission: 1.4, currency: 'USD' }]), 1.4);
+  assert.ok(Number.isNaN(await run([{ commission: 1.4, currency: 'USD' }, { commission: 2.8, currency: 'USD' }]) as number));
+});

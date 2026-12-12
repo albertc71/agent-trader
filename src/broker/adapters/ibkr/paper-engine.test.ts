@@ -523,31 +523,81 @@ test('Approved offline paper plan: a buy is refused when a working row of anothe
   assert.deepEqual(outcomes, { 'no sibling': true, 'sibling under another client': false });
 });
 
-// Bounded event order: a reconnect lands after each of the first eight Gateway calls of one settling tick. Whichever call it follows, the stale round writes nothing past the reconnect and the next tick settles the one intent exactly once. It does not cover interleavings of two buys.
-test('Approved offline paper plan: a reconnect after any one of the first eight calls of a settling tick never leaves the intent half-written, and the next tick settles it', async t => {
-  const results: string[] = [];
-  for (let k = 1; k <= 8; k++) {
+// Intent: finding "composed-invariant-checks" - a bounded event order, not a proof of every interleaving. A reconnect lands after each of the first 14 Gateway calls of a tick that settles two buys; whichever call it follows, each saved intent is either as it was or wholly settled with one opening fill, and the next tick settles both exactly once and sends nothing twice.
+test('Approved offline paper plan: a reconnect after any one of the first fourteen calls of a tick that settles two buys leaves each saved intent whole, and the next tick settles each exactly once', async t => {
+  const MSFT_ASK = { ...MSFT_QUOTE, ask: 400, bid: 399.9 };
+  let torn = 0, wholly = 0;
+  for (let k = 1; k <= 14; k++) {
     const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-order-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     let count = 0, armed = false;
-    const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE }, afterCall: () => { if (armed && ++count === k) { standIn.disconnect(); standIn.managedAccounts(ACCOUNT); } } });
+    const standIn = createGatewayStandIn({ contracts: [AAPL, MSFT], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE, 272093: MSFT_ASK }, afterCall: () => { if (armed && ++count === k) { standIn.disconnect(); standIn.managedAccounts(ACCOUNT); } } });
     const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
     t.after(() => runtime.stop());
     standIn.managedAccounts(ACCOUNT);
+    const { journal } = runtime.engine.standIn!;
     const { proposal } = ibkrInputs();
-    assert.equal((await runtime.engine.buy(proposal, BUY_CONTEXT())).admitted, true);
-    const parent = standIn.placed[0].orders[0];
-    standIn.state.statuses = [{ orderId: parent.orderId, permId: 7100, status: 'Filled', filled: parent.totalQuantity, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY }];
-    standIn.state.executions = [{ execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: parent.totalQuantity, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' }];
+    const first = await runtime.engine.buy(proposal, BUY_CONTEXT());
+    const msft = { ...proposal, symbol: 'MSFT', instrument: ibkrKey(272093), limitRate: 399.9 };
+    const { input } = ibkrInputs();
+    const second = await runtime.engine.buy(msft, { conId: 272093, ask: { ...verifiedAsk, ask: 400 }, bid: 399.9, plan: input.plan, signals: input.stock });
+    assert.ok(first.admitted && 'intent' in first && first.intent && second.admitted && 'intent' in second && second.intent, `call ${k}: both buys saved an intent`);
+    const ids = [first.intent!.id, second.intent!.id];
+    const orders = standIn.placed.map(item => item.orders[0]);
+    assert.equal(orders.length, 2);
+    standIn.state.statuses = orders.flatMap((parent, i) => [{ orderId: parent.orderId, permId: 7100 + i, status: 'Filled' as const, filled: parent.totalQuantity, remaining: 0, avgFillPrice: parent.lmtPrice!, ...BUY_IDENTITY, conId: parent.orderId === orders[0].orderId ? 265598 : 272093 }]);
+    standIn.state.executions = orders.map((parent, i) => ({ execId: `0000e0d5.65a1${i}.01.01`, orderId: parent.orderId, permId: 7100 + i, clientId: 3, conId: i === 0 ? 265598 : 272093, account: ACCOUNT, side: 'BOT' as const, shares: parent.totalQuantity, price: parent.lmtPrice!, at: '2026-12-04T15:00:01Z', commission: 1, commissionCurrency: 'USD' }));
+    const pristine = ids.map(id => JSON.stringify([journal.get(id)!.state, journal.get(id)!.lookups, journal.get(id)!.detail]));
     armed = true;
     await runtime.tick();
     armed = false;
-    const mid = runtime.engine.standIn!.journal.unresolved().map(intent => intent.state);
-    assert.ok(mid.length === 0 || mid.length === 1, `after a reconnect following call ${k} the intent is whole or untouched`);
+    ids.forEach((id, i) => {
+      const row = journal.get(id)!, opens = journal.fills().filter(fill => fill.intentId === id && fill.kind === 'open');
+      const unchanged = JSON.stringify([row.state, row.lookups, row.detail]) === pristine[i] && opens.length === 0;
+      const settled = row.state === 'filled' && opens.length === 1;
+      assert.ok(unchanged || settled, `call ${k}, intent ${i}: whole or untouched, never half written (${row.state}, ${opens.length} fills)`);
+      if (unchanged) torn++; else wholly++;
+    });
     await runtime.tick();
-    assert.equal(runtime.engine.standIn!.journal.unresolved().length, 0, `call ${k}: the next tick settles it`);
-    assert.equal(standIn.placed.length, 1, `call ${k}: nothing was sent twice`);
-    results.push(`${k}:${mid.length}`);
+    ids.forEach((id, i) => assert.equal(journal.fills().filter(fill => fill.intentId === id && fill.kind === 'open').length, 1, `call ${k}, intent ${i}: settled exactly once`));
+    assert.equal(journal.unresolved().length, 0, `call ${k}: nothing left`);
+    assert.equal(standIn.placed.length, 2, `call ${k}: nothing sent twice`);
   }
-  assert.equal(results.length, 8);
+  assert.ok(torn > 0 && wholly > 0, 'the bound reaches both an untouched and a settled outcome');
+});
+
+// Intent: finding "terminal-and-fill-recovery" - when protection sells part of a lot and the app sells the rest, the saved journal records each exit once, with its own units, fees and reason.
+test('Approved offline paper plan: a stop that sold part of the lot and a sale of the rest are two recorded exits, once each, and a second tick adds nothing', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-split-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE } });
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
+  t.after(() => runtime.stop());
+  standIn.managedAccounts(ACCOUNT);
+  const { proposal } = ibkrInputs();
+  const { journal, broker } = runtime.engine.standIn!;
+  assert.equal((await runtime.engine.buy(proposal, BUY_CONTEXT())).admitted, true);
+  const parent = standIn.placed[0].orders[0], units = parent.totalQuantity;
+  const exec = (orderId: number, permId: number, side: 'BOT' | 'SLD', shares: number, price: number, at: string, serial: string): IbExecution => ({ execId: `0000e0d5.65a12${serial}.01.01`, orderId, permId, clientId: 3, conId: 265598, account: ACCOUNT, side, shares, price, at, commission: 1, commissionCurrency: 'USD' });
+  standIn.state.statuses = [
+    { orderId: parent.orderId, permId: 7100, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY },
+    { orderId: parent.orderId + 1, permId: 7101, status: 'Submitted', filled: 1, remaining: units - 1, avgFillPrice: 233.7, ...SELL_IDENTITY },
+    { orderId: parent.orderId + 2, permId: 7102, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0, ...SELL_IDENTITY },
+  ];
+  standIn.state.executions = [exec(parent.orderId, 7100, 'BOT', units, 238.5, '2026-12-04T15:00:01Z', '01'), exec(parent.orderId + 1, 7101, 'SLD', 1, 233.7, '2026-12-04T15:10:00Z', '02')];
+  await runtime.tick();
+  const close = await journal.submitClose(broker, parent.orderId, proposal.instrument);
+  assert.equal(close.state, 'accepted');
+  const sale = standIn.placed.at(-1)!.orders[0];
+  assert.equal(sale.totalQuantity, units - 1, 'the sale takes only what the stop left');
+  standIn.state.statuses = [...standIn.state.statuses, { orderId: sale.orderId, permId: 7103, status: 'Filled', filled: units - 1, remaining: 0, avgFillPrice: 235, ...SELL_IDENTITY }];
+  standIn.state.executions = [...standIn.state.executions, exec(sale.orderId, 7103, 'SLD', units - 1, 235, '2026-12-04T15:20:00Z', '03')];
+  await runtime.tick();
+  const saved = () => journal.fills().filter(row => row.kind === 'close').map(row => [row.units, row.price, row.exitReason ?? null]);
+  const exits = saved();
+  assert.deepEqual(exits.map(row => row[0]).sort((a, b) => Number(a) - Number(b)), [1, units - 1], 'each exit is recorded with its own units');
+  assert.equal(journal.fills().filter(row => row.kind === 'open').reduce((sum, row) => sum + row.units, 0), units);
+  await runtime.tick();
+  assert.deepEqual(saved(), exits, 'a second tick records nothing again');
+  assert.equal(journal.unresolved().length, 0);
 });

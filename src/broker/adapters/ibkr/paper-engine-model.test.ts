@@ -1,14 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runSessionPlan } from '../../../planner/agents.ts';
-import { loadPlannerConfig } from '../../../planner/config.ts';
+import { registerHooks } from 'node:module';
 import type { Snapshot } from '../../../market/snapshot.ts';
-import { buildFeedSnapshot } from '../../../market/feed-snapshot.ts';
-import { openTiingoStore } from '../../../market/tiingo-store.ts';
-import { tradingHours } from '../../../market/calendar.ts';
-import { makeDeploymentBindingRecord, verifyDeploymentBinding } from '../../../market/deployment-binding.ts';
 import type { FeedDataset } from '../../../market/clearance.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
+
+// The test loader substitutes written stand-in clearances only in this isolated test process, so a feed-only run
+// can reach a provider request; no real deployment is cleared.
+const products = { 'five-minute-bars': 'tiingo-24x5-consolidated', 'daily-bars': 'tiingo-eod-composite', 'latest-price': 'tiingo-24x5-consolidated', 'company-news': 'tiingo-news' };
+const clearances = Object.entries(products).flatMap(([dataset, product]) => ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'].map(model => ({ dataset, product, provider: 'anthropic-api', endpoint: 'https://api.anthropic.com/v1/messages', accountType: 'personal', model, accountEvidence: 'Generated account proof', evidence: 'Generated written clearance' })));
+const hooks = registerHooks({
+  load(url, context, nextLoad) {
+    const result = nextLoad(url, context);
+    if (!url.endsWith('/market/clearance.ts')) return result;
+    const source = typeof result.source === 'string' ? result.source : Buffer.from(result.source as ArrayBuffer).toString('utf8');
+    const original = 'export const CLEARED_DEPLOYMENTS: readonly Clearance[] = Object.freeze([]);';
+    if (!source.includes(original)) throw new Error('Stand-in clearance fixture no longer matches');
+    return { ...result, source: source.replace(original, `export const CLEARED_DEPLOYMENTS: readonly Clearance[] = Object.freeze(${JSON.stringify(clearances)});`) };
+  },
+});
+const [{ runSessionPlan }, { loadPlannerConfig }, { buildFeedSnapshot }, { openTiingoStore }, { tradingHours }, { makeDeploymentBindingRecord, verifyDeploymentBinding }, { openRiskStore }, { createSpendCap }, { loadRiskConfig }] = await Promise.all([
+  import('../../../planner/agents.ts'), import('../../../planner/config.ts'), import('../../../market/feed-snapshot.ts'), import('../../../market/tiingo-store.ts'), import('../../../market/calendar.ts'),
+  import('../../../market/deployment-binding.ts'), import('../../../risk/store.ts'), import('../../../risk/spend.ts'), import('../../../risk/config.ts'),
+]);
+hooks.deregister();
 
 function feedFixture() {
   const binding = verifyDeploymentBinding(makeDeploymentBindingRecord('anthropic-api', 'personal', 'generated-key', 'Generated account proof'), 'generated-key');
@@ -64,16 +79,29 @@ test('Approved offline paper plan: IBKR-sourced snapshots never reach a model in
   assert.equal(sends, 0);
 });
 
-// The guard above must not be a blanket refusal: the same planning run with only feed snapshots passes it and
-// goes on to the model route, where this offline run has no model and stops.
-test('Approved offline paper plan: switched planning with feed snapshots only passes the source guard (it stops at the model route, not the feed check)', async () => {
+// Intent: finding "composed-invariant-checks" - the guard above is not a blanket refusal. The same planning run with only feed snapshots reaches a permitted provider request, and the request carries the feed's symbol and none of IBKR's identifiers.
+test('Approved offline paper plan: switched planning with feed snapshots only sends a provider request with no IBKR identifier in it', async t => {
   const { binding, datasets, feed, now, snapshot } = feedFixture();
-  let sends = 0;
-  try {
-    const config = { ...loadPlannerConfig(), mode: 'claude-api' as const, fallbackToJev: false, jevFallbackCanPermitBuys: false };
-    await assert.rejects(runSessionPlan({ config, market: 'us', trigger: 'scheduled', snapshots: [],
-      licensedFeed: { binding, generation: 'generated-generation', datasets, snapshots: [snapshot] }, now: () => now,
-      sendApi: async () => { sends++; throw new Error('model route reached'); } }), error => { assert.doesNotMatch(String((error as Error).message), /complete, current US feed snapshots/); assert.match(String((error as Error).message), /no fallback was used/); return true; });
-  } finally { feed.close(); }
-  assert.equal(sends, 0);
+  t.after(() => feed.close());
+  const risk = openRiskStore(':memory:');
+  t.after(() => risk.close());
+  const requests: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const body = await request.text();
+    requests.push(body);
+    const parsed = JSON.parse(body);
+    const isFinal = !!parsed.output_config?.format?.schema?.properties?.stocks;
+    const text = isFinal ? { marketView: 'Generated view', noTradeReasons: [], stocks: { ACME: { rating: 'Buy', conviction: 0.8, thesis: 'Generated thesis', entryCondition: 'breakout_above_prior_high', invalidation: 'Generated invalidation', positionSharePct: 5 } } } : { summary: 'Generated report', keyPoints: [] };
+    return new Response(JSON.stringify({ id: 'generated', type: 'message', role: 'assistant', model: parsed.model, content: [{ type: 'text', text: JSON.stringify(text) }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 20 } }), { headers: { 'content-type': 'application/json' } });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const config = { ...loadPlannerConfig(), mode: 'claude-api' as const, fallbackToJev: false, jevFallbackCanPermitBuys: false };
+  const spendCap = createSpendCap({ config: loadRiskConfig(), store: risk, now: () => now });
+  const plan = await runSessionPlan({ config, market: 'us', trigger: 'scheduled', snapshots: [], apiKey: 'generated-key', spendCap, now: () => now, licensedFeed: { binding, generation: 'generated-generation', datasets, snapshots: [snapshot] } });
+  assert.ok(requests.length > 0, 'a feed-only run reaches the provider');
+  assert.ok(requests.some(body => body.includes('ACME')), 'the request names the feed symbol');
+  assert.ok(requests.every(body => !body.includes('265598') && !body.includes('987654321')), 'no IBKR identifier is in any request');
+  assert.equal(plan.marketProvenance?.source, 'tiingo');
 });

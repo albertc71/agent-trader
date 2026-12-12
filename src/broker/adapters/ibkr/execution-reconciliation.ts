@@ -79,6 +79,7 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
     trustedFamilies.set(family[1], execution.execId);
   }
   const seen = new Map<string, string>();
+  const seenRows = new Map<string, RecordedExecution>();
   const families = new Map<string, string>();
   for (const execution of executions) {
     if (execution.account !== account) throw new Error('Recorded execution account mismatch');
@@ -95,10 +96,14 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
     const previous = seen.get(execution.execId);
     if (previous !== undefined) {
       if (previous !== signature) throw new Error('Conflicting recorded execution');
+      // A repeat is dropped only when it is the same row, price, time and commission included.
+      const first = seenRows.get(execution.execId)!;
+      if (first.price !== execution.price || first.at !== execution.at || (first.commission ?? null) !== (execution.commission ?? null) || (first.commissionCurrency ?? null) !== (execution.commissionCurrency ?? null)) throw new Error('Conflicting recorded execution');
       continue;
     }
     if (families.has(family[1])) throw new Error('Recorded execution correction needs reconciliation');
     seen.set(execution.execId, signature);
+    seenRows.set(execution.execId, execution);
     families.set(family[1], execution.execId);
     if (!binding) {
       if (permanentOrders.has(execution.permId)) throw new Error('Recorded permanent order identity conflict');

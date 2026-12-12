@@ -102,7 +102,11 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   listen('disconnected', () => { nextValid = null; accounts = ''; epoch += 1; poisoned.clear(); reserved.clear(); whatIfIds.clear(); reports.clear(); statuses = new Map(); identities.clear(); contradictory = false; abortAll('IBKR connection ended during the request'); for (const item of disconnectListeners) item(); });
   // The pinned decoder gives orderStatus its client id as the ninth argument.
   listen('orderStatus', (orderId: number, status: string, filled: number, remaining: number, avgFillPrice: number, permId: number, _parentId: number, _lastFill: number, clientId: number) => {
-    if (STATUSES.includes(status) && Number.isSafeInteger(clientId)) statuses.set(keyOf(clientId, orderId), { orderId, clientId, permId, status: status as IbOrderStatusName, filled, remaining, avgFillPrice });
+    if (!(STATUSES.includes(status) && Number.isSafeInteger(clientId))) return;
+    const key = keyOf(clientId, orderId), earlier = statuses.get(key);
+    // Status progresses, but the permanent id of one order never changes once Gateway has named it.
+    if (earlier && earlier.permId > 0 && permId > 0 && earlier.permId !== permId) contradictory = true;
+    statuses.set(key, { orderId, clientId, permId: earlier && earlier.permId > 0 && !(permId > 0) ? earlier.permId : permId, status: status as IbOrderStatusName, filled, remaining, avgFillPrice });
   });
   listen('openOrder', (orderId: number, contract: { conId?: number }, order: { clientId?: number; account?: string; action?: string; permId?: number }) => {
     if (whatIfIds.has(orderId) && order?.clientId === options.clientId) return;
@@ -116,8 +120,9 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     if (!report.execId) return;
     const next = { commission: Number.isFinite(report.commission) ? report.commission! : null, currency: report.currency ?? null };
     const earlier = reports.get(report.execId);
-    // A second report that disagrees leaves the commission unreadable instead of replacing the first.
-    reports.set(report.execId, earlier && (earlier.commission !== next.commission || earlier.currency !== next.currency) ? { commission: null, currency: null } : next);
+    // A second report that disagrees marks the commission as conflicting instead of replacing the first.
+    // The conflict is NaN, never null: null means the fee has not arrived, and a conflict must not pass for that.
+    reports.set(report.execId, earlier && (earlier.commission !== next.commission || earlier.currency !== next.currency) ? { commission: NaN, currency: null } : next);
   });
   for (const event of LISTENED_EVENTS) if (!['nextValidId', 'managedAccounts', 'disconnected', 'orderStatus', 'openOrder', 'commissionReport'].includes(event)) listen(event);
 
@@ -187,10 +192,10 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   // its own client and order, and the two have to agree on the permanent id. A status row with no open-order
   // row is an asynchronous update, not part of the snapshot, so it is left out; an incomplete or
   // contradictory order fails the read instead of passing for an empty answer.
-  const statusList = (mine: string): IbOrderStatus[] => {
-    if (contradictory) throw new Error('IBKR reported one open order two different ways');
-    return [...identities.entries()].map(([key, identity]) => {
-      const status = statuses.get(key);
+  const statusList = (mine: string, snapshot: { statuses: Map<string, IbOrderStatus>; identities: Map<string, Pick<IbOrderStatus, 'conId' | 'account' | 'action' | 'permId'>>; contradictory: boolean }): IbOrderStatus[] => {
+    if (snapshot.contradictory) throw new Error('IBKR reported one open order two different ways');
+    return [...snapshot.identities.entries()].map(([key, identity]) => {
+      const status = snapshot.statuses.get(key);
       if (!status) throw new Error('IBKR open order came with no status');
       if (identity.account !== mine || !Number.isSafeInteger(identity.conId) || identity.action === undefined) throw new Error('IBKR open order does not name this paper account and a contract');
       if (status.permId !== identity.permId) throw new Error('IBKR open order and its status name different permanent ids');
@@ -241,8 +246,14 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
         // reqAllOpenOrders re-lists every working order, so rows kept from earlier answers are dropped first and only
         // what this read brought back is reported.
         statuses = new Map(); identities.clear(); contradictory = false;
-        await gather<never>(() => api.reqAllOpenOrders(), event => event === 'openOrderEnd');
-        return statusList(mine);
+        // The snapshot is what stood when the end marker arrived: rows that come after it are not part of this read.
+        let taken: Parameters<typeof statusList>[1] | null = null;
+        await gather<never>(() => api.reqAllOpenOrders(), event => {
+          if (event !== 'openOrderEnd') return false;
+          taken = { statuses: new Map(statuses), identities: new Map(identities), contradictory };
+          return true;
+        });
+        return statusList(mine, taken!);
       });
     },
     async completedOrders() {

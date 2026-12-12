@@ -438,6 +438,9 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // at the same time or earlier, or a time that cannot be read, may be a sale already recorded.
   function closedAfterOwnCloses(positionId: number, closedAt: string): boolean {
     const at = Date.parse(closedAt);
+    // The IBKR engine's history lists only exits the app did not send, so no sale of its own can be counted twice,
+    // and its protection can fill before the app's sale; only a time that cannot be read is refused.
+    if (options.owner === 'ibkr-recorded') return Number.isFinite(at);
     const own = (ownCloseTimes.all(positionId) as { executed_at: string }[]).map(row => Date.parse(row.executed_at));
     return Number.isFinite(at) && own.every(time => Number.isFinite(time) && at > time);
   }

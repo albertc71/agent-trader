@@ -1,3 +1,4 @@
+import { projectRecordedLots } from './execution-reconciliation.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -8,7 +9,7 @@ import type { BrokerAdapter, OpenOrder } from '../../adapter.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
 import { createPaperSession } from './paper-session.ts';
-import type { IbExecution, IbGateway, IbOrderStatus } from './gateway.ts';
+import type { IbOrder, IbExecution, IbGateway, IbOrderStatus } from './gateway.ts';
 import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
 import { bindOwnOrders, reconcileOwn } from './own-orders.ts';
 import { ibkrKey } from './venue.ts';
@@ -16,7 +17,7 @@ import { ibkrKey } from './venue.ts';
 const ACCOUNT = 'DU1234567';
 const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART' };
 const VOD = { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' };
-const order: OpenOrder = { symbol: 'AAPL', instrument: ibkrKey(265598), units: 4, limitRate: 238.505, stopLossRate: 233.7349, takeProfitRate: 248.0401 };
+const order: OpenOrder = { symbol: 'AAPL', instrument: ibkrKey(265598), units: 4, limitRate: 238.5, stopLossRate: 233.7349, takeProfitRate: 248.0401 };
 
 const exec = (patch: Partial<IbExecution>): IbExecution => ({ execId: '0000e0d5.65a12345.01.01', orderId: 100, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 4, price: 238.5, at: '2026-12-09T15:00:01Z', commission: 1.4, commissionCurrency: 'USD', ...patch });
 // A status carries the identity Gateway reports with it; orders 100 and 103 are the buys, any other is a sell.
@@ -624,4 +625,72 @@ test('Approved offline paper plan: a cancel names the client it is for, so the s
   const standIn = createGatewayStandIn({ statuses: [status({ orderId: 101, clientId: 5, status: 'Submitted', filled: 0 }), status({ orderId: 101, clientId: 3, permId: 7300, status: 'Submitted', filled: 0 })] });
   await standIn.gateway.cancel(101, 5);
   assert.deepEqual(standIn.state.statuses.map(item => [item.clientId, item.status]), [[5, 'Cancelled'], [3, 'Submitted']]);
+});
+
+// Intent: finding "paper-session-epoch" - a request whose connection ended starts no further Gateway call and writes no binding.
+test('Approved offline paper plan: a request whose connection ended starts no later Gateway call and binds nothing', async () => {
+  let armed = false, fired = false;
+  const t = build({ afterCall: call => { if (armed && !fired && call === 'openOrderStatuses') { fired = true; t.disconnect(); t.managedAccounts(ACCOUNT); } } });
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+  t.state.executions = [exec({})];
+  const before = t.calls.length;
+  armed = true;
+  await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /connection changed|changed during/);
+  assert.ok(!t.calls.slice(before).includes('completedOrders'), 'the next read never started on the new connection');
+  assert.deepEqual(t.ledger.bindings(), [], 'nothing was bound from the old connection');
+});
+
+// Intent: finding "lot-origin-and-identity" - a permanent id another order also claims is ambiguous before the first binding, and executions above the saved size never enter the ledger.
+test('Approved offline paper plan: a permanent id claimed by two orders is bound to neither, and executions above the saved units are refused before the ledger keeps them', async () => {
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({}), status({ orderId: 55, clientId: 9, permId: 7100, status: 'Submitted', filled: 0, remaining: 3 })];
+  t.reconcile();
+  assert.deepEqual(t.ledger.bindings(), [], 'two pairs under one permanent id bind nothing');
+  const u = await heldLot(CASH);
+  u.state.executions = [exec({}), exec({ execId: '0000e0d5.65a12345.02.01', shares: 1 })];
+  assert.throws(() => u.reconcile(), /exceed the units/);
+  await assert.rejects(() => u.broker.portfolio(), /exceed the units|lacks trusted baseline|not reconciled/);
+  assert.equal(u.ledger.trustedExecutions().length, 1, 'only the first, size-fitting execution stays trusted');
+});
+
+// Intent: finding "execution-replay-siblings" - a commission reported two ways is a conflict, a missing one is a fee still pending, and a repeat is dropped only when it is the same row.
+test('Approved offline paper plan: a conflicting commission is refused where a pending one waits, and a repeated row with other economics is a conflict', async () => {
+  const t = await heldLot(CASH);
+  t.state.executions = [exec({ commission: NaN })];
+  assert.throws(() => t.reconcile(), /conflicting commissions/);
+  t.state.executions = [exec({ commission: null, commissionCurrency: null })];
+  assert.equal(t.reconcile(), 0, 'a fee that has not arrived is not a correction');
+  await t.broker.portfolio();
+  const rows = [exec({}), exec({ price: 239 })];
+  assert.throws(() => projectRecordedLots(ACCOUNT, t.ledger.bindings(), rows.map(item => ({ ...item, contractId: item.conId })) as never, t.ledger.trustedExecutions()), /Conflicting recorded execution/);
+});
+
+// Intent: finding "close-once-after-protection" - a protective fill delivered while the sale's order id is allocated is seen before the sale is sized.
+test('Approved offline paper plan: a protective fill that arrives while the sale\'s order id is taken shrinks the sale instead of selling the old remainder', async () => {
+  let armed = false;
+  const t = await heldLot({ afterCall: call => {
+    if (armed && call === 'nextOrderId') {
+      armed = false;
+      t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 1, remaining: 3 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+      t.state.executions = [exec({}), exec({ orderId: 101, permId: 7101, execId: '0000e0d5.65a12501.01.01', side: 'SLD', shares: 1, price: 233.74, at: '2026-12-10T15:30:00Z' })];
+    }
+  } });
+  armed = true;
+  const sale = await t.broker.close(100, order.instrument, 'c').then(() => 'sent', (error: Error) => error.message);
+  const placedSale = t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].action === 'SELL' && item.orders[0].orderType === 'MKT');
+  assert.ok(placedSale.every(item => item.orders[0].totalQuantity <= 3), `no sale of the old 4 shares (${sale})`);
+});
+
+// Intent: finding "caps-use-trusted-inputs" - the parent order carries the price the caps judged; a limit off the tick is refused, not rounded a second time.
+test('Approved offline paper plan: an order whose limit is not on a tick is refused at the parent order instead of being rounded again', async () => {
+  const t = build({ increments: [{ lowEdge: 0, increment: 0.7 }] });
+  t.managedAccounts(ACCOUNT);
+  await assert.rejects(() => t.broker.open({ ...order, limitRate: 90, stopLossRate: 80, takeProfitRate: 99 }, 'a'), /not on a tick/);
+  assert.equal(t.placed.length, 0);
+  await t.broker.open({ ...order, limitRate: 89.6, stopLossRate: 80, takeProfitRate: 99 }, 'b');
+  assert.equal(t.placed[0].orders[0].lmtPrice, 89.6);
 });

@@ -44,7 +44,11 @@ export function statusMatches(status: IbOrderStatus, intent: OwnIntent, boundPer
 // bears on nothing here; a row that claims this order's identity but disagrees on any field is a conflict.
 function relatedRows(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent) {
   const bound = ledger.bindings().find(item => item.clientId === intent.clientId && item.orderId === intent.orderId);
-  const related = statuses.filter(item => (!item.completed && item.orderId === intent.orderId && item.clientId === intent.clientId) || (bound !== undefined && item.permId === bound.permId));
+  const own = statuses.filter(item => !item.completed && item.orderId === intent.orderId && item.clientId === intent.clientId);
+  // Before the first binding the candidate permanent id is the one the order's own row names; another pair
+  // claiming it makes the identity ambiguous, so that row is related and is a conflict.
+  const permId = bound?.permId ?? own.find(item => item.permId > 0)?.permId;
+  const related = statuses.filter(item => own.includes(item) || (permId !== undefined && item.permId === permId && (bound !== undefined || !item.completed)));
   return { bound, related };
 }
 
@@ -75,11 +79,25 @@ export function explainsAll(ledger: LotLedger, statuses: readonly IbOrderStatus[
 export function validatedExecutions(executions: readonly IbExecution[]): IbExecution[] {
   const first = new Map<string, IbExecution>();
   for (const item of executions) {
+    // A non-finite commission is a conflicting report, not a fee that has not arrived (that one is null).
+    if (typeof item.commission === 'number' && !Number.isFinite(item.commission)) throw new Error('IBKR reported conflicting commissions for one execution');
     const earlier = first.get(item.execId);
     if (earlier && JSON.stringify(earlier) !== JSON.stringify(item)) throw new Error('IBKR execution id was reported with different content');
     if (!earlier) first.set(item.execId, item);
   }
   return [...first.values()];
+}
+
+// The executions of one own order never add up to more than the units its intent was saved for, trusted or
+// newly reported alike, so a size that cannot be this order's never enters the ledger.
+function checkSizes(ledger: LotLedger, reported: readonly RecordedExecution[]): void {
+  const rows = new Map<string, RecordedExecution>();
+  for (const item of [...ledger.trustedExecutions(), ...reported]) rows.set(item.execId, item);
+  for (const intent of ledger.intents()) {
+    let shares = 0;
+    for (const item of rows.values()) if (item.clientId === intent.clientId && item.orderId === intent.orderId) shares += item.shares;
+    if (shares > intent.units) throw new Error('IBKR executions exceed the units this order was saved for');
+  }
 }
 
 export function ownIntent(ledger: LotLedger, clientId: number, orderId: number): OwnIntent | undefined {
@@ -106,6 +124,7 @@ export function checkAgainstTrusted(account: string, executions: readonly IbExec
   const trusted = ledger.trustedExecutions().filter(item => present.has(item.execId));
   const own = new Set(ledger.intents().map(item => `${item.clientId}:${item.orderId}`));
   projectRecordedLots(account, ledger.bindings(), reported, trusted);
+  checkSizes(ledger, reported);
   const known = new Set(trusted.map(item => item.execId));
   if (reported.some(item => own.has(`${item.clientId}:${item.orderId}`) && !known.has(item.execId))) throw new Error('IBKR execution is not reconciled yet');
 }
@@ -114,6 +133,7 @@ export function checkAgainstTrusted(account: string, executions: readonly IbExec
 // only the own part is kept, so a foreign execution cannot hide a conflicting permanent id or a correction.
 export function reconcileOwn(account: string, executions: readonly IbExecution[], ledger: LotLedger): number {
   const reported = validatedExecutions(executions).map(toRecorded);
+  checkSizes(ledger, reported);
   // Only a bound pair is trusted: an execution of an intended order with no permanent id yet stays untrusted
   // and keeps blocking reads, rather than entering the ledger without a corroborated identity.
   const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));

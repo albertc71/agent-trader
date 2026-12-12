@@ -91,7 +91,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     claimStores(paths, owner);
     options.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
     options.gateway.onDisconnect(() => session.onDisconnect());
-    const journal = openJournal(paths[0], now, { owner }); opened.push(journal);
+    const journal = openJournal(paths[0], now, { owner, recoverOwnBook: true }); opened.push(journal);
     const riskStore = openRiskStore(paths[1], owner); opened.push(riskStore);
     const lots = openRecordedJournal(paths[2]); opened.push(lots);
     const risk = createRiskEngine({ config, store: riskStore, haltFile: join(dataDir, 'HALT'), now });
@@ -166,14 +166,13 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
           eligibility: { instrument: proposal.instrument, minimumCents: eligibility.minimumCents, maxUnits: eligibility.maxUnits, fractionalUnits: false },
         },
       };
-      // At dispatch the approved order's limit must already be a tick; a different one was not what the gates judged.
-      const onTick = async (order: { limitRate: number }) => order.limitRate === roundToTick(order.limitRate, increments, 'down') ? null : 'IBKR order limit is not on a tick';
-      return { admitted: true as const, ...(await risk.placeBuy(journal, pinned, { ...proposal, limitRate }, input, onTick)) };
+      return { admitted: true as const, ...(await risk.placeBuy(journal, pinned, { ...proposal, limitRate }, input)) };
     }
 
     // Trusts the executions of this engine's own orders that Gateway reports, so lots and sales read them.
     async function reconcile(pinnedToken?: number): Promise<number> {
       const token = pinnedToken ?? session.begin();
+      session.assertCurrent(token);
       const open = await gateway.openOrderStatuses();
       session.assertCurrent(token);
       const completed = await gateway.completedOrders();
