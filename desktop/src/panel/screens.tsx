@@ -13,11 +13,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import type { SessionPlan } from "../../../src/planner/schema.ts"
 import { PriceChart } from "./chart"
-import { displayStatus, fixed, microsUsd, planTime, request, signedUsd, time, usd, type Routes, type TraderState, type View } from "./model"
+import { displayStatus, engineStatus, fixed, microsUsd, planTime, request, signedUsd, time, usd, type Routes, type TraderState, type View } from "./model"
 import { usePanel, useDestination, type ErrorLink } from "./panel-state"
 import { Schedule } from "./schedule"
 import { Cap, DataTable, Metric, Mono, Section, Term } from "./parts"
-import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, riskKinds, roleName, terms, triggers, venueName } from "./words"
+import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, planProgress, riskKinds, roleName, terms, triggers, venueName } from "./words"
 
 function Screen({ id, active = true, children }: { id: View | "loading"; active?: boolean; children: React.ReactNode }) {
   return <div hidden={!active} id={active ? `screen-${id}` : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px] *:shrink-0">{children}</div>
@@ -31,13 +31,14 @@ function StatusLine({ t, go, engineError }: ScreenProps) {
   const error = status.lastError ? { message: status.lastError, title: status.lastError } : last && {
     message: `${time(last.at, true)} · ${activitySummary(last)}`, title: last.summary, detail: last.detail, symbol: last.symbol,
   }
-  const running = status.running && !engineError
+  const running = engineStatus(t, engineError) === "Running"
+  const progress = plans.next?.status && planProgress[plans.next.status]
   return (
     <div data-testid="status-line" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs [overflow-wrap:anywhere]">
       <strong>{displayStatus(t, engineError)}</strong>
       <span>London {markets.uk ? "open" : "closed"} · New York {markets.us ? "open" : "closed"}</span>
       {aiPausedFor ? <span title={aiPausedFor}>AI planner paused · {pauseReason(aiPausedFor)}</span> : running && plans.next ? (
-        <span title="Scheduled plan · London time">Next plan: {plans.next.market.toUpperCase()}, {plans.next.at === null ? "due now" : planTime(plans.next.at)}</span>
+        <span title={progress?.title ?? "Scheduled plan · London time"}>Next plan: {plans.next.market.toUpperCase()}, {progress?.text ?? (plans.next.at ? planTime(plans.next.at) : "due now")}</span>
       ) : null}
       {error ? (
         <button title={error.title} className="text-left font-semibold text-destructive-foreground underline underline-offset-2" onClick={() => {
@@ -83,7 +84,7 @@ function Overview({ t, go, engineError }: ScreenProps) {
       </Section>
       <Section title="Engine" testId="engine">
         <div className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs [overflow-wrap:anywhere]">
-          <span className="text-muted-foreground">Status</span><span>{t.status.running && !engineError ? "Running" : "Stopped"}</span>
+          <span className="text-muted-foreground">Status</span><span>{engineStatus(t, engineError)}</span>
           <span className="text-muted-foreground">Started</span><span>{time(t.status.startedAt, true)}</span>
           <span className="text-muted-foreground"><Term name="Last tick" /></span><span id="last-tick">{time(t.status.lastTickAt, true)}</span>
           <span className="text-muted-foreground"><Term name="Last reconcile" /></span><span>{time(t.status.lastReconcileAt, true)}</span>
@@ -103,22 +104,20 @@ function PlanCard({ label, plan }: { label: string; plan: SessionPlan | null }) 
       description={plan ? plan.marketView : "No plan for today yet."}
       action={plan ? <Badge variant="brand"><span title={plan.mode}>{modes[plan.mode]}</span> · <span title={plan.trigger}>{triggers[plan.trigger]}</span></Badge> : undefined}
     >
-      {plan ? (
-        <div className="flex flex-col gap-2">
-          <DataTable
-            label={`${label} stocks`}
-            columns={["Stock", "Rating", "Conviction", "Entry", "Share", "Thesis"]}
-            rows={Object.values(plan.stocks)}
-            stock={s => s.symbol}
-            kind={s => s.rating}
-            kindLabel="rating"
-            empty="The plan names no stocks."
-            cells={(s) => [<Mono>{s.symbol}</Mono>, s.rating, fixed(s.conviction), <span title={s.entryCondition}>{entries[s.entryCondition]}</span>, `${s.positionSharePct}%`, s.thesis]}
-          />
-          {plan.noTradeReasons.length ? <p className="text-xs text-muted-foreground">No trade: {plan.noTradeReasons.join("; ")}</p> : null}
-          <p className="text-xs text-muted-foreground">Generated {time(plan.generatedAt, true)} · {plan.usage.calls} calls · {microsUsd(plan.usage.costMicros)}</p>
-        </div>
-      ) : null}
+      <div hidden={!plan} className="flex flex-col gap-2">
+        <DataTable
+          label={`${label} stocks`}
+          columns={["Stock", "Rating", "Conviction", "Entry", "Share", "Thesis"]}
+          rows={plan ? Object.values(plan.stocks) : []}
+          stock={s => s.symbol}
+          kind={s => s.rating}
+          kindLabel="rating"
+          empty="The plan names no stocks."
+          cells={(s) => [<Mono>{s.symbol}</Mono>, s.rating, fixed(s.conviction), <span title={s.entryCondition}>{entries[s.entryCondition]}</span>, `${s.positionSharePct}%`, s.thesis]}
+        />
+        {plan?.noTradeReasons.length ? <p className="text-xs text-muted-foreground">No trade: {plan.noTradeReasons.join("; ")}</p> : null}
+        {plan && <p className="text-xs text-muted-foreground">Generated {time(plan.generatedAt, true)} · {plan.usage.calls} calls · {microsUsd(plan.usage.costMicros)}</p>}
+      </div>
     </Section>
   )
 }

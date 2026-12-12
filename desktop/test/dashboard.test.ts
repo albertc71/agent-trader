@@ -136,14 +136,39 @@ test("orders keep their symbols after restart beyond the last 40 orders and fill
   }
 });
 
-test("a running engine watches when both markets close and stops on a failed refresh", async (t) => {
+test("the Orders screen skips placeholder symbols in older fills and orders after restart", async (t) => {
+  const { broker, data } = await recordedRuntime(t);
+  const file = path.join(data, "mixed-symbols.sqlite");
+  let journal = openJournal(file);
+  t.after(() => journal.close());
+  const instrument = broker.key(1002);
+  const positionId = 3384520392;
+  const order = await journal.submitOpen(broker, {
+    symbol: "ID:1002", instrument, units: 2, limitRate: 410, stopLossRate: 389.5, takeProfitRate: 451,
+  });
+  await journal.reconcile({ ...broker, lookupOpen: async () => ({
+    state: "filled", orderId: order.orderId!, positionId,
+    fill: { price: 410, units: 2, at: "2026-12-07T14:40:00.000Z", conversionRate: 1, feesUsd: 0 },
+  }) });
+  assert.equal(journal.fills(1)[0].symbol, "ID:1002");
+  await journal.submitClose(broker, positionId, instrument, "UNKNOWN");
+  await journal.submitEdit(broker, positionId, { stopLossRate: 390 }, "MSFT");
+  journal.close();
+  journal = openJournal(file);
+  assert.equal(journal.savedSymbol(positionId, null), "MSFT");
+});
+
+test("Overview distinguishes a failed refresh from a stopped engine and a closed market", async (t) => {
   const { service } = await recordedRuntime(t);
   const state = service.getState();
   state.status.running = true;
   assert.equal(displayStatus(state, null), "Trading");
-  assert.equal(displayStatus(state, "Refresh failed"), "Stopped");
+  assert.equal(displayStatus(state, "Refresh failed"), "Not answering");
+  assert.equal(displayStatus(null, "First request failed"), "Not answering");
   state.markets = { uk: false, us: false };
   assert.equal(displayStatus(state, null), "Watching");
+  state.status.running = false;
+  assert.equal(displayStatus(state, null), "Stopped");
 });
 
 test("the newest error survives a restart and more than a page of later events", (t) => {

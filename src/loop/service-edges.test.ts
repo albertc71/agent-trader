@@ -297,6 +297,42 @@ test('Spec catch-up: a catch-up run that saves no plan is retried no sooner than
   });
 });
 
+test('Overview shows a plan being written, its five-minute retry and the next window past the catch-up cutoff', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T16:10:00Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  let finish!: () => void;
+  const writing = new Promise<void>(resolve => { finish = resolve; });
+  await withService({
+    nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US' }], gbpUsd: () => 1.25,
+    extra: { runPlanner: async () => { await writing; throw new Error('No plan saved'); } },
+  }, async ({ service }) => {
+    await service.tick();
+    try {
+      assert.deepEqual(service.getState().plans.next, { market: 'us', at: null, status: 'writing' });
+    } finally {
+      state.nowMs = Date.parse('2026-12-09T16:11:00Z');
+      finish();
+      await service.flush();
+    }
+    assert.deepEqual(service.getState().plans.next, { market: 'us', at: '2026-12-09T16:16:00.000Z' });
+    state.nowMs = Date.parse('2026-12-09T20:28:00Z');
+    await service.tick();
+    await service.flush();
+    assert.deepEqual(service.getState().plans.next, { market: 'uk', at: '2026-12-10T07:30:00.000Z' });
+  });
+});
+
+test('Overview shows the US window before a later UK catch-up retry', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T13:58:00Z'), exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
+  await withService({
+    nowMs: () => state.nowMs, broker: vodBroker(state), stocks: [{ symbol: 'VOD.L', market: 'UK' }], gbpUsd: () => 1.25,
+    extra: { runPlanner: async () => { throw new Error('No plan saved'); } },
+  }, async ({ service }) => {
+    await service.tick();
+    await service.flush();
+    assert.deepEqual(service.getState().plans.next, { market: 'us', at: '2026-12-09T14:00:00.000Z' });
+  });
+});
+
 // Intent: a plan is admitted at the moment the planner would start, not the tick's earlier moment; a check
 // that began 30 seconds before the cutoff and spent a minute on the broker starts no catch-up.
 test('Spec catch-up: a check begun before the 20:30 London cutoff that reaches planning after it starts no US catch-up', async () => {
@@ -326,6 +362,7 @@ test('Spec catch-up: under a cron decision schedule a US catch-up starts while a
       extra: { runPlanner, schedule: { mode: 'cron', cron: '0 20 * * 1-5', timeZone: 'Europe/London' } } }, async ({ service }) => {
       await service.tick();
       await service.flush();
+      assert.deepEqual(service.getState().plans.next, { market: 'uk', at: '2026-12-10T07:30:00.000Z' }, 'Overview skips a retry after the last decision');
     });
     return usRuns;
   };

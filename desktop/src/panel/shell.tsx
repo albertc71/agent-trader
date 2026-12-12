@@ -59,7 +59,7 @@ function Dot({ tone }: { tone: "ok" | "warn" | "off" }) {
 
 function FooterRow({ tone, name, value, title }: { tone: "ok" | "warn" | "off"; name: string; value: string; title?: string }) {
   return (
-    <div title={title ?? `${name}: ${value}`} className="flex items-center gap-x-[7px] px-1.5 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+    <div title={title ?? `${name}: ${value}`} className="flex flex-wrap items-center gap-x-[7px] px-1.5 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
       <Dot tone={tone} />
       <span className="whitespace-nowrap group-data-[collapsible=icon]:hidden">{name}</span>
       <span className="ml-auto truncate font-mono text-[11px] text-muted-foreground group-data-[collapsible=icon]:hidden">{value}</span>
@@ -87,11 +87,12 @@ function Navigation({ go }: { go: (view: View) => void }) {
 export function PanelSidebar() {
   const { trader, engineError, actions } = usePanel()
   const s = trader?.status
-  const status = trader && displayStatus(trader, engineError)
+  const status = displayStatus(trader, engineError)
+  const unavailable = status === "Stopped" || status === "Not answering"
   return (
     <Sidebar role="complementary">
       <SidebarHeader>
-        <TraderBrand status={status} />
+        <TraderBrand status={status} className={engineError !== null ? "h-auto flex-wrap" : undefined} />
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
@@ -104,12 +105,12 @@ export function PanelSidebar() {
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Engine</Cap>
         {trader ? (
           <>
-            <FooterRow tone={status === "Stopped" ? "warn" : "ok"} name={`${trader.engine.recorded ? "Recorded" : venueName(trader.engine.venue)} ${trader.engine.environment === "real" ? (trader.engine.realOrdersArmed ? "Real" : "Real, orders held") : "Demo"}`} value={status === "Stopped" ? "stopped" : `pid ${trader.engine.pid}`} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}${trader.engine.approvalsUrl ? `; approve the first orders at ${trader.engine.approvalsUrl}` : ""}`} />
+            <FooterRow tone={unavailable ? "warn" : "ok"} name={`${trader.engine.recorded ? "Recorded" : venueName(trader.engine.venue)} ${trader.engine.environment === "real" ? (trader.engine.realOrdersArmed ? "Real" : "Real, orders held") : "Demo"}`} value={unavailable ? status : `pid ${trader.engine.pid}`} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}${trader.engine.approvalsUrl ? `; approve the first orders at ${trader.engine.approvalsUrl}` : ""}`} />
             {trader.engine.approvalsUrl && trader.real && trader.real.approvals.length > 0 && <FooterRow tone="warn" name="Approvals" value={`${trader.real.approvals.length} waiting at ${trader.engine.approvalsUrl}`} />}
             <FooterRow tone="off" name={terms["Last tick"]} title="Last tick" value={time(s!.lastTickAt)} />
           </>
         ) : (
-          <FooterRow tone="warn" name="Engine" value={engineError ? "not running" : "starting"} title={engineError ?? undefined} />
+          <FooterRow tone="warn" name="Engine" value={status ?? "starting"} title={engineError ?? undefined} />
         )}
         <Cap className="mt-1 px-1.5 group-data-[collapsible=icon]:hidden"><Term name="Lanes" /></Cap>
         {trader ? (
@@ -172,13 +173,14 @@ export function Notices() {
   const { trader, engineError, ui, set, actions } = usePanel()
   const plannerTime = usePlannerTimeOffer()
   const lines: React.ReactNode[] = []
-  if (engineError) {
+  if (engineError !== null) {
     lines.push(
       <Alert key="engine" variant="destructive" id="engine-error">
-        <AlertTitle>The engine is not running</AlertTitle>
-        <AlertDescription>
+        <AlertTitle>The engine is not answering</AlertTitle>
+        <AlertDescription className="flex flex-col gap-1.5">
+          {trader && <span>Showing the last known values.</span>}
           <span>{engineError}</span>
-          <Button size="sm" variant="outline" className="mt-1.5 w-fit" disabled={ui.busy !== null} onClick={actions.restart}>Try again</Button>
+          <Button size="sm" variant="outline" className="w-fit" disabled={ui.busy !== null} onClick={actions.restart}>Restart engine</Button>
         </AlertDescription>
       </Alert>,
     )

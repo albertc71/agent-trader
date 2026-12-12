@@ -85,8 +85,15 @@ export function time(iso: string | null | undefined, withDate = false): string {
 
 export const fixed = (n: number | null | undefined, digits = 2) => (n == null ? "--" : n.toFixed(digits))
 
-export function displayStatus(state: DashboardState, engineError: string | null) {
-  if (!state.status.running || engineError) return "Stopped"
+export function engineStatus(state: DashboardState | null, engineError: string | null) {
+  if (engineError !== null) return "Not answering"
+  if (!state) return null
+  return state.status.running ? "Running" : "Stopped"
+}
+
+export function displayStatus(state: DashboardState | null, engineError: string | null) {
+  const status = engineStatus(state, engineError)
+  if (!state || status !== "Running") return status
   if (state.killSwitch.on) return "HALT on"
   if (state.flatten.on) return "Flatten on"
   return (state.markets.uk || state.markets.us) && !state.aiPausedFor && !state.account.dayPaused ? "Trading" : "Watching"

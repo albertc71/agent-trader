@@ -65,6 +65,11 @@ export const orderStates: Record<IntentState, string> = {
   "operator-resolved": "Released by you",
 }
 
+export const planProgress = {
+  waiting: { text: "waiting for market data", title: "The planner needs more market data before it can start." },
+  writing: { text: "being written now", title: "The planner is writing the plan now." },
+}
+
 export const entries: Record<EntryCondition, string> = {
   breakout_above_prior_high: "Above the previous day’s high",
   pullback_to_20_avg: "Back near the 20-day average",

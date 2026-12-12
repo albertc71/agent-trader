@@ -548,6 +548,69 @@ test("desktop window drives every screen and control through its own engine", { 
   lock.release();
 });
 
+test("desktop filters narrow Orders, Signals and Risk, and Plans keeps its filters while both markets are closed overnight", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-filters-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixtures.portfolio.positions = [];
+  fixtures.plan.marketView = "Apple and Microsoft above Friday's highs";
+  fixtures.plan.stocks.MSFT = { ...fixtures.plan.stocks.AAPL, symbol: "MSFT", rating: "Overweight", invalidation: "Below 405" };
+  fixtures.plan.ratings.MSFT = "Overweight";
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+  const { page } = await launch(t, root, run.args);
+  await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
+
+  for (const [view, label, column] of [["Orders", "All orders", 2], ["Signals", "Chart checks", 2], ["Risk", "Risk gates", 3]] as const) {
+    await screen(page, view);
+    const stocks = page.getByRole("table", { name: label }).locator(`tbody td:nth-child(${column})`);
+    assert.deepEqual((await stocks.allInnerTexts()).sort(), ["AAPL", "MSFT"], label);
+    const filter = page.getByLabel(`${label} stock`, { exact: true });
+    await filter.selectOption("MSFT");
+    assert.deepEqual(await stocks.allInnerTexts(), ["MSFT"], label);
+    await filter.selectOption("");
+    assert.deepEqual((await stocks.allInnerTexts()).sort(), ["AAPL", "MSFT"], label);
+  }
+
+  await screen(page, "Plans");
+  const sessions = ["UK session stocks", "US session stocks"];
+  for (const label of sessions) {
+    await page.getByLabel(`${label} stock`).selectOption("MSFT");
+    await page.getByLabel(`${label} rating`).selectOption("Overweight");
+  }
+  // The recorded clock is fixed at engine startup. The palette restarts it with Plans still visible.
+  const restartAt = async (now: string) => {
+    fixtures.now = now;
+    fixtures.plan.date = now.slice(0, 10);
+    fixtures.plan.generatedAt = now;
+    fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+    await page.keyboard.press("Control+K");
+    await page.locator('[data-command="restart"] button').click();
+    await idle(page);
+  };
+  await restartAt("2026-12-08T00:01:00.000Z");
+  for (const market of ["uk", "us"]) {
+    const plan = page.getByTestId(`plan-${market}`);
+    await plan.getByText("No plan for today yet.").waitFor();
+    assert.equal(await plan.getByRole("combobox").count(), 0);
+    assert.equal(await plan.getByText("No rows match").isVisible(), false);
+  }
+  await screen(page, "Overview");
+  const line = await page.getByTestId("status-line").innerText();
+  assert.match(line, /Watching/);
+  assert.match(line, /London closed · New York closed/);
+  assert.match(line, /Next plan: UK, Tue 8 Dec 07:30/);
+
+  await screen(page, "Plans");
+  await restartAt("2026-12-08T14:10:00.000Z");
+  for (const label of sessions) {
+    const table = page.getByRole("table", { name: label });
+    await table.waitFor();
+    assert.equal(await page.getByLabel(`${label} stock`).inputValue(), "MSFT");
+    assert.equal(await page.getByLabel(`${label} rating`).inputValue(), "Overweight");
+    assert.deepEqual(await table.locator("tbody td:first-child").allInnerTexts(), ["MSFT"], label);
+  }
+});
+
 test("Flatten shows the resting buy's stock and order number on its Cancel row", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-cancel-"));
   const run = recordedRun(root);

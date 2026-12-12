@@ -17,9 +17,9 @@ import { openRiskStore } from '../risk/store.ts';
 import { createTradingService } from '../loop/service.ts';
 import { openLoopStore } from '../loop/store.ts';
 
-test('approved licensed-feed plan: an unready switched engine blocks model calls and buys but retries a pending close', async () => {
+test('approved licensed-feed plan: an unready engine retries a pending close, blocks calls and buys, and shows the wait and retry in Overview', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'feed-safety-'));
-  const now = Date.parse('2026-12-08T14:35:00Z');
+  let now = Date.parse('2026-12-08T14:35:00Z');
   const instrument = etoroKey(7078);
   let opens = 0, closes = 0, plans = 0, polls = 0;
   const broker: BrokerAdapter = {
@@ -45,8 +45,6 @@ test('approved licensed-feed plan: an unready switched engine blocks model calls
   const plannerStore = openPlannerStore(join(dir, 'planner.sqlite'));
   const loopStore = openLoopStore(join(dir, 'loop.sqlite'));
   const feedStore = openTiingoStore(':memory:');
-  const priceAt = feedStore.priceAt;
-  feedStore.priceAt = (symbol, at) => { assert.equal(closes, 1); return priceAt(symbol, at); };
   const binding = verifyDeploymentBinding(makeDeploymentBindingRecord('anthropic-api', 'personal', 'stand-in-key', 'Generated account proof'), 'stand-in-key');
   const service = createTradingService({ broker, riskStore, marketStore, journal, jevStore, plannerStore, loopStore,
     riskConfig: loadRiskConfig(), plannerConfig: { ...loadPlannerConfig(), mode: 'jev-only' },
@@ -58,9 +56,13 @@ test('approved licensed-feed plan: an unready switched engine blocks model calls
     runPlanner: async () => { plans++; throw new Error('unexpected planner call'); },
   });
   try {
-    assert.deepEqual(service.getState().plans.next, { market: 'us', at: null });
+    assert.deepEqual(service.getState().plans.next, { market: 'us', at: null, status: 'waiting' });
+    let reads = 0;
+    const priceAt = feedStore.priceAt;
+    feedStore.priceAt = (symbol, at) => { assert.equal(closes, 1); reads++; return priceAt(symbol, at); };
     loopStore.addPendingEarlyExit('2026-12-08', 'VOD.L', 9001, new Date(now).toISOString());
     await service.tick();
+    await service.flush();
     assert.equal(opens, 0);
     assert.equal(plans, 0);
     assert.equal(closes, 1);
@@ -70,9 +72,22 @@ test('approved licensed-feed plan: an unready switched engine blocks model calls
       result: { entryMatch: 0.9, invalidated: 0.05, model: 'recorded', inputTokens: 80, outputTokens: 5, costMicros: 3 } });
     assert.equal(jevStore.recentChartScreens(40).length, 1);
     assert.deepEqual(service.chartData().chartScreens, []);
+    const before = reads;
     const dashboard = service.getState();
+    assert.equal(reads, before, 'no feed snapshots while the catch-up retry is held');
+    assert.deepEqual(dashboard.plans.next, { market: 'us', at: '2026-12-08T14:40:00.000Z' });
     assert.equal(dashboard.plans.uk, null);
     assert.deepEqual(dashboard.jev.chartScreens, []);
+
+    // The in-window delay runs from the attempt, even if the feed read takes a minute.
+    now = Date.parse('2026-12-09T14:10:00Z');
+    feedStore.priceAt = (symbol, at) => { now = Date.parse('2026-12-09T14:11:00Z'); return priceAt(symbol, at); };
+    await service.tick();
+    await service.flush();
+    feedStore.priceAt = priceAt;
+    assert.deepEqual(service.getState().plans.next, { market: 'us', at: '2026-12-09T14:15:00.000Z' });
+    now = Date.parse('2026-12-09T14:15:00Z');
+    assert.deepEqual(service.getState().plans.next, { market: 'us', at: null, status: 'waiting' });
   } finally {
     await service.stop();
     for (const store of [feedStore, loopStore, plannerStore, jevStore, journal, marketStore, riskStore]) store.close();

@@ -715,10 +715,11 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Position-only edits can outlive the opening fill on screen. The position and subject indexes
   // also cover orders whose original lookup supplied no execution price.
+  const knownSymbol = "typeof(symbol) = 'text' AND symbol NOT IN ('', 'UNKNOWN') AND symbol NOT GLOB 'ID:*'";
   const symbolByFill = db.prepare(`SELECT json_extract(i.payload, '$.symbol') AS symbol
-    FROM fills f JOIN intents i ON i.id = f.intent_id WHERE f.position_id = ? AND f.kind = 'open' LIMIT 1`);
+    FROM fills f JOIN intents i ON i.id = f.intent_id WHERE f.position_id = ? AND f.kind = 'open' AND ${knownSymbol} LIMIT 1`);
   const symbolBySubject = db.prepare(`SELECT json_extract(payload, '$.symbol') AS symbol FROM intents
-    WHERE subject = ? AND json_extract(payload, '$.symbol') IS NOT NULL LIMIT 1`);
+    WHERE subject = ? AND ${knownSymbol} LIMIT 1`);
   function savedSymbol(positionId: number | null, instrument: InstrumentKey | null) {
     const saved = positionId === null ? null : symbolByFill.get(positionId)
       ?? symbolBySubject.get(`position:${positionId}`) ?? symbolBySubject.get(`position-stops:${positionId}`);

@@ -149,7 +149,7 @@ export interface DashboardState {
   aiPausedFor: string | null;
   markets: { uk: boolean; us: boolean };
   plans: {
-    next: ReturnType<typeof nextScheduledPlan> | null;
+    next: (ReturnType<typeof nextScheduledPlan> & { status?: 'waiting' | 'writing' }) | null;
     today: string;
     // Each scheduled plan's start, as the running planner config reads it, such as 09:00 New York.
     times: { uk: string; us: string };
@@ -541,6 +541,26 @@ export function createTradingService(options: TradingServiceOptions) {
       aheadFor && (() => aheadFor('us', londonDate(at), at))) : null;
   }
 
+  function feedPlanSnapshots(now: Date) {
+    const context = options.feedPlanning;
+    if (!context || !options.feedPolicy?.generation) return null;
+    const barEnd = new Date(Math.floor(now.getTime() / 300_000) * 300_000);
+    const snapshots = stocks.filter(stock => stock.market === 'US')
+      .map(stock => buildFeedSnapshot(context.store, stock.symbol, now, barEnd, false, marketStore));
+    return snapshots.length && snapshots.every(snapshot => snapshot.planningReady) ? snapshots : null;
+  }
+
+  function nextPlan(plans: PlannerStore, now: Date, licensed: boolean): DashboardState['plans']['next'] {
+    const writing = plannerInFlight.keys().next().value;
+    if (writing) return { market: writing, at: null, status: 'writing' };
+    const retries = [scheduledEndedMs.us, licensed ? feedPlanAttemptMs : scheduledEndedMs.uk]
+      .map(ms => ms + CATCH_UP_RETRY_MS).filter(ms => ms > now.getTime());
+    const next = nextScheduledPlan(plans, plannerConfig, now, {
+      decisionAhead: aheadFor, feed: licensed ? feedDue : undefined, ready: readyForPlan, retries,
+    });
+    return licensed && next.at === null && !feedPlanSnapshots(now) ? { ...next, status: 'waiting' } : next;
+  }
+
   // entryOf, when given, is read again on the clock the planner starts at: building its snapshots takes
   // time, and a plan admitted just before its catch-up cutoff or its last decision would otherwise start
   // after it. It names whether the plan then starts in its window or as a catch-up, or not at all.
@@ -585,14 +605,12 @@ export function createTradingService(options: TradingServiceOptions) {
 
   async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: EntryOf) {
     const now = nowDate();
-    const marketStocks = stocks.filter(s => (market === 'uk' ? s.market === 'UK' : s.market === 'US'));
     if (options.feedPolicy?.source === 'tiingo') {
       const context = options.feedPlanning;
       const generation = options.feedPolicy.generation;
-      if (market !== 'us' || !context || !generation || !marketStocks.length) return null;
-      const barEnd = new Date(Math.floor(now.getTime() / 300_000) * 300_000);
-      const feedSnapshots = marketStocks.map(stock => buildFeedSnapshot(context.store, stock.symbol, now, barEnd, false, marketStore));
-      if (feedSnapshots.some(snapshot => !snapshot.planningReady)) return null;
+      if (market !== 'us' || !context || !generation) return null;
+      const feedSnapshots = feedPlanSnapshots(now);
+      if (!feedSnapshots) return null;
       const clock = plannerClock(market, stillDue);
       if (!clock) return null;
       try {
@@ -608,6 +626,7 @@ export function createTradingService(options: TradingServiceOptions) {
         return null;
       }
     }
+    const marketStocks = stocks.filter(s => (market === 'uk' ? s.market === 'UK' : s.market === 'US'));
     const snapshots = marketStocks.map(s => buildSnapshot(marketStore, s, now));
     const clock = plannerClock(market, stillDue);
     if (!clock) return null;
@@ -1698,7 +1717,7 @@ export function createTradingService(options: TradingServiceOptions) {
       aiPausedFor: paused,
       markets: { uk: inRegularHours('UK', at), us: inRegularHours('US', at) },
       plans: {
-        next: !paused && plans ? nextScheduledPlan(plans, plannerConfig, now, { decisionAhead: aheadFor, feed: licensed ? feedDue : undefined, ready: readyForPlan }) : null,
+        next: !paused && plans ? nextPlan(plans, now, licensed) : null,
         today,
         times: { uk: planningTime(plannerConfig.schedule, 'UK'), us: planningTime(plannerConfig.schedule, 'US') },
         uk: licensed ? null : plannerStore.latestPlan(today, 'uk'),

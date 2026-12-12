@@ -101,24 +101,29 @@ export function nextScheduledPlan(
   store: Pick<PlannerStore, 'hasScheduledPlan'>,
   config: PlannerConfig,
   now: Date,
-  { decisionAhead, feed, ready }: {
+  { decisionAhead, feed, ready, retries = [] }: {
     decisionAhead?: DecisionAhead;
     feed?: (at: Date) => 'window' | 'catch-up' | null;
     ready?: (market: 'uk' | 'us', catchUp: boolean, at: Date) => boolean;
+    retries?: number[];
   } = {},
 ): { market: 'uk' | 'us'; at: string | null } {
-  if (feed) {
-    const state = feed(now);
-    if (state && (!ready || ready('us', state === 'catch-up', now))) return { market: 'us', at: null };
-  } else {
-    const due = scheduledPlansDue(store, config, now, decisionAhead).find(p => !ready || ready(p.market, p.catchUp, now));
-    if (due) return { market: due.market, at: null };
+  function dueAt(at: Date, includeCatchUp: boolean) {
+    if (feed) {
+      const state = feed(at);
+      return state && (includeCatchUp || state === 'window') && (!ready || ready('us', state === 'catch-up', at)) ? 'us' : null;
+    }
+    return scheduledPlansDue(store, config, at, decisionAhead)
+      .find(p => (includeCatchUp || !p.catchUp) && (!ready || ready(p.market, p.catchUp, at)))?.market;
   }
+  const due = dueAt(now, true);
+  if (due) return { market: due, at: null };
 
   const { schedule } = config;
   for (let from = now.getTime(); ; from += WEEK_MS) {
     // A window can straddle a change of saved-plan date or, on the licensed feed, of exchange date.
     const candidates = new Set(windowStarts('Europe/London', 0, from, true));
+    for (const retry of retries) candidates.add(retry);
     if (feed) for (const ms of windowStarts('America/New_York', 0, from, true)) candidates.add(ms);
     for (const [market, key] of markets) {
       if (feed && key === 'uk') continue;
@@ -128,12 +133,8 @@ export function nextScheduledPlan(
     for (const ms of [...candidates].sort((a, b) => a - b)) {
       if (ms <= from || ms > from + WEEK_MS) continue;
       const at = new Date(ms);
-      if (feed) {
-        if (feed(at) === 'window') return { market: 'us', at: at.toISOString() };
-      } else {
-        const due = scheduledPlansDue(store, config, at).find(plan => !plan.catchUp);
-        if (due) return { market: due.market, at: at.toISOString() };
-      }
+      const market = dueAt(at, retries.includes(ms));
+      if (market) return { market, at: at.toISOString() };
     }
   }
 }
