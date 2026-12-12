@@ -1,21 +1,80 @@
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+// What the engine watchdog keeps and shows on this computer: its log and the HALT file in the engine's
+// data folder, the London day and sessions it watches in, and the notification of a restart.
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
+import { localTime } from '../market/indicators.ts';
+import { inRegularHours } from '../market/sessions.ts';
+import { WATCHLIST } from '../watchlist.ts';
+import { MISSING_AFTER_MS, RESTART_LIMIT } from './supervisor.ts';
+
+const MARKETS = [...new Set(WATCHLIST.map(stock => stock.market))];
+
+export function londonDay(at: number): string {
+  return localTime(new Date(at), 'Europe/London').date;
+}
+
+// Whether one of the markets the engine trades is in its regular session, holidays and early closes included.
+export function inEngineSession(at: number): boolean {
+  const iso = new Date(at).toISOString();
+  return MARKETS.some(market => inRegularHours(market, iso));
+}
 
 export function watchdogFiles(dataDir: string) {
-  mkdirSync(dataDir, { recursive: true });
   return {
-    log(message: string): void {
-      appendFileSync(join(dataDir, 'watchdog.log'), `${new Date().toISOString()} ${message}\n`);
+    logPath: join(dataDir, 'watchdog.log'),
+    haltPath: join(dataDir, 'HALT'),
+    // The engine makes its data folder; a line from before it has is not kept, so a refused start leaves no folder behind.
+    log(line: string): void {
+      try {
+        appendFileSync(join(dataDir, 'watchdog.log'), `${new Date().toISOString()} ${line}\n`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
     },
-    halt(): void {
-      writeFileSync(join(dataDir, 'HALT'), 'Watchdog restart limit reached.\n', { flag: 'a' });
+    // A HALT file already there is left as it is: whoever switched it on keeps their reason.
+    halt(reason: string): void {
+      try {
+        writeFileSync(join(dataDir, 'HALT'), `HALT switched on at ${new Date().toISOString()}: ${reason}.\n`, { flag: 'wx' });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
     },
   };
 }
 
-export function notifyWindows(environment: 'demo' | 'real', onError: (message: string) => void): void {
-  if (process.platform !== 'win32') return;
-  const script = `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; $xml = [Windows.Data.Xml.Dom.XmlDocument]::new(); $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>agent-trader</text><text>The ${environment === 'real' ? 'Real' : 'Demo'} engine stopped responding and is restarting.</text></binding></visual></toast>'); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('agent-trader').Show([Windows.UI.Notifications.ToastNotification]::new($xml))`;
-  execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true }, error => { if (error) onError(`Windows notification failed: ${error.message}`); });
+export function restartNotice(label: string, restart: number, halted: boolean): { title: string; body: string } {
+  const silence = `No heartbeat for ${MISSING_AFTER_MS / 60_000} minutes.`;
+  return {
+    title: `agent-trader ${label} engine restarting`,
+    body: halted
+      ? `${silence} Restart ${restart} of ${RESTART_LIMIT} within an hour: HALT is now on and the engine is not restarted again.`
+      : `${silence} Restart ${restart} of ${RESTART_LIMIT} within an hour, on the same account, data folder and port.`,
+  };
+}
+
+// PowerShell's own app id: Windows shows a toast only for an app id registered with the Start menu, and
+// npm start has none of its own.
+const POWERSHELL_APP_ID = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';
+
+const xml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+
+// A Windows toast on Windows and the desktop's notification service on Linux; elsewhere the log line is
+// all there is. Each answers its failure to onError rather than holding the restart.
+export function notifyRestart(notice: { title: string; body: string }, onError: (message: string) => void, platform: NodeJS.Platform = process.platform): void {
+  const done = (error: Error | null) => { if (error) onError(`The restart notification failed: ${error.message}`); };
+  if (platform === 'win32') {
+    const toast = `<toast><visual><binding template="ToastGeneric"><text>${xml(notice.title)}</text><text>${xml(notice.body)}</text></binding></visual></toast>`;
+    // The toast's text is passed in the environment, so nothing in it is read as PowerShell.
+    const script = [
+      '[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null',
+      '[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null',
+      '$xml = [Windows.Data.Xml.Dom.XmlDocument]::new()',
+      '$xml.LoadXml($env:AGENT_TRADER_TOAST)',
+      `[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${POWERSHELL_APP_ID}').Show([Windows.UI.Notifications.ToastNotification]::new($xml))`,
+    ].join('; ');
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, env: { ...process.env, AGENT_TRADER_TOAST: toast } }, done);
+  } else if (platform === 'linux') {
+    execFile('notify-send', ['--app-name=agent-trader', '--urgency=critical', notice.title, notice.body], done);
+  }
 }

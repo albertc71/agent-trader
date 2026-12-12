@@ -11,7 +11,7 @@ import { createDashboardServer } from "../../src/loop/dashboard.ts";
 import { waitAtRestartGate } from "./restart-gate.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
-import { inRegularHours } from "../../src/market/sessions.ts";
+import { beatEvery, type EngineMessage } from "../../src/watchdog/messages.ts";
 
 type Message = { id: number; name: string; input: unknown };
 
@@ -60,6 +60,10 @@ let haltOnStart = false;
 // The Real engine's first orders are approved on its local dashboard, which checks each answer's
 // Origin, CSRF token and single-use approval token; the panel only links to it.
 let approvals: { url: string; close(): Promise<void> } | null = null;
+// The engine's clock, the recording's on recorded answers, which the heartbeat carries to the watchdog in
+// the main process; it stays the last engine's while a restart has none running.
+let clock: () => number = Date.now;
+const tell = (message: EngineMessage) => process.parentPort.postMessage(message);
 
 async function serveApprovals(next: Runtime): Promise<void> {
   if (environment !== "real") return;
@@ -79,12 +83,14 @@ function boot(): Promise<void> {
         throw error;
       }
       runtime = next;
+      clock = next.now;
       refused = null;
       startedAt = new Date().toISOString();
       if (haltOnStart) {
         runtime.service.setKillSwitch(true, "desktop");
         haltOnStart = false;
       }
+      tell({ type: "ready", at: clock(), dataDir: path.resolve(dataDir), label: ENVIRONMENT_DEFAULTS[environment].label });
       // The loop runs on its own timers once its first reconcile and tick finish; requests answer meanwhile.
       runtime.service.start().catch((error: unknown) => { refused = error instanceof Error ? error.message : String(error) });
     } catch (error) {
@@ -263,19 +269,8 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   },
 };
 
-void boot().then(() => { if (runtime) process.parentPort.postMessage({ type: "ready" }); });
-let lastReportedTick: string | null = null;
-const heartbeat = setInterval(() => {
-  if (!runtime) return;
-  const now = new Date().toISOString();
-  const tick = runtime.service.getState().status.lastTickAt;
-  const inSession = inRegularHours("UK", now) || inRegularHours("US", now);
-  if (!inSession || (tick !== null && tick !== lastReportedTick)) {
-    lastReportedTick = tick;
-    process.parentPort.postMessage({ type: "heartbeat" });
-  }
-}, 30_000);
-heartbeat.unref();
+beatEvery(tell, () => clock());
+void boot();
 
 // Requests are awaited so a slow tick does not hold the others, such as HALT.
 process.parentPort.on("message", async ({ data }: { data: Message }) => {

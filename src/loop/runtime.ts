@@ -15,7 +15,7 @@ import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory
 import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import type { BrokerAdapter } from '../broker/adapter.ts';
-import type { Clock } from '../broker/budget.ts';
+import { systemClock, type Clock } from '../broker/budget.ts';
 import { readProvenance } from '../provenance.ts';
 import { createJevClient, createJevScreener } from '../jev/client.ts';
 import type { JevScreener } from '../jev/client.ts';
@@ -342,6 +342,8 @@ export async function createRuntime(options: RuntimeOptions) {
       lock,
       environment,
       haltFile: join(dataDir, 'HALT'),
+      // The engine's clock in milliseconds: the recording's on recorded answers, else the computer's.
+      now: (): number => (customClock ?? systemClock).now(),
       // Stops the loop, waits for every tick, reconcile and planner call already running, then closes
       // the stores and lets the lock go, in that order, so no write lands after its store closed.
       close(): Promise<void> {

@@ -1,12 +1,14 @@
-// Starts agent-trader as one foreground service on 127.0.0.1: scheduler, eToro and news pollers,
-// Jev lane, planner, strategy rules, sizer, risk engine, broker adapter, SQLite journal, minute
-// reconciliation, and the local dashboard. Nothing starts at sign-in or runs in the background.
+// The engine npm start runs, as one foreground process on 127.0.0.1: scheduler, eToro and news
+// pollers, Jev lane, planner, strategy rules, sizer, risk engine, broker adapter, SQLite journal,
+// minute reconciliation, and the local dashboard. scripts/start.ts starts it and restarts it when its
+// heartbeat goes missing; it also runs on its own, with the same arguments, and then nothing watches it.
 // --env picks the account for the whole run: demo, the default, or real, which keeps its own data
 // folder (data-real), port (3001), risk config (config/risk-real.json) and eToro keys. A Real engine
 // reads the account and asks eToro's costs, but places, cancels, closes and edits no order unless it
 // is started with --arm-real-orders, which the pilot gives only after eToro has said yes.
 // --real-lock-port moves a recorded Real run's computer-wide lock off its fixed port, so test runs
 // that start this script side by side do not refuse each other; a live Real or Demo start refuses it.
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createDashboardServer } from '../src/loop/dashboard.ts';
 import { assertFixturesDataDir, createRuntime, EngineLockedError, launchLockPort } from '../src/loop/runtime.ts';
@@ -16,14 +18,20 @@ import { DEFAULT_CONFIG_PATH } from '../src/risk/config.ts';
 import { DEFAULT_REAL_CONFIG_PATH } from '../src/real/config.ts';
 import { ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, parseEnvironment } from '../src/environment.ts';
 import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
-import { inRegularHours } from '../src/market/sessions.ts';
+import { beatEvery, type EngineMessage } from '../src/watchdog/messages.ts';
 
-let parentGone = false;
-let disconnectShutdown: (() => void) | null = null;
-process.on('disconnect', () => {
-  parentGone = true;
-  disconnectShutdown?.();
-});
+const tell = (message: EngineMessage) => { if (process.connected) process.send!(message); };
+
+// The launcher's stop, or its channel closing because the launcher is gone, can come while the engine
+// is still starting; it is kept and acted on once there is an engine to stop.
+let stopAsked: string | null = null;
+let stopNow: ((reason: string) => void) | null = null;
+const askStop = (reason: string) => {
+  stopAsked ??= reason;
+  stopNow?.(reason);
+};
+process.on('message', message => { if (message === 'shutdown') askStop('launcher'); });
+process.on('disconnect', () => askStop('launcher gone'));
 
 const { values } = parseArgs({
   options: {
@@ -85,39 +93,31 @@ console.log(`Kill switch off code for this run: ${dashboard.offCode}`);
 if (environment === 'real') console.log(values['arm-real-orders'] ? 'Real order writes are ARMED for this run' : 'Real order writes are held: this run reads the account and places no order');
 
 let stopping = false;
-async function shutdown(signal: string) {
-  if (stopping) {
-    console.log(`Force exiting (${signal})...`);
-    process.exit(1);
-  }
+async function shutdown(reason: string) {
   stopping = true;
-  console.log(`Stopping agent-trader (${signal})...`);
+  console.log(`Stopping agent-trader (${reason})...`);
   await service.stop();
   await dashboard.close();
   await runtime.close();
 }
 
-disconnectShutdown = () => { void shutdown('launcher disconnected').finally(() => process.exit(0)); };
-if (parentGone) {
-  await shutdown('launcher disconnected');
-  process.exit(0);
-}
-process.on('SIGINT', () => { shutdown('SIGINT').finally(() => process.exit(0)); });
-process.on('SIGTERM', () => { shutdown('SIGTERM').finally(() => process.exit(0)); });
-process.on('message', message => {
-  if (message === 'shutdown') void shutdown('launcher').finally(() => process.exit(0));
-});
-
-let lastReportedTick: string | null = null;
-const heartbeat = setInterval(() => {
-  const now = new Date().toISOString();
-  const tick = service.getState().status.lastTickAt;
-  const inSession = inRegularHours('UK', now) || inRegularHours('US', now);
-  if (!inSession || (tick !== null && tick !== lastReportedTick)) {
-    lastReportedTick = tick;
-    process.send?.({ type: 'heartbeat' });
+// A second Ctrl+C or SIGTERM forces the exit; the launcher's stop never does, however often it comes.
+function onSignal(signal: string) {
+  if (stopping) {
+    console.log(`Force exiting (${signal})...`);
+    process.exit(1);
   }
-}, 30_000);
-heartbeat.unref();
-process.send?.({ type: 'ready', port: address.port });
-await service.start();
+  tell({ type: 'stopping' });
+  shutdown(signal).finally(() => process.exit(0));
+}
+process.on('SIGINT', () => onSignal('SIGINT'));
+process.on('SIGTERM', () => onSignal('SIGTERM'));
+stopNow = reason => {
+  if (!stopping) shutdown(reason).finally(() => process.exit(0));
+};
+if (stopAsked !== null) stopNow(stopAsked);
+else {
+  tell({ type: 'ready', at: runtime.now(), dataDir: resolve(dataDir), label: defaults.label, port: address.port });
+  beatEvery(tell, runtime.now);
+  await service.start();
+}

@@ -1,47 +1,33 @@
-import { resolve } from 'node:path';
+// Starts agent-trader as one foreground service on 127.0.0.1, with the arguments scripts/start-engine.ts
+// takes, and watches it: during the engine's sessions, when its heartbeat is missing for two minutes,
+// it shows a notification and starts the engine again on the same account, data folder and port, and
+// on the third restart within an hour it switches HALT on first and restarts it no more. It restarts
+// only an engine started on the current London day, and never one stopped on purpose. Nothing starts
+// at sign-in or runs in the background.
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
-import { ENVIRONMENT_DEFAULTS, parseEnvironment } from '../src/environment.ts';
-import { assertFixturesDataDir } from '../src/loop/runtime.ts';
-import { inRegularHours } from '../src/market/sessions.ts';
-import { localTime } from '../src/market/indicators.ts';
 import { createLauncher } from '../src/watchdog/launcher.ts';
-import { notifyWindows, watchdogFiles } from '../src/watchdog/local.ts';
+import { CHECK_EVERY_MS } from '../src/watchdog/supervisor.ts';
 
-const args = process.argv.slice(2);
-const { values } = parseArgs({ args, strict: false, options: { env: { type: 'string' }, data: { type: 'string' }, fixtures: { type: 'string' } } });
-const environment = parseEnvironment(values.env as string | undefined);
-const defaultData = ENVIRONMENT_DEFAULTS[environment].dataDir;
-const data = resolve(typeof values.data === 'string' ? values.data : defaultData);
-assertFixturesDataDir(data, resolve(defaultData), typeof values.fixtures === 'string' ? values.fixtures : undefined);
-const files = watchdogFiles(data);
-let ready = false;
-let stopping = false;
 const launcher = createLauncher({
-  program: fileURLToPath(new URL('./start-engine.ts', import.meta.url)), args, cwd: process.cwd(), inheritOutput: true,
-  now: Date.now,
-  day: now => localTime(new Date(now).toISOString(), 'Europe/London').date,
-  inSession: now => { const at = new Date(now).toISOString(); return inRegularHours('UK', at) || inRegularHours('US', at); },
-  log: files.log, halt: files.halt, alert: () => notifyWindows(environment, files.log),
-  onMessage: value => {
-    const message = value as { type?: unknown; port?: unknown } | null;
-    if (message?.type !== 'ready' || typeof message.port !== 'number') return;
-    ready = true;
-    for (let index = args.length - 1; index >= 0; index--) {
-      if (args[index] === '--port') args.splice(index, 2);
-      else if (args[index].startsWith('--port=')) args.splice(index, 1);
-    }
-    args.push('--port', String(message.port));
+  program: fileURLToPath(new URL('./start-engine.ts', import.meta.url)),
+  args: process.argv.slice(2),
+  echo: line => console.log(`watchdog: ${line}`),
+  onGone(code) {
+    clearInterval(checks);
+    process.exitCode = code ?? 1;
   },
-  onExit: () => { if (!ready && !stopping) { process.exitCode = 1; void shutdown(); } },
 });
+const checks = setInterval(() => {
+  launcher.check().catch((error: unknown) => console.error(`watchdog: the check failed: ${error instanceof Error ? error.message : String(error)}`));
+}, CHECK_EVERY_MS);
 launcher.start();
-const timer = setInterval(() => { void launcher.check().catch(error => files.log(`Watchdog check failed: ${String(error)}`)); }, 30_000);
-async function shutdown() {
-  if (stopping) return;
-  stopping = true;
-  clearInterval(timer);
-  await launcher.stop();
-}
-process.on('SIGINT', () => { void shutdown(); });
-process.on('SIGTERM', () => { void shutdown(); });
+
+// Ctrl+C reaches the engine too; the engine's own second Ctrl+C forces its exit, and so does a second
+// stop sent to this process alone.
+let stops = 0;
+const stop = () => {
+  if (stops++ === 0) launcher.stop();
+  else launcher.forceStop();
+};
+process.on('SIGINT', stop);
+process.on('SIGTERM', stop);
