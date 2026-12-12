@@ -337,7 +337,8 @@ test('Spec catch-up: under a cron decision schedule a US catch-up starts while a
 
 // Intent (the missed-plan fix, cron rule, read as the planner starts): a catch-up admitted a moment before
 // the schedule's last decision, whose snapshots finish at that decision, starts no plan, though the session
-// cutoff (20:30 London) is still ahead; admitted the same way with the fire a minute further off, it starts.
+// cutoff (20:30 London) is still ahead; admitted the same way with snapshots finishing 15 seconds before the
+// same 20:00 fire, it starts.
 test('Spec catch-up: under a cron decision schedule a US catch-up admitted before the last fire starts no plan when its snapshots reach that fire', async () => {
   const usRunsFrom = async (builtAt: string) => {
     const state = { nowMs: Date.parse('2026-12-09T19:59:30.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
