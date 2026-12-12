@@ -8,6 +8,7 @@ import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { answerPlannerTimeUpdate, plannerTimeUpdateOffered, readRouteSettings, saveRouteSettings, type PlannerTimeAnswer, type RouteEdit } from "../../src/loop/route-settings.ts";
 import { planningTime } from "../../src/planner/scheduler.ts";
 import { createDashboardServer } from "../../src/loop/dashboard.ts";
+import { waitAtRestartGate } from "./restart-gate.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
 
@@ -102,6 +103,7 @@ async function shutdown(): Promise<void> {
   const closingApprovals = approvals;
   approvals = null;
   try {
+    if (options.fixturesPath && closingRuntime) await waitAtRestartGate(dataDir);
     await closingApprovals?.close();
     await closingRuntime?.close();
   } finally {

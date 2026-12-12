@@ -1,6 +1,6 @@
 // Builds the trading service the way npm start and the desktop app both run it: one engine lock per
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { claimStores } from '../environment.ts';
@@ -173,7 +173,7 @@ export async function createRuntime(options: RuntimeOptions) {
     let plannerStoreRef: PlannerStore | null = null;
 
     if (fixturesPath) {
-      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment, dataDir);
+      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment);
       ({ broker, finnhub, edgar, jevScreener } = recorded);
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
@@ -346,22 +346,8 @@ export async function createRuntime(options: RuntimeOptions) {
 
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>;
 
-// The files by which a test holds a recorded run's eToro portfolio answer, in the data folder the run is
-// started with, which the desktop journey makes in its own scratch folder: while `hold` exists every
-// portfolio read waits, and the first read held creates `waiting`. Reconcile rounds read the portfolio as
-// ticks do, so `waiting` says that some read is held, not which.
-export function portfolioHoldFiles(dataDir: string) {
-  return { hold: join(dataDir, 'portfolio-hold'), waiting: join(dataDir, 'portfolio-hold.waiting') };
-}
-
-// A hold its test never lets go of, as when the test is stopped midway, fails the read here, so the run's
-// close, which waits for the tick in flight, still ends. Longer than every wait the desktop journey makes
-// while it holds a read, so it never ends a hold a test still keeps.
-const PORTFOLIO_HOLD_LIMIT_MS = 300_000;
-
 // Recorded eToro, news and Jev answers for a run that sends nothing, read from a --fixtures file.
-// dataDir is the run's data folder; without it portfolioHold holds nothing.
-export function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment, dataDir?: string) {
+export function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment) {
   const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
   const clock: Clock = { now: () => fixedNowMs, sleep: async () => {} };
   // Recorded eToro lookup answers, keyed by order number, go through the same parsers as live ones.
@@ -385,22 +371,6 @@ export function recordedParts(fx: Record<string, any>, plannerStore: () => Plann
       // portfolioDelayMs answers as slowly as a real eToro call can, so a tick can still be running
       // when something else happens, such as a restart.
       if (Number.isInteger(fx.portfolioDelayMs)) await new Promise(resolve => setTimeout(resolve, fx.portfolioDelayMs));
-      // portfolioHold lets a test, not a clock, decide when a read in flight ends (portfolioHoldFiles).
-      if (fx.portfolioHold === true && dataDir !== undefined) {
-        const { hold, waiting } = portfolioHoldFiles(dataDir);
-        if (existsSync(hold)) {
-          try {
-            writeFileSync(waiting, '', { flag: 'wx' });
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
-          }
-          const giveUpAt = Date.now() + PORTFOLIO_HOLD_LIMIT_MS;
-          while (existsSync(hold)) {
-            if (Date.now() > giveUpAt) throw new Error(`The recorded portfolio answer was held for more than ${PORTFOLIO_HOLD_LIMIT_MS / 1000} s`);
-            await new Promise(resolve => setTimeout(resolve, 50));
-          }
-        }
-      }
       return { ...fx.portfolio, positions: (fx.portfolio?.positions ?? []).map((p: Record<string, any>) => ({ ...p, instrument: keyOf(p) })) };
     },
     async eligibility(symbols: readonly string[]) {

@@ -20,7 +20,8 @@ import { fileURLToPath } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
-import { acquireEngineLock, portfolioHoldFiles } from "../../src/loop/runtime.ts";
+import { acquireEngineLock } from "../../src/loop/runtime.ts";
+import { restartGateFiles } from "../src/restart-gate.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repo = path.resolve(desktop, "..");
@@ -70,9 +71,6 @@ function recordedRun(root: string) {
   ];
   const fixtures = {
     now,
-    // While the data folder's hold file exists, eToro's portfolio answer waits, so a tick reading it stays
-    // in flight until the test deletes the file.
-    portfolioHold: true,
     portfolio: { cashCents: 1_000_000, heldOrders: [], positions: [{ positionId: 3384520392, instrumentId: 1002, units: 2, openRate: 410, stopLossRate: 389.5, takeProfitRate: 451, currentPrice: 415 }] },
     eligibility: { AAPL: eligible("AAPL", 1001), MSFT: eligible("MSFT", 1002) },
     search: {
@@ -449,30 +447,15 @@ test("desktop window drives every screen and control through its own engine", { 
   const enginePid = (await state(page)).engine.pid;
   // While the restart runs, every other control waits, but HALT stays one click away, and pressing it
   // then leaves the restarted engine halted (the approved plan's one-click HALT).
-  // A restart with nothing in flight can be over before the window shows it, so a tick is held in flight,
-  // as one the loop's own timer starts can be: the old engine closes only once that tick ends. The tick is
-  // let go only after the closing engine has saved HALT, so a HALT the panel holds back until the restart
-  // answers fails here rather than reaching only the new engine.
-  const { hold, waiting } = portfolioHoldFiles(run.data);
-  fs.writeFileSync(hold, "");
+  // A restart can be over before the window shows it, so the test holds it where the old engine is set
+  // aside with its stores still open and the new one has not started, and lets it go only once the closing
+  // engine has saved HALT. A HALT the panel holds back until the restart answers, or one only the new
+  // engine is given, fails here.
+  const gate = restartGateFiles(run.data);
+  fs.writeFileSync(gate.hold, "");
   try {
-    // A held read alone does not show a held tick: the reconciler's rounds read the portfolio too, and a
-    // tick asked for while the loop's own tick runs joins that tick, which may be past its read already.
-    // So the test asks for a tick of its own whenever its last one has ended, and goes on once a read is
-    // held while that tick still runs.
-    await until("a tick of the test's own to run while the portfolio answer is held", Date.now() + 30_000, async () => {
-      const readHeld = fs.existsSync(waiting);
-      const tickRunning = await page.evaluate(() => {
-        const panel = window as any;
-        if (panel.heldTick?.running) return true;
-        const tick = { running: true };
-        panel.heldTick = tick;
-        panel.traderRequest("trader.tick").catch(() => undefined).finally(() => { tick.running = false; });
-        return false;
-      });
-      return readHeld && tickRunning;
-    });
     await page.click("#engine-restart");
+    await until("the restart to stop with the old engine closing", Date.now() + 30_000, () => fs.existsSync(gate.closing));
     await page.locator("#app[aria-busy=true]").waitFor();
     const during = await page.evaluate(() => {
       const disabled = (selector: string) => (document.querySelector(selector) as HTMLButtonElement).disabled;
@@ -482,7 +465,7 @@ test("desktop window drives every screen and control through its own engine", { 
     await page.click("#halt");
     await until("HALT to reach the closing engine", Date.now() + 30_000, () => savedKillSwitch(run.data).on);
   } finally {
-    fs.rmSync(hold, { force: true });
+    fs.rmSync(gate.hold, { force: true });
   }
   await idle(page);
   await page.locator("#halt-banner").waitFor();
