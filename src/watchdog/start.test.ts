@@ -87,7 +87,12 @@ test('Ctrl+C stops npm start and its engine once, gracefully, and the watchdog w
   assert.doesNotMatch(run.output(), /Force exiting/);
   // The engine let its lock go itself, which a forced exit does not.
   assert.equal(existsSync(join(run.data, 'engine.lock.pid')), false);
-  assert.match(run.log(), /Stopped on purpose; the watchdog stops\.\n/);
+  // npm start and its engine each get the Ctrl+C, and either one's copy can reach the watchdog first, so
+  // its line is npm start's stop or the engine's word that it is stopping. Either way the watchdog stops
+  // once, at the Ctrl+C, not at the engine's exit: an engine stuck while stopping would be started again.
+  const stop = /(Stopped on purpose; the watchdog stops\.|The engine is stopping on purpose; the watchdog stops with it\.)\n/g;
+  assert.equal(run.log().match(stop)?.length, 1, run.log());
+  assert.match(run.log(), new RegExp(`${stop.source}$`));
 });
 
 test('a Ctrl+C reaching the engine while the launcher\'s stop of it is under way does not force it', { skip: !posix && 'Ctrl+C reaches a process group on POSIX' }, async t => {
