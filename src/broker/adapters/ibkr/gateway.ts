@@ -31,7 +31,7 @@ export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitte
 // executions behind the units, trusted ones that Gateway no longer lists included.
 export interface IbPlaceExpectation {
   lot: {
-    orders: readonly { clientId: number; orderId: number; permId: number; filled: number; protective: boolean }[];
+    orders: readonly { clientId: number; orderId: number; permId: number; filled: number }[];
     executions: readonly { execId: string; clientId: number; orderId: number; side: 'BOT' | 'SLD'; shares: number }[];
     units: number;
   };

@@ -48,20 +48,25 @@ export function createGatewayStandIn(script: {
     async place(contract, orders, expect) {
       if (script.placeFails) { calls.push('place'); throw script.placeFails; }
       // The lot as the gateway holds it right now: a sale sized to an older reading of it is refused here, at dispatch.
-      // The protective orders have to be ended still, and every order of the lot has to carry the fill count that was
-      // checked, so a status that moved without an execution is caught; the units come from the executions the caller
-      // validated together with the ones the gateway lists now, each execution id counted once.
+      // Every row that names an order of the lot, by its pair or its permanent id, open or completed, has to agree
+      // with what was checked and has to be ended, so one cancelled row cannot hide another that works or filled.
+      // Each execution the gateway lists for the lot has to be the one that was validated, and no other, so a
+      // different row under the same id, or a new one, is a refusal and never a replacement.
       if (expect) {
-        const stale = (why: string) => { calls.push('place-refused'); throw new NotSentError(`The lot changed after the sale was sized: ${why}`); };
+        const stale = (why: string): never => { calls.push('place-refused'); throw new NotSentError(`The lot changed after the sale was sized: ${why}`); };
+        const ended = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'];
         for (const order of expect.lot.orders) {
-          const row = state.statuses.find(item => item.clientId === order.clientId && item.orderId === order.orderId) ?? state.completed.find(item => item.permId === order.permId);
-          if (!row || row.permId !== order.permId || row.filled !== order.filled) stale('an order of the lot reports another fill');
-          else if (order.protective && !['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'].includes(row.status)) stale('a protective order is working again');
+          const rows = [...state.statuses, ...state.completed].filter(item => (item.clientId === order.clientId && item.orderId === order.orderId) || item.permId === order.permId);
+          if (rows.length === 0 || rows.some(row => row.permId !== order.permId || row.filled !== order.filled)) stale('an order of the lot reports another fill');
+          if (rows.some(row => !ended.includes(row.status))) stale('an order of the lot is working again');
         }
-        const own = new Map<string, { side: 'BOT' | 'SLD'; shares: number }>();
-        for (const item of expect.lot.executions) own.set(item.execId, item);
-        for (const item of state.executions) if (expect.lot.orders.some(order => order.clientId === item.clientId && order.orderId === item.orderId)) own.set(item.execId, item);
-        const left = [...own.values()].reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
+        const checked = new Map(expect.lot.executions.map(item => [item.execId, item]));
+        const ofLot = (item: IbExecution) => expect.lot.orders.some(order => (order.clientId === item.clientId && order.orderId === item.orderId) || order.permId === item.permId);
+        for (const item of state.executions) {
+          const known = checked.get(item.execId);
+          if (known ? known.clientId !== item.clientId || known.orderId !== item.orderId || known.side !== item.side || known.shares !== item.shares : ofLot(item)) stale('an execution of the lot differs from the one checked');
+        }
+        const left = expect.lot.executions.reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
         if (left !== expect.lot.units) stale('the lot holds other units');
       }
       placed.push({ contract, orders: [...orders] });

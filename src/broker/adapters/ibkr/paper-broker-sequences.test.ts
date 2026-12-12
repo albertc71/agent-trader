@@ -16,9 +16,10 @@ import { ibkrKey } from './venue.ts';
 const ACCOUNT = 'DU1234567';
 const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART' };
 const order: OpenOrder = { symbol: 'AAPL', instrument: ibkrKey(265598), units: 4, limitRate: 238.5, stopLossRate: 233.74, takeProfitRate: 248.05 };
-// lateFill: the stop reports a partial fill before its execution is listed; deliver lists it. closeTwice: two
+// lateFill: the stop reports a partial fill before its execution is listed; deliver lists it. lateRow: a row
+// reporting the stop working again appears after the last read, at the moment the sale is dispatched. closeTwice: two
 // closes started together. restart reopens the journal file, so reservations and intents come back from disk.
-const EVENTS = ['disconnect', 'confirm', 'stopFill', 'lateFill', 'deliver', 'restart', 'close', 'closeTwice', 'reconcile'] as const;
+const EVENTS = ['disconnect', 'confirm', 'stopFill', 'lateFill', 'lateRow', 'deliver', 'restart', 'close', 'closeTwice', 'reconcile'] as const;
 type Event = typeof EVENTS[number];
 
 const status = (orderId: number, state: IbOrderStatus['status'], filled: number): IbOrderStatus => ({ orderId, permId: 7000 + orderId, status: state, filled, remaining: 4 - filled, avgFillPrice: 238.5, clientId: 3, conId: 265598, account: ACCOUNT, action: orderId === 100 ? 'BUY' : 'SELL' });
@@ -44,12 +45,18 @@ function run(sequence: readonly Event[]) {
   const sales: { quantity: number; confirmed: boolean; stopSold: number }[] = [];
   const base = standIn;
   const originalPlace = base.gateway.place;
-  base.gateway.place = async (contract, orders) => {
-    if (orders[0].action === 'SELL' && orders[0].orderType === 'MKT') {
-      const stopSold = base.state.statuses.filter(item => item.orderId === 101 || item.orderId === 102).reduce((sum, item) => sum + item.filled, 0);
-      sales.push({ quantity: orders[0].totalQuantity, confirmed: session.isConfirmed(), stopSold });
-    }
-    return originalPlace(contract, orders);
+  let lateRow = false;
+  let lateRowAccepted = false;
+  // The sale goes to the stand-in with the expectation the broker built, so the dispatch guard is the one under
+  // test; a sale counts only once the stand-in accepted it.
+  base.gateway.place = async (contract, orders, expect) => {
+    const sell = orders[0].action === 'SELL' && orders[0].orderType === 'MKT';
+    if (sell && lateRow) base.state.completed = [...base.state.completed, { ...status(101, 'Submitted', 0), orderId: 0, completed: true, clientId: undefined }];
+    const stopSold = base.state.statuses.filter(item => item.orderId === 101 || item.orderId === 102).reduce((sum, item) => sum + item.filled, 0);
+    await originalPlace(contract, orders, expect);
+    if (!sell) return;
+    sales.push({ quantity: orders[0].totalQuantity, confirmed: session.isConfirmed(), stopSold });
+    if (lateRow) lateRowAccepted = true;
   };
   return (async () => {
     standIn.managedAccounts(ACCOUNT);
@@ -65,7 +72,8 @@ function run(sequence: readonly Event[]) {
         else if (event === 'lateFill') {
           const stop = base.state.statuses.find(item => item.orderId === 101)!;
           if (stop.status === 'Submitted') { Object.assign(stop, status(101, 'Filled', 2)); pending.push(execution(101, 'SLD', 2)); }
-        } else if (event === 'deliver') base.state.executions.push(...pending.splice(0));
+        } else if (event === 'lateRow') lateRow = true;
+        else if (event === 'deliver') base.state.executions.push(...pending.splice(0));
         else if (event === 'closeTwice') {
           const both = await Promise.allSettled([broker.close(100, order.instrument, 'c'), broker.close(100, order.instrument, 'd')]);
           for (const item of both) if (item.status === 'rejected') throw item.reason;
@@ -77,9 +85,10 @@ function run(sequence: readonly Event[]) {
         else await broker.close(100, order.instrument, 'c');
       } catch (error) {
         // A refusal is the expected answer to an event that cannot be served; anything else is a defect.
-        if (!(error instanceof NotSentError || error instanceof BrokerUnconfirmedError || (error instanceof Error && /not confirmed|not reconciled|not in the trusted executions|lacks trusted baseline|already open|nothing left|owns no such lot/.test(error.message)))) violations.push(`${event}: ${String(error)}`);
+        if (!(error instanceof NotSentError || error instanceof BrokerUnconfirmedError || (error instanceof Error && /not confirmed|not reconciled|not in the trusted executions|lacks trusted baseline|already open|nothing left|owns no such lot|rows disagree|changed after the sale was sized/.test(error.message)))) violations.push(`${event}: ${String(error)}`);
       }
     }
+    if (lateRowAccepted) violations.push('sale accepted after a row reported the stop working again');
     if (sales.length > 1) violations.push('lot sold more than once');
     for (const sale of sales) {
       if (!sale.confirmed) violations.push('sale written while the connection was unconfirmed');
@@ -91,7 +100,7 @@ function run(sequence: readonly Event[]) {
   })();
 }
 
-test('Approved offline paper plan: no serial order of up to three events from reconnect, confirm, stop fill, late partial fill, restart, close, overlapping close and reconcile sells a lot twice, unconfirmed or beyond what it holds', async () => {
+test('Approved offline paper plan: no serial order of up to three events from reconnect, confirm, stop fill, late partial fill, restart, close, overlapping close, late working row and reconcile sells a lot twice, unconfirmed or beyond what it holds', async () => {
   let sequences = 0;
   const walk = async (prefix: Event[], depth: number): Promise<void> => {
     const found = await run(prefix);
@@ -101,5 +110,5 @@ test('Approved offline paper plan: no serial order of up to three events from re
     for (const event of EVENTS) await walk([...prefix, event], depth - 1);
   };
   await walk([], 3);
-  assert.equal(sequences, 1 + 9 + 81 + 729);
+  assert.equal(sequences, 1 + 10 + 100 + 1000);
 });

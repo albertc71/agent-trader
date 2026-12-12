@@ -601,7 +601,7 @@ test('Approved offline paper plan: a trusted execution read again with another p
     t.state.executions = [exec(patch)];
     await assert.rejects(() => t.broker.portfolio(), /economics differ|different content/, JSON.stringify(patch));
     await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /economics differ|different content/, JSON.stringify(patch));
-    assert.throws(() => t.reconcile(), /different content/, JSON.stringify(patch));
+    assert.throws(() => t.reconcile(), /economics differ|different content/, JSON.stringify(patch));
   }
   const t = await heldLot(CASH);
   t.state.executions = [exec({ commission: null, commissionCurrency: null })];
@@ -833,6 +833,49 @@ test('Approved offline paper plan: a protective order that works again, or repor
     reads = 0;
     await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), error => error instanceof NotSentError && message.test(error.message), name);
     assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 0, name);
+  }
+});
+
+// the dispatch looks at every row that names an order of the lot and at every execution the gateway lists for it, so a
+// cancelled first row cannot hide a later one, and a different row under a validated execution id is a refusal, not a replacement.
+test('Approved offline paper plan: a late contradictory row or execution for the lot stops the sale at dispatch, wherever it sits in the answer', async () => {
+  const cases: [string, (t: Awaited<ReturnType<typeof heldLot>>) => void, RegExp][] = [
+    ['a working row after the cancelled child', t => { t.state.completed = [...t.state.completed, completedRow({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 })]; }, /working again/],
+    ['a filled row after the cancelled child', t => { t.state.completed = [...t.state.completed, completedRow({ orderId: 101, permId: 7101, status: 'Cancelled', filled: 1, remaining: 3 })]; }, /another fill/],
+    ['the buy working again', t => { t.state.statuses = t.state.statuses.map(item => item.orderId === 100 ? { ...item, status: 'Submitted' as const } : item); }, /working again/],
+    ['another order row under the number of the stop', t => { t.state.statuses = [...t.state.statuses, status({ orderId: 101, permId: 9101, status: 'Cancelled', filled: 0, remaining: 4 })]; }, /another fill/],
+    ['an execution id re-attributed to the stop with the same shares', t => { t.state.executions = t.state.executions.map(item => ({ ...item, orderId: 101, permId: 7101 })); }, /differs from the one checked/],
+    ['a new execution naming the permanent id of the stop under another order', t => { t.state.executions = [...t.state.executions, exec({ execId: '0000e0d5.65a19999.01.01', orderId: 555, permId: 7101, side: 'SLD', shares: 1 })]; }, /differs from the one checked/],
+  ];
+  for (const [name, change, message] of cases) {
+    let reads = 0;
+    let t: Awaited<ReturnType<typeof heldLot>>;
+    t = await heldLot({ afterCall: call => { if (call !== 'executions') return; reads += 1; if (reads === 4) change(t); } });
+    reads = 0;
+    await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), error => error instanceof NotSentError && message.test(error.message), name);
+    assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 0, name);
+  }
+});
+
+// a whole answer that the replay refuses leaves no binding and no trusted fill behind.
+test('Approved offline paper plan: an execution of a new order that the lot replay refuses leaves no binding and no trusted execution', async () => {
+  for (const [name, patch, message] of [
+    ['a negative price', { price: -1 }, /Invalid recorded execution/],
+    ['a zero price', { price: 0 }, /Invalid recorded execution/],
+    ['a price that is not a number', { price: Number.NaN }, /Invalid recorded execution/],
+  ] as const) {
+    const t = build();
+    t.managedAccounts(ACCOUNT);
+    await t.broker.open(order, 'a');
+    t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+    t.state.executions = [exec(patch)];
+    assert.throws(() => t.reconcile(), message, name);
+    assert.deepEqual([t.ledger.bindings().length, t.ledger.trustedExecutions().length], [0, 0], name);
+    await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), message, name);
+    assert.equal(t.ledger.bindings().length, 0, `${name}: nor does a lookup`);
+    t.state.executions = [exec({})];
+    t.reconcile();
+    assert.equal(t.ledger.bindings().length, 3, `${name}: the sound answer binds the order and both children`);
   }
 });
 

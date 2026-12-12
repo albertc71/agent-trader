@@ -286,12 +286,12 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
       sale = { clientId, orderId, role: 'sale', lotId: opened.lotId, account: session.account, contractId: conId, side: 'SLD', units: lot.remaining };
       r.ledger.markSale(opened.lotId, sale);
-      // The dispatch is held to what this sizing rested on: the orders as corroborated just now (protection still
-      // ended, each with the fill count checked) and the lot's validated executions, trusted ones included.
+      // The dispatch is held to what this sizing rested on: the orders as corroborated just now (the buy and
+      // both protective orders ended, each with the fill count checked) and the lot's validated executions, trusted ones included.
       const members = [opened, ...guards];
       expectation = { lot: {
         units: lot.remaining,
-        orders: members.map(item => { const row = statusOf(ledger, statuses, item)!; return { clientId: item.clientId, orderId: item.orderId, permId: row.permId, filled: row.filled, protective: item.role !== 'open' }; }),
+        orders: ended.map(({ item, status }) => ({ clientId: item.clientId, orderId: item.orderId, permId: status!.permId, filled: status!.filled })),
         executions: after.trusted.filter(item => members.some(entry => entry.clientId === item.clientId && entry.orderId === item.orderId)).map(item => ({ execId: item.execId, clientId: item.clientId, orderId: item.orderId, side: item.side, shares: item.shares })),
       } };
     } catch (error) { ledger.releaseSale(opened.lotId); throw error; }

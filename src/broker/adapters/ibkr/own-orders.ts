@@ -131,6 +131,16 @@ export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatu
     if (binding && (item.permId !== binding.permId || item.contractId !== binding.contractId || item.side !== binding.side || item.account !== binding.account)) throw new Error('IBKR execution contradicts the identity of the order it belongs to');
     if (!binding && prospective.some(entry => entry.permId === item.permId)) throw new Error('IBKR execution claims the permanent id of another order');
   }
+  // The whole answer is replayed as it would stand once kept, economics included, so a price, time, fee or
+  // size that the replay refuses leaves no binding behind. A row not trusted yet counts as its own baseline,
+  // since only a disagreement with an earlier trusted row or with the bindings is what is being looked for.
+  const account = intents[0]?.account;
+  if (account && reported.length > 0) {
+    const trusted = ledger.trustedExecutions();
+    const known = new Set(trusted.map(item => item.execId));
+    const present = new Set(reported.map(item => item.execId));
+    projectRecordedLots(account, prospective, [...reported, ...trusted.filter(item => !present.has(item.execId))], [...trusted, ...reported.filter(item => !known.has(item.execId))]);
+  }
   for (const binding of pending) ledger.bind(binding);
 }
 

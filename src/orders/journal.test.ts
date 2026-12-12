@@ -1436,7 +1436,7 @@ test('a reconcile round with a failing guard writes nothing, including when its 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// Intent: an IBKR close's terminal state and its fill are never apart: the one lookup that reports a part-filled close is the only chance to save its fill, so the fill goes in first and a stop before the state leaves the close to be looked up again.
+// Intent: an IBKR close's fill is saved before the state that stops its lookups, so a stop between the two leaves the close unresolved with its fill already saved, never a settled close without it.
 test('an IBKR close that ended part-filled saves its fill before its state, so a stop between the two leaves it unresolved and a rerun saves it once', async t => {
   const journal = openJournal(join(tempDir(t), 'journal.sqlite'), undefined, { owner: 'ibkr-recorded' });
   const fill = { price: 235, units: 5, at: '2026-12-04T15:20:00.000Z', conversionRate: 1, feesUsd: 1 };
@@ -1456,4 +1456,33 @@ test('an IBKR close that ended part-filled saves its fill before its state, so a
   assert.match(stuckReason({ kind: 'close', state: 'terminal-partial', orderId: 77 }, 'ibkr-recorded')!, /IBKR is not asked again/);
   assert.match(stuckReason({ kind: 'close', state: 'terminal-partial', orderId: 77 })!, /eToro is not asked again/);
   journal.close();
+});
+
+// Intent: the same ordering holds across a restart: a stop between the fill and the state, then the journal file opened again, leaves one saved fill and the close looked up again until it settles, for a full close as for a part-filled one.
+test('an IBKR close stopped between its fill and its state is looked up again after the journal is reopened, and saves its fill once', async t => {
+  const file = join(tempDir(t), 'journal.sqlite');
+  const fill = { price: 235, units: 5, at: '2026-12-04T15:20:00.000Z', conversionRate: 1, feesUsd: 1 };
+  for (const [name, answer, settled] of [
+    ['part-filled', { state: 'terminal-partial', fill } as const, 'terminal-partial'],
+    ['filled', { state: 'filled', positionId: 100, remainingUnits: 0, fill } as const, 'closed'],
+  ] as const) {
+    const path = `${file}.${name}`;
+    const lookups: Lookups = {
+      lookupOpen: async () => ({ state: 'unknown' }), lookupClose: async () => answer,
+      portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [],
+    };
+    let journal = openJournal(path, undefined, { owner: 'ibkr-recorded' });
+    const close = await journal.submitClose({ close: async () => ({ orderId: 77 }) }, 100, 'ibkr:265598');
+    let writes = 0;
+    await assert.rejects(journal.reconcile(lookups, () => { writes += 1; if (writes >= 2) throw new Error('stopped before the state'); }), /stopped before the state/, name);
+    journal.close();
+    journal = openJournal(path, undefined, { owner: 'ibkr-recorded' });
+    const closeFills = () => journal.fills().filter(row => row.kind === 'close').map(row => [row.units, row.price]);
+    assert.equal(journal.get(close.id)!.state, 'accepted', `${name}: still looked up after the reopen`);
+    assert.deepEqual(closeFills(), [[5, 235]], `${name}: its fill survived the stop`);
+    await journal.reconcile(lookups);
+    assert.equal(journal.get(close.id)!.state, settled, name);
+    assert.deepEqual(closeFills(), [[5, 235]], `${name}: the rerun saved nothing twice`);
+    journal.close();
+  }
 });

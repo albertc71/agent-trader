@@ -585,9 +585,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Settles each unresolved intent by lookup. It never sends an order. An unknown open or close
   // without an order number cannot be looked up, and a terminal-partial close is not looked up
-  // again (the lookup that reports it is the one that saves its fill, when the adapter returns one);
-  // both stay unresolved and keep their stock or position locked until a person checks them
-  // in eToro and releases them with operatorResolve.
+  // again (the lookup that reports it is the one that saves its fill, when the adapter returns one: the
+  // IBKR adapter's fill is saved before the state, eToro's returns none); both stay unresolved and keep
+  // their stock or position locked until a person checks them at the venue and releases them with
+  // operatorResolve.
   async function reconcile(broker: Lookups, guard?: () => void): Promise<Intent[]> {
     // A caller that pins the round to one connection passes its check here: it runs before every write below,
     // the failure path included, so a round that outlived its connection stops instead of recording a lookup.
@@ -613,9 +614,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           } else if (result.state === 'filled') {
             // The IBKR adapter's close is settled by this one lookup, so its fill goes in first: a stop between the two
             // writes leaves the close unresolved and the next round saves the same fill again, which is ignored.
-            if (options.owner === 'ibkr-recorded' && result.fill) writeFill(intent, result.positionId, result.fill);
+            const savedFirst = options.owner === 'ibkr-recorded' && !!result.fill;
+            if (savedFirst) writeFill(intent, result.positionId, result.fill!);
             write(intent.id, result.remainingUnits === 0 ? 'closed' : 'partial', { positionId: result.positionId, detail: null, lookup: true });
-            if (result.fill) writeFill(get(intent.id)!, result.positionId, result.fill);
+            if (result.fill && !savedFirst) writeFill(get(intent.id)!, result.positionId, result.fill);
           } else {
             // A close that ended part-filled is never looked up again, so what it did fill is saved first, once, and
             // only then is the state that stops the lookups committed.

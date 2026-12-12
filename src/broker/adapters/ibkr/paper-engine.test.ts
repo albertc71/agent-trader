@@ -160,7 +160,7 @@ test('Approved offline paper plan: a trusted execution Gateway later reports dif
   await engine.reconcile();
   state.executions = [{ ...execution, shares: units - 1 }];
   await assert.rejects(() => engine.standIn!.broker.portfolio(), /changed since it was trusted|lacks trusted baseline/);
-  await assert.rejects(() => engine.reconcile(), /Trusted execution changed|different content/);
+  await assert.rejects(() => engine.reconcile(), /Trusted execution changed|different content|lacks trusted baseline/);
 });
 
 const ready = (t: { after(fn: () => void): void }, script: Parameters<typeof createGatewayStandIn>[0] = {}) => {
