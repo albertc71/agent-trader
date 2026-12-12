@@ -197,13 +197,14 @@ export function storedHistory(
   const named = (orders: Intent[], fills: FillRow[], unresolved: Intent[] = []) =>
     nameOrders(orders, unresolved, fills, positions(), instruments(), journal);
   return {
-    positions, named,
-    orders: (limit: number, from?: Intent) => named(journal.recent(limit, from), []).recentIntents,
-    fills: (limit: number, from?: FillRow) => named([], journal.fills(limit, from)).fills,
+    positions, instruments, named,
+    rawOrders: journal.recent, rawFills: journal.fills,
+    orders: (limit: number, from?: Parameters<Journal['recent']>[1]) => named(journal.recent(limit, from), []).recentIntents,
+    fills: (limit: number, from?: Parameters<Journal['fills']>[1]) => named([], journal.fills(limit, from)).fills,
     ordersById: (keys: string[]) => named(keys.map(key => journal.get(key)!), []).recentIntents,
     fillsById: (keys: string[]) => named([], keys.map(key => journal.fill(key)!)).fills,
     order: journal.get, fill: journal.fill, cursors: journal.cursors, changedOrders: journal.changedOrders,
-    addedFills: journal.addedFills, venueKeys: journal.venueKeys, changedAttributions: journal.changedAttributions,
+    addedFills: journal.addedFills, addedVenues: journal.addedVenues, venueKeys: journal.venueKeys, changedAttributions: journal.changedAttributions,
     releasedApprovals: riskStore.releasedApprovals,
     events: loopStore.events,
     risk: riskStore.events,

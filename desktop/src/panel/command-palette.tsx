@@ -7,11 +7,11 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Kbd } from "@/components/ui/kbd"
 
-import { request, stopped, type SearchKind, type SearchResults, type View } from "./model"
+import { request, stopped, type HistoryRows, type SearchKind, type SearchResults, type View } from "./model"
 import { usePanel } from "./panel-state"
 import { groups, searchResults } from "./search-results"
 import { SCREENS } from "./shell"
-import { terms } from "./words"
+import { fillKey, terms } from "./words"
 
 type PaletteItem = {
   id: string
@@ -48,13 +48,13 @@ export function CommandPalette() {
 
 function CommandPaletteDialog() {
   const { trader, ui, set, actions } = usePanel()
-  // Opening even the same result again must clear its filters and scroll to it.
+  // Each visit bypasses the normal filters and scrolls even when reopening the same row.
   const visit = React.useId()
   const [query, setQuery] = React.useState("")
   const [activeIndex, setActiveIndex] = React.useState(0)
   const [answer, setAnswer] = React.useState<SearchResults | null>(null)
   const [error, setError] = React.useState(false)
-  const [more, setMore] = React.useState<{ kind: SearchKind; limit: number }>()
+  const [more, setMore] = React.useState<{ kind: SearchKind; after: string | number; previous: SearchResults }>()
   const q = query.trim().toLowerCase()
   const list = React.useRef<HTMLUListElement>(null)
 
@@ -68,10 +68,24 @@ function CommandPaletteDialog() {
     if (q.length < 2) return () => { current = false }
     let timer: ReturnType<typeof setTimeout>
     function search() {
-      request("trader.search", { query: q, ...more }).then(result => {
+      request("trader.search", { query: q, kind: more?.kind, after: more?.after }).then(result => {
         if (!current) return
         setError(false)
-        setAnswer(result)
+        if (more) {
+          const { kind, previous } = more
+          const rows = new Map<string | number, HistoryRows[SearchKind][number]>()
+          for (const row of [...previous[kind].rows, ...result[kind].rows]) {
+            const key = "seq" in row ? row.seq : "intentId" in row ? fillKey(row) : "id" in row ? row.id : row.positionId
+            // A moved order can bring back an earlier match. Keep the returned tail as the next cursor.
+            rows.delete(key)
+            rows.set(key, row)
+          }
+          const combined = { ...result, [kind]: { rows: [...rows.values()], more: result[kind].more } }
+          for (const other of Object.keys(groups) as SearchKind[]) {
+            if (other !== kind && previous[other].rows.length > 5) Object.assign(combined, { [other]: previous[other] })
+          }
+          setAnswer(combined)
+        } else setAnswer(result)
         if (result.reading) timer = setTimeout(search, 250)
       }, () => { if (current) setError(true) })
     }
@@ -104,9 +118,9 @@ function CommandPaletteDialog() {
         results.push({ id: `${kind}:${target.key}`, title, subtitle, hint, badge: label, group: target === group[0].target ? label : undefined,
           icon: icon(SearchIcon), run: () => actions.go(screens[kind], undefined, { ...target, visit }) })
       }
-      if (answer[kind].more && group.length < 100) {
+      if (answer[kind].more) {
         results.push({ id: `more:${kind}`, title: `More ${label.toLowerCase()}`, subtitle: `Showing ${group.length}`, badge: label,
-          icon: icon(SearchIcon), run: () => setMore({ kind, limit: group.length + 5 }) })
+          icon: icon(SearchIcon), run: () => setMore({ kind, after: group.at(-1)!.target.key, previous: answer }) })
       }
     }
   }

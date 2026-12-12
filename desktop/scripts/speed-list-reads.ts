@@ -31,7 +31,7 @@ function seedOrders(db: DatabaseSync, days: number[]) {
     for (let k = 0; k < 8; k++) {
       const n = day * 8 + k;
       const symbol = symbols[(day + k) % symbols.length];
-      const instrument = `etoro:${1000 + k}`;
+      const instrument = `etoro:${1001 + symbols.indexOf(symbol)}`;
       const position = 3_000_000_000 + n;
       const openAt = start + k * 1_800_000;
       const closeAt = openAt + 3_600_000;
@@ -124,9 +124,11 @@ export function median(values: number[]) {
   return values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
 }
 
+export const searchQueries = ["aapl", "10000001", "tick", "aapl buy", "fin"];
+
 export async function listReads(scratch: string, tradingDays: number) {
-  const root = path.join(scratch, `history-${tradingDays}`);
-  fs.mkdirSync(root);
+  const root = path.join(scratch, `history-${tradingDays}`, "data");
+  fs.mkdirSync(root, { recursive: true });
   const first = Date.parse("2026-01-02T14:30:00Z");
   const days = Array.from({ length: tradingDays }, (_, i) => first + i * 86_400_000);
   const today = date(days[tradingDays - 1]);
@@ -192,7 +194,7 @@ export async function listReads(scratch: string, tradingDays: number) {
     await search.ready();
     const indexBuildMs = Math.round(performance.now() - start);
     const searchMs: Record<string, number> = {};
-    for (const query of ["aapl", "10000001", "tick", "aapl buy", "fin"]) {
+    for (const query of searchQueries) {
       const ms = median(Array.from({ length: samples }, () => {
         const before = performance.now();
         search.read({ query });

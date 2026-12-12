@@ -42,8 +42,20 @@ export type HistoryRows = { [K in keyof DashboardState["older"] | "plans" | "pos
 export type SearchKind = Exclude<keyof HistoryRows, "news" | "charts">
 export type List = Exclude<keyof HistoryRows, "positions">
 export type Page<K extends keyof HistoryRows> = { rows: HistoryRows[K]; more: boolean }
-export type SearchQuery = { query: string; kind?: SearchKind; limit?: number }
-export type ListQuery<K extends List = List> = { list: K; limit: number; from?: K extends "orders" | "fills" ? string : number }
+export type SearchQuery = { query: string; kind?: SearchKind; limit?: number; after?: string | number }
+type ListCursor = number | Pick<HistoryRows["orders"][number], "updatedAt" | "createdAt" | "id">
+  | Pick<HistoryRows["fills"][number], "executedAt" | "intentId" | "positionId">
+export function listCursor(row: HistoryRows[keyof DashboardState["older"]][number]): ListCursor {
+  if ("updatedAt" in row) return { updatedAt: row.updatedAt, createdAt: row.createdAt, id: row.id }
+  if ("intentId" in row) return { executedAt: row.executedAt, intentId: row.intentId, positionId: row.positionId }
+  return "seq" in row ? row.seq : row.id
+}
+export type ListQuery<K extends List = List> = {
+  list: K
+  limit: number
+  from?: K extends "orders" | "fills" ? string : number
+  after?: ListCursor
+}
 export type SearchResults = { reading: boolean } & { [K in SearchKind]: Page<K> }
 
 type Requests = {

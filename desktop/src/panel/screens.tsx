@@ -152,12 +152,14 @@ function StoredPlan({ target, back }: { target: Target; back: () => void }) {
 }
 
 function Plans({ t, target, go }: ScreenProps) {
-  if (target) return <StoredPlan key={`${t.engine.startedAt}:${target.visit}`} target={target} back={() => go("plans")} />
   return (
     <>
-      <Cap>Plans for {t.plans.today}</Cap>
-      <PlanCard label="UK session" plan={t.plans.uk} />
-      <PlanCard label="US session" plan={t.plans.us} />
+      <div hidden={!!target} className="flex flex-col gap-3">
+        <Cap>Plans for {t.plans.today}</Cap>
+        <PlanCard label="UK session" plan={t.plans.uk} />
+        <PlanCard label="US session" plan={t.plans.us} />
+      </div>
+      {target && <StoredPlan key={`${t.engine.startedAt}:${target.visit}`} target={target} back={() => go("plans")} />}
     </>
   )
 }

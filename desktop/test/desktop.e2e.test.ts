@@ -558,62 +558,123 @@ test("desktop window drives every screen and control through its own engine", { 
   lock.release();
 });
 
-// User request — "a result opens its screen at its row"
-test("Ctrl+K finds each kind by stock, the order and fill by number and an old event by word, opens marked rows and shows older orders", { timeout: 120_000 }, async t => {
+// User request — "a result opens its screen at its row" and "long lists get Show older through the same request"
+test("Ctrl+K opens each matching stock row, Back preserves filters and Show older reaches the end of each list", { timeout: 120_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-history-"));
   const run = recordedRun(root);
   seedOlderHistory(run);
   const { page } = await launch(t, root, run.args);
   await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
-  await screen(page, "Orders");
-  const orders = page.getByRole("table", { name: "All orders" });
-  const rows = orders.locator("tbody tr");
-  await page.getByLabel("All orders stock", { exact: true }).selectOption("MSFT");
-  await page.getByRole("tab", { name: "Fills" }).click();
 
+  const stock = (label: string) => page.getByRole("combobox", { name: label + " stock", exact: true });
+  const marked = (view: string) => page.locator(`#screen-${view} tr[aria-current="true"]:visible`);
+  const back = async (label: string) => {
+    await page.getByRole("button", { name: "Back to newest" }).click();
+    assert.equal(await stock(label).inputValue(), "MSFT");
+    await stock(label).selectOption("");
+  };
   const query = async (word: string) => {
     await page.locator("#palette-search").fill(word);
     await page.locator(`[data-settled-query="${word}"]`).waitFor();
   };
-  await page.keyboard.press("Control+K");
-  await query("aapl");
-  for (const kind of ["positions", "plans", "orders", "fills", "risk", "events"]) {
-    const item = page.locator(`[data-command^="${kind}:"]`).first();
-    assert.match(await item.innerText(), /AAPL/, kind);
+  const open = async (word: string) => {
+    await page.keyboard.press("Control+K");
+    await query(word);
+  };
+  async function oldest(section: string, count: number, expected: RegExp) {
+    const area = page.getByTestId(section);
+    const rows = area.getByRole("table").locator("tbody tr");
+    const older = area.getByRole("button", { name: "Show older" });
+    await older.waitFor();
+    while (await older.count()) {
+      const before = await rows.allInnerTexts();
+      await older.click();
+      await rows.nth(before.length).waitFor();
+      const after = await rows.allInnerTexts();
+      assert.deepEqual(after.slice(0, before.length), before, section);
+      assert.ok(after.length <= before.length + 40, section);
+    }
+    const seeded = (await rows.allInnerTexts()).filter(row => /1[567]:00:00/.test(row));
+    assert.equal(seeded.length, count, section);
+    assert.equal(new Set(seeded).size, count, section);
+    assert.match(seeded.at(-1)!, expected, section);
+    assert.equal(await older.count(), 0);
   }
-  await query("13900000");
-  const found = page.locator('[role="listbox"] [role="option"]');
-  assert.deepEqual(await found.evaluateAll(items => items.map(item => item.getAttribute("data-command"))), ["orders:buy-0", "fills:buy-0"]);
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Enter");
-  const marked = page.getByRole("table", { name: "Fills" }).locator('tr[aria-current="true"]');
-  assert.match(await marked.innerText(), /AAPL/);
-  await page.keyboard.press("Control+K");
-  await query("13900000");
-  await page.keyboard.press("Enter");
-  assert.match(await orders.locator('tr[aria-current="true"]').innerText(), /13900000/);
-  assert.equal(await page.getByLabel("All orders stock", { exact: true }).inputValue(), "");
-  await page.getByRole("button", { name: "Back to newest" }).click();
+
+  await open("aapl");
+  for (const kind of ["positions", "plans", "orders", "fills", "risk", "events"]) {
+    const matches = await page.locator(`[data-command^="${kind}:"]`).allInnerTexts();
+    assert.ok(matches.length, kind);
+    for (const row of matches) {
+      assert.match(row, /AAPL/, kind);
+      assert.doesNotMatch(row, /MSFT/, kind);
+    }
+  }
+  await page.locator('[data-command="positions:3384520391"] button').click();
+  assert.match(await marked("overview").innerText(), /3384520391[\s\S]*AAPL/);
+
+  await screen(page, "Plans");
+  await stock("US session stocks").selectOption("MSFT");
+  await open("aapl");
+  await page.locator('[data-command^="plans:"] button').filter({ hasText: "US ·" }).first().click();
+  assert.match(await marked("plans").innerText(), /AAPL[\s\S]*Breakout above Friday/);
+  await page.getByRole("button", { name: "Back to today" }).click();
+  assert.equal(await stock("US session stocks").inputValue(), "MSFT");
+
+  await screen(page, "Risk");
+  await stock("Risk gates").selectOption("MSFT");
+  await open("aapl");
+  await page.locator('[data-command="risk:89"] button').click();
+  assert.match(await marked("risk").innerText(), /10 Sep.*16:00:00[\s\S]*AAPL[\s\S]*churn brakes/);
+  await back("Risk gates");
+  await oldest("risk-events", 90, /3 Jan.*15:00:00[\s\S]*AAPL[\s\S]*US\$400\.00/);
+
+  await screen(page, "Orders");
+  const orders = page.getByRole("table", { name: "All orders" });
+  const rows = orders.locator("tbody tr");
   assert.equal(await rows.count(), 40);
   assert.match(await rows.first().innerText(), /13900089/);
   await page.getByRole("button", { name: "Show older" }).click();
   await rows.nth(79).waitFor();
   assert.equal(await rows.count(), 80);
   assert.match(await rows.nth(40).innerText(), /13900049/);
+  await stock("All orders").selectOption("MSFT");
+  await page.getByRole("tab", { name: "Fills" }).click();
+  await stock("Fills").selectOption("MSFT");
+  await open("13900000");
+  const found = page.locator('[role="listbox"] [role="option"]');
+  assert.deepEqual(await found.evaluateAll(items => items.map(item => item.getAttribute("data-command"))), ["orders:buy-0", "fills:buy-0"]);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  assert.match(await page.getByRole("table", { name: "Fills" }).locator('tr[aria-current="true"]').innerText(), /AAPL/);
+  await back("Fills");
+  await oldest("fills", 180, /3 Jan.*15:00:00[\s\S]*Buy[\s\S]*AAPL/);
+  await open("13900000");
+  await page.keyboard.press("Enter");
+  assert.match(await orders.locator('tr[aria-current="true"]').innerText(), /13900000/);
+  assert.equal(await stock("All orders").inputValue(), "");
+  await back("All orders");
+  assert.equal(await rows.count(), 80);
   await page.getByRole("button", { name: "Show older" }).click();
   await rows.nth(89).waitFor();
   assert.equal(await rows.count(), 90);
+  assert.equal(new Set(await rows.allInnerTexts()).size, 90);
   assert.match(await rows.last().innerText(), /13900000/);
   assert.equal(await page.getByRole("button", { name: "Show older" }).count(), 0);
 
-  await page.keyboard.press("Control+K");
-  await query("auction");
+  await screen(page, "Activity");
+  await stock("Loop events").selectOption("MSFT");
+  await open("auction");
   assert.equal(await found.count(), 1);
   await page.keyboard.press("Enter");
-  const old = page.getByTestId("loop-events").locator('tr[aria-current="true"]');
-  assert.match(await old.innerText(), /Opening auction/);
-  await page.getByRole("button", { name: "Back to newest" }).click();
+  assert.match(await marked("activity").innerText(), /Opening auction/);
+  await back("Loop events");
   assert.doesNotMatch(await page.getByTestId("loop-events").innerText(), /Opening auction/);
+  await oldest("loop-events", 90, /Opening auction/);
+
+  await screen(page, "Signals");
+  await oldest("jev-news", 90, /Apple announces January results date/);
+  await oldest("jev-chart", 90, /3 Jan.*15:00:00[\s\S]*AAPL[\s\S]*0\.83/);
 });
 
 test("desktop filters narrow Orders, Signals and Risk, and Plans keeps its filters while both markets are closed overnight", { timeout: 120_000 }, async (t) => {

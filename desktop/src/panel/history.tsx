@@ -1,7 +1,7 @@
 import * as React from "react"
 
 import { Button } from "@/components/ui/button"
-import { request, type HistoryRows, type ListQuery, type TraderState } from "./model"
+import { listCursor, request, type HistoryRows, type ListQuery, type TraderState } from "./model"
 import type { Target } from "./panel-state"
 import { DataTable, type TableProps } from "./parts"
 import { fillKey } from "./words"
@@ -15,18 +15,15 @@ function keyOf(row: Row<LongList>) {
   return row.id
 }
 
-// Keep each IPC answer bounded even if the user expands a list past 400 rows.
-// The next read includes the last row of the preceding page.
-async function readList<K extends LongList>(list: K, count: number, from: ListQuery["from"], cancelled: () => boolean) {
-  const rows: Row<K>[] = []
+async function readList<K extends LongList>(list: K, count: number, from: ListQuery["from"], previous: Row<K>[], cancelled: () => boolean) {
+  const rows = previous.slice()
   let more = true
   while (more && rows.length < count && !cancelled()) {
-    const overlap = rows.length ? 1 : 0
-    const limit = Math.min(400, count - rows.length + overlap)
-    const page = await request("trader.search", { list, limit, from } as ListQuery<K>)
-    rows.push(...page.rows.slice(overlap))
+    const limit = Math.min(400, count - rows.length)
+    const start = rows.length ? { after: listCursor(rows.at(-1)!) } : { from }
+    const page = await request("trader.search", { list, limit, ...start } as ListQuery<K>)
+    rows.push(...page.rows)
     more = page.more
-    if (more) from = keyOf(rows.at(-1)!)
   }
   return { rows, more }
 }
@@ -42,21 +39,30 @@ type HistoryProps<K extends LongList> = TableProps<Row<K>> & {
 
 export function HistoryTable<K extends LongList>(props: HistoryProps<K>) {
   const target = props.target?.kind === props.list ? props.target : undefined
-  return <ListTable key={target?.visit} {...props} target={target} />
+  return (
+    <>
+      <div hidden={!!target}>
+        <ListTable {...props} target={undefined} active={!target && props.active !== false} />
+      </div>
+      {target && <ListTable key={target.visit} {...props} target={target} />}
+    </>
+  )
 }
 
 function ListTable<K extends LongList>({ list, t, rows, target, last, back, active = true, ...table }: HistoryProps<K>) {
   const [requested, setRequested] = React.useState({ limit: target ? 40 : 0 })
-  const [loaded, setPage] = React.useState<{ rows: Row<K>[]; more: boolean; engine: string | null }>()
+  const source = requested.limit ? JSON.stringify([rows, t.older[list]]) : ""
+  const [loaded, setPage] = React.useState<{ rows: Row<K>[]; more: boolean; engine: string | null; source: string; limit: number }>()
   const page = loaded?.engine === t.engine.startedAt ? loaded : undefined
   const [error, setError] = React.useState(false)
   const [loading, setLoading] = React.useState(false)
   React.useEffect(() => {
-    if (!active || !requested.limit) return
+    if (!active || !requested.limit || (page?.source === source && page.limit === requested.limit)) return
     let cancelled = false
-    readList(list, requested.limit, target?.key, () => cancelled).then(answer => {
+    const previous = page?.source === source ? page.rows : target ? [] : rows
+    readList(list, requested.limit, target?.key, previous, () => cancelled).then(answer => {
       if (cancelled) return
-      setPage({ ...answer, engine: t.engine.startedAt })
+      setPage({ ...answer, engine: t.engine.startedAt, source, limit: requested.limit })
       setLoading(false)
       setError(false)
     }, () => {
@@ -65,7 +71,7 @@ function ListTable<K extends LongList>({ list, t, rows, target, last, back, acti
       setError(true)
     })
     return () => { cancelled = true }
-  }, [list, requested, target, t, active])
+  }, [list, requested, target, source, t.engine.startedAt, page, active])
 
   const loadedRows = page?.rows ?? rows
   const shown = last && !target && !loadedRows.some(row => keyOf(row) === keyOf(last)) ? [...loadedRows, last] : loadedRows

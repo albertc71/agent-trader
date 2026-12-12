@@ -454,21 +454,30 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return row ? toFill(row) : null;
   }
 
-  // Executions can arrive after the intent's final event. Venue closes are append-only but
-  // their rowid is the position number, so only a change in count tells us to check their keys.
+  // Executions can arrive after the intent's final event. A venue close's rowid is the
+  // position number, so keep its key on commit and use the count to detect other writers.
+  let venues: Set<string> | undefined;
+  function addedVenues() {
+    const ids = venues ?? new Set<string>();
+    venues = new Set();
+    return ids;
+  }
   function cursors() {
     return db.prepare(`SELECT (SELECT COALESCE(MAX(seq), 0) FROM intent_events) AS orders,
       (SELECT COALESCE(MAX(rowid), 0) FROM fills) AS fills, (SELECT COUNT(*) FROM venue_closes) AS venue`).get() as
       { orders: number; fills: number; venue: number };
   }
-  function changedOrders(after: number, through: number) {
-    return db.prepare('SELECT DISTINCT intent_id AS id FROM intent_events WHERE seq > ? AND seq <= ? ORDER BY seq DESC').all(after, through).map(row => String(row.id));
+  function changedOrders(after: number, through: number, limit: number) {
+    return db.prepare('SELECT seq, intent_id AS id FROM intent_events WHERE seq > ? AND seq <= ? ORDER BY seq DESC LIMIT ?')
+      .all(after, through, limit) as { seq: number; id: string }[];
   }
-  function addedFills(after: number, through: number) {
-    return db.prepare('SELECT intent_id AS id FROM fills WHERE rowid > ? AND rowid <= ? ORDER BY rowid DESC').all(after, through).map(row => String(row.id));
+  function addedFills(after: number, through: number, limit: number) {
+    return db.prepare('SELECT rowid AS seq, intent_id AS id FROM fills WHERE rowid > ? AND rowid <= ? ORDER BY rowid DESC LIMIT ?')
+      .all(after, through, limit) as { seq: number; id: string }[];
   }
-  function venueKeys() {
-    return db.prepare('SELECT position_id FROM venue_closes').all().map(row => `venue:${row.position_id}`);
+  function venueKeys(after: number, limit: number) {
+    return db.prepare('SELECT position_id FROM venue_closes WHERE position_id > ? ORDER BY position_id LIMIT ?')
+      .all(after, limit).map(row => Number(row.position_id));
   }
 
   // A filled buy whose position the venue reports closed and that has no close record: no close
@@ -578,6 +587,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           closed.stopLossRate, closed.takeProfitRate, closed.netProfitUsd, closed.feesUsd, Math.round(closed.netProfitUsd * 100), stamp());
       }
       db.exec('COMMIT');
+      if (row) venues?.add(`venue:${closed.positionId}`);
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
 
@@ -874,7 +884,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, savedSymbol, get, recordAttribution, attributionOf, fills,
-    cursors, changedOrders, changedAttributions, addedFills, venueKeys, fill,
+    cursors, changedOrders, changedAttributions, addedFills, addedVenues, venueKeys, fill,
     awaitingCloseRecord, tradeHistory, openedAt, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, venueOutcomesAfter, lastEventSeq, heldUnits, heldCostCents, realizedPnlCents, close: () => db.close() };
 }
 

@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { openJevStore } from "../../src/jev/store.ts";
 import { openJournal } from "../../src/orders/journal.ts";
 import { openLoopStore } from "../../src/loop/store.ts";
 import { openRiskStore } from "../../src/risk/store.ts";
@@ -123,6 +124,8 @@ export function recordedRun(root: string) {
 
 export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
   const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixtures.plan.stocks.MSFT = { symbol: "MSFT", rating: "Hold", conviction: 0.6, thesis: "Keep the current position", entryCondition: "none", invalidation: "Below 390", positionSharePct: 0 };
+  fixtures.plan.ratings.MSFT = "Hold";
   fixtures.portfolio.positions.push({ positionId: 3384520391, instrumentId: 1001, units: 2, openRate: 200, stopLossRate: 196, takeProfitRate: 208, currentPrice: 205 });
   fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
   fs.mkdirSync(run.data);
@@ -131,6 +134,8 @@ export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
   const db = new DatabaseSync(file);
   const risk = openRiskStore(path.join(run.data, "risk.sqlite"));
   const loop = openLoopStore(path.join(run.data, "loop.sqlite"));
+  const jev = openJevStore(path.join(run.data, "jev.sqlite"));
+  const thresholds = JSON.parse(fs.readFileSync(path.join(run.config, "risk.json"), "utf8"));
   try {
     const intent = db.prepare(`INSERT INTO intents (id,kind,subject,payload,state,order_id,position_id,created_at,updated_at)
       VALUES (?,'open',?,?,'filled-closed',?,?,?,?)`);
@@ -157,12 +162,18 @@ export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
       loop.logEvent(at, "order", symbol, "Order filled", i === 0 ? "Opening auction" : null);
       risk.logEvent(date, { kind: "approve", symbol, gate: 9, gateName: "churn brakes", limit: "buy",
         beforeCents: price * 200, afterCents: price * 200, detail: null });
+      jev.recordNewsScreenAndApplyPolicy({
+        at: date, headline: i === 0 ? "Apple announces January results date" : `${symbol} company update`, isHeld: false, thresholds,
+        result: { ...fixtures.jevNews, ticker: symbol, tickerForward: symbol, tickerReversed: symbol },
+      });
+      jev.recordChartScreen({ at: date, symbol, result: { ...fixtures.jevChart, entryMatch: i === 0 ? 0.83 : 0.9 } });
     }
     db.exec("COMMIT");
   } finally {
     db.close();
     risk.close();
     loop.close();
+    jev.close();
   }
 }
 

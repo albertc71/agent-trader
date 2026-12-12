@@ -1,6 +1,6 @@
 import { time, type SearchKind, type SearchResults } from "./model.ts"
 import type { Target } from "./panel-state"
-import { activitySummary, entries, events, exits, fillKey, gateName, modes, orderKinds, orderStates, riskKinds, stockName, triggers } from "./words.ts"
+import { activitySummary, entries, events, exits, fillKey, gateName, modes, orderKinds, orderStates, planText, riskKinds, searchWords, stockName, stockText, triggers } from "./words.ts"
 
 export const groups: Record<SearchKind, string> = {
   positions: "Positions", plans: "Plans", orders: "Orders", fills: "Fills", risk: "Risk gates", events: "Events",
@@ -16,12 +16,14 @@ export function searchResults(answer: SearchResults, query: string) {
     const units = p.units === null ? "" : ` · ${p.units} units`
     add({ kind: "positions", key: p.positionId }, stockName(p.symbol), `Position ${p.positionId}${units}`, p.instrument ?? `position:${p.positionId}`)
   }
-  const words = query.match(/[\p{L}\p{N}]+/gu) ?? []
+  const words = searchWords(query)
   for (const { seq, plan } of answer.plans.rows) {
-    const stocks = Object.values(plan.stocks)
-    const stock = stocks.find(s => words.some(word => s.symbol.toLowerCase().startsWith(word)))
-      ?? stocks.find(s => words.some(word => [s.rating, s.entryCondition, entries[s.entryCondition], s.thesis].join(" ").toLowerCase().includes(word)))
-      ?? stocks[0]
+    const shared = searchWords(planText(plan))
+    const required = words.filter(word => !shared.some(w => w.startsWith(word)))
+    const stock = required.length ? Object.values(plan.stocks).find(s => {
+      const fields = searchWords(stockText(s))
+      return required.every(word => fields.some(w => w.startsWith(word)))
+    }) : undefined
     const title = `${plan.market.toUpperCase()} · ${plan.date} · ${stock ? `${stock.symbol} · ${stock.rating}` : modes[plan.mode]}`
     const detail = stock ? `${entries[stock.entryCondition]} · ${stock.thesis}` : plan.marketView
     add({ kind: "plans", key: seq, symbol: stock?.symbol }, title, `${time(plan.generatedAt)} · ${triggers[plan.trigger]} · ${detail}`,

@@ -2,7 +2,7 @@ import type { Direction } from "../../../src/jev/client.ts"
 import type { LoopEvent, LoopEventKind } from "../../../src/loop/store.ts"
 import type { ExitReason, FillRow, IntentKind, IntentState } from "../../../src/orders/journal.ts"
 import type { PlannerMode } from "../../../src/planner/config.ts"
-import type { EntryCondition, PlanTrigger } from "../../../src/planner/schema.ts"
+import type { EntryCondition, PlannedStock, PlanTrigger, SessionPlan } from "../../../src/planner/schema.ts"
 import type { EventKind } from "../../../src/risk/store.ts"
 
 export const terms = {
@@ -122,6 +122,18 @@ export const triggers: Record<PlanTrigger, string> = {
 
 export const modes: Record<PlannerMode, string> = {
   "claude-cli": "Claude CLI", "claude-api": "Claude API", providers: "By role", "jev-only": "Quick checks only",
+}
+
+export function searchWords(text: string) {
+  return text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").match(/[\p{L}\p{N}]+/gu) ?? []
+}
+
+export function planText(plan: SessionPlan) {
+  return [plan.market, plan.date, plan.mode, modes[plan.mode], plan.trigger, triggers[plan.trigger], plan.marketView, ...plan.noTradeReasons].join(" ")
+}
+
+export function stockText(s: PlannedStock) {
+  return [s.symbol, s.rating, s.entryCondition, entries[s.entryCondition], s.thesis].join(" ")
 }
 
 export function roleName(role: string) {

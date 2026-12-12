@@ -7,8 +7,9 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
+import type { SearchResults } from "../src/panel/model.ts";
 import { desktop, freePort, recordedRun, scratchApp } from "../test/recorded-run.ts";
-import { listReads, median } from "./speed-list-reads.ts";
+import { listReads, median, searchQueries } from "./speed-list-reads.ts";
 
 const linux = process.platform === "linux";
 
@@ -83,6 +84,42 @@ async function panelTimings() {
   return { screenSwitchMs, open, keystrokes, pacedKeystrokes, searchKeystrokes };
 }
 
+async function seededTimings(queries: string[]) {
+  const search = (query: string) => window.traderRequest("trader.search", { query }) as Promise<SearchResults>;
+  function check(query: string, answer: SearchResults) {
+    const found = query === "10000001"
+      ? answer.orders.rows.some(o => o.id === "open-0" && o.orderId === 10000001) &&
+        answer.fills.rows.some(f => f.intentId === "open-0" && f.orderId === 10000001)
+      : query === "tick" || query === "fin"
+        ? answer.events.rows.some(e => e.summary === "Tick finished")
+        : answer.orders.rows.some(o => o.symbol === "AAPL" && o.kind === "open") &&
+          answer.plans.rows.some(p => p.plan.stocks.AAPL?.rating === "Buy") &&
+          answer.risk.rows.some(r => r.symbol === "AAPL" && r.limit === "buy");
+    if (!found || answer.reading) throw new Error(`Missing seeded search results for ${query}`);
+  }
+
+  const start = performance.now();
+  let answer = await search("aapl");
+  while (answer.reading) {
+    await new Promise(requestAnimationFrame);
+    answer = await search("aapl");
+  }
+  const coldMs = Math.round(performance.now() - start);
+  check("aapl", answer);
+  const warmMs: Record<string, number> = {};
+  for (const query of queries) {
+    const times: number[] = [];
+    for (let i = 0; i < 15; i++) {
+      const before = performance.now();
+      const result = await search(query);
+      times.push(performance.now() - before);
+      check(query, result);
+    }
+    warmMs[query] = Math.round(times.sort((a, b) => a - b)[7] * 100) / 100;
+  }
+  return { coldMs, warmMs };
+}
+
 // Playwright's default timeout does not cover page.evaluate or page.close.
 function within<T>(what: string, task: Promise<T>, ms = 60_000) {
   let timer: NodeJS.Timeout;
@@ -92,7 +129,7 @@ function within<T>(what: string, task: Promise<T>, ms = 60_000) {
   return Promise.race([task, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function launch(root: string, interrupted: AbortSignal) {
+async function launch(root: string, interrupted: AbortSignal, seeded = false) {
   const { app } = scratchApp(root);
   const panelUrl = pathToFileURL(fs.realpathSync(path.join(app, "dist", "panel", "panel.html"))).href;
   const run = recordedRun(root);
@@ -142,12 +179,14 @@ async function launch(root: string, interrupted: AbortSignal) {
 
     // Switch screens on the first tick's results, even if the initial state arrived sooner.
     await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { polling: 10 });
+    // Opening Ctrl+K would warm the index before the first timed request.
+    const search = seeded ? await within("seeded history search", page.evaluate(seededTimings, searchQueries)) : undefined;
     const panel = await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings));
     if (page.url() !== panelUrl) throw new Error("Refusing to close a page outside this launch's scratch app");
     await within("the window to close", page.close());
     await within("the desktop app to exit", closed, process.platform === "win32" ? 240_000 : 120_000);
     if (child.exitCode !== 0) throw exitError();
-    return { appUp, windowDrawn, firstData, ...panel };
+    return { appUp, windowDrawn, firstData, search, ...panel };
   } finally {
     await stop();
     interrupted.removeEventListener("abort", stop);
@@ -187,6 +226,7 @@ async function measure() {
       await delay(0); // Let signals and stop messages queued during synchronous seeding through.
     }
     if (signal.aborted) return;
+    const seeded = await launch(path.join(scratch, "history-1250"), signal, true);
     const pick = (read: (run: Launch) => number) => Math.round(median(runs.map(read)));
     const byName = (read: (run: Launch) => Record<string, number>) =>
       Object.fromEntries(Object.keys(read(runs[0])).map((name) => [name, pick((run) => read(run)[name])]));
@@ -211,6 +251,7 @@ async function measure() {
         slowestPacedKeystroke: pick((run) => Math.max(...Object.values(run.pacedKeystrokes))),
       },
       listReads: histories,
+      seededSearch: { tradingDays: 1250, ...seeded.search, searchKeystrokes: seeded.searchKeystrokes },
     };
   } catch (error) {
     if (!signal.aborted) throw error;
