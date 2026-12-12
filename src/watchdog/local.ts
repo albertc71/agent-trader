@@ -1,6 +1,6 @@
 // What the engine watchdog keeps and shows on this computer: its log and the HALT file in the engine's
 // data folder, the London day and sessions it watches in, and the notification of a restart.
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { localTime } from '../market/indicators.ts';
@@ -24,6 +24,8 @@ export function watchdogFiles(dataDir: string) {
   return {
     logPath: join(dataDir, 'watchdog.log'),
     haltPath: join(dataDir, 'HALT'),
+    // The desktop app's HALT pressed and not yet confirmed by an engine, kept across closing the app.
+    haltOwedPath: join(dataDir, 'desktop-halt-owed'),
     // The engine makes its data folder; a line from before it has is not kept, so a refused start leaves no folder behind.
     log(line: string): void {
       try {
@@ -32,12 +34,19 @@ export function watchdogFiles(dataDir: string) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     },
-    // A HALT file already there is left as it is: whoever switched it on keeps their reason.
+    // A HALT file already there is left as it is: whoever switched it on keeps their reason. The engine
+    // reads HALT as on when stat finds the path or cannot read it, so a link to nothing is not HALT.
     halt(reason: string): void {
+      const path = join(dataDir, 'HALT');
       try {
-        writeFileSync(join(dataDir, 'HALT'), `HALT switched on at ${new Date().toISOString()}: ${reason}.\n`, { flag: 'wx' });
+        writeFileSync(path, `HALT switched on at ${new Date().toISOString()}: ${reason}.\n`, { flag: 'wx' });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        try {
+          statSync(path);
+        } catch (stat) {
+          if ((stat as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`${path} is a link to nothing, which the engine does not read as HALT`);
+        }
       }
     },
   };
@@ -48,7 +57,7 @@ export function restartNotice(label: string, restart: number, halted: boolean): 
   return {
     title: `agent-trader ${label} engine restarting`,
     body: halted
-      ? `${silence} Restart ${restart} of ${RESTART_LIMIT} within an hour: HALT is now on and the engine is not restarted again.`
+      ? `${silence} Restart ${restart}${restart > RESTART_LIMIT ? '' : ` of ${RESTART_LIMIT}`} within an hour: HALT is now on and the engine is not restarted again.`
       : `${silence} Restart ${restart} of ${RESTART_LIMIT} within an hour, on the same account, data folder and port.`,
   };
 }

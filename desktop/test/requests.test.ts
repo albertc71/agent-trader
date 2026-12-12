@@ -1,10 +1,14 @@
 // Intent: the approved plan's engine watchdog in the desktop app - the app's engine is started again when
 // its heartbeat is missing for 2 minutes, with a notification, and only after a person started it that
 // day: the window's first request or Try again. The panel's own polling starts nothing, and closing the
-// app stops the watchdog. HALT, the panel's one-click stop, is never lost to a restart.
+// app stops the watchdog. HALT, the panel's one-click stop, is never lost to a restart or to closing the
+// app before an engine confirmed it.
 import { strict as assert } from "node:assert";
 import { EventEmitter } from "node:events";
-import { test } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
 import { createRequests, type EngineProcess } from "../src/requests.ts";
 import { inEngineSession, londonDay } from "../../src/watchdog/local.ts";
 
@@ -40,7 +44,11 @@ class StandIn extends EventEmitter implements EngineProcess {
   }
 }
 
-function setup() {
+const appHomes = mkdtempSync(path.join(tmpdir(), "agent-trader-requests-"));
+after(() => rmSync(appHomes, { recursive: true, force: true }));
+
+// haltOwedPath: the same data folder's file, for the app opened again on it.
+function setup(haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-")), "data", "desktop-halt-owed")) {
   let now = 0;
   const forks: StandIn[] = [];
   const alerts: string[] = [];
@@ -54,6 +62,7 @@ function setup() {
       return child;
     },
     quit: () => { quits++; },
+    haltOwedPath,
     watchdog: {
       monotonic: () => now,
       londonDay,
@@ -68,7 +77,7 @@ function setup() {
     },
   });
   const settle = async () => { for (let turn = 0; turn < 8; turn++) await null; };
-  return { requests, forks, alerts, killed, halts, quits: () => quits, advance: (ms: number) => { now += ms; }, settle };
+  return { requests, forks, alerts, killed, halts, haltOwedPath, quits: () => quits, advance: (ms: number) => { now += ms; }, settle };
 }
 
 test("the panel's first request starts the engine; a frozen engine is force-stopped and started again after 2 minutes", async () => {
@@ -142,6 +151,30 @@ test("HALT an engine answered is not carried to the next one", async () => {
   s.advance(120_000);
   await s.requests.check();
   assert.deepEqual(s.forks.map((fork) => fork.halt), [false, false]);
+  const reopened = setup(s.haltOwedPath);
+  await reopened.requests.request("trader.state", {});
+  assert.deepEqual(reopened.forks.map((fork) => fork.halt), [false]);
+});
+
+test("HALT sent to a frozen engine is kept when the app is closed: the next time it opens, its first engine starts with HALT on", async () => {
+  const s = setup();
+  await s.requests.request("trader.state", {});
+  s.forks[0].ready();
+  s.forks[0].frozen = true;
+  void s.requests.request("trader.halt", {});
+  assert.equal(s.requests.beginQuit(), true);
+  s.advance(120_000);
+  await s.requests.check();
+  await s.settle();
+  assert.deepEqual([s.killed, s.quits()], [[s.forks[0].pid], 1]);
+  const reopened = setup(s.haltOwedPath);
+  await reopened.requests.request("trader.state", {});
+  assert.deepEqual(reopened.forks.map((fork) => fork.halt), [true]);
+  // Its ready report says HALT is on in its store, which keeps it until Resume, so nothing more is owed.
+  reopened.forks[0].ready();
+  const third = setup(s.haltOwedPath);
+  await third.requests.request("trader.state", {});
+  assert.deepEqual(third.forks.map((fork) => fork.halt), [false]);
 });
 
 test("closing the app stops the watchdog: a frozen engine is force-stopped after 2 minutes, not started again, and the app quits", async () => {
@@ -178,7 +211,7 @@ test("Restart engine on a frozen engine leaves it watched: it is force-stopped a
   assert.deepEqual(s.alerts, ["Demo 1 false"]);
 });
 
-test("Restart engine starts a new watch for the day, with no restarts counted from before it", async () => {
+test("Restart engine starts a new watch for the day, in which the hour's restarts by the watchdog still count", async () => {
   const s = setup();
   await s.requests.request("trader.state", {});
   s.forks[0].ready();
@@ -194,6 +227,7 @@ test("Restart engine starts a new watch for the day, with no restarts counted fr
   s.advance(120_000);
   await s.requests.check();
   await s.settle();
-  assert.deepEqual(s.alerts, ["Demo 1 false", "Demo 2 false", "Demo 1 false"]);
-  assert.deepEqual(s.halts, []);
+  assert.deepEqual(s.alerts, ["Demo 1 false", "Demo 2 false", "Demo 3 true"]);
+  assert.equal(s.halts.length, 1);
+  assert.equal(s.forks.length, 4);
 });

@@ -2,7 +2,7 @@
 // engine's HALT on there; it watches during the engine's sessions and only on the London day a person
 // started the engine.
 import { strict as assert } from 'node:assert';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -40,6 +40,12 @@ test('a HALT file already in the folder keeps its own words', t => {
   assert.equal(readFileSync(join(root, 'HALT'), 'utf8'), 'Switched on by hand.\n');
 });
 
+test('a HALT path that is a link to nothing is refused, since the engine reads it as HALT off', { skip: process.platform === 'win32' && 'a symbolic link needs an administrator on Windows' }, t => {
+  const root = scratch(t);
+  symlinkSync(join(root, 'moved-away'), join(root, 'HALT'));
+  assert.throws(() => watchdogFiles(root).halt('three restarts within an hour'), /HALT is a link to nothing/);
+});
+
 test('the London day turns at London midnight, in summer time too', () => {
   assert.equal(londonDay(Date.parse('2026-12-07T23:59:00.000Z')), '2026-12-07');
   assert.equal(londonDay(Date.parse('2026-12-08T00:00:00.000Z')), '2026-12-08');
@@ -66,4 +72,6 @@ test('the notification names the engine, the restart count and, on the third, th
     title: 'agent-trader Real engine restarting',
     body: 'No heartbeat for 2 minutes. Restart 3 of 3 within an hour: HALT is now on and the engine is not restarted again.',
   });
+  // A person started the engine again after the third; the watchdog's next restart that hour is its fourth.
+  assert.equal(restartNotice('Demo', 4, true).body, 'No heartbeat for 2 minutes. Restart 4 within an hour: HALT is now on and the engine is not restarted again.');
 });

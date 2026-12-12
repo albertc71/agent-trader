@@ -261,7 +261,7 @@ test('a restart whose engine cannot be started leaves the watchdog for a person 
   assert.equal(h.watchdog.phase, 'watching');
 });
 
-test('a person\'s restart inside a frozen engine leaves it watched; its ready report starts a new watch with no restarts counted', async () => {
+test('a person\'s restart inside a frozen engine leaves it watched; its ready report starts a new watch in which the hour\'s restarts still count', async () => {
   const h = harness(IN_SESSION, 'instant');
   h.watchdog.ready(h.start(), h.wall());
   h.advance(120_000);
@@ -277,7 +277,55 @@ test('a person\'s restart inside a frozen engine leaves it watched; its ready re
   h.watchdog.ready(h.current()!, h.wall());
   h.advance(120_000);
   await h.watchdog.check();
-  assert.deepEqual(h.calls.filter(call => call.kind === 'alert').map(call => call.kind === 'alert' && call.restart), [1, 2, 1]);
+  assert.deepEqual(h.calls.filter(call => call.kind === 'alert'), [
+    { kind: 'alert', restart: 1, halted: false },
+    { kind: 'alert', restart: 2, halted: false },
+    { kind: 'alert', restart: 3, halted: true },
+  ]);
+  assert.equal(h.watchdog.phase, 'halted');
+});
+
+test('a person\'s start of a crashed engine keeps the hour\'s restarts counted', async () => {
+  const h = harness(IN_SESSION, 'instant');
+  h.watchdog.ready(h.start(), h.wall());
+  for (let gap = 0; gap < 2; gap++) {
+    h.advance(120_000);
+    await h.watchdog.check();
+    h.watchdog.ready(h.current()!, h.wall());
+  }
+  // The engine crashes and Try again starts it before the watchdog does.
+  h.exit(h.current()!, 1);
+  h.watchdog.ready(h.start(), h.wall());
+  h.advance(120_000);
+  await h.watchdog.check();
+  assert.deepEqual(h.calls.filter(call => call.kind === 'alert').at(-1), { kind: 'alert', restart: 3, halted: true });
+  assert.equal(h.calls.filter(call => call.kind === 'halt').length, 1);
+  assert.equal(h.watchdog.phase, 'halted');
+});
+
+test('an engine whose force-stop ends after the last session closes is not started until a session opens that day, which is none', async () => {
+  // Monday 20:57 London: New York's session closes at 21:00.
+  const h = harness(Date.parse('2026-12-07T20:57:00.000Z'), 'held');
+  h.watchdog.ready(h.start(), h.wall());
+  h.advance(120_000);
+  const checking = h.watchdog.check();
+  await settle();
+  assert.equal(h.held.length, 1);
+  // The frozen engine takes until 21:01 to end.
+  h.advance(120_000);
+  const kill = h.held.shift()!;
+  h.exit(kill.engine, null);
+  kill.resolve();
+  await checking;
+  assert.equal(h.engines.length, 1);
+  assert.equal(h.calls.some(call => call.kind === 'alert'), false);
+  assert.equal(h.watchdog.phase, 'watching');
+  // Tuesday's sessions belong to a day nobody started the engine on.
+  h.advance(12 * 3_600_000);
+  await h.watchdog.check();
+  assert.equal(h.engines.length, 1);
+  assert.equal(h.watchdog.phase, 'ended');
+  assert.deepEqual(h.calls.at(-1), { kind: 'gone', code: null });
 });
 
 test('an engine stopped on purpose that stays silent for 2 minutes is force-stopped, with nothing started and HALT left alone', async () => {
@@ -347,8 +395,9 @@ interface Expect {
   restartPending: boolean;
 }
 
-// What a check must do: start the engine again, or force-stop an engine stopped on purpose that went silent.
-interface Decision { restart: boolean; stopKill: boolean }
+// What an event must do: force-stop the engine to start it again, force-stop a silent engine stopped on
+// purpose, or start the engine in its place.
+interface Decision { restart: boolean; stopKill: boolean; launch: boolean }
 
 // Answers false when the last event cannot happen in the state the others leave.
 async function run(base: number, killMode: KillMode, events: Event[]): Promise<boolean> {
@@ -373,12 +422,13 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
         if (x.stopped) fail('the engine was started again after it was stopped on purpose');
         if (x.halted || x.ended) fail('the engine was started again after the watchdog had given up on it');
         if (x.armedDay === null || x.awaitingReady) fail('the engine was started again before the person\'s start was ready');
+        const at = x.lastAt + (h.mono - x.lastAtMono);
+        if (expectedDay(at) !== x.armedDay || !expectedInSession(at)) fail('the engine was started again outside its sessions or on a day nobody started it');
         const previous = fresh[index - 1];
         if (previous?.kind !== 'alert') fail('a restart came without its notification just before it');
         x.restarts = x.restarts.filter(t => h.mono - t < 3_600_000);
         x.restarts.push(h.mono);
-        if (x.restarts.length > 3) fail('more than three restarts within an hour');
-        if (x.restarts.length === 3) {
+        if (x.restarts.length >= 3) {
           const halt = fresh.slice(0, index).findLastIndex(c => c.kind === 'halt');
           if (halt < 0) fail('the third restart within an hour started the engine without HALT switched on first');
           x.halted = true;
@@ -393,7 +443,7 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
           x.haltDue = false;
           continue;
         }
-        const third = x.restarts.filter(t => h.mono - t < 3_600_000).length === 2;
+        const third = x.restarts.filter(t => h.mono - t < 3_600_000).length >= 2;
         if (!third) fail('HALT was switched on before a third restart within an hour');
       } else if (call.kind === 'gone') {
         if (h.engines.some(engine => engine.alive)) fail('the engine was reported gone while it still ran');
@@ -402,11 +452,11 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
       }
     }
     if (x.haltDue) fail('a force-stop failed during a restart and HALT was not switched on');
-    if (decision?.restart && killMode === 'instant' && !fresh.some(call => call.kind === 'launch')) fail('a restart was due at this check and none came');
+    if (decision?.launch && !fresh.some(call => call.kind === 'launch')) fail('a restart was due and none came');
     if (decision?.stopKill && !fresh.some(call => call.kind === 'kill')) fail('a silent engine stopped on purpose was not force-stopped');
     const noRestart = x.stopped || x.halted || x.ended || (!x.awaitingReady && x.armedDay === null);
     if (launched && !h.engines.some(engine => engine.alive) && noRestart && !x.restartPending && !told) fail('the engine is gone with no restart to follow, and the host was not told');
-    if (decision && !decision.restart && fresh.some(call => call.kind === 'launch')) fail('the engine was started again at a check where no restart was due');
+    if (decision && !decision.launch && fresh.some(call => call.kind === 'launch')) fail('the engine was started again where no restart was due');
   };
 
   const alive = () => {
@@ -414,18 +464,24 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
     return engine?.alive ? engine : null;
   };
 
-  // What the rules call for at a check now.
-  const decide = (): Decision => {
-    const silent = h.mono - x.lastAlive >= 120_000;
-    if (x.stopped) return { restart: false, stopKill: silent && alive() !== null };
-    const watching = x.armedDay !== null && !x.awaitingReady && !x.halted && !x.ended && !x.restartPending;
-    if (!watching || !silent) return { restart: false, stopKill: false };
+  // Whether the silent engine may be started in its place now; a day nobody started it on ends the watch.
+  const mayStart = (): boolean => {
     const at = x.lastAt + (h.mono - x.lastAtMono);
     if (expectedDay(at) !== x.armedDay) {
       x.ended = true;
-      return { restart: false, stopKill: false };
+      return false;
     }
-    return { restart: expectedInSession(at), stopKill: false };
+    return expectedInSession(at);
+  };
+
+  // What the rules call for at a check now. An engine that still runs is force-stopped first, and the
+  // engine in its place is started at once only when that force-stop ends at once.
+  const decide = (): Decision => {
+    const silent = h.mono - x.lastAlive >= 120_000;
+    if (x.stopped) return { restart: false, stopKill: silent && alive() !== null, launch: false };
+    const watching = x.armedDay !== null && !x.awaitingReady && !x.halted && !x.ended && !x.restartPending;
+    if (!watching || !silent || !mayStart()) return { restart: false, stopKill: false, launch: false };
+    return { restart: true, stopKill: false, launch: killMode === 'instant' || alive() === null };
   };
 
   const report = () => {
@@ -442,7 +498,7 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
       case 'start':
         if (engine || x.restartPending || x.stopped) return false;
         h.start();
-        Object.assign(x, { armedDay: null, startAt: h.wall(), awaitingReady: true, renewing: null, ended: false, halted: false, lastAlive: h.mono, restarts: [] });
+        Object.assign(x, { armedDay: null, startAt: h.wall(), awaitingReady: true, renewing: null, ended: false, halted: false, lastAlive: h.mono });
         break;
       case 'personRestart':
         if (!engine || x.stopped || x.restartPending) return false;
@@ -454,7 +510,7 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
         h.watchdog.ready(engine, h.wall());
         report();
         if ((x.awaitingReady || x.renewing === engine) && !x.stopped && !x.restartPending) {
-          Object.assign(x, { armedDay: expectedDay(x.startAt), awaitingReady: false, renewing: null, halted: false, ended: false, restarts: [] });
+          Object.assign(x, { armedDay: expectedDay(x.startAt), awaitingReady: false, renewing: null, halted: false, ended: false });
         }
         break;
       case 'beat':
@@ -497,10 +553,14 @@ async function run(base: number, killMode: KillMode, events: Event[]): Promise<b
           // A restart whose old engine would not end needs HALT; a stop on purpose leaves HALT as it was.
           if (x.restartPending && !x.stopped) Object.assign(x, { halted: true, haltDue: true });
           x.restartPending = false;
+          decision = { restart: false, stopKill: false, launch: false };
         } else {
           h.exit(kill.engine, null);
           kill.resolve();
-          if (x.stopped) x.restartPending = false;
+          // The engine in its place starts only if it may start now, when the force-stop has ended.
+          const launch = x.restartPending && !x.stopped && mayStart();
+          if (!launch) x.restartPending = false;
+          decision = { restart: false, stopKill: false, launch };
         }
         break;
       }

@@ -91,6 +91,7 @@ const watchdogLog = (line: string) => {
 const requests = createRequests({
   fork: (halt) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), halt ? [...engineArgs, "--halt-on-start"] : engineArgs, { serviceName: "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
   quit: () => app.quit(),
+  haltOwedPath: watchdogStore.haltOwedPath,
   watchdog: {
     monotonic: () => performance.now(),
     londonDay,

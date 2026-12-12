@@ -78,20 +78,26 @@ function boot(): Promise<void> {
   starting ??= (async () => {
     try {
       const next = await createRuntime(options);
+      // An engine that cannot serve its approvals or turn on a HALT it owes does not start, and lets its
+      // stores, lock and approval port go, so Try again can start one.
       try {
         await serveApprovals(next);
+        if (haltOnStart) next.service.setKillSwitch(true, "desktop");
       } catch (error) {
-        await next.close();
+        const served = approvals;
+        approvals = null;
+        try {
+          await served?.close();
+        } finally {
+          await next.close();
+        }
         throw error;
       }
+      haltOnStart = false;
       runtime = next;
       clock = next.now;
       refused = null;
       startedAt = new Date().toISOString();
-      if (haltOnStart) {
-        runtime.service.setKillSwitch(true, "desktop");
-        haltOnStart = false;
-      }
       tell({ type: "ready", at: clock(), dataDir: path.resolve(dataDir), label: ENVIRONMENT_DEFAULTS[environment].label });
       // The loop runs on its own timers once its first reconcile and tick finish; requests answer meanwhile.
       runtime.service.start().catch((error: unknown) => { refused = error instanceof Error ? error.message : String(error) });

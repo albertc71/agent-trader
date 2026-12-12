@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { engineMessage } from "../../src/watchdog/messages.ts";
 import { createWatchdog, type EngineHandle, type WatchdogHost } from "../../src/watchdog/supervisor.ts";
 
@@ -30,8 +32,9 @@ const KILL_WAIT_MS = 10_000;
 // Hands the panel's requests to the engine process and decides when a quit may go ahead, as Packdeck's
 // createRequests does. fork starts the engine, with HALT on before its first tick when halt is true;
 // quit is asked for again once the last request a quit waits on has answered. The engine watchdog
-// starts the engine again when its heartbeat goes missing.
-export function createRequests(options: { fork: (halt: boolean) => EngineProcess; quit: () => void; watchdog: WatchdogSetup }) {
+// starts the engine again when its heartbeat goes missing. haltOwedPath is a file beside the engine's
+// stores that holds a HALT no engine has confirmed yet.
+export function createRequests(options: { fork: (halt: boolean) => EngineProcess; quit: () => void; watchdog: WatchdogSetup; haltOwedPath: string }) {
   let quitting = false;
   // Opening the window is a person's start: the panel's first request starts the engine.
   let opened = false;
@@ -40,12 +43,26 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
   let label = "Demo";
   // HALT pressed and not yet confirmed by an engine: the next engine starts with it on. An engine that
   // ends before answering it, a HALT pressed while the watchdog restarts the engine, and a HALT that
-  // starts the engine all hold before the next engine's first tick.
-  let haltOwed = false;
+  // starts the engine all hold before the next engine's first tick, and so does one the app was closed
+  // on: the next time it opens, its first engine starts with HALT on. Once an engine has it on, its
+  // store keeps it until Resume.
+  let haltOwed = existsSync(options.haltOwedPath);
   const halts = new Set<number>();
 
+  function owe(owed: boolean): void {
+    haltOwed = owed;
+    try {
+      // A HALT pressed before the first engine made its data folder is kept too.
+      if (owed) mkdirSync(path.dirname(options.haltOwedPath), { recursive: true });
+      if (owed) writeFileSync(options.haltOwedPath, `HALT pressed at ${new Date().toISOString()}; no engine has confirmed it yet.\n`);
+      else rmSync(options.haltOwedPath, { force: true });
+    } catch (error) {
+      options.watchdog.log(`HALT could not be ${owed ? "kept for" : "cleared from"} the next time the app opens: ${error instanceof Error ? error.message : String(error)}.`);
+    }
+  }
+
   function settle(id: number, answer: Answer): void {
-    if (halts.delete(id) && answer.ok) haltOwed = false;
+    if (halts.delete(id) && answer.ok) owe(false);
     pending.get(id)?.(answer);
     pending.delete(id);
     if (quitting && !pending.size) options.quit();
@@ -80,7 +97,10 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
         } else if (message.type === "ready") {
           // An engine started with HALT turns it on before its first ready report, and its store keeps it;
           // a HALT pressed after that report is owed until it is answered.
-          if (halt) haltOwed = halt = false;
+          if (halt) {
+            halt = false;
+            owe(false);
+          }
           label = message.label;
           watchdog.ready(engine, message.at);
         } else if (message.type === "beat") watchdog.beat(engine, message.at);
@@ -111,7 +131,7 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
     request(name: unknown, input: unknown): Promise<Answer> {
       if (typeof name !== "string") return Promise.resolve({ ok: false, message: "Unknown agent-trader request" });
       if (quitting) return Promise.resolve({ ok: false, message: "agent-trader is closing." });
-      if (name === "trader.halt") haltOwed = true;
+      if (name === "trader.halt") owe(true);
       let worker = watchdog.engine?.child ?? null;
       let asked = name;
       if (!worker && watchdog.phase === "restarting") {

@@ -57,6 +57,8 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
   // carried forward while it is silent.
   let lastAt = 0;
   let lastAtMono = 0;
+  // The watchdog's own launches within the past hour, on the monotonic clock. A person's start or
+  // Restart engine adds none and clears none: the limit is the engine's, not one watch's.
   let restarts: number[] = [];
   let waitLogged = false;
   // Whether the host has been told that this engine is gone for good; a launch clears it.
@@ -87,6 +89,28 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
   const seconds = (ms: number) => Math.round(ms / 1000);
   const why = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+  // Whether the silent engine may be started again now, read on the engine's clock carried through its
+  // silence; when it may not, the phase and the log say why.
+  function mayStart(): boolean {
+    const now = host.monotonic();
+    const silent = seconds(now - lastAlive);
+    const at = lastAt + (now - lastAtMono);
+    const today = host.londonDay(at);
+    if (today !== day) {
+      phase = 'ended';
+      host.log(`No heartbeat for ${silent} s, but nobody started this engine on ${today}, so it is not started again.`);
+      if (!engine) gone(null);
+      return false;
+    }
+    if (!host.inSession(at)) {
+      phase = 'watching';
+      if (!waitLogged) host.log(`No heartbeat for ${silent} s outside the engine's sessions; it is started again if still silent once a session opens today.`);
+      waitLogged = true;
+      return false;
+    }
+    return true;
+  }
+
   function switchHalt(reason: string): boolean {
     try {
       host.halt(reason);
@@ -110,7 +134,7 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
     },
 
     // A person restarts the running engine inside its own process, as the desktop app's Restart engine
-    // does: its next ready report starts a new watch for that day, with no restarts counted yet.
+    // does: its next ready report starts a new watch for that day.
     restartedByPerson(): void {
       if (!engine || phase === 'restarting' || phase === 'stopped') return;
       renewing = engine;
@@ -125,7 +149,6 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
       renewing = null;
       phase = 'watching';
       day = host.londonDay(at - (host.monotonic() - startedMono));
-      restarts = [];
       host.log(`Watching the engine a person started on ${day}: it is started again when its heartbeat is missing for ${seconds(MISSING_AFTER_MS)} s during its sessions that day.`);
     },
 
@@ -182,21 +205,9 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
         await engine.kill().catch((error: unknown) => host.log(`The engine could not be stopped (${why(error)}).`));
         return;
       }
-      if (phase !== 'watching') return;
-      const at = lastAt + (now - lastAtMono);
-      const today = host.londonDay(at);
-      if (today !== day) {
-        phase = 'ended';
-        host.log(`No heartbeat for ${seconds(silent)} s, but nobody started this engine on ${today}, so it is not started again.`);
-        if (!engine) gone(null);
-        return;
-      }
-      if (!host.inSession(at)) {
-        if (!waitLogged) host.log(`No heartbeat for ${seconds(silent)} s outside the engine's sessions; it is started again if still silent once a session opens today.`);
-        waitLogged = true;
-        return;
-      }
+      if (phase !== 'watching' || !mayStart()) return;
       phase = 'restarting';
+      waitLogged = false;
       host.log(`No heartbeat for ${seconds(silent)} s: force-stopping the engine to start it again.`);
       const old = engine;
       if (old) {
@@ -212,6 +223,9 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
         }
       }
       if (phase !== 'restarting') return;
+      // The force-stop can end after the sessions have closed or the London day has turned, and the
+      // rules hold for the engine started in its place.
+      if (!mayStart()) return;
       // The hour counts restarts at their launches, so a slow force-stop moves none across its edge.
       const launchAt = host.monotonic();
       restarts = restarts.filter(t => launchAt - t < RESTART_WINDOW_MS);
@@ -237,7 +251,6 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
         return;
       }
       restarts.push(launchAt);
-      waitLogged = false;
       phase = last ? 'halted' : 'watching';
       host.log(last
         ? `Started the engine again with HALT on: ${count} restarts within an hour, so the watchdog starts it no more.`

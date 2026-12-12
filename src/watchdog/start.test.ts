@@ -1,6 +1,7 @@
 // Intent: the approved plan's engine watchdog stops when the engine is stopped on purpose, and npm start
 // still runs nothing in the background: Ctrl+C, a stop of the engine alone, or npm start ending at once
-// each leave no engine running, after the engine has closed its stores and let its lock go.
+// each leave no engine running and the data folder free for the next; a stop asked for lets the engine
+// close its stores and let its lock go itself.
 import { strict as assert } from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
@@ -9,6 +10,7 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { acquireEngineLock } from '../loop/engine-lock.ts';
 
 const posix = process.platform !== 'win32';
 
@@ -132,5 +134,7 @@ test('npm start ended at once leaves no engine running', async t => {
   run.child.kill('SIGKILL');
   await run.exited();
   await gone(run.engine);
-  assert.equal(existsSync(join(run.data, 'engine.lock.pid')), false);
+  // Windows ends the engine with npm start's job, before it can let its lock go itself; either way the
+  // next engine can take the folder.
+  acquireEngineLock(run.data).release();
 });
