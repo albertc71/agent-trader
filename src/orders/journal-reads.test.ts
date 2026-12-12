@@ -216,7 +216,7 @@ test("Formal verification (property, seeds 0x5eed to 0x6018, 300 histories): the
 
 // Only a full page from one side exposes a short limit on that side. At the cutoff,
 // venue:9 must sort ahead of both venue:10 and open-10.
-test('Formal verification (bounded, own, venue and mixed pages): fills and recent keep the earlier order across a tie at row 40', t => {
+test('Cutoff example (own, venue and mixed pages): fills and recent keep the earlier order across a tie at row 40', t => {
   const dir = mkdtempSync(join(tmpdir(), 'journal-cutoff-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const page of ['own', 'venue', 'mixed']) {
