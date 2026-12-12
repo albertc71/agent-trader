@@ -9,7 +9,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=6 \"src/**/*.test.ts\" desktop/test/filter.test.ts desktop/test/dashboard.test.ts desktop/test/engine-worker.test.ts",
+    "test": "node --test --test-concurrency=6 \"src/**/*.test.ts\" desktop/test/filter.test.ts desktop/test/dashboard.test.ts desktop/test/engine-worker.test.ts desktop/test/activation.test.ts",
     "test:platform": "node --test scripts/platform/results.test.mjs",
     "platform": "node scripts/platform/check.mjs",
     "check": "tsc --noEmit",

@@ -3,6 +3,7 @@
 import * as React from "react"
 import { flushSync } from "react-dom"
 
+import { createActivation } from "./activation"
 import { request, type TraderState, type View } from "./model"
 import { terms } from "./words"
 
@@ -61,25 +62,10 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
     setEngineError(error instanceof Error ? error.message : String(error))
   }, [])
 
-  const apply = React.useCallback((next: TraderState) => {
-    const show = (state: TraderState) => {
-      if (!state.status.running) return
-      setTrader(current => current && JSON.stringify(current) === JSON.stringify(state) ? current : state)
-      setEngineError(null)
-    }
-    if (next.status.running) return show(next)
-
-    // The loop runs while start waits for positions. A late state reply must not replace them or hide a start error.
-    let starting = true
-    void request("trader.start").then(
-      state => { starting = false; show(state) },
-      error => { starting = false; failed(error) },
-    )
-    void request("trader.state").then(
-      state => { if (starting) show(state) },
-      error => { if (starting) failed(error) },
-    )
-  }, [failed])
+  const apply = React.useMemo(() => createActivation<TraderState>(request, state => {
+    setTrader(current => current && JSON.stringify(current) === JSON.stringify(state) ? current : state)
+    setEngineError(null)
+  }, failed), [failed])
 
   const refresh = React.useCallback(() => request("trader.state").then(apply, failed), [apply, failed])
 
