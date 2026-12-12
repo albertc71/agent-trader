@@ -67,7 +67,8 @@ export interface RuntimeOptions {
   log?: (line: string) => void;
   // The account the engine trades, fixed for its whole run; Demo unless given.
   environment?: Environment;
-  // The local port that holds the one-Real-engine-per-computer lock; REAL_LOCK_PORT unless a test moves it.
+  // The local port that holds the one-Real-engine-per-computer lock; REAL_LOCK_PORT unless a test moves
+  // it. npm start moves it only for a recorded run, through launchLockPort.
   machineLockPort?: number;
   // A Real engine places, cancels, closes and edits no order unless it is started armed for the pilot.
   armRealOrders?: boolean;
@@ -75,8 +76,24 @@ export interface RuntimeOptions {
 
 export const REAL_LOCK_PORT = 47301;
 
-// One Real engine per computer, whatever folder or Windows account starts it: a second would share
-// the account's money and the open cap without seeing the first one's orders. The lock is a listening
+// The Real lock port a launch takes, from its --real-lock-port. Only a recorded Real run may move it:
+// it reads no key and sends nothing, so moving its lock cannot put two engines on one account's money,
+// and tests that start npm start then never meet another run's engine on the computer's port. A live
+// Real start always takes REAL_LOCK_PORT, a Demo start takes no Real lock, and naming a port on either
+// is refused rather than ignored.
+export function launchLockPort(given: string | undefined, environment: Environment, fixturesPath: string | undefined): number {
+  if (given === undefined) return REAL_LOCK_PORT;
+  if (environment !== 'real' || fixturesPath === undefined || fixturesPath.trim() === '') {
+    throw new Error('--real-lock-port needs --env real and --fixtures with a recorded answers file');
+  }
+  const port = /^[0-9]{1,5}$/.test(given) ? Number(given) : NaN;
+  if (!(port >= 1 && port <= 65535)) throw new Error('--real-lock-port must be a whole number from 1 to 65535');
+  return port;
+}
+
+// One live Real engine per computer, whatever folder or Windows account starts it: a second would share
+// the account's money and the open cap without seeing the first one's orders. A recorded Real run takes
+// the same lock unless its launcher moves it (launchLockPort). The lock is a listening
 // socket on a fixed local port, one namespace for every account on the computer, which the operating
 // system frees when its holder exits, crashes included. Nothing is served on it.
 async function acquireMachineLock(port: number): Promise<EngineLock> {
