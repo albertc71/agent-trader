@@ -786,6 +786,8 @@ test('Approved offline paper plan: an in-size execution that names another perma
   assert.throws(() => t.reconcile(), /contradicts the identity/);
   await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /contradicts the identity/);
   await assert.rejects(() => t.broker.portfolio(), /contradicts the identity/);
+  t.state.executions = [exec({}), exec({ clientId: 9, orderId: 55, execId: '0000e0d5.65a12345.02.01', shares: 1 })];
+  assert.throws(() => t.reconcile(), /claims the permanent id of another order/);
   assert.deepEqual(t.ledger.bindings(), [], 'no binding was written ahead of the rejection');
   assert.deepEqual(t.ledger.trustedExecutions(), []);
   t.state.executions = [exec({})];
