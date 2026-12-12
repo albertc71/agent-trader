@@ -298,9 +298,10 @@ export function openMarketStore(path: string) {
     try { const result = run(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
 
-  // loop.sqlite keeps screened news ids. Losing an item could give its id to a different story.
+  // Losing a news item could reuse an id kept in loop.sqlite. Losing a session flag could leave
+  // the buy and close gates trusting an older open flag.
   // SQLite only allows changing synchronous outside a transaction.
-  function newsTransaction<T>(run: () => T): T {
+  function durableTransaction<T>(run: () => T): T {
     db.exec('PRAGMA synchronous = FULL');
     try { return transaction(run); } finally { db.exec('PRAGMA synchronous = NORMAL'); }
   }
@@ -369,7 +370,7 @@ export function openMarketStore(path: string) {
     },
 
     putSessionFlag(instrumentId: number, open: boolean | null, source: string, at: string) {
-      transaction(() => {
+      durableTransaction(() => {
         db.prepare('INSERT INTO session_flags (instrument_id, open, source, at, ord) VALUES (?, ?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, iso(at), nextOrd());
       });
     },
@@ -469,7 +470,7 @@ export function openMarketStore(path: string) {
     // id, link or headline on the same day is not stored again; it gains the symbol and this read's
     // keys, unless the read matches two stored stories, when which one its keys belong to is unclear.
     putNews(item: NewsInput, symbol: string, at: string): { id: number; added: boolean } {
-      return newsTransaction(() => {
+      return durableTransaction(() => {
         at = iso(at);
         const published = iso(item.publishedAt);
         const keys = { url: urlKey(item.url), headline: headlineKey(item.headline, published) };

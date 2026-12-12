@@ -77,6 +77,8 @@ async function serveApprovals(next: Runtime): Promise<void> {
 function boot(): Promise<void> {
   starting ??= (async () => {
     try {
+      // A restart already waits at the gate while the old engine closes.
+      if (options.fixturesPath && !restarting) await waitAtRestartGate(dataDir);
       const next = await createRuntime(options);
       // An engine that cannot serve its approvals or turn on a HALT it owes does not start, and lets its
       // stores, lock and approval port go, so Restart engine can start one.
@@ -99,8 +101,6 @@ function boot(): Promise<void> {
       refused = null;
       startedAt = new Date().toISOString();
       tell({ type: "ready", at: clock(), dataDir: path.resolve(dataDir), label: ENVIRONMENT_DEFAULTS[environment].label });
-      // The loop runs on its own timers once its first reconcile and tick finish; requests answer meanwhile.
-      runtime.service.start().catch((error: unknown) => { refused = error instanceof Error ? error.message : String(error) });
     } catch (error) {
       runtime = null;
       refused = error instanceof Error ? error.message : String(error);
@@ -161,7 +161,18 @@ async function state() {
 const ASOF_ALL = "9999-12-31T23:59:59.999Z";
 
 const handlers: Record<string, (input: unknown) => unknown> = {
+  "trader.prewarm": () => true,
   "trader.state": state,
+  async "trader.start"() {
+    const { service } = await engine();
+    const started = service.start().catch((error: unknown) => {
+      refused = error instanceof Error ? error.message : String(error);
+      throw error;
+    });
+    // The first tick can finish without a valuation, or keep working after the positions are ready.
+    await Promise.race([service.accountValued, started]);
+    return state();
+  },
   // HALT never waits for a restart. On the closing engine it also stops the orders its last tick
   // would still send, and its risk store keeps the switch for the next engine; the next engine sets
   // it again before its loop starts, in case the old stores had already closed.

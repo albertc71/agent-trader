@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { engineOrderSupport } from '../broker/adapter.ts';
 import type { BrokerAdapter, Eligibility, InstrumentKey, Portfolio } from '../broker/adapter.ts';
 import { systemClock } from '../broker/budget.ts';
@@ -319,6 +320,8 @@ export function createTradingService(options: TradingServiceOptions) {
   const eligibilityBySymbol = new Map<string, Eligibility>();
   const symbolByInstrumentId = new Map<number, string>();
   let cachedGbpUsd: { rate: number | null; atMs: number } = { rate: null, atMs: -Infinity };
+  let resolveAccountValued!: () => void;
+  const accountValued = new Promise<void>(resolve => { resolveAccountValued = resolve; });
   let lastAccount: {
     at: string;
     equityCents: number;
@@ -1248,6 +1251,11 @@ export function createTradingService(options: TradingServiceOptions) {
             if (lastAccount?.at === account.at) lastAccount.equityCents = equity;
           }
         }
+        if (valuationComplete && lastValued === null) {
+          resolveAccountValued();
+          // With recorded answers the engine otherwise gets no turn to post positions or handle a waiting HALT.
+          await setImmediate();
+        }
 
         const forceClose = async (positions: HeldPosition[]) => {
           for (const pos of positions) {
@@ -1750,6 +1758,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
   return {
     start,
+    accountValued,
     stop,
     flush,
     tick,

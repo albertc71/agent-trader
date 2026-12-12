@@ -116,7 +116,7 @@ async function launch(root: string, interrupted: AbortSignal) {
     await page.waitForURL((url) => url.href === panelUrl);
     await page.waitForSelector("nav");
     const windowDrawn = performance.now() - start;
-    await page.waitForFunction(() => document.querySelector("[data-testid=positions]") !== null, undefined, { polling: 10 });
+    await page.waitForFunction(() => document.querySelector("[data-testid=positions]")?.textContent?.includes("MSFT"), undefined, { polling: 10 });
     const firstData = performance.now() - start;
 
     // Switch screens on the first tick's results, even if the initial state arrived sooner.

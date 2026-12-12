@@ -62,23 +62,31 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
     setEngineError(null)
   }, [])
 
-  const refresh = React.useCallback(async () => {
+  const refresh = React.useCallback(async (name: "trader.state" | "trader.start" = "trader.state") => {
     try {
-      apply(await request("trader.state"))
+      apply(await request(name))
     } catch (error) {
       setEngineError(error instanceof Error ? error.message : String(error))
     }
   }, [apply])
 
-  // The engine is asked every two seconds while the window is visible, and at once when it shows again.
+  // HALT must be usable before the first tick, including after an engine restart.
+  React.useEffect(() => {
+    if (trader?.status.running === false) void refresh("trader.start")
+  }, [trader?.status.running, trader?.engine.startedAt, refresh])
+
+  // Positions can arrive before the first tick finishes.
+  const status = trader?.status
+  const pollMs = status?.running && status.lastTickAt === null && status.lastError === null ? 250 : POLL_MS
+  const initial = trader === null
   React.useEffect(() => {
     let timer: ReturnType<typeof setInterval> | null = null
-    const schedule = () => {
+    const schedule = (event?: Event) => {
       if (timer) clearInterval(timer)
       timer = null
       if (document.visibilityState !== "visible") return
-      void refresh()
-      timer = setInterval(() => void refresh(), POLL_MS)
+      if (initial || event) void refresh()
+      timer = setInterval(() => void refresh(), pollMs)
     }
     schedule()
     document.addEventListener("visibilitychange", schedule)
@@ -86,7 +94,7 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
       document.removeEventListener("visibilitychange", schedule)
       if (timer) clearInterval(timer)
     }
-  }, [refresh])
+  }, [refresh, initial, pollMs])
 
   // A control's request: its answer replaces the state at once rather than at the next poll, and its
   // refusal shows as the error.

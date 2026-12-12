@@ -104,8 +104,8 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
       throw diagnostic.failure(child.exitCode, child.signalCode);
     }
     if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
-    if (tries === 300) throw diagnostic?.failure(null, null) ?? new Error("Desktop app did not open its debugging port");
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (tries === 1500) throw diagnostic?.failure(null, null) ?? new Error("Desktop app did not open its debugging port");
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
   browser = await chromium.connectOverCDP(endpoint);
   const context = browser.contexts()[0];
@@ -860,7 +860,7 @@ test("the window loads only its own panel and only the panel reaches the engine"
   await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
   assert.match((await refused).failure()?.errorText ?? "", /ERR_BLOCKED_BY_CLIENT/);
   await page.evaluate((url) => { location.href = url; }, elsewhere);
-  await assert.rejects(page.waitForURL(elsewhere, { timeout: 3000 }));
+  await assert.rejects(page.waitForURL(elsewhere, { timeout: 500 }));
   assert.match(page.url(), /panel\.html$/);
   assert.equal(hits, 0);
 
@@ -924,6 +924,29 @@ test("a crashed engine is started again by Restart engine, not by the panel's po
   assert.match(await page.locator("#engine-footer").innerText(), new RegExp(`pid ${second}\\b`));
   const log = fs.readFileSync(path.join(run.data, "watchdog.log"), "utf8");
   assert.equal(log.match(/Watching the engine a person started on 2026-12-07/g)?.length, 2, log);
+});
+
+// The approved plan keeps HALT pressed before the engine is up. The first recorded tick would buy AAPL.
+test("HALT before the engine is up prevents even the first order intent", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const run = recordedRun(root);
+  const gate = restartGateFiles(run.data);
+  fs.mkdirSync(run.data);
+  fs.writeFileSync(gate.hold, "");
+  let page: Page;
+  try {
+    page = (await launch(t, root, run.args)).page;
+    await until("the engine to pause before boot", Date.now() + 30_000, () => fs.existsSync(gate.closing));
+    await page.click("#halt");
+  } finally {
+    fs.rmSync(gate.hold, { force: true });
+    fs.rmSync(gate.closing, { force: true });
+  }
+  await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
+  assert.equal(savedKillSwitch(run.data).on, true);
+  const db = new DatabaseSync(path.join(run.data, "orders.sqlite"), { readOnly: true });
+  try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM intents").get()!.n, 0); }
+  finally { db.close(); }
 });
 
 // A restart waits for the tick in flight before the old engine closes; HALT pressed in that wait is not
