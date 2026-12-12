@@ -152,3 +152,36 @@ not ok 999 - ${secret}
     }
   }
 });
+
+// Ubuntu startup failures must stay nonpassing without disclosing Electron stderr or arbitrary codes.
+test('isolated desktop startup diagnostics survive TAP but redact every input split', async () => {
+  const { startupDiagnostic } = await import('../../desktop/test/startup-diagnostic.ts');
+  const { failedSuite } = await import('./results.mjs');
+  const { evidence } = await import('./evidence.mjs');
+  const privateText = '/home/private TOKEN=never-publish';
+  const cases = [
+    ['error while loading shared libraries: libprivate.so', 127, null, 'electron-missing-library'],
+    ['Failed to move to new namespace: Operation not permitted', null, 'SIGABRT', 'electron-sandbox-refused'],
+    ['No usable sandbox!', 1, null, 'electron-sandbox-refused'],
+    ['unexpected failure', null, 'SIGTRAP', 'electron-signal'],
+    ['unexpected failure', 0, null, 'electron-early-exit'],
+    ['unexpected failure', null, null, 'electron-unknown'],
+  ];
+  for (const [message, exit, signal, expected] of cases) {
+    for (let offset = 0; offset <= message.length; offset++) {
+      const diagnostic = startupDiagnostic();
+      diagnostic.observe(Buffer.from(privateText + message.slice(0, offset)));
+      diagnostic.observe(Buffer.from(message.slice(offset) + privateText));
+      const error = diagnostic.failure(exit, signal);
+      assert.equal(error.code, expected);
+      assert(!error.message.includes(privateText));
+      const tap = `not ok 1 - ${privateText}\n  ---\n  code: '${error.code}'\n  error: '${privateText}'\n  ...`;
+      const details = failedSuite('source', tap, 1);
+      details.errors.push(privateText, 'electron-private');
+      assert.deepEqual(evidence(JSON.stringify({ stage: 'source', details }), 1, 'full'), {
+        result: 'failed', stage: 'source', reason: 'worker-exit', details: { ids: [], errors: [expected], exit: 1 },
+      });
+      assert.deepEqual(failedSuite('root', tap, 1).errors, []);
+    }
+  }
+});

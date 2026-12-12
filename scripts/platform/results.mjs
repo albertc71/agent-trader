@@ -85,13 +85,15 @@ const rootIds = new Map([
   ['/work/src/real/real', 'real'],
   ['/work/src/broker/adapters/ibkr/paper-engine', 'paper-engine'],
 ]);
+const startupCodes = ['electron-early-exit', 'electron-signal', 'electron-missing-library', 'electron-sandbox-refused', 'electron-unknown'];
 const classes = ['AssertionError', 'TypeError', 'RangeError', 'SyntaxError', 'TimeoutError', 'Error'];
 
 // Repeat validation in the trusted supervisor: the worker can supply arbitrary JSON.
 export function failureDetails(stage, details) {
   const allowed = stage === 'source' || stage === 'installed' ? desktopIds.values() : stage === 'root' ? rootIds.values() : [];
   const ids = [...allowed].filter(id => Array.isArray(details?.ids) && details.ids.includes(id));
-  const errors = classes.filter(name => Array.isArray(details?.errors) && details.errors.includes(name));
+  const allowedErrors = stage === 'source' || stage === 'installed' ? [...classes, ...startupCodes] : classes;
+  const errors = allowedErrors.filter(name => Array.isArray(details?.errors) && details.errors.includes(name));
   const exit = details?.exit;
   return { ids, errors, exit: Number.isInteger(exit) && exit > 0 && exit <= 255 ? exit : 'unknown' };
 }
@@ -109,6 +111,8 @@ export function failedSuite(stage, tap, exit) {
           if (location[1] === prefix || location[1].startsWith(`${prefix}-`)) ids.add(id);
         }
       }
+      const startup = /^  code: '(electron-[a-z-]+)'$/.exec(line);
+      if (startup) errors.add(startupCodes.includes(startup[1]) ? startup[1] : 'electron-unknown');
       const name = /^  name: '([^']+)'$/.exec(line);
       if (name) errors.add(name[1]);
     }
