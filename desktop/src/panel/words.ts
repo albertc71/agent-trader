@@ -147,7 +147,7 @@ function known<T extends string>(labels: Record<T, string>, key: string): key is
 
 export const modeName = (mode: string) => known(modes, mode) ? modes[mode] : mode
 
-const failures = new Map([
+export const failures = new Map([
   ["Jev news marker failed", "Could not mark news as checked"],
   ["Jev news screen failed", "News check failed"],
   ["Jev filing screen failed", "Filing check failed"],

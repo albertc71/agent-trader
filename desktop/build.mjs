@@ -59,7 +59,6 @@ await build({
   entryPoints: [path.join(root, "src/engine-worker.ts")],
   outfile: path.join(dist, "engine-worker.mjs"),
 });
-await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/search-worker.ts")], outfile: path.join(dist, "search-worker.mjs") });
 // Electron loads a sandboxed preload only as CommonJS.
 await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/preload.ts")], outfile: path.join(dist, "preload.cjs") });
 // The installed app has no repository to read config from; main.ts copies these into its own folder on

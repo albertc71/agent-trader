@@ -1,25 +1,21 @@
-import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
-import { Worker } from "node:worker_threads";
-import type { Batch, Hits } from "./search-worker.ts";
-import type { FillRow, Intent } from "../../src/orders/journal.ts";
 import type { History } from "../../src/loop/service.ts";
-import type { List, ListQuery, Page, SearchKind, SearchQuery, SearchResults } from "./panel/model.ts";
-import { fillKey, searchWords, stockName } from "./panel/words.ts";
+import type { ChangedKeys, Changes, HistoryRows, List, ListQuery, Page, SearchKind, SearchQuery, SearchResults } from "./panel/model.ts";
+import { activitySummary, entries, events, exits, failures, gateName, modes, orderKinds, orderStates, planText, riskKinds, searchWords, stockName, stockText, terms, triggers } from "./panel/words.ts";
 
 const kinds: SearchKind[] = ["positions", "plans", "orders", "fills", "risk", "events"];
 const lists: List[] = ["orders", "fills", "risk", "events", "news", "charts", "plans"];
-const batch = 200;
 
-function checked(input: unknown): SearchQuery | ListQuery {
+function checked(input: unknown): SearchQuery | ListQuery | Changes {
   const invalid = new TypeError("Invalid history request.");
   if (!input || typeof input !== "object" || Array.isArray(input)) throw invalid;
-  const { query, kind, list, limit, from, after } = input as Record<string, unknown>;
+  const { query, kind, list, limit, from, after, changes, since } = input as Record<string, unknown>;
   const only = (...fields: string[]) => Object.keys(input).every(key => fields.includes(key));
   const number = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
   const id = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
   const key = (name: unknown, value: unknown) => name === "orders" ? id(value)
     : name === "fills" ? id(value) || typeof value === "string" && /^venue:[1-9]\d{0,15}$/.test(value) : number(value);
+  if (only("changes", "since") && changes !== "plans" && lists.includes(changes as List) && (since === 0 || number(since))) return input as Changes;
   if (typeof query === "string" && only("query", "kind", "limit", "after")) {
     if (query.length > 200 || (kind !== undefined && !kinds.includes(kind as SearchKind)) ||
         (after !== undefined && (!kind || !key(kind, after))) ||
@@ -41,13 +37,13 @@ function checked(input: unknown): SearchQuery | ListQuery {
   return input as ListQuery;
 }
 
-function page(history: History, { list, from, after, limit }: ListQuery) {
+function page(history: History, { list, from, after, limit }: ListQuery, match?: string, lookup?: ReturnType<History["instruments"]>) {
   function read() {
     if (list === "orders") {
       const cursor = typeof after === "object" && "updatedAt" in after ? after : undefined;
       const anchor = typeof from === "string" ? history.order(from) : cursor;
       if (anchor === null) return [];
-      const rows = history.orders(limit + (cursor ? 2 : 1), anchor);
+      const rows = history.orders(limit + (cursor ? 2 : 1), anchor, match, lookup);
       if (cursor && rows[0]?.id === cursor.id && rows[0].updatedAt === cursor.updatedAt && rows[0].createdAt === cursor.createdAt) rows.shift();
       return rows;
     }
@@ -55,12 +51,14 @@ function page(history: History, { list, from, after, limit }: ListQuery) {
       const cursor = typeof after === "object" && "executedAt" in after ? after : undefined;
       const anchor = typeof from === "string" ? history.fill(from) : cursor;
       if (anchor === null) return [];
-      const rows = history.fills(limit + (cursor ? 2 : 1), anchor);
+      const rows = history.fills(limit + (cursor ? 2 : 1), anchor, match, lookup);
       if (cursor && rows[0]?.executedAt === cursor.executedAt && rows[0].intentId === cursor.intentId && rows[0].positionId === cursor.positionId) rows.shift();
       return rows;
     }
-    if (list === "plans") return history.plans(1, Number(from), Number(from) - 1);
-    return history[list](limit + 1, typeof after === "number" ? after - 1 : typeof from === "number" ? from : undefined);
+    const start = typeof after === "number" ? after - 1 : typeof from === "number" ? from : undefined;
+    if (list === "plans") return history.plans(limit + 1, start, from ? Number(from) - 1 : 0, match);
+    if (list === "news" || list === "charts") return history[list](limit + 1, start);
+    return history[list](limit + 1, start, match);
   }
   const rows = read();
   const more = rows.length > limit;
@@ -68,197 +66,117 @@ function page(history: History, { list, from, after, limit }: ListQuery) {
   return { rows, more };
 }
 
-function buildIndex(h: History) {
-  const url = new URL(import.meta.url.endsWith(".ts") ? "./search-worker.ts" : "./search-worker.mjs", import.meta.url);
-  // The worker's Node loader cannot rely on Electron's archive-aware filesystem.
-  const worker = new Worker(url.pathname.includes(".asar/") ? new URL("data:text/javascript;base64," + readFileSync(url, "base64")) : url);
-  const waiting: { resolve: (reply: Hits | void) => void; reject: (error: Error) => void }[] = [];
-  let failure: Error | undefined;
-  function stop(error: Error) {
-    if (failure) return;
-    failure = error;
-    for (const request of waiting.splice(0)) request.reject(error);
-    void worker.terminate();
+type Kind = Exclude<SearchKind, "positions">;
+const labels = {
+  orders: { ...orderKinds, ...orderStates },
+  fills: { ...orderKinds, ...entries, ...exits },
+  plans: { ...entries, ...modes, ...triggers },
+  risk: { ...riskKinds, "kill switch": gateName("kill switch") },
+  events: { ...events, ...triggers, ...modes, ...entries, ...orderStates, ...Object.fromEntries(failures),
+    "Planner and Jev": terms["Planner and Jev"], "kill switch": terms["Kill switch"], "sec-edgar": "Filing",
+    mat: "Material", esc: "Escalate", fallback: "instead of", conv: terms.Conviction, proposal: "Proposed buy at" },
+};
+const fields: { [K in Kind]: (row: HistoryRows[K][number]) => unknown[] } = {
+  orders: i => [stockName(i.symbol), i.kind, orderKinds[i.kind], i.state, orderStates[i.state], i.subject, i.orderId, i.positionId, i.detail],
+  fills: f => [stockName(f.symbol), f.kind, orderKinds[f.kind], f.instrument, f.orderId, f.positionId, f.entryCondition,
+    entries[f.entryCondition as keyof typeof entries], f.exitReason, exits[f.exitReason as keyof typeof exits], f.strategyId],
+  plans: p => [planText(p.plan), ...Object.values(p.plan.stocks).map(stockText)],
+  risk: e => [e.symbol, e.kind, riskKinds[e.kind], e.gate, e.gateName, gateName(e.gateName), e.limit, e.detail],
+  events: e => [e.symbol, e.kind, events[e.kind], e.summary, activitySummary(e), e.detail],
+};
+
+function search(h: History, { query, kind, after, limit }: SearchQuery, reading: boolean, installed: boolean): SearchResults {
+  const words = [...new Set(searchWords(query))];
+  const held = h.positions();
+  const lookup = h.instruments();
+  for (const p of held) if (p.instrument) lookup.set(p.instrument, p.symbol);
+  const names = [...lookup].map(([key, symbol]) => [Buffer.from(key).toString("hex"), searchWords(symbol)] as const);
+  function matches(values: unknown[]) {
+    const tokens = searchWords(values.join(" "));
+    return words.every(word => tokens.some(token => token.startsWith(word)));
   }
-  worker.on("error", error => stop(new Error(`History search worker failed: ${error.message}`)));
-  worker.on("exit", code => stop(new Error(`History search worker stopped (exit ${code}).`)));
-  worker.on("message", hits => waiting.shift()?.resolve(hits));
-  function send(message: Batch): Promise<void>;
-  function send(message: SearchQuery): Promise<Hits>;
-  function send(message: Batch | SearchQuery) {
-    return new Promise<Hits | void>((resolve, reject) => {
-      if (failure) throw failure;
-      worker.postMessage(message);
-      waiting.push({ resolve, reject });
+  const count = (name: SearchKind) => kind === name ? limit ?? 5 : Math.min(kind ? 5 : limit ?? 5, 5);
+  function find<K extends Kind>(list: K) {
+    const n = count(list);
+    const rows: HistoryRows[K][number][] = [];
+    if (!installed || !words.length) return { rows, more: false };
+    const match = words.map(word => {
+      const choices = [`"${word}"*`];
+      for (const [value, label] of Object.entries(labels[list])) {
+        if (label.toLowerCase().includes(word) && searchWords(label).some(token => token.startsWith(word)) && !searchWords(value).some(token => token.startsWith(word))) {
+          choices.push("(" + searchWords(value).map(w => `"${w}"`).join(" AND ") + ")");
+        }
+      }
+      // Private-use tokens separate unresolved names and whole instrument keys from typed words.
+      if (list === "orders" || list === "fills") {
+        choices.push("\uE001");
+        for (const [key, tokens] of names) if (tokens.some(token => token.startsWith(word))) choices.push("\uE000" + key);
+      }
+      return "(" + choices.join(" OR ") + ")";
+    }).join(" AND ");
+    return h.indexes[list].read(() => {
+      const cursor = kind === list ? after : undefined;
+      let start: ListQuery["after"] = typeof cursor === "string" ? (list === "orders" ? h.order(cursor) : h.fill(cursor)) ?? undefined : cursor;
+      if (cursor && !start) return { rows, more: false };
+      // A stored word can have different labels in different contexts. Check its actual rendering in this snapshot.
+      for (;;) {
+        const batch = page(h, { list, limit: n + 1, after: start }, match, lookup);
+        for (const row of batch.rows) {
+          if (matches(fields[list](row as never))) rows.push(row as HistoryRows[K][number]);
+          if (rows.length > n) return { rows: rows.slice(0, n), more: true };
+        }
+        if (!batch.more) return { rows, more: false };
+        const last = batch.rows.at(-1)!;
+        start = "seq" in last ? last.seq : "id" in last && typeof last.id === "number" ? last.id : last as ListQuery["after"];
+      }
     });
   }
-
-  const newest = { plans: 0, risk: 0, events: 0 };
-  function* sequence(kind: keyof typeof newest): Generator<Batch> {
-    const after = newest[kind];
-    let from: number | undefined;
-    for (;;) {
-      const rows = h[kind](batch, from, after);
-      if (!rows.length) return;
-      if (from === undefined) newest[kind] = rows[0].seq;
-      yield { kind, rows } as Batch;
-      if (rows.length < batch) return;
-      from = rows.at(-1)!.seq - 1;
-    }
-  }
-
-  // Only rows without a saved symbol depend on later instrument, position or journal names.
-  const inferredOrders = new Set<string>();
-  const inferredFills = new Set<string>();
-  const venues = new Set<number>();
-  function orders(rows: Intent[]): Batch {
-    for (const row of rows) {
-      const symbol = (row.payload as { symbol?: string } | null)?.symbol;
-      if (typeof symbol !== "string" || stockName(symbol) !== symbol) inferredOrders.add(row.id);
-    }
-    return { kind: "orders", rows: h.named(rows, []).recentIntents };
-  }
-  function fills(rows: FillRow[]): Batch {
-    for (const row of rows) {
-      if (!row.intentId) venues.add(row.positionId);
-      if (stockName(row.symbol) !== row.symbol) inferredFills.add(fillKey(row));
-    }
-    return { kind: "fills", rows: h.named([], rows).fills };
-  }
-  const reloadOrders = (ids: string[]) => orders(ids.map(id => h.order(id)!));
-  const reloadFills = (ids: string[]) => fills(ids.map(id => h.fill(id)).filter(row => row !== null));
-  function* journal<T>(read: (limit: number, from?: T) => T[], add: (rows: T[]) => Batch) {
-    let from: T | undefined;
-    do {
-      const rows = read(batch + 1, from);
-      from = rows[batch];
-      if (rows.length) yield add(rows.slice(0, batch));
-    } while (from);
-  }
-  function* changes(read: History["changedOrders"], after: number, through: number, add: (ids: string[]) => Batch) {
-    while (through > after) {
-      const rows = read(after, through, batch);
-      if (!rows.length) return;
-      yield add([...new Set(rows.map(row => row.id))]);
-      through = rows.at(-1)!.seq - 1;
-    }
-  }
-  function* drain<T>(keys: Set<T>, add: (ids: T[]) => Batch) {
-    let ids: T[] = [];
-    for (const key of keys) {
-      ids.push(key);
-      if (ids.length === batch) {
-        yield add(ids);
-        ids = [];
-      }
-    }
-    if (ids.length) yield add(ids);
-  }
-  function* otherVenues() {
-    let after = 0;
-    for (;;) {
-      const ids = h.venueKeys(after, batch);
-      if (!ids.length) return;
-      yield reloadFills(ids.filter(id => !venues.has(id)).map(id => `venue:${id}`));
-      if (ids.length < batch) return;
-      after = ids.at(-1)!;
-    }
-  }
-
-  let cursor: ReturnType<History["cursors"]> | undefined;
-  let names: number;
-  let reading: Promise<void> | undefined;
-  function refresh() {
-    const next = h.cursors();
-    const source = h.stockRevision();
-    const work: Generator<Batch>[] = [sequence("plans"), sequence("risk"), sequence("events")];
-    const cold = !cursor;
-    if (cursor) {
-      work.unshift(changes(h.changedOrders, cursor.orders, next.orders, reloadOrders),
-        changes(h.addedFills, cursor.fills, next.fills, reloadFills));
-      if (next.external !== cursor.external) work.push(otherVenues());
-      if (names !== source || next.savedNames !== cursor.savedNames || next.external !== cursor.external || next.fills !== cursor.fills) {
-        work.push(drain(inferredOrders, reloadOrders), drain(inferredFills, reloadFills));
-      }
-    } else {
-      work.unshift(journal<Intent>(h.rawOrders, orders), journal<FillRow>(h.rawFills, fills));
-    }
-    work.push(drain(h.changedAttributions(), reloadFills), drain(h.addedVenues(), reloadFills),
-      drain(h.releasedApprovals(), ids => ({ kind: "risk", rows: ids.flatMap(seq => h.risk(1, seq, seq - 1)) })));
-    cursor = next;
-    names = source;
-
-    // Small changes precede this query. The first full batch lets the palette show partial results.
-    let respond: () => void;
-    const first = new Promise<void>(resolve => { respond = resolve; });
-    async function pump() {
-      if (cold) {
-        respond();
-        await setImmediate();
-      }
-      while (work.length) {
-        if (failure) throw failure;
-        const read = work.shift()!;
-        const item = read.next();
-        if (item.done) continue;
-        work.push(read);
-        const ack = send(item.value);
-        if (item.value.rows.length === batch) respond();
-        await ack;
-        await setImmediate();
-      }
-    }
-    reading = pump().catch(stop).finally(() => { reading = undefined; respond(); });
-    return first;
-  }
-
-  async function search(request: SearchQuery): Promise<SearchResults> {
-    if (failure) throw failure;
-    if (!reading) await refresh();
-    if (failure) throw failure;
-    const { query, kind, limit, after } = request;
-    const words = searchWords(query);
-    const partial = !!reading;
-    const hits = words.length ? await send({ ...request, query: words.map(word => `"${word}"*`).join(" AND ") })
-      : { orders: [], fills: [], risk: [], events: [], plans: [] };
-    if (failure) throw failure;
-    const held = h.positions();
-    const cursor = kind === "positions" && after !== undefined ? held.findIndex(p => p.positionId === after) : -1;
-    const positions = !words.length || (kind === "positions" && after !== undefined && cursor < 0) ? [] : held.slice(cursor + 1).filter(p => {
-      const fields = searchWords([stockName(p.symbol), p.instrument, p.positionId].join(" "));
-      return words.every(word => fields.some(w => w.startsWith(word)));
-    });
-    function group<T>(name: SearchKind, rows: T[]) {
-      const n = name === kind ? limit ?? 5 : !kind && limit ? Math.min(limit, 5) : 5;
-      return { rows: rows.slice(0, n), more: rows.length > n };
-    }
-    return {
-      reading: partial,
-      positions: group("positions", positions),
-      orders: group("orders", hits.orders.length ? h.ordersById(hits.orders) : []),
-      fills: group("fills", hits.fills.length ? h.fillsById(hits.fills) : []),
-      plans: group("plans", hits.plans.flatMap(seq => h.plans(1, seq, seq - 1))),
-      risk: group("risk", hits.risk.flatMap(seq => h.risk(1, seq, seq - 1))),
-      events: group("events", hits.events.flatMap(seq => h.events(1, seq, seq - 1))),
-    };
-  }
+  const cursor = kind === "positions" && after !== undefined ? held.findIndex(p => p.positionId === after) : -1;
+  const positions = words.length && !(kind === "positions" && after && cursor < 0)
+    ? held.slice(cursor + 1).filter(p => matches([stockName(p.symbol), p.instrument, p.positionId])) : [];
   return {
-    search,
-    async ready() { await reading; if (failure) throw failure; },
-    close() { stop(new Error("History search closed.")); },
+    reading, positions: { rows: positions.slice(0, count("positions")), more: positions.length > count("positions") },
+    orders: find("orders"), fills: find("fills"), plans: find("plans"), risk: find("risk"), events: find("events"),
   };
 }
 
 export function createSearch(history: History) {
-  let index: ReturnType<typeof buildIndex> | undefined;
-  function read(input: SearchQuery): Promise<SearchResults>;
+  const indexes = [...new Set(Object.values(history.indexes))];
+  let installed = false, reading = true, closed = false;
+  let failure: unknown;
+  async function backfill() {
+    const work = indexes.slice();
+    while (work.length) {
+      await setImmediate();
+      if (closed) return;
+      const index = work.shift()!;
+      if (index.step()) work.push(index);
+      installed ||= indexes.every(index => index.installed);
+    }
+    reading = false;
+    void setImmediate().then(() => {
+      if (!closed) read({ query: "aapl" });
+    }).catch(() => {});
+  }
+  let pending: Promise<void> | undefined;
+  function start() {
+    if (!closed) pending ??= backfill().catch(error => { failure = error; });
+  }
+  function read(input: SearchQuery): SearchResults;
   function read<K extends List>(input: ListQuery<K>): Page<K>;
-  function read(input: unknown): Promise<SearchResults> | Page<List>;
+  function read(input: Changes): ChangedKeys;
+  function read(input: unknown): SearchResults | Page<List> | ChangedKeys;
   function read(input: unknown) {
     const request = checked(input);
-    if ("list" in request) return page(history, request);
-    index ??= buildIndex(history);
-    return index.search(request);
+    if ("list" in request) return history.indexes[request.list].read(() => page(history, request));
+    if ("changes" in request) return history.changes(request.changes, request.since);
+    start();
+    if (failure) throw failure;
+    if (!installed && indexes.every(index => index.ready())) {
+      installed = true;
+      reading = false;
+    }
+    return history.indexes.orders.read(() => search(history, request, reading, installed));
   }
-  return { read, ready: () => index?.ready(), close: () => index?.close() };
+  return { start, read, async ready() { start(); await pending; if (failure) throw failure; }, close() { closed = true; } };
 }

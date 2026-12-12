@@ -58,14 +58,9 @@ function CommandPaletteDialog() {
   const q = query.trim().toLowerCase()
   const list = React.useRef<HTMLUListElement>(null)
 
-  const warmed = React.useRef(false)
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
+    if (q.length < 2) return
     let current = true
-    if (!warmed.current) {
-      warmed.current = true
-      request("trader.search", { query: "" }).catch(() => { if (current) setError(true) })
-    }
-    if (q.length < 2) return () => { current = false }
     let timer: ReturnType<typeof setTimeout>
     function search() {
       request("trader.search", { query: q, kind: more?.kind, after: more?.after }).then(result => {

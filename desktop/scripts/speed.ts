@@ -115,18 +115,15 @@ async function seededTimings(queries: string[]) {
       : query === "tick" || query === "fin"
         ? answer.events.rows.some(e => e.summary === "Tick finished")
         : answer.orders.rows.some(o => o.symbol === "AAPL" && o.kind === "open") &&
+          answer.fills.rows.some(f => f.symbol === "AAPL" && f.kind === "open") &&
           answer.plans.rows.some(p => p.plan.stocks.AAPL?.rating === "Buy") &&
           answer.risk.rows.some(r => r.symbol === "AAPL" && r.limit === "buy");
     if (!found || answer.reading) throw new Error(`Missing seeded search results for ${query}`);
   }
 
   const start = performance.now();
-  let answer = await search("aapl");
-  while (answer.reading) {
-    await new Promise(requestAnimationFrame);
-    answer = await search("aapl");
-  }
-  const coldMs = Math.round(performance.now() - start);
+  const answer = await search("aapl");
+  const coldMs = Math.round((performance.now() - start) * 100) / 100;
   check("aapl", answer);
   const warmMs: Record<string, number> = {};
   for (const query of queries) {
@@ -151,7 +148,7 @@ function within<T>(what: string, task: Promise<T>, ms = 60_000) {
   return Promise.race([task, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "seeded" | "cold" = "empty") {
+async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "seeded" | "cold" | "unindexed" = "empty") {
   const { app } = scratchApp(root, base);
   const panelUrl = pathToFileURL(fs.realpathSync(path.join(app, "dist", "panel", "panel.html"))).href;
   const run = recordedRun(root);
@@ -199,18 +196,20 @@ async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "s
     await page.waitForFunction(() => document.querySelector("[data-testid=positions]")?.textContent?.includes("MSFT"), undefined, { polling: 10 });
     const firstData = performance.now() - start;
 
+    const backfilling = mode === "unindexed"
+      ? await page.evaluate(async () => (await window.traderRequest("trader.search", { query: "" }) as SearchResults).reading) : undefined;
     // Switch screens on the first tick's results, even if the initial state arrived sooner.
     await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { polling: 10 });
     // The first timed request and the first palette opening each need a fresh engine.
     const search = mode === "seeded" && !base ? await within("seeded history search", page.evaluate(seededTimings, searchQueries)) : undefined;
-    const panel = await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings, {
+    const panel = mode === "unindexed" ? null : await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings, {
       base: !!base, seeded: mode !== "empty", cold: mode === "cold",
     }));
     if (page.url() !== panelUrl) throw new Error("Refusing to close a page outside this launch's scratch app");
     await within("the window to close", page.close());
     await within("the desktop app to exit", closed, process.platform === "win32" ? 240_000 : 120_000);
     if (child.exitCode !== 0) throw exitError();
-    return { appUp, windowDrawn, firstData, search, ...panel };
+    return { appUp, windowDrawn, firstData, backfilling, search, panel };
   } finally {
     await stop();
     interrupted.removeEventListener("abort", stop);
@@ -250,12 +249,24 @@ async function measure() {
       await delay(0); // Let signals and stop messages queued during synchronous seeding through.
     }
     if (signal.aborted) return;
-    const history = path.join(scratch, "history-1250");
-    const coldRoot = path.join(scratch, "cold-1250");
-    fs.cpSync(path.join(history, "data"), path.join(coldRoot, "data"), { recursive: true });
-    const seeded = await launch(history, signal, "seeded");
-    if (signal.aborted) return;
-    const cold = await launch(coldRoot, signal, "cold");
+    const unindexed = base ? undefined : await launch(path.join(scratch, "unindexed"), signal, "unindexed");
+    const history = path.join(scratch, "history-1250", "data");
+    function freshLaunch(mode: "seeded" | "cold", i: number) {
+      const root = path.join(scratch, `${mode}-${i}`);
+      fs.cpSync(history, path.join(root, "data"), { recursive: true });
+      return launch(root, signal, mode);
+    }
+    const seeded = [], cold = [];
+    for (let i = 0; i < runs.length; i++) {
+      if (signal.aborted) return;
+      const run = await freshLaunch("seeded", i);
+      seeded.push({ firstData: run.firstData, ...run.search, searchKeystrokes: run.panel!.searchKeystrokes });
+      if (signal.aborted) return;
+      const { panel } = await freshLaunch("cold", i);
+      cold.push({ firstResultMs: panel!.searchKeystrokes, completeMs: panel!.completeMs! });
+    }
+    const medians = (samples: Record<string, number>[]) =>
+      Object.fromEntries(Object.keys(samples[0]).map(key => [key, median(samples.map(sample => sample[key]))]));
     const pick = (read: (run: Launch) => number) => Math.round(median(runs.map(read)));
     const byName = (read: (run: Launch) => Record<string, number>) =>
       Object.fromEntries(Object.keys(read(runs[0])).map((name) => [name, pick((run) => read(run)[name])]));
@@ -267,21 +278,34 @@ async function measure() {
         windowDrawn: pick((run) => run.windowDrawn),
         firstData: pick((run) => run.firstData),
       },
-      screenSwitchMs: byName((run) => run.screenSwitchMs),
+      screenSwitchMs: byName((run) => run.panel!.screenSwitchMs),
       // These screens can still show an empty chart or a skeleton after the two frames.
       screenSwitchStopsAtShell: ["Signals", "Models", "Schedule"],
-      slowestScreenSwitchMs: pick((run) => Math.max(...Object.values(run.screenSwitchMs))),
+      slowestScreenSwitchMs: pick((run) => Math.max(...Object.values(run.panel!.screenSwitchMs))),
       paletteMs: {
-        open: pick((run) => run.open),
-        keystrokes: byName((run) => run.keystrokes),
-        slowestKeystroke: pick((run) => Math.max(...Object.values(run.keystrokes))),
-        pacedKeystrokes: byName((run) => run.pacedKeystrokes),
-        searchKeystrokes: byName((run) => run.searchKeystrokes),
-        slowestPacedKeystroke: pick((run) => Math.max(...Object.values(run.pacedKeystrokes))),
+        open: pick((run) => run.panel!.open),
+        keystrokes: byName((run) => run.panel!.keystrokes),
+        slowestKeystroke: pick((run) => Math.max(...Object.values(run.panel!.keystrokes))),
+        pacedKeystrokes: byName((run) => run.panel!.pacedKeystrokes),
+        searchKeystrokes: byName((run) => run.panel!.searchKeystrokes),
+        slowestPacedKeystroke: pick((run) => Math.max(...Object.values(run.panel!.pacedKeystrokes))),
       },
       listReads: histories,
-      seededSearch: { tradingDays: 1250, ...seeded.search, searchKeystrokes: seeded.searchKeystrokes },
-      coldPalette: { tradingDays: 1250, firstResultMs: cold.searchKeystrokes, completeMs: cold.completeMs },
+      unindexedStartMs: unindexed && { firstData: unindexed.firstData, stillBackfilling: unindexed.backfilling },
+      seededSearch: {
+        tradingDays: 1250,
+        firstData: median(seeded.map(run => run.firstData)),
+        coldMs: base ? undefined : median(seeded.map(run => run.coldMs!)),
+        warmMs: base ? undefined : medians(seeded.map(run => run.warmMs!)),
+        searchKeystrokes: medians(seeded.map(run => run.searchKeystrokes)),
+        samples: seeded,
+      },
+      coldPalette: {
+        tradingDays: 1250,
+        firstResultMs: medians(cold.map(run => run.firstResultMs)),
+        completeMs: median(cold.map(run => run.completeMs)),
+        samples: cold,
+      },
     };
   } catch (error) {
     if (!signal.aborted) throw error;

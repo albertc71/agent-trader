@@ -1,3 +1,4 @@
+import { historyIndex } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
@@ -274,6 +275,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null) {
     recordChartScreen,
     recentNewsForRiskEngine,
     latestChartScreen,
+    index: historyIndex(db, 'news_screens', 'chart_screens'),
     recentNewsScreens,
     recentChartScreens,
     close,

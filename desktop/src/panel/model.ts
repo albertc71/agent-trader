@@ -56,10 +56,12 @@ export type ListQuery<K extends List = List> = {
   from?: K extends "orders" | "fills" ? string : number
   after?: ListCursor
 }
+export type Changes = { changes: keyof DashboardState["older"]; since: number }
+export type ChangedKeys = ReturnType<History["changes"]>
 export type SearchResults = { reading: boolean } & { [K in SearchKind]: Page<K> }
 
 type Requests = {
-  "trader.search": [SearchQuery | ListQuery, SearchResults | Page<List>]
+  "trader.search": [SearchQuery | ListQuery | Changes, SearchResults | Page<List> | ChangedKeys]
   "trader.state": [undefined, TraderState]
   "trader.start": [undefined, TraderState]
   "trader.halt": [undefined, TraderState]
@@ -77,11 +79,17 @@ type Requests = {
   "trader.schedule.save": [DecisionSchedule, ScheduleFile]
 }
 
+export function request(name: "trader.search", input: Changes): Promise<ChangedKeys>
 export function request(name: "trader.search", input: SearchQuery): Promise<SearchResults>
 export function request<K extends List>(name: "trader.search", input: ListQuery<K>): Promise<Page<K>>
 export function request<N extends Exclude<keyof Requests, "trader.search">>(name: N, input?: Requests[N][0]): Promise<Requests[N][1]>
 export function request(name: keyof Requests, input?: unknown) {
   return window.traderRequest(name, input)
+}
+
+export async function listChanges(changes: Changes["changes"], since: number, revision: number): Promise<ChangedKeys> {
+  if (since < 0) return null
+  return since === revision ? [] : request("trader.search", { changes, since })
 }
 
 const dollars = new Intl.NumberFormat("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })

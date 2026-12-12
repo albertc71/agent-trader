@@ -173,7 +173,8 @@ export interface DashboardState {
   limits: RiskConfig;
   schedule: { config: DecisionSchedule } & Pick<ScheduleReview, 'reading' | 'nextRuns' | 'warnings'>;
   older: Record<'orders' | 'fills' | 'risk' | 'events' | 'news' | 'charts', boolean>;
-  revisions: Record<'orders' | 'fills' | 'risk', string>;
+  revisions: Record<keyof DashboardState['older'], number>;
+  namedInstruments: InstrumentKey[];
   loopEvents: ReturnType<LoopStore['events']>;
   lastLoopError: ReturnType<LoopStore['lastError']>;
   // Present on a Real engine only.
@@ -197,26 +198,17 @@ export function storedHistory(
   const licensed = feedPolicy?.source === 'tiingo';
   const named = (orders: Intent[], fills: FillRow[], unresolved: Intent[] = [], lookup = instruments()) =>
     nameOrders(orders, unresolved, fills, positions(), lookup, journal);
-  let names = '';
-  let revision = 0;
-  function stockRevision(lookup = instruments()) {
-    const current = JSON.stringify([positions().map(p => [p.positionId, p.instrument, p.symbol]), [...lookup]]);
-    if (current !== names) {
-      names = current;
-      revision++;
-    }
-    return revision;
-  }
+  const indexes = { orders: journal.index, fills: journal.index, risk: riskStore.index, events: loopStore.index,
+    news: jevStore.index, charts: jevStore.index, plans: plannerStore.index };
   return {
-    positions, instruments, named, stockRevision,
-    rawOrders: journal.recent, rawFills: journal.fills,
-    orders: (limit: number, from?: Parameters<Journal['recent']>[1]) => named(journal.recent(limit, from), []).recentIntents,
-    fills: (limit: number, from?: Parameters<Journal['fills']>[1]) => named([], journal.fills(limit, from)).fills,
-    ordersById: (keys: string[]) => named(keys.map(key => journal.get(key)!), []).recentIntents,
-    fillsById: (keys: string[]) => named([], keys.map(key => journal.fill(key)!)).fills,
-    order: journal.get, fill: journal.fill, cursors: journal.cursors, changedOrders: journal.changedOrders,
-    addedFills: journal.addedFills, addedVenues: journal.addedVenues, venueKeys: journal.venueKeys, changedAttributions: journal.changedAttributions,
-    releasedApprovals: riskStore.releasedApprovals,
+    indexes, positions, instruments, named,
+    changes: (list: keyof DashboardState['older'], since: number) =>
+      licensed && (list === 'news' || list === 'charts') ? [] : indexes[list].changes(list, since),
+    orders: (limit: number, from?: Parameters<Journal['recent']>[1], match?: string, lookup = instruments()) =>
+      named(journal.recent(limit, from, match), [], [], new Map(lookup)).recentIntents,
+    fills: (limit: number, from?: Parameters<Journal['fills']>[1], match?: string, lookup = instruments()) =>
+      named([], journal.fills(limit, from, match), [], new Map(lookup)).fills,
+    order: journal.get, fill: journal.fill,
     events: loopStore.events,
     risk: riskStore.events,
     plans: (...args: Parameters<PlannerStore['planEntries']>) => licensed ? [] : plannerStore.planEntries(...args),
@@ -1737,10 +1729,12 @@ export function createTradingService(options: TradingServiceOptions) {
       if (older[list]) rows.pop();
       return rows;
     }
-    const fills = page('fills', journal.fills);
     const lookup = history.instruments();
-    const names = history.stockRevision(lookup);
-    const cursor = journal.cursors();
+    const revisions = {} as DashboardState['revisions'];
+    for (const list of Object.keys(history.indexes) as (keyof typeof history.indexes)[]) {
+      if (list !== 'plans') revisions[list] = options.feedPolicy?.source === 'tiingo' && (list === 'news' || list === 'charts') ? 0 : history.indexes[list].revision(list);
+    }
+    const fills = page('fills', journal.fills);
     const chartScreens = page('charts', history.charts);
     const today = londonDate(now);
     const loss = riskStore.lossState();
@@ -1805,11 +1799,7 @@ export function createTradingService(options: TradingServiceOptions) {
       limits: riskConfig,
       schedule: scheduleState(now),
       older,
-      revisions: {
-        orders: `${cursor.orders}:${cursor.external}:${names}`,
-        fills: `${cursor.fills}:${cursor.fillChanges}:${cursor.external}:${cursor.savedNames}:${names}`,
-        risk: riskStore.eventsRevision(),
-      },
+      revisions, namedInstruments: [...lookup.keys()],
       loopEvents: page('events', history.events),
       lastLoopError: loopStore.lastError(),
       real: realState(),

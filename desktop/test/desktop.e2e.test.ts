@@ -563,7 +563,21 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-history-"));
   const run = recordedRun(root);
   const recordLateFill = seedOlderHistory(run);
-  const { page } = await launch(t, root, run.args);
+  const app = packaged ? desktop : scratchApp(root).app;
+  if (!packaged) fs.appendFileSync(path.join(app, "dist", "preload.cjs"), `
+    ;(() => {
+      const { ipcRenderer, contextBridge } = require("electron");
+      const invoke = ipcRenderer.invoke.bind(ipcRenderer);
+      const reads = [];
+      ipcRenderer.invoke = (...args) => {
+        if (args[1] === "trader.search" && args[2]?.list) reads.push(args[2]);
+        return invoke(...args);
+      };
+      contextBridge.exposeInMainWorld("takeReads", () => reads.splice(0));
+    })();
+  `);
+  const { page } = await launch(t, root, run.args, app);
+  const reads = () => page.evaluate(() => (window as unknown as { takeReads(): { list: string; from?: string }[] }).takeReads());
   await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
 
   const stock = (label: string) => page.getByRole("combobox", { name: label + " stock", exact: true });
@@ -683,8 +697,11 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   const before = await fills.allInnerTexts();
   const late = fills.filter({ hasText: /27 Feb.*15:00:00[\s\S]*Buy[\s\S]*AAPL/ });
   assert.equal(await late.count(), 0);
+  if (!packaged) await reads();
   recordLateFill();
   await late.waitFor();
+  if (!packaged) assert.deepEqual(await reads(), [{ list: "fills", limit: 40,
+    after: { executedAt: "2024-05-07T15:00:00.000Z", intentId: "buy-70", positionId: 3000000070 } }]);
   const after = await fills.allInnerTexts();
   assert.equal(after.length, 80);
   assert.deepEqual(after.slice(0, 40), before.slice(0, 40));
@@ -699,6 +716,11 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   assert.equal(await rows.count(), 80);
   await page.getByRole("button", { name: "Show older" }).click();
   await rows.nth(89).waitFor();
+  // Opening the hit reads buy-0. Back reuses the 80 loaded orders, then Show older continues after buy-10.
+  if (!packaged) assert.deepEqual((await reads()).filter(r => r.list === "orders"), [
+    { list: "orders", limit: 40, from: "buy-0" },
+    { list: "orders", limit: 40, after: { updatedAt: "2023-03-14T16:00:00.000Z", createdAt: "2023-03-14T15:00:00.000Z", id: "buy-10" } },
+  ]);
   assert.equal(await rows.count(), 90);
   assert.equal(new Set(await rows.allInnerTexts()).size, 90);
   assert.match(await rows.last().innerText(), /13900000/);

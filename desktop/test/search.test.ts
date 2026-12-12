@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { historyIndex } from "../../src/history-index.ts";
 import { openJevStore } from "../../src/jev/store.ts";
 import { recordedParts } from "../../src/loop/runtime.ts";
 import { createTradingService, storedHistory } from "../../src/loop/service.ts";
@@ -16,7 +18,7 @@ import { loadRiskConfig } from "../../src/risk/config.ts";
 import { openRiskStore } from "../../src/risk/store.ts";
 import { random } from "../../src/risk/test-inputs.ts";
 import { searchResults } from "../src/panel/search-results.ts";
-import { listCursor, type HistoryRows, type SearchKind } from "../src/panel/model.ts";
+import { listChanges, listCursor, type HistoryRows, type SearchKind } from "../src/panel/model.ts";
 import { createSearch } from "../src/search.ts";
 
 const stocks = ["AAPL", "MSFT", "BARC.L"];
@@ -110,7 +112,7 @@ function generated(t: TestContext, seed: number, count: number) {
         }
         if (state === "filled-closed" && i > 10) addVenue(rows.fills.at(-1)!);
       }
-      const gate = i === 1 ? { kind: "approve" as const, gate: 9, gateName: "churn brakes", limit: "buy", afterCents: 1500 }
+      const gate = i % 37 === 1 ? { kind: "approve" as const, gate: 9, gateName: "churn brakes", limit: "buy", afterCents: 1500 }
         : i % 3 === 0 ? { kind: "block" as const, gate: 1, gateName: "kill switch", limit: "HALT", afterCents: 0 }
         : { kind: "clamp" as const, gate: 6, gateName: "size caps", limit: "stock maximum", afterCents: 1000 };
       const risk = { ...gate, symbol, beforeCents: 1500, detail: pick([null, "Position limit"]) };
@@ -148,30 +150,34 @@ function generated(t: TestContext, seed: number, count: number) {
     rows.fills.push({ ...f, intentId: null, orderId: null, kind: "close", conversionRate: null, price: 196,
       exitReason: "venue-stop-loss", realizedPnlCents: -800 });
   }
-  function update() {
-    const item = rows.orders.find(o => o.state === "unknown")!;
+  function update(shuffle = false) {
+    const unknown = rows.orders.filter(o => o.state === "unknown");
+    const item = shuffle ? pick(unknown) : unknown[0];
     item.state = "operator-resolved";
     item.detail = "Resolved by operator: cancelled manually";
     item.updatedAt = "2026-12-07T14:00:00.000Z";
     db.prepare("UPDATE intents SET state=?, detail=?, updated_at=? WHERE id=?").run(item.state, item.detail, item.updatedAt, item.id);
     change.run(item.id, item.updatedAt, item.state, item.detail);
-    const closed = rows.fills.find(f => f.intentId === null)!;
+    const closes = rows.fills.filter(f => f.intentId === null);
+    const closed = shuffle ? pick(closes) : closes[0];
     const opened = rows.fills.find(f => f.intentId && f.positionId === closed.positionId)!;
     stores.journal.recordAttribution(opened.intentId!, { strategyId: "momentum" });
     opened.strategyId = closed.strategyId = "momentum";
-    const late = rows.fills.find(f => f.intentId === "intent-9")!;
+    const late = shuffle ? pick(rows.fills.filter(f => f.kind === "open" && !closes.some(v => v.positionId === f.positionId)))
+      : rows.fills.find(f => f.intentId === "intent-9")!;
     addVenue(late);
     own.run(lateFill.intentId, lateFill.kind, lateFill.orderId, lateFill.positionId, lateFill.instrument, lateFill.executedAt, item.updatedAt);
     rows.fills.push(lateFill);
     stores.journal.recordAttribution(late.intentId!, { entryCondition: "pullback_to_20_avg" });
     late.entryCondition = "pullback_to_20_avg";
-    stores.riskStore.releaseApproval(2);
-    rows.risk.find(e => e.seq === 2)!.limit = "buy not sent";
+    const approval = pick(rows.risk.filter(e => e.kind === "approve" && e.limit === "buy"));
+    stores.riskStore.releaseApproval(approval.seq);
+    approval.limit = "buy not sent";
     rows.positions = [position(3384520393, "BARC.L", "etoro:1003")];
     add(19);
   }
   add(count);
-  return { search, rows, update, add, instruments, intent, change, own, venue, stores, root, file };
+  return { search, rows, update, add, db, instruments, intent, change, own, venue, stores, root, file };
 }
 
 const text: { [K in SearchKind]: (row: HistoryRows[K][number]) => string } = {
@@ -256,7 +262,6 @@ test("Orders and fills page by saved timestamp text even when offsets reverse th
     own.run(id, "open", 13900000 + i, 3384520391 + i, "etoro:1001", at, at);
   }
   venue.run(3384520391, "buy-0", "etoro:1001", "2026-12-04T16:30:00.500+01:00", "2026-12-04T16:31:00Z");
-  await search.read({ query: "" });
   await search.ready();
   for (const kind of ["orders", "fills"] as const) {
     const expected = kind === "orders" ? ["buy-0", "buy-1", "buy-2"] : ["venue:3384520391", "buy-0", "buy-1", "buy-2"];
@@ -280,7 +285,6 @@ test("A plan hit names the matching stock or the plan itself for a market-wide m
   stores.plannerStore.savePlan({ ...base, market: "uk", noTradeReasons: ["BARC.L awaits earnings"], stocks: {
     "BARC.L": { ...stock, symbol: "BARC.L", rating: "Hold", entryCondition: "none", positionSharePct: 0 },
   }, ratings: { "BARC.L": "Hold" } });
-  await search.read({ query: "" });
   await search.ready();
   async function hit(query: string, seq = 2) {
     return searchResults(await search.read({ query }), query).find(r => r.target.kind === "plans" && r.target.key === seq)!;
@@ -309,7 +313,6 @@ test("Orders and fills become searchable by their newly known stock and stop mat
     change.run(id, at, "filled", null);
     own.run(id, "open", 13900000 + i, 3384520390 + i, instrument, at, at);
   }
-  await search.read({ query: "" });
   await search.ready();
   async function check(query: string, expected: string[]) {
     const answer = await search.read({ query });
@@ -328,40 +331,137 @@ test("Orders and fills become searchable by their newly known stock and stop mat
   await check("unknown stock", []);
 });
 
-// Review — unbounded-index-catchup. A backlog must leave turns for HALT.
-test("Search yields while catching up a backlog and includes its oldest orders, fills and released approvals", async t => {
-  const { search, add, stores, rows } = generated(t, 0x541, 40);
-  for (let i = 0; i < 205; i++) {
-    const at = new Date(Date.parse("2026-12-07T15:00:00Z") + i * 60_000);
-    stores.riskStore.logEvent(at, { symbol: "AAPL", kind: "approve", gate: 9, gateName: "churn brakes",
-      limit: "buy", beforeCents: 1500, afterCents: 1500, detail: null });
-  }
-  await search.read({ query: "" });
-  await search.ready();
-  for (let seq = 245; seq >= 41; seq--) stores.riskStore.releaseApproval(seq);
-  assert.equal((await search.read({ query: "not sent" })).reading, true);
-  await search.ready();
-  assert.deepEqual((await search.read({ query: "not sent", kind: "risk", after: 42 })).risk.rows.map(r => r.seq), [41]);
-  add(810);
-  assert.equal((await search.read({ query: "13900051" })).reading, true);
-  await search.ready();
-  const result = await search.read({ query: "13900051" });
-  assert.equal(result.reading, false);
-  assert.deepEqual(result.orders.rows.map(o => o.id), ["intent-52"]);
-  assert.deepEqual(result.fills.rows.map(f => f.intentId), ["intent-52"]);
-  assert.deepEqual((await search.read({ query: "stop loss", kind: "fills", limit: 100 })).fills.rows, rows.fills.filter(f => !f.intentId));
+// User request — a faster cold start: indexing waits for the first state reply unless a search needs it sooner.
+test("Creating search leaves history unindexed until start or the first query, and closing prevents a deferred start", async t => {
+  const idle = generated(t, 0x526, 4);
+  const early = generated(t, 0x527, 4);
+  const closed = generated(t, 0x528, 4);
+  const indexing = ({ stores }: typeof idle) => Object.values(stores).some(store => "index" in store && store.index.installed);
+  await setImmediate();
+  assert.deepEqual([idle, early, closed].map(indexing), [false, false, false]);
+  idle.search.start();
+  idle.search.start();
+  assert.equal(early.search.read({ query: "timeout" }).reading, true);
+  closed.search.close();
+  closed.search.start();
+  await setImmediate();
+  assert.deepEqual([idle, early, closed].map(indexing), [true, true, false]);
+  await early.search.ready();
+  assert.deepEqual(early.search.read({ query: "timeout" }).orders.rows.map(o => o.id), ["intent-4"]);
 });
 
-// Review — scope-outgrown-plan moved the index to a worker; closing must release every caller waiting on it.
-test("Closing search rejects pending requests and the unfinished index build", async t => {
-  const { search } = generated(t, 0x522, 240);
-  await search.read({ query: "" });
-  const first = search.read({ query: "buy" });
-  const second = search.read({ query: "aapl" });
-  const ready = search.ready()!;
+// First start — changes before the log exists cannot be recovered from its first revision.
+test("Orders loaded at revision -1 need a full re-read after installation, but reopening uses the saved log immediately", async t => {
+  const data = generated(t, 0x529, 80);
+  const { service } = recordedService(data);
+  const first = service.getState();
+  assert.equal(first.revisions.orders, -1);
+  const older = data.search.read({ list: "orders", limit: 40, after: listCursor(first.orders.recentIntents.at(-1)!) });
+  assert.equal(older.rows.length, 40);
+  data.db.prepare("UPDATE intents SET detail=NULL WHERE id=?").run(older.rows.find(o => o.state === "unknown")!.id);
+  await data.search.ready();
+  const revision = service.getState().revisions.orders;
+  assert.equal(revision, 0);
+  assert.equal(await listChanges("orders", first.revisions.orders, revision), null);
+
+  const reopened = openJournal(data.file("orders"), undefined, { recoverSaved: false });
+  try { assert.equal(reopened.index.revision("orders"), 0); } finally { reopened.close(); }
+});
+
+// User request — search finds rows across the whole history, whether backfilled or written since.
+test("Backfilled and trigger-built indexes match a scan after order changes, attributions, releases and venue closes", async t => {
+  for (const seed of [0x541, 0x542, 0x543]) {
+    const old = generated(t, seed, 320);
+    const live = generated(t, seed, 0);
+    assert.equal(old.search.read({ query: "aapl" }).reading, true);
+    await live.search.ready();
+    live.add(320);
+    assert.equal(live.search.read({ changes: "orders", since: 0 }), null);
+    await old.search.ready();
+    const check = () => {
+      for (const query of ["aapl", "barc.l", "buy", "timeout", "released", "momentum", "not sent", "near average", "venue stop", "quick", "sync"]) {
+        for (const kind of kinds) {
+          const all = old.rows[kind].filter(row => matches(query, text[kind](row as never)));
+          for (const { search } of [old, live]) assert.deepEqual(search.read({ query, kind, limit: 100 })[kind],
+            { rows: all.slice(0, 100), more: all.length > 100 }, `${seed} ${kind} ${query}`);
+        }
+      }
+    };
+    check();
+    old.update(true);
+    live.update(true);
+    check();
+    const journal = openJournal(old.file("orders"), undefined, { recoverSaved: false });
+    const reopened = createSearch(storedHistory({ ...old.stores, journal }, () => old.rows.positions, () => new Map()));
+    try {
+      assert.equal(reopened.read({ query: "aapl" }).reading, false);
+      assert.deepEqual(reopened.read({ query: "momentum" }).fills.rows, old.rows.fills.filter(f => f.strategyId === "momentum"));
+    } finally { reopened.close(); journal.close(); }
+  }
+});
+
+// Review — search-hit-and-row-snapshot-diverge. Matching and display must come from one revision.
+test("An order stops matching timeout as soon as its detail is cleared", async t => {
+  const { search, db } = generated(t, 0x522, 4);
+  await search.ready();
+  assert.deepEqual(search.read({ query: "timeout" }).orders.rows.map(o => o.id), ["intent-4"]);
+  db.exec("UPDATE intents SET detail=NULL WHERE id='intent-4'");
+  assert.deepEqual(search.read({ query: "timeout" }).orders.rows, []);
+});
+
+// User request — a faster app: only a rebuildable backfill step may lower durability, and no trading write may.
+test("Backfill restores the connection's synchronous setting after success, a busy writer and a failed step", t => {
+  const { db, file, search } = generated(t, 0x525, 2);
   search.close();
-  await Promise.all([first, second, ready].map(promise => assert.rejects(promise, /search closed/i)));
-  await assert.rejects(search.read({ query: "aapl" }), /search closed/i);
+  const index = historyIndex(db, "intents", "fills", "venue_closes");
+  const synchronous = () => db.prepare("PRAGMA synchronous").get()!.synchronous;
+  db.exec("PRAGMA synchronous=FULL");
+  assert.equal(index.step(), true);
+  assert.equal(synchronous(), 2);
+
+  const writer = new DatabaseSync(file("orders"));
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    assert.equal(index.step(), true);
+    assert.equal(synchronous(), 2);
+  } finally { writer.close(); }
+
+  db.exec(`PRAGMA synchronous=EXTRA;
+    CREATE TEMP TRIGGER fault BEFORE UPDATE ON history_progress
+    WHEN (SELECT synchronous FROM pragma_synchronous)=1 BEGIN SELECT RAISE(ABORT,'backfill failure'); END`);
+  assert.throws(() => index.step(), /backfill failure/);
+  assert.equal(synchronous(), 3);
+  db.exec("DROP TRIGGER fault");
+  assert.equal(index.step(), false);
+  assert.equal(synchronous(), 3);
+});
+
+// User request — search reads stored data: a search index that cannot be built must not stop trading writes.
+test("An index installation error leaves journal writes and list reads available", async t => {
+  const { search, db, stores } = generated(t, 0x524, 0);
+  db.exec("CREATE TABLE fills_fts(broken)");
+  await assert.rejects(search.ready(), /fills_fts.*already exists/);
+  await stores.journal.submitOpen({ open: async () => ({ orderId: 13900001 }) },
+    { symbol: "AAPL", instrument: "etoro:1001", units: 2, limitRate: 200, stopLossRate: 196, takeProfitRate: 208 });
+  assert.equal(search.read({ list: "orders", limit: 1 }).rows[0].orderId, 13900001);
+  assert.throws(() => search.read({ query: "aapl" }), /fills_fts/);
+});
+
+// Bug guard — an index trigger runs inside the journal's write, so its failure must keep save-before-send.
+test("A failed history trigger aborts the attempted journal insert before a send", async t => {
+  const { search, db, stores } = generated(t, 0x523, 0);
+  await search.ready();
+  db.exec("CREATE TRIGGER fault BEFORE INSERT ON orders_changes BEGIN SELECT RAISE(ABORT,'history failure'); END");
+  let sends = 0;
+  const submit = () => stores.journal.submitOpen({ open: async () => { sends++; return { orderId: 13900001 }; } },
+    { symbol: "AAPL", instrument: "etoro:1001", units: 2, limitRate: 200, stopLossRate: 196, takeProfitRate: 208 });
+  await assert.rejects(submit(), /history failure/);
+  assert.equal(sends, 0);
+  assert.deepEqual(stores.journal.recent(), []);
+  assert.deepEqual(search.read({ query: "aapl" }).orders.rows, []);
+  db.exec("DROP TRIGGER fault");
+  assert.equal((await submit()).state, "accepted");
+  assert.equal(sends, 1);
 });
 
 // User request — "long lists get Show older through the same request"
@@ -432,7 +532,7 @@ function recordedService(data: ReturnType<typeof generated>, licensed = false) {
   return { service, calls };
 }
 
-// Owner decision — expanded lists must notice changes below an unchanged first page.
+// Review — expanded-list-stale-old-rows. Expanded lists must notice changes below an unchanged first page.
 test("Older fills, attributions, venue closes, approval releases and stock names refresh their lists independently", async t => {
   const data = generated(t, 0x531, 0);
   const { stores, intent, change, own } = data;
@@ -448,6 +548,7 @@ test("Older fills, attributions, venue closes, approval releases and stock names
     stores.riskStore.logEvent(at, { symbol: symbol ?? "NVDA", kind: "approve", gate: 9, gateName: "churn brakes",
       limit: "buy", beforeCents: 40000, afterCents: 40000, detail: null });
   }
+  await data.search.ready();
   const { service } = recordedService(data);
   const first = service.getState();
   const revisions = () => {
@@ -458,6 +559,8 @@ test("Older fills, attributions, venue closes, approval releases and stock names
   own.run("buy-0", "open", 13900000, 3384520300, "etoro:1004", "2026-11-02T15:00:00.000Z", "2026-12-07T14:00:00.000Z");
   const filled = revisions();
   assert.notEqual(filled.fills, first.revisions.fills);
+  assert.equal(filled.orders, first.revisions.orders);
+  assert.deepEqual(data.search.read({ changes: "fills", since: first.revisions.fills }), [{ before: null, after: ["2026-11-02T15:00:00.000Z", "buy-0"] }]);
   stores.journal.recordAttribution("buy-0", { strategyId: "breakout", entryCondition: "breakout_above_prior_high" });
   const attributed = revisions();
   assert.notEqual(attributed.fills, filled.fills);
@@ -482,13 +585,11 @@ test("Older fills, attributions, venue closes, approval releases and stock names
   stores.riskStore.releaseApproval(1);
   stores.riskStore.recordSpend(new Date("2026-12-07T14:00:00Z"), 350, "jev");
   stores.loopStore.logEvent("2026-12-07T14:00:00Z", "order", "AAPL", "Order filled");
-  assert.deepEqual(revisions(), released);
+  assert.deepEqual(revisions(), { ...released, events: released.events + 1 });
   stores.marketStore.putInstrument("NVDA", 1004, "NVIDIA", "2026-12-07T14:01:00Z");
-  const named = revisions();
-  assert.notEqual(named.orders, released.orders);
-  assert.notEqual(named.fills, released.fills);
-  assert.equal(named.risk, released.risk);
-  assert.equal(service.history.fillsById(["buy-0"])[0].symbol, "NVDA");
+  assert.equal(revisions().fills, released.fills);
+  assert.ok(service.getState().namedInstruments.includes("etoro:1004"));
+  assert.equal(service.history.fills(1, service.history.fill("buy-0")!)[0].symbol, "NVDA");
 });
 
 // User request — "search reads stored data only and sends nothing outside"
@@ -504,9 +605,9 @@ test("R3 Searching and paging change no stored row and make no broker, news or A
           .map(row => [row.name, db.prepare(`SELECT * FROM "${row.name}"`).all()]);
       } finally { db.close(); }
     });
+    await search.ready();
     const before = snapshot();
     await search.read({ query: "" });
-    await search.ready();
     for (const query of ["aapl", "buy", "13900008", "screen", "earnings"]) await search.read({ query });
     for (const list of ["orders", "fills", "events", "risk", "news", "charts"] as const) search.read({ list, limit: 80 });
     search.read({ list: "plans", limit: 1, from: 1 });
@@ -521,7 +622,6 @@ test("Licensed history hides saved plans, news and chart checks and honours the 
   const data = generated(t, 0x5544, 60);
   const { service, calls } = recordedService(data, true);
   const search = createSearch(service.history);
-  await search.read({ query: "" });
   await search.ready();
   assert.deepEqual((await search.read({ query: "earnings" })).plans, { rows: [], more: false });
   assert.equal((await search.read({ query: "buy" })).orders.rows.length, 5);
@@ -539,7 +639,6 @@ test("Licensed history hides saved plans, news and chart checks and honours the 
   const jevStore = openJevStore(data.file("jev"), "next-generation");
   const next = createSearch(storedHistory({ ...data.stores, plannerStore, jevStore }, () => [], () => new Map()));
   try {
-    await next.read({ query: "" });
     await next.ready();
     assert.equal((await next.read({ query: "earnings" })).plans.rows.length, 0);
     for (const list of ["news", "charts", "plans"] as const) {

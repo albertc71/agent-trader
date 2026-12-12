@@ -1,3 +1,4 @@
+import { historyIndex, sequenceRows } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
@@ -95,9 +96,8 @@ export function openPlannerStore(path: string, receipts?: ReturnType<typeof open
     return null;
   }
 
-  function planEntries(limit: number, from = Number.MAX_SAFE_INTEGER, after = 0): { seq: number; plan: SessionPlan }[] {
-    const rows = db.prepare('SELECT seq, data FROM session_plans WHERE seq <= ? AND seq > ? ORDER BY seq DESC LIMIT ?')
-      .all(from, Math.max(after, legacyFence), limit) as { seq: number; data: string }[];
+  function planEntries(limit: number, from = Number.MAX_SAFE_INTEGER, after = 0, match?: string): { seq: number; plan: SessionPlan }[] {
+    const rows = sequenceRows(db, 'session_plans', limit, from, Math.max(after, legacyFence), match) as { seq: number; data: string }[];
     return rows.map(row => ({ seq: row.seq, plan: JSON.parse(row.data) as SessionPlan }));
   }
 
@@ -141,7 +141,7 @@ export function openPlannerStore(path: string, receipts?: ReturnType<typeof open
     latestPlan,
     latestPlanEntry,
     latestFeedPlanEntry,
-    planEntries,
+    index: historyIndex(db, 'session_plans'), planEntries,
     plansForDay,
     hasScheduledPlan,
     escalationsOn,

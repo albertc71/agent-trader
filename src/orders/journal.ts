@@ -1,3 +1,4 @@
+import { historyIndex } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
@@ -249,21 +250,17 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   const stamp = () => now().toISOString();
   const insertEvent = db.prepare('INSERT INTO intent_events (intent_id, at, state, detail) VALUES (?, ?, ?, ?)');
   const getRow = db.prepare('SELECT * FROM intents WHERE id = ?');
-  let savedNames = 0;
-  let fillChanges = 0;
 
   // detail: undefined keeps the saved text, null clears it.
   function update(id: string, state: IntentState, fields: { orderId?: number; positionId?: number; detail?: string | null; lookup?: boolean } = {}) {
     const at = stamp();
     db.exec('BEGIN IMMEDIATE');
     try {
-      const previous = fields.positionId === undefined ? undefined : getRow.get(id);
       db.prepare(`UPDATE intents SET state = ?, order_id = COALESCE(?, order_id), position_id = COALESCE(?, position_id),
         detail = CASE WHEN ? THEN ? ELSE detail END, lookups = lookups + ?, updated_at = ? WHERE id = ?`)
         .run(state, fields.orderId ?? null, fields.positionId ?? null, fields.detail === undefined ? 0 : 1, fields.detail ?? null, fields.lookup ? 1 : 0, at, id);
       insertEvent.run(id, at, state, fields.detail ?? null);
       db.exec('COMMIT');
-      if (previous?.kind === 'open' && previous.position_id !== fields.positionId) savedNames++;
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
 
@@ -345,28 +342,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       exit_reason = COALESCE(excluded.exit_reason, exit_reason), git_head = COALESCE(excluded.git_head, git_head),
       risk_config_sha256 = COALESCE(excluded.risk_config_sha256, risk_config_sha256),
       planner_config_sha256 = COALESCE(excluded.planner_config_sha256, planner_config_sha256)`);
-  // An attribution can arrive after the fill. Keep only the keys an active index
-  // needs to re-read, never another stored copy of the attribution.
-  let attributed: Set<string> | undefined;
-  function changedAttributions() {
-    const ids = attributed ?? new Set<string>();
-    attributed = new Set();
-    return ids;
-  }
-
   function recordAttribution(intentId: string, a: Attribution) {
-    const intent = getRow.get(intentId);
-    if (!intent) throw new Error(`No intent ${intentId}`);
-    const own = hasFill.get(intentId);
-    const venue = intent.kind === 'open' && intent.position_id !== null && hasVenue.get(intent.position_id);
-    const previous = own || venue ? attributionOf(intentId) : null;
+    if (!getRow.get(intentId)) throw new Error(`No intent ${intentId}`);
     upsertAttribution.run(intentId, a.strategyId ?? null, a.planSeq ?? null, a.entryCondition ?? null, a.conviction ?? null, a.exitReason ?? null,
       a.gitHead ?? null, a.riskConfigSha256 ?? null, a.plannerConfigSha256 ?? null, stamp());
-    if (!own && !venue) return;
-    if (!Object.entries(a).some(([key, value]) => value != null && value !== previous?.[key as keyof Attribution])) return;
-    fillChanges++;
-    if (own) attributed?.add(intentId);
-    if (venue) attributed?.add(`venue:${intent.position_id}`);
   }
 
   function attributionOf(intentId: string): Attribution | null {
@@ -379,7 +358,6 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   const insertFill = db.prepare(`INSERT OR IGNORE INTO fills (intent_id, kind, order_id, position_id, instrument, price, units, conversion_rate,
     fees_usd, executed_at, slippage_bps, realized_pnl_cents, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const hasFill = db.prepare('SELECT 1 FROM fills WHERE intent_id = ?');
-  const hasVenue = db.prepare('SELECT 1 FROM venue_closes WHERE position_id = ?');
   const openFillOf = db.prepare("SELECT price, units, conversion_rate, fees_usd FROM fills WHERE kind = 'open' AND position_id = ? LIMIT 1");
   function recordFill(intent: Intent, positionId: number, fill: Fill) {
     const instrument = intentInstrument(intent.payload);
@@ -408,8 +386,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   function valueClosesFromSavedFills() {
     for (const row of unvaluedClosesWithOpenFill.all() as { id: number; position_id: number; price: number; units: number; conversion_rate: number; fees_usd: number }[]) {
       const opened = openFillOf.get(row.position_id) as OpenedFill;
-      const cents = closePnlCents({ price: row.price, units: row.units, conversionRate: row.conversion_rate, feesUsd: row.fees_usd }, opened);
-      if (setClosePnl.run(cents, row.id).changes) fillChanges++;
+      setClosePnl.run(closePnlCents({ price: row.price, units: row.units, conversionRate: row.conversion_rate, feesUsd: row.fees_usd }, opened), row.id);
     }
   }
   // US dollars each side is worth at its own conversion rate; the open's fees are charged in
@@ -423,26 +400,25 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // A row past the limit on either side cannot make the merged list. Equal times must
   // break the same way in both sorts, including the text order of venue position numbers.
-  const fillQuery = (own: string, venue: string) => db.prepare(`
+  const fillQuery = (own: string, venue: string, ownIndex = '', venueIndex = '') => db.prepare(`
       WITH own AS (
         SELECT f.intent_id, f.kind, f.order_id, f.position_id, f.instrument, f.price, f.units, f.conversion_rate, f.fees_usd, f.executed_at,
           f.slippage_bps, f.realized_pnl_cents, a.strategy_id, a.plan_seq, a.entry_condition, a.conviction, a.exit_reason, a.git_head,
           a.risk_config_sha256, a.planner_config_sha256,
           COALESCE(json_extract(i.payload, '$.symbol'), (SELECT json_extract(oi.payload, '$.symbol') FROM intents oi
             WHERE oi.kind = 'open' AND oi.position_id = f.position_id LIMIT 1)) AS symbol
-        FROM fills f JOIN intents i ON i.id = f.intent_id LEFT JOIN attributions a ON a.intent_id = f.intent_id
+        FROM fills f ${ownIndex} JOIN intents i ON i.id = f.intent_id LEFT JOIN attributions a ON a.intent_id = f.intent_id
         ${own} ORDER BY f.executed_at DESC, f.intent_id DESC LIMIT :limit
       ), venue AS (
         SELECT NULL, 'close', NULL, v.position_id, v.instrument, v.close_rate, v.units, NULL, v.fees_usd, v.closed_at,
           NULL, v.realized_pnl_cents, a.strategy_id, a.plan_seq, NULL, NULL, 'venue-' || v.exit, a.git_head,
           a.risk_config_sha256, a.planner_config_sha256, json_extract(o.payload, '$.symbol')
-        FROM venue_closes v JOIN intents o ON o.id = v.open_intent_id LEFT JOIN attributions a ON a.intent_id = v.open_intent_id
+        FROM venue_closes v ${venueIndex} JOIN intents o ON o.id = v.open_intent_id LEFT JOIN attributions a ON a.intent_id = v.open_intent_id
         ${venue} ORDER BY v.closed_at DESC, 'venue:' || v.position_id DESC LIMIT :limit
       )
       SELECT * FROM (SELECT * FROM own UNION ALL SELECT * FROM venue)
       ORDER BY executed_at DESC, COALESCE(intent_id, 'venue:' || position_id) DESC LIMIT :limit`);
   const listFills = fillQuery('', '');
-  let olderFills: typeof listFills;
   let oneFill: typeof listFills;
   function toFill(row: Record<string, any>): FillRow {
     return { intentId: row.intent_id ?? null, kind: row.kind, symbol: row.symbol ?? null, orderId: row.order_id ?? null, positionId: row.position_id,
@@ -453,46 +429,27 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       plannerConfigSha256: row.planner_config_sha256 ?? null };
   }
 
-  function fills(limit = 50, from?: Pick<FillRow, 'executedAt' | 'intentId' | 'positionId'>): FillRow[] {
-    if (!from) return listFills.all({ limit }).map(toFill);
-    olderFills ??= fillQuery('WHERE (f.executed_at, f.intent_id) <= (:at, :key)',
-      "WHERE (v.closed_at, 'venue:' || v.position_id) <= (:at, :key)");
-    return olderFills.all({ limit, at: from.executedAt, key: from.intentId ?? `venue:${from.positionId}` }).map(toFill);
+  // For frequent terms, walk the ordered index so the limit applies before joining thousands of fills.
+  function ordered(match: string | undefined, table: string, index: string) {
+    return match && db.prepare(`SELECT rowid FROM ${table}_fts(?) LIMIT 1 OFFSET 99`).get(match) ? 'INDEXED BY ' + index : '';
+  }
+
+  function fills(limit = 50, from?: Pick<FillRow, 'executedAt' | 'intentId' | 'positionId'>, match?: string): FillRow[] {
+    if (!from && !match) return listFills.all({ limit }).map(toFill);
+    const where = (table: string, alias: string, tuple: string) => 'WHERE ' + [
+      match && `${alias}.rowid IN (SELECT rowid FROM ${table}_fts(:match))`,
+      from && `(${tuple}) <= (:at, :key)`,
+    ].filter(Boolean).join(' AND ');
+    const query = fillQuery(where('fills', 'f', 'f.executed_at, f.intent_id'),
+      where('venue_closes', 'v', "v.closed_at, 'venue:' || v.position_id"),
+      ordered(match, 'fills', 'fills_executed'), ordered(match, 'venue_closes', 'venue_closes_closed'));
+    return query.all({ limit, ...(match && { match }), ...(from && { at: from.executedAt, key: from.intentId ?? `venue:${from.positionId}` }) }).map(toFill);
   }
 
   function fill(key: string) {
     oneFill ??= fillQuery('WHERE f.intent_id = :key', 'WHERE v.position_id = :position');
     const row = oneFill.get({ key, position: key.startsWith('venue:') ? key.slice(6) : null, limit: 1 });
     return row ? toFill(row) : null;
-  }
-
-  // Executions can arrive after the intent's final event. A venue close's rowid is the
-  // position number, so keep its key on commit. data_version changes only for other writers.
-  let venues: Set<string> | undefined;
-  function addedVenues() {
-    const ids = venues ?? new Set<string>();
-    venues = new Set();
-    return ids;
-  }
-  const version = db.prepare('PRAGMA data_version');
-  const latest = db.prepare(`SELECT (SELECT COALESCE(MAX(seq), 0) FROM intent_events) AS orders,
-    (SELECT COALESCE(MAX(rowid), 0) FROM fills) AS fills`);
-  function cursors() {
-    const external = Number(version.get()!.data_version);
-    const { orders, fills } = latest.get() as { orders: number; fills: number };
-    return { orders, fills, external, savedNames, fillChanges };
-  }
-  function changedOrders(after: number, through: number, limit: number) {
-    return db.prepare('SELECT seq, intent_id AS id FROM intent_events WHERE seq > ? AND seq <= ? ORDER BY seq DESC LIMIT ?')
-      .all(after, through, limit) as { seq: number; id: string }[];
-  }
-  function addedFills(after: number, through: number, limit: number) {
-    return db.prepare('SELECT rowid AS seq, intent_id AS id FROM fills WHERE rowid > ? AND rowid <= ? ORDER BY rowid DESC LIMIT ?')
-      .all(after, through, limit) as { seq: number; id: string }[];
-  }
-  function venueKeys(after: number, limit: number) {
-    return db.prepare('SELECT position_id FROM venue_closes WHERE position_id > ? ORDER BY position_id LIMIT ?')
-      .all(after, limit).map(row => Number(row.position_id));
   }
 
   // A filled buy whose position the venue reports closed and that has no close record: no close
@@ -602,10 +559,6 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           closed.stopLossRate, closed.takeProfitRate, closed.netProfitUsd, closed.feesUsd, Math.round(closed.netProfitUsd * 100), stamp());
       }
       db.exec('COMMIT');
-      if (row) {
-        fillChanges++;
-        venues?.add(`venue:${closed.positionId}`);
-      }
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
 
@@ -623,7 +576,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Saves the intent, sends it once, and records the answer. The subject names what it acts on,
   // such as instrument:etoro:1001, position:3384520391 or order:13902598.
-  async function submit<T extends { symbol?: string }>(kind: IntentKind, subject: string, payload: T, sendOnce: (requestId: string, saved: T) => Promise<{ orderId?: number }>): Promise<Intent> {
+  async function submit<T>(kind: IntentKind, subject: string, payload: T, sendOnce: (requestId: string, saved: T) => Promise<{ orderId?: number }>): Promise<Intent> {
     const text = JSON.stringify(payload);
     const saved = JSON.parse(text) as T;
     const id = randomUUID();
@@ -637,7 +590,6 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         .run(id, kind, subject, text, 'saved', at, at);
       insertEvent.run(id, at, 'saved', null);
       db.exec('COMMIT');
-      if (kind !== 'cancel' && saved.symbol) savedNames++;
     } catch (error) { db.exec('ROLLBACK'); throw error; }
 
     let result: { orderId?: number };
@@ -786,12 +738,11 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return broker.lookupOpen({ orderId, instrument, symbol: payload.symbol });
   }
 
-  function recent(limit = 50, from?: Pick<Intent, 'updatedAt' | 'createdAt' | 'id'>): Intent[] {
-    const order = 'ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?';
-    const rows = from
-      ? db.prepare(`SELECT * FROM intents WHERE (updated_at, created_at, id) <= (?, ?, ?) ${order}`).all(from.updatedAt, from.createdAt, from.id, limit)
-      : db.prepare(`SELECT * FROM intents ${order}`).all(limit);
-    return rows.map(toIntent);
+  function recent(limit = 50, from?: Pick<Intent, 'updatedAt' | 'createdAt' | 'id'>, match?: string): Intent[] {
+    const filters = [match && 'rowid IN (SELECT rowid FROM intents_fts(?))', from && '(updated_at, created_at, id) <= (?, ?, ?)'].filter(Boolean);
+    return db.prepare(`SELECT * FROM intents ${ordered(match, 'intents', 'intents_recent')} ${filters.length ? 'WHERE ' + filters.join(' AND ') : ''}
+      ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?`)
+      .all(...(match ? [match] : []), ...(from ? [from.updatedAt, from.createdAt, from.id] : []), limit).map(toIntent);
   }
 
   // Position-only edits can outlive the opening fill on screen. The position and subject indexes
@@ -903,7 +854,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, savedSymbol, get, recordAttribution, attributionOf, fills,
-    cursors, changedOrders, changedAttributions, addedFills, addedVenues, venueKeys, fill,
+    index: historyIndex(db, 'intents', 'fills', 'venue_closes'), fill,
     awaitingCloseRecord, tradeHistory, openedAt, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, venueOutcomesAfter, lastEventSeq, heldUnits, heldCostCents, realizedPnlCents, close: () => db.close() };
 }
 

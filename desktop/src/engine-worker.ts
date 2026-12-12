@@ -105,6 +105,7 @@ function boot(): Promise<void> {
       startedAt = new Date().toISOString();
       tell({ type: "ready", at: clock(), dataDir: path.resolve(dataDir), label: ENVIRONMENT_DEFAULTS[environment].label });
       // The loop runs on its own timers once its first reconcile and tick finish; requests answer meanwhile.
+      search = createSearch(runtime.service.history);
       if (awaitPanel) awaitPanel = false;
       else runtime.service.start().catch((error: unknown) => { refused = error instanceof Error ? error.message : String(error) });
     } catch (error) {
@@ -182,8 +183,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
     return state();
   },
   "trader.search"(input) {
-    if (!runtime || restarting) throw new Error("History is unavailable.");
-    search ??= createSearch(runtime.service.history);
+    if (!search || restarting) throw new Error("History is unavailable.");
     return search.read(input);
   },
   // HALT never waits for a restart. On the closing engine it also stops the orders its last tick
@@ -310,6 +310,7 @@ process.parentPort.on("message", async ({ data }: { data: Message }) => {
   try {
     if (!Object.hasOwn(handlers, name)) throw new Error(`Unknown agent-trader request: ${name}`);
     process.parentPort.postMessage({ id, ok: true, value: await handlers[name](input) });
+    if (name === "trader.state" && search) setImmediate(search.start);
   } catch (error) {
     process.parentPort.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error) });
   }

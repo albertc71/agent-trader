@@ -1,3 +1,4 @@
+import { historyIndex, sequenceRows } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
@@ -129,9 +130,8 @@ export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
     return Number(insertEvent.run(at.toISOString(), londonDate(at), event.kind, event.gate, event.gateName, event.limit, event.symbol, event.beforeCents, event.afterCents, event.detail).lastInsertRowid);
   }
 
-  const listEvents = db.prepare('SELECT * FROM risk_events WHERE seq <= ? AND seq > ? ORDER BY seq DESC LIMIT ?');
-  function events(limit = 100, from = Number.MAX_SAFE_INTEGER, after = 0): RiskEvent[] {
-    return (listEvents.all(from, after, limit) as Record<string, any>[]).map(row => ({
+  function events(limit = 100, from = Number.MAX_SAFE_INTEGER, match?: string): RiskEvent[] {
+    return (sequenceRows(db, 'risk_events', limit, from, 0, match) as Record<string, any>[]).map(row => ({
       seq: row.seq, at: row.at, day: row.day, kind: row.kind, gate: row.gate, gateName: row.gate_name, limit: row.limit_name,
       symbol: row.symbol, beforeCents: row.before_cents, afterCents: row.after_cents, detail: row.detail ?? null }));
   }
@@ -144,31 +144,14 @@ export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
   const approvedOrders = (symbol: string, since: string) => (db.prepare(`SELECT at, limit_name FROM risk_events WHERE kind = 'approve' AND symbol = ? AND at >= ?
     AND limit_name IN ('buy', 'close', 'forced close', 'flatten close') ORDER BY at DESC, seq DESC`).all(symbol, since) as { at: string; limit_name: string }[])
     .map(row => ({ at: row.at, kind: row.limit_name === 'buy' ? 'buy' as const : 'close' as const }));
-  // A release edits an older row without a new sequence. Only a running history index
-  // needs the changed keys, and no copy belongs in the ledger.
-  let released: Set<number> | undefined;
-  let releases = 0;
-  const version = db.prepare('PRAGMA data_version');
-  const eventsRevision = () => `${version.get()!.data_version}:${releases}`;
-  function releasedApprovals() {
-    const ids = released ?? new Set<number>();
-    released = new Set();
-    return ids;
-  }
-
   // An approved order shown never to have been sent gives its day's slot back, and no longer counts
   // toward the churn brakes: its row stays in the journal, renamed so it no longer counts. A forced or
   // flatten close holds no day's slot, but is renamed the same way for the brakes.
   function releaseApproval(seq: number) {
-    const changed = transaction(() => {
-      const result = db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close', 'forced close', 'flatten close')").run(seq);
+    transaction(() => {
+      db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close', 'forced close', 'flatten close')").run(seq);
       db.prepare('DELETE FROM buy_reservations WHERE approval = ?').run(seq);
-      return result.changes;
     });
-    if (changed) {
-      releases++;
-      released?.add(seq);
-    }
   }
 
   // A buy approved to be sent holds its stock and cost here from the moment of approval until the
@@ -302,7 +285,7 @@ export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
     });
   }
 
-  return { get, set, clear, transaction, preview, logEvent, events, eventsRevision, releasedApprovals, ordersApprovedOn, approvedOrders, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, clear, transaction, preview, logEvent, events, index: historyIndex(db, 'risk_events'), ordersApprovedOn, approvedOrders, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 

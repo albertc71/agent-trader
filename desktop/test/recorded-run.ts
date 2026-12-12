@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openJevStore } from "../../src/jev/store.ts";
 import { openJournal } from "../../src/orders/journal.ts";
 import { openLoopStore } from "../../src/loop/store.ts";
+import { openPlannerStore } from "../../src/planner/store.ts";
 import { openRiskStore } from "../../src/risk/store.ts";
 
 export const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -130,11 +131,13 @@ export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
   fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
   fs.mkdirSync(run.data);
   const file = path.join(run.data, "orders.sqlite");
-  openJournal(file).close();
+  const journal = openJournal(file);
   const db = new DatabaseSync(file);
   const risk = openRiskStore(path.join(run.data, "risk.sqlite"));
   const loop = openLoopStore(path.join(run.data, "loop.sqlite"));
   const jev = openJevStore(path.join(run.data, "jev.sqlite"));
+  const planner = openPlannerStore(path.join(run.data, "planner.sqlite"));
+  const stores = [journal, risk, loop, jev, planner];
   const thresholds = JSON.parse(fs.readFileSync(path.join(run.config, "risk.json"), "utf8"));
   try {
     const intent = db.prepare(`INSERT INTO intents (id,kind,subject,payload,state,order_id,position_id,created_at,updated_at)
@@ -169,11 +172,10 @@ export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
       jev.recordChartScreen({ at: date, symbol, result: { ...fixtures.jevChart, entryMatch: i === 0 ? 0.83 : 0.9 } });
     }
     db.exec("COMMIT");
+    for (const store of stores) while (store.index.step()) {}
   } finally {
     db.close();
-    risk.close();
-    loop.close();
-    jev.close();
+    for (const store of stores) store.close();
   }
   return function recordLateFill() {
     const writer = new DatabaseSync(file);

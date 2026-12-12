@@ -148,6 +148,11 @@ export async function listReads(scratch: string, tradingDays: number) {
         db.close();
       }
     }
+    if (tradingDays === 1250) {
+      const copy = path.join(scratch, "unindexed", "data");
+      fs.mkdirSync(copy, { recursive: true });
+      fs.copyFileSync(file, path.join(copy, path.basename(file)));
+    }
     const store = opener(file);
     stores.push(store);
     return store;
@@ -187,8 +192,6 @@ export async function listReads(scratch: string, tradingDays: number) {
       readsMs[name] = Math.round(ms * 100) / 100;
     }
     const history = storedHistory({ journal, riskStore: risk, loopStore: loop, jevStore: jev, plannerStore: planner }, () => [], () => new Map());
-    const search = createSearch(history);
-    stores.unshift(search);
     const start = performance.now();
     let last = start, longest = 0;
     function sample() {
@@ -201,12 +204,13 @@ export async function listReads(scratch: string, tradingDays: number) {
       timer = setImmediate(turn);
     }
     let timer = setImmediate(turn);
+    const search = createSearch(history);
+    stores.unshift(search);
     try {
-      await search.read({ query: "" });
       await search.ready();
       sample();
     } finally { clearImmediate(timer); }
-    const indexBuildMs = Math.round(performance.now() - start);
+    const backfillMs = Math.round(performance.now() - start);
     const longestStallMs = Math.round(longest * 100) / 100;
     const searchMs: Record<string, number> = {};
     for (const query of searchQueries) {
@@ -220,7 +224,7 @@ export async function listReads(scratch: string, tradingDays: number) {
       searchMs[query] = Math.round(median(times) * 100) / 100;
     }
     return { tradingDays, samples, onePassMs: Math.round(total * 100) / 100, readsMs,
-      indexBuildMs, longestStallMs, searchMs, slowestSearchMs: Math.max(...Object.values(searchMs)) };
+      backfillMs, longestStallMs, searchMs, slowestSearchMs: Math.max(...Object.values(searchMs)) };
   } finally {
     for (const store of stores) store.close();
   }

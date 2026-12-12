@@ -1,3 +1,4 @@
+import { historyIndex, sequenceRows } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
@@ -99,9 +100,9 @@ export function openLoopStore(dbPath: string) {
   const recordDecisionStmt = db.prepare('INSERT OR IGNORE INTO decisions (symbol, fire_at, decided_at) VALUES (?, ?, ?)');
   // The latest failure can predate the Activity page. Searching for it on every poll would scan an error-free history.
   let lastError: LoopEvent | null | undefined;
-  const listEventsStmt = db.prepare('SELECT * FROM loop_events WHERE seq <= ? AND seq > ? ORDER BY seq DESC LIMIT ?');
 
   return {
+    index: historyIndex(db, 'loop_events'),
     isNewsScreened(newsId: number, symbol: string, generation?: string | null): boolean {
       return generation ? Boolean(db.prepare('SELECT 1 FROM screened_news_generation WHERE generation = ? AND news_id = ? AND symbol = ?').get(generation, newsId, symbol)) : Boolean(hasNewsStmt.get(newsId, symbol));
     },
@@ -157,8 +158,8 @@ export function openLoopStore(dbPath: string) {
       }
       return lastError;
     },
-    events(limit = 50, from = Number.MAX_SAFE_INTEGER, after = 0): LoopEvent[] {
-      return listEventsStmt.all(from, after, limit).map(toEvent);
+    events(limit = 50, from = Number.MAX_SAFE_INTEGER, match?: string): LoopEvent[] {
+      return sequenceRows(db, 'loop_events', limit, from, 0, match).map(toEvent);
     },
     close() {
       db.close();
