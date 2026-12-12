@@ -216,16 +216,16 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null) {
     };
   }
 
-  function recentNewsScreens(limit = 50) {
+  function recentNewsScreens(limit = 50, from = Number.MAX_SAFE_INTEGER) {
     return (db.prepare(`
       SELECT id, screened_at, london_date, symbol, ticker_forward, ticker_reversed,
              material, direction, contradicts, promo, escalate,
              blocked_buy, proposed_exit, requested_replan, cost_micros, headline
       FROM news_screens
-      WHERE id > ?
+      WHERE id > ? AND id <= ?
       ORDER BY id DESC
       LIMIT ?
-    `).all(fence.last_news, limit) as Record<string, any>[]).map(row => ({
+    `).all(fence.last_news, from, limit) as Record<string, any>[]).map(row => ({
       id: row.id as number,
       screenedAt: row.screened_at as string,
       londonDate: row.london_date as string,
@@ -245,14 +245,14 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null) {
     }));
   }
 
-  function recentChartScreens(limit = 50) {
+  function recentChartScreens(limit = 50, from = Number.MAX_SAFE_INTEGER) {
     return (db.prepare(`
       SELECT id, screened_at, london_date, symbol, entry_match, invalidated, cost_micros
       FROM chart_screens
-      WHERE id > ?
+      WHERE id > ? AND id <= ?
       ORDER BY id DESC
       LIMIT ?
-    `).all(fence.last_chart, limit) as Record<string, any>[]).map(row => ({
+    `).all(fence.last_chart, from, limit) as Record<string, any>[]).map(row => ({
       id: row.id as number,
       screenedAt: row.screened_at as string,
       londonDate: row.london_date as string,

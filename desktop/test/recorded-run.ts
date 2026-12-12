@@ -3,6 +3,10 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { openJournal } from "../../src/orders/journal.ts";
+import { openLoopStore } from "../../src/loop/store.ts";
+import { openRiskStore } from "../../src/risk/store.ts";
 
 export const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const repo = path.resolve(desktop, "..");
@@ -115,6 +119,51 @@ export function recordedRun(root: string) {
       "--fixtures", fixturesPath,
     ],
   };
+}
+
+export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixtures.portfolio.positions.push({ positionId: 3384520391, instrumentId: 1001, units: 2, openRate: 200, stopLossRate: 196, takeProfitRate: 208, currentPrice: 205 });
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+  fs.mkdirSync(run.data);
+  const file = path.join(run.data, "orders.sqlite");
+  openJournal(file).close();
+  const db = new DatabaseSync(file);
+  const risk = openRiskStore(path.join(run.data, "risk.sqlite"));
+  const loop = openLoopStore(path.join(run.data, "loop.sqlite"));
+  try {
+    const intent = db.prepare(`INSERT INTO intents (id,kind,subject,payload,state,order_id,position_id,created_at,updated_at)
+      VALUES (?,'open',?,?,'filled-closed',?,?,?,?)`);
+    const event = db.prepare("INSERT INTO intent_events (intent_id,at,state) VALUES (?,?,'filled-closed')");
+    const fill = db.prepare(`INSERT INTO fills (intent_id,kind,order_id,position_id,instrument,price,units,conversion_rate,fees_usd,executed_at,recorded_at)
+      VALUES (?,'open',?,?,?,?,2,1,0,?,?)`);
+    const close = db.prepare(`INSERT INTO venue_closes (position_id,open_intent_id,instrument,units,close_rate,closed_at,exit,net_profit_usd,fees_usd,realized_pnl_cents,recorded_at)
+      VALUES (?,?,?,2,?,?,'take-profit',?,0,?,?)`);
+    db.exec("BEGIN");
+    for (let i = 0; i < 90; i++) {
+      const symbol = i % 2 ? "MSFT" : "AAPL";
+      const instrument = i % 2 ? "etoro:1002" : "etoro:1001";
+      const price = i % 2 ? 400 : 200;
+      const id = `buy-${i}`;
+      const position = 3000000000 + i;
+      const date = new Date(Date.parse("2023-01-03T15:00:00Z") + i * 7 * 86400000);
+      const at = date.toISOString();
+      const end = new Date(date.getTime() + 3600000).toISOString();
+      intent.run(id, `instrument:${instrument}`, JSON.stringify({ symbol, instrument, units: 2, limitRate: price,
+        stopLossRate: price * 0.98, takeProfitRate: price * 1.04 }), 13900000 + i, position, at, end);
+      event.run(id, end);
+      fill.run(id, 13900000 + i, position, instrument, price, at, at);
+      close.run(position, id, instrument, price * 1.04, end, price * 0.08, price * 8, end);
+      loop.logEvent(at, "order", symbol, "Order filled", i === 0 ? "Opening auction" : null);
+      risk.logEvent(date, { kind: "approve", symbol, gate: 9, gateName: "churn brakes", limit: "buy",
+        beforeCents: price * 200, afterCents: price * 200, detail: null });
+    }
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+    risk.close();
+    loop.close();
+  }
 }
 
 export async function freePort(): Promise<number> {

@@ -95,6 +95,12 @@ export function openPlannerStore(path: string, receipts?: ReturnType<typeof open
     return null;
   }
 
+  function planEntries(limit: number, from = Number.MAX_SAFE_INTEGER, after = 0): { seq: number; plan: SessionPlan }[] {
+    const rows = db.prepare('SELECT seq, data FROM session_plans WHERE seq <= ? AND seq > ? ORDER BY seq DESC LIMIT ?')
+      .all(from, Math.max(after, legacyFence), limit) as { seq: number; data: string }[];
+    return rows.map(row => ({ seq: row.seq, plan: JSON.parse(row.data) as SessionPlan }));
+  }
+
   function plansForDay(day: string): SessionPlan[] {
     return (selectDay.all(day, legacyFence) as { data: string }[]).map(row => JSON.parse(row.data) as SessionPlan);
   }
@@ -135,6 +141,7 @@ export function openPlannerStore(path: string, receipts?: ReturnType<typeof open
     latestPlan,
     latestPlanEntry,
     latestFeedPlanEntry,
+    planEntries,
     plansForDay,
     hasScheduledPlan,
     escalationsOn,

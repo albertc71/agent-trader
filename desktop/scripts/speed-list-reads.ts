@@ -2,10 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { openJevStore } from "../../src/jev/store.ts";
+import { storedHistory } from "../../src/loop/service.ts";
 import { openLoopStore } from "../../src/loop/store.ts";
 import { openJournal } from "../../src/orders/journal.ts";
 import { openPlannerStore } from "../../src/planner/store.ts";
 import { openRiskStore } from "../../src/risk/store.ts";
+import { emptyUsage, PLAN_VERSION, type SessionPlan } from "../../src/planner/schema.ts";
+import { createSearch } from "../src/search.ts";
 
 const symbols = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BARC.L", "HSBA.L", "BP.L"];
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -99,11 +102,29 @@ function seedScreens(db: DatabaseSync, days: number[]) {
   }
 }
 
+function seedPlans(db: DatabaseSync, days: number[]) {
+  const insert = db.prepare("INSERT INTO session_plans (day, market, trigger, mode, generated_at, data) VALUES (?, ?, ?, ?, ?, ?)");
+  for (const start of days) {
+    for (const market of ["uk", "us"] as const) {
+      const plan: SessionPlan = {
+        version: PLAN_VERSION, date: date(start), market, generatedAt: iso(start - (market === "us" ? 1 : 14) * 1_800_000),
+        trigger: "scheduled", mode: "jev-only", marketView: "Steady market", noTradeReasons: [], stocks: {}, ratings: {}, usage: emptyUsage(),
+      };
+      for (const symbol of symbols.filter(s => s.endsWith(".L") === (market === "uk"))) {
+        plan.stocks[symbol] = { symbol, rating: "Buy", conviction: 0.8, thesis: "Strength above the previous high",
+          entryCondition: "breakout_above_prior_high", invalidation: "Below the prior low", positionSharePct: 4 };
+        plan.ratings[symbol] = "Buy";
+      }
+      insert.run(plan.date, market, plan.trigger, plan.mode, plan.generatedAt, JSON.stringify(plan));
+    }
+  }
+}
+
 export function median(values: number[]) {
   return values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
 }
 
-export function listReads(scratch: string, tradingDays: number) {
+export async function listReads(scratch: string, tradingDays: number) {
   const root = path.join(scratch, `history-${tradingDays}`);
   fs.mkdirSync(root);
   const first = Date.parse("2026-01-02T14:30:00Z");
@@ -135,8 +156,8 @@ export function listReads(scratch: string, tradingDays: number) {
     const risk = open("risk", openRiskStore, seedRisk);
     const loop = open("loop", openLoopStore, seedLoop);
     const jev = open("jev", openJevStore, seedScreens);
-    const planner = open("planner", openPlannerStore);
-    // Keep these in sync with the list reads getState() makes for the poll in src/loop/service.ts.
+    const planner = open("planner", openPlannerStore, seedPlans);
+    // Keep the original page sizes for comparison. getState reads one extra row for Show older.
     const reads = {
       "journal.unresolved": () => journal.unresolved(),
       "journal.recent(40)": () => journal.recent(40),
@@ -163,7 +184,24 @@ export function listReads(scratch: string, tradingDays: number) {
       total += ms;
       readsMs[name] = Math.round(ms * 100) / 100;
     }
-    return { tradingDays, samples, onePassMs: Math.round(total * 100) / 100, readsMs };
+    const history = storedHistory({ journal, riskStore: risk, loopStore: loop, jevStore: jev, plannerStore: planner }, () => [], () => new Map());
+    const search = createSearch(history);
+    stores.unshift(search);
+    const start = performance.now();
+    search.read({ query: "" });
+    await search.ready();
+    const indexBuildMs = Math.round(performance.now() - start);
+    const searchMs: Record<string, number> = {};
+    for (const query of ["aapl", "10000001", "tick", "aapl buy", "fin"]) {
+      const ms = median(Array.from({ length: samples }, () => {
+        const before = performance.now();
+        search.read({ query });
+        return performance.now() - before;
+      }));
+      searchMs[query] = Math.round(ms * 100) / 100;
+    }
+    return { tradingDays, samples, onePassMs: Math.round(total * 100) / 100, readsMs,
+      indexBuildMs, searchMs, slowestSearchMs: Math.max(...Object.values(searchMs)) };
   } finally {
     for (const store of stores) store.close();
   }

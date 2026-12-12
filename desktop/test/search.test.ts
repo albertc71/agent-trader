@@ -1,0 +1,324 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { openJevStore } from "../../src/jev/store.ts";
+import { recordedParts } from "../../src/loop/runtime.ts";
+import { createTradingService, storedHistory } from "../../src/loop/service.ts";
+import { openLoopStore } from "../../src/loop/store.ts";
+import { openMarketStore } from "../../src/market/store.ts";
+import { openJournal, type FillRow, type IntentKind, type IntentState } from "../../src/orders/journal.ts";
+import { loadPlannerConfig } from "../../src/planner/config.ts";
+import { openPlannerStore } from "../../src/planner/store.ts";
+import { loadRiskConfig } from "../../src/risk/config.ts";
+import { openRiskStore } from "../../src/risk/store.ts";
+import { random } from "../../src/risk/test-inputs.ts";
+import type { HistoryRows, SearchKind } from "../src/panel/model.ts";
+import { createSearch } from "../src/search.ts";
+
+const stocks = ["AAPL", "MSFT", "BARC.L"];
+const days = ["2026-12-02", "2026-12-03", "2026-12-04"];
+const kinds: SearchKind[] = ["positions", "plans", "orders", "fills", "risk", "events"];
+const states: Record<IntentState, string> = {
+  saved: "Not answered yet", refused: "Refused", accepted: "Accepted", unknown: "Unknown, check the venue",
+  pending: "Waiting", partial: "Partly filled", filled: "Filled", "partial-terminal": "Partly filled, ended",
+  "filled-closed": "Filled, since closed", rejected: "Rejected", cancelled: "Cancelled", closed: "Closed",
+  "terminal-partial": "Partly closed, needs you", done: "Done", "operator-resolved": "Released by you",
+};
+const orderKinds = { open: "Buy", close: "Sell", cancel: "Cancel order", edit: "Change stops" };
+const position = (positionId: number, symbol: string, instrument: `etoro:${number}`) => ({
+  positionId, instrument, symbol, units: 2, openRate: 200, currentPrice: 205, stopLossRate: 196, takeProfitRate: 208, valueCents: 41000,
+});
+const fillId = (f: FillRow) => f.intentId ?? `venue:${f.positionId}`;
+const desc = (a: string, b: string) => a === b ? 0 : a > b ? -1 : 1;
+
+function generated(t: TestContext, seed: number, count: number) {
+  const root = mkdtempSync(join(tmpdir(), "trader-search-"));
+  const file = (name: string) => join(root, name + ".sqlite");
+  const stores = {
+    journal: openJournal(file("orders")), riskStore: openRiskStore(file("risk")), loopStore: openLoopStore(file("loop")),
+    jevStore: openJevStore(file("jev")), plannerStore: openPlannerStore(file("planner")), marketStore: openMarketStore(file("market")),
+  };
+  const db = new DatabaseSync(file("orders"));
+  db.prepare("ATTACH DATABASE ? AS jev").run(file("jev"));
+  const rows: HistoryRows = {
+    positions: [position(3384520391, "AAPL", "etoro:1001"), position(3384520392, "MSFT", "etoro:1002")],
+    orders: [], fills: [], plans: [], events: [], risk: [], news: [], charts: [],
+  };
+  for (const [index, symbol] of stocks.entries()) stores.marketStore.putInstrument(symbol, 1001 + index, symbol, "2026-12-01T15:00:00Z");
+  const history = storedHistory(stores, () => rows.positions, () => new Map());
+  const search = createSearch(history);
+  t.after(() => {
+    search.close();
+    db.close();
+    for (const store of Object.values(stores)) store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const rand = random(seed);
+  const pick = <T>(choices: T[]) => choices[Math.floor(rand() * choices.length)];
+  const intent = db.prepare(`INSERT INTO intents (id,kind,subject,payload,state,order_id,position_id,detail,lookups,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,1,?,?)`);
+  const change = db.prepare("INSERT INTO intent_events (intent_id,at,state,detail) VALUES (?,?,?,?)");
+  const own = db.prepare(`INSERT INTO fills (intent_id,kind,order_id,position_id,instrument,price,units,conversion_rate,fees_usd,executed_at,recorded_at)
+    VALUES (?,?,?,?,?,200,2,1,0,?,?)`);
+  const venue = db.prepare(`INSERT INTO venue_closes (position_id,open_intent_id,instrument,units,close_rate,closed_at,exit,net_profit_usd,fees_usd,realized_pnl_cents,recorded_at)
+    VALUES (?,?,?,2,196,?,'stop-loss',-8,0,-800,?)`);
+  const news = db.prepare(`INSERT INTO news_screens (screened_at,london_date,symbol,ticker_forward,ticker_reversed,material,direction,
+    contradicts,promo,escalate,blocked_buy,proposed_exit,requested_replan,cost_micros,headline) VALUES (?,?,?,?,?,0.5,'positive',0,0,0,0,0,0,2,?)`);
+  const chart = db.prepare("INSERT INTO chart_screens (screened_at,london_date,symbol,entry_match,invalidated,cost_micros) VALUES (?,?,?,0.9,0.1,3)");
+  let lateFill: FillRow;
+  const all = Object.keys(states) as IntentState[];
+  function add(n: number) {
+    db.exec("BEGIN");
+    for (let j = 0; j < n; j++) {
+      const i = rows.events.length;
+      const symbol = i === 13 ? rows.orders[6].symbol! : pick(stocks);
+      const instrument = `etoro:${1001 + stocks.indexOf(symbol)}` as const;
+      const day = pick(days);
+      const at = day + "T15:00:00.000Z";
+      const state = all[i % all.length];
+      const kind: IntentKind = state === "done" ? (i % 2 ? "edit" : "cancel")
+        : state === "closed" || state === "terminal-partial" ? "close" : "open";
+      const id = `intent-${i + 1}`;
+      // A stop change can name only a position while its opening fill is still missing.
+      const pos = i === 13 ? 106 : i + 100;
+      const orderId = ["saved", "refused", "unknown", "done", "operator-resolved"].includes(state) ? null : 13_900_000 + i;
+      const positionId = ["filled", "filled-closed", "partial-terminal", "closed"].includes(state) ? pos : null;
+      const subject = kind === "open" ? "instrument:" + instrument : kind === "close" ? "position:" + pos
+        : kind === "cancel" ? `order:${14000000 + i}` : "position-stops:" + pos;
+      const payload = kind === "open" ? { symbol, instrument, units: 2, limitRate: 200, stopLossRate: 196, takeProfitRate: 208 }
+        : kind === "close" ? { symbol, instrument, positionId: pos } : kind === "cancel" ? { symbol, instrument, orderId: 14000000 + i }
+        : { ...(i === 13 ? {} : { symbol }), positionId: pos, stopLossRate: 197 };
+      const detail = state === "unknown" ? "Lookup failed: timeout" : null;
+      intent.run(id, kind, subject, JSON.stringify(payload), state, orderId, positionId, detail, at, at);
+      change.run(id, at, state, detail);
+      rows.orders.push({ id, kind, subject, payload, state, orderId: kind === "cancel" ? 14000000 + i : orderId,
+        positionId, detail, lookups: 1, createdAt: at, updatedAt: at, symbol });
+      if (positionId && (kind === "open" || kind === "close")) {
+        const fill: FillRow = { intentId: id, kind, orderId, positionId: pos, symbol, instrument, executedAt: at,
+          units: 2, price: 200, conversionRate: 1, feesUsd: 0, slippageBps: null, realizedPnlCents: null, entryCondition: null,
+          strategyId: null, planSeq: null, exitReason: null, conviction: null, gitHead: null, riskConfigSha256: null, plannerConfigSha256: null };
+        if (i === 6) lateFill = fill;
+        else {
+          own.run(id, kind, orderId, pos, instrument, at, at);
+          rows.fills.push(fill);
+        }
+        if (state === "filled-closed" && i > 10) addVenue(rows.fills.at(-1)!);
+      }
+      const gate = i === 1 ? { kind: "approve" as const, gate: 9, gateName: "churn brakes", limit: "buy", afterCents: 1500 }
+        : i % 3 === 0 ? { kind: "block" as const, gate: 1, gateName: "kill switch", limit: "HALT", afterCents: 0 }
+        : { kind: "clamp" as const, gate: 6, gateName: "size caps", limit: "stock maximum", afterCents: 1000 };
+      const risk = { ...gate, symbol, beforeCents: 1500, detail: pick([null, "Position limit"]) };
+      stores.riskStore.logEvent(new Date(at), risk);
+      rows.risk.unshift({ ...risk, at, day, seq: i + 1 });
+      const event = i % 3 === 0 ? { kind: "error" as const, summary: "Reconciliation failed", detail: "Lookup timeout" }
+        : { kind: "jev-chart" as const, summary: "Chart screen entry_match=0.90, invalidated=0.10", detail: null };
+      stores.loopStore.logEvent(at, event.kind, symbol, event.summary, event.detail);
+      rows.events.unshift({ ...event, symbol, at, seq: i + 1 });
+      const headline = symbol + " reports earnings";
+      news.run(at, day, symbol, symbol, symbol, headline);
+      chart.run(at, day, symbol);
+      const screen = { id: i + 1, symbol, screenedAt: at, londonDate: day };
+      rows.news.unshift({ ...screen, tickerForward: symbol, tickerReversed: symbol, direction: "positive", material: 0.5,
+        contradicts: 0, promo: 0, escalate: 0, blockedBuy: false, proposedExit: false, requestedReplan: false, headline, costMicros: 2 });
+      rows.charts.unshift({ ...screen, entryMatch: 0.9, invalidated: 0.1, costMicros: 3 });
+      if (i % 8 === 0) {
+        const plan: HistoryRows["plans"][number]["plan"] = {
+          version: "tradingagents-v0.7.1", date: day, generatedAt: at, market: symbol === "BARC.L" ? "uk" : "us",
+          trigger: "manual", mode: "jev-only", marketView: "Strong market", noTradeReasons: [],
+          stocks: { [symbol]: { symbol, rating: "Overweight", conviction: 0.8, thesis: "Rising earnings",
+            entryCondition: "breakout_above_prior_high", invalidation: "Below 200", positionSharePct: 4 } }, ratings: { [symbol]: "Overweight" },
+          usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
+        };
+        stores.plannerStore.savePlan(plan);
+        rows.plans.unshift({ seq: rows.plans.length + 1, plan });
+      }
+    }
+    db.exec("COMMIT");
+    rows.orders.sort((a, b) => desc(a.updatedAt, b.updatedAt) || desc(a.createdAt, b.createdAt) || desc(a.id, b.id));
+    rows.fills.sort((a, b) => desc(a.executedAt, b.executedAt) || desc(fillId(a), fillId(b)));
+  }
+  function addVenue(f: FillRow) {
+    venue.run(f.positionId, f.intentId, f.instrument, f.executedAt, f.executedAt);
+    rows.fills.push({ ...f, intentId: null, orderId: null, kind: "close", conversionRate: null, price: 196,
+      exitReason: "venue-stop-loss", realizedPnlCents: -800 });
+  }
+  function update() {
+    const item = rows.orders.find(o => o.state === "unknown")!;
+    item.state = "operator-resolved";
+    item.detail = "Resolved by operator: cancelled manually";
+    item.updatedAt = "2026-12-07T14:00:00.000Z";
+    db.prepare("UPDATE intents SET state=?, detail=?, updated_at=? WHERE id=?").run(item.state, item.detail, item.updatedAt, item.id);
+    change.run(item.id, item.updatedAt, item.state, item.detail);
+    const closed = rows.fills.find(f => f.intentId === null)!;
+    const opened = rows.fills.find(f => f.intentId && f.positionId === closed.positionId)!;
+    stores.journal.recordAttribution(opened.intentId!, { strategyId: "momentum" });
+    opened.strategyId = closed.strategyId = "momentum";
+    const late = rows.fills.find(f => f.intentId === "intent-9")!;
+    addVenue(late);
+    own.run(lateFill.intentId, lateFill.kind, lateFill.orderId, lateFill.positionId, lateFill.instrument, lateFill.executedAt, item.updatedAt);
+    rows.fills.push(lateFill);
+    stores.journal.recordAttribution(late.intentId!, { entryCondition: "pullback_to_20_avg" });
+    late.entryCondition = "pullback_to_20_avg";
+    stores.riskStore.releaseApproval(2);
+    rows.risk.find(e => e.seq === 2)!.limit = "buy not sent";
+    rows.positions = [position(3384520393, "BARC.L", "etoro:1003")];
+    add(19);
+  }
+  add(count);
+  return { search, rows, update, stores, root, file };
+}
+
+const text: { [K in SearchKind]: (row: HistoryRows[K][number]) => string } = {
+  positions: p => [p.symbol, p.positionId, p.instrument].join(" "),
+  orders: i => [i.symbol, i.kind, orderKinds[i.kind], i.state, states[i.state], i.subject, i.orderId, i.positionId, i.detail].join(" "),
+  fills: f => [f.symbol, f.kind, orderKinds[f.kind], f.instrument, f.orderId, f.positionId, f.strategyId, f.entryCondition && "pullback_to_20_avg Back near the 20-day average", f.exitReason && "venue-stop-loss Stop loss reached"].join(" "),
+  events: e => [e.symbol, e.kind, e.summary, e.detail, e.kind === "error" ? "Order sync failed" : "Chart check Entry match Invalidated"].join(" "),
+  risk: e => [e.symbol, e.gate, e.gateName, e.limit, e.detail, e.kind === "block" ? "block blocked HALT switch" : e.kind === "approve" ? "approve approved" : "clamp reduced"].join(" "),
+  plans: p => [p.plan.date, p.plan.market, ...Object.keys(p.plan.stocks),
+    "manual jev-only quick checks only strong market overweight rising earnings breakout_above_prior_high above the previous day’s high"].join(" "),
+};
+
+function matches(query: string, value: string) {
+  const words = value.toLowerCase().split(/[^a-z0-9]+/);
+  const typed = query.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return typed.length > 0 && typed.every(term => words.some(word => word.startsWith(term)));
+}
+
+// User request — "find positions, plans, orders, fills, risk gates and events by stock symbol, order number or words, across the whole history"
+test("R1 A search returns, for each kind, the newest stored rows that contain every typed word, none missing and none extra, including rows saved or changed since the last search.", async t => {
+  for (let seed = 0x5eed; seed < 0x5ef3; seed++) {
+    const { search, rows, update } = generated(t, seed, 235 + seed % 30);
+    assert.equal(search.read({ query: "" }).reading, true);
+    await search.ready();
+    function compare<K extends SearchKind>(kind: K, query: string) {
+      const result = search.read({ query, kind, limit: 17 });
+      assert.equal(result.reading, false);
+      for (const k of kinds) {
+        const limit = k === kind ? 17 : 5;
+        const all = rows[k].filter(row => matches(query, text[k](row as never)));
+        assert.deepEqual(result[k], { rows: all.slice(0, limit), more: all.length > limit }, `${seed} ${k}: ${query}`);
+      }
+    }
+    const queries = ["AaPl", "BARC.L", "MSFT", "13900008", "13900006", "not sent", "near aver", "3384520391", "108", "BUY", "chAn st", "cancel order",
+      "106 change", "partly fill", "terminal-partial", "closed", "lookup time", "not answered", "operator-resolved", "released manually",
+      "stop loss", "venue-stop", "momentum", "reduced", "barc size", "HALT switch", "position lim", "overweight", "rising earn",
+      "strong", "previous day", "quick checks", "order sync", "Jev_chart", "chart check", '"aapl" OR buy*', "!!!"];
+    for (const query of queries) compare("orders", query);
+    update();
+    for (const query of queries) compare("fills", query);
+  }
+});
+
+// User request — "long lists get Show older through the same request"
+test("R2 Showing older rows of a list, or opening it at a row, gives exactly the full list's rows in the same order, none repeated or skipped.", t => {
+  const rand = random(0x9876);
+  for (const count of [0, 40, 41, 87, 231]) {
+    const { search, rows } = generated(t, Math.floor(rand() * 10000), count);
+    for (const list of ["orders", "fills", "risk", "events", "news", "charts"] as const) {
+      const all = rows[list];
+      const key = (row: typeof all[number]) => "intentId" in row ? fillId(row) : "seq" in row ? row.seq : row.id;
+      let i = 0;
+      do {
+        const limit = 1 + Math.floor(rand() * 40);
+        const answer = search.read({ list, from: i ? key(all[i]) : undefined, limit });
+        assert.deepEqual(answer.rows, all.slice(i, i + limit), `${list} at ${i}`);
+        assert.equal(answer.more, i + limit < all.length);
+        i += limit;
+      } while (i < all.length);
+      for (let j = 0; j < all.length; j += 7) {
+        const limit = 40;
+        assert.deepEqual(search.read({ list, from: key(all[j]), limit }), { rows: all.slice(j, j + limit), more: j + limit < all.length });
+      }
+    }
+    for (const entry of rows.plans) assert.deepEqual(search.read({ list: "plans", from: entry.seq, limit: 1 }), { rows: [entry], more: false });
+  }
+});
+
+function recordedService(data: ReturnType<typeof generated>, licensed = false) {
+  const { stores, root } = data;
+  const recorded = recordedParts({ now: "2026-12-07T15:00:00Z" }, () => stores.plannerStore, "demo");
+  const calls: string[] = [];
+  function observe<T extends object>(source: T): T {
+    return new Proxy(source, {
+      get(target, name) {
+        const value = Reflect.get(target, name);
+        if (typeof value !== "function") return value;
+        // The adapter's key and native methods are pure conversions that send nothing outside.
+        if (target === recorded.broker && (name === "key" || name === "native")) return value.bind(target);
+        return (...args: unknown[]) => { calls.push(String(name)); return value.apply(target, args); };
+      },
+    });
+  }
+  const service = createTradingService({
+    ...stores, clock: recorded.clock, broker: observe(recorded.broker), finnhub: observe(recorded.finnhub),
+    edgar: observe(recorded.edgar), jevScreener: observe(recorded.jevScreener),
+    runPlanner: async () => { calls.push("planner"); throw new Error("Unexpected planner call"); },
+    riskConfig: loadRiskConfig(), plannerConfig: loadPlannerConfig(), haltFile: join(root, "HALT"),
+    feedPolicy: { source: licensed ? "tiingo" : "legacy", generation: null },
+  });
+  return { service, calls };
+}
+
+// User request — "search reads stored data only and sends nothing outside"
+test("R3 Searching and paging change no stored row and make no broker, news or AI call.", async t => {
+  for (const count of [0, 45, 410]) {
+    const data = generated(t, 0x3344 + count, count);
+    const { service, calls } = recordedService(data);
+    const search = createSearch(service.history);
+    const snapshot = () => ["orders", "loop", "risk", "planner", "jev", "market"].map(name => {
+      const db = new DatabaseSync(data.file(name), { readOnly: true });
+      try {
+        return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
+          .map(row => [row.name, db.prepare(`SELECT * FROM "${row.name}"`).all()]);
+      } finally { db.close(); }
+    });
+    const before = snapshot();
+    search.read({ query: "" });
+    await search.ready();
+    for (const query of ["aapl", "buy", "13900008", "screen", "earnings"]) search.read({ query });
+    for (const list of ["orders", "fills", "events", "risk", "news", "charts"] as const) search.read({ list, limit: 80 });
+    search.read({ list: "plans", limit: 1, from: 1 });
+    search.close();
+    assert.deepEqual(snapshot(), before);
+    assert.deepEqual(calls, []);
+  }
+});
+
+// User request — "search reads stored data only and sends nothing outside"
+test("Licensed history hides saved plans, news and chart checks and honours the legacy generation when reading stored rows only", async t => {
+  const data = generated(t, 0x5544, 60);
+  const { service, calls } = recordedService(data, true);
+  const search = createSearch(service.history);
+  search.read({ query: "" });
+  await search.ready();
+  assert.deepEqual(search.read({ query: "earnings" }).plans, { rows: [], more: false });
+  assert.equal(search.read({ query: "buy" }).orders.rows.length, 5);
+  for (const list of ["news", "charts", "plans"] as const) {
+    assert.deepEqual(search.read({ list, limit: 1, from: 2 }), { rows: [], more: false });
+  }
+  for (const input of [null, [], {}, { list: "news", limit: -1 }, { list: "charts", limit: 401 }, { list: "risk", from: 3.5, limit: 1 },
+    { query: "aapl", list: "orders" }, { query: "buy", kind: "news" }, { query: "buy", limit: 1.5 }, { list: "orders", from: {}, limit: 5 }]) {
+    assert.throws(() => search.read(input), /Invalid history request/);
+  }
+  search.close();
+  const plannerStore = openPlannerStore(data.file("planner"), undefined, "next-generation");
+  const jevStore = openJevStore(data.file("jev"), "next-generation");
+  const next = createSearch(storedHistory({ ...data.stores, plannerStore, jevStore }, () => [], () => new Map()));
+  try {
+    next.read({ query: "" });
+    await next.ready();
+    assert.equal(next.read({ query: "earnings" }).plans.rows.length, 0);
+    for (const list of ["news", "charts", "plans"] as const) {
+      assert.deepEqual(next.read({ list, limit: 1, from: 2 }), { rows: [], more: false });
+    }
+    assert.deepEqual(calls, []);
+  } finally {
+    next.close();
+    plannerStore.close();
+    jevStore.close();
+  }
+});

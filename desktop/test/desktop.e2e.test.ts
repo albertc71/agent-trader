@@ -22,7 +22,7 @@ import { chromium, type Browser, type CDPSession, type Page } from "playwright-c
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
-import { desktop, freePort, recordedRun, repo, scratchApp } from "./recorded-run.ts";
+import { desktop, freePort, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
 
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
 const packaged = process.env.AGENT_TRADER_DESKTOP_EXE;
@@ -556,6 +556,64 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false);
   const lock = acquireEngineLock(run.data);
   lock.release();
+});
+
+// User request — "a result opens its screen at its row"
+test("Ctrl+K finds each kind by stock, the order and fill by number and an old event by word, opens marked rows and shows older orders", { timeout: 120_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-history-"));
+  const run = recordedRun(root);
+  seedOlderHistory(run);
+  const { page } = await launch(t, root, run.args);
+  await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
+  await screen(page, "Orders");
+  const orders = page.getByRole("table", { name: "All orders" });
+  const rows = orders.locator("tbody tr");
+  await page.getByLabel("All orders stock", { exact: true }).selectOption("MSFT");
+  await page.getByRole("tab", { name: "Fills" }).click();
+
+  const query = async (word: string) => {
+    await page.locator("#palette-search").fill(word);
+    await page.locator(`[data-settled-query="${word}"]`).waitFor();
+  };
+  await page.keyboard.press("Control+K");
+  await query("aapl");
+  for (const kind of ["positions", "plans", "orders", "fills", "risk", "events"]) {
+    const item = page.locator(`[data-command^="${kind}:"]`).first();
+    assert.match(await item.innerText(), /AAPL/, kind);
+  }
+  await query("13900000");
+  const found = page.locator('[role="listbox"] [role="option"]');
+  assert.deepEqual(await found.evaluateAll(items => items.map(item => item.getAttribute("data-command"))), ["orders:buy-0", "fills:buy-0"]);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  const marked = page.getByRole("table", { name: "Fills" }).locator('tr[aria-current="true"]');
+  assert.match(await marked.innerText(), /AAPL/);
+  await page.keyboard.press("Control+K");
+  await query("13900000");
+  await page.keyboard.press("Enter");
+  assert.match(await orders.locator('tr[aria-current="true"]').innerText(), /13900000/);
+  assert.equal(await page.getByLabel("All orders stock", { exact: true }).inputValue(), "");
+  await page.getByRole("button", { name: "Back to newest" }).click();
+  assert.equal(await rows.count(), 40);
+  assert.match(await rows.first().innerText(), /13900089/);
+  await page.getByRole("button", { name: "Show older" }).click();
+  await rows.nth(79).waitFor();
+  assert.equal(await rows.count(), 80);
+  assert.match(await rows.nth(40).innerText(), /13900049/);
+  await page.getByRole("button", { name: "Show older" }).click();
+  await rows.nth(89).waitFor();
+  assert.equal(await rows.count(), 90);
+  assert.match(await rows.last().innerText(), /13900000/);
+  assert.equal(await page.getByRole("button", { name: "Show older" }).count(), 0);
+
+  await page.keyboard.press("Control+K");
+  await query("auction");
+  assert.equal(await found.count(), 1);
+  await page.keyboard.press("Enter");
+  const old = page.getByTestId("loop-events").locator('tr[aria-current="true"]');
+  assert.match(await old.innerText(), /Opening auction/);
+  await page.getByRole("button", { name: "Back to newest" }).click();
+  assert.doesNotMatch(await page.getByTestId("loop-events").innerText(), /Opening auction/);
 });
 
 test("desktop filters narrow Orders, Signals and Risk, and Plans keeps its filters while both markets are closed overnight", { timeout: 120_000 }, async (t) => {

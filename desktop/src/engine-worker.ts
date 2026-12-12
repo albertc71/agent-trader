@@ -8,6 +8,7 @@ import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { answerPlannerTimeUpdate, plannerTimeUpdateOffered, readRouteSettings, saveRouteSettings, type PlannerTimeAnswer, type RouteEdit } from "../../src/loop/route-settings.ts";
 import { planningTime } from "../../src/planner/scheduler.ts";
 import { createDashboardServer } from "../../src/loop/dashboard.ts";
+import { createSearch } from "./search.ts";
 import { waitAtRestartGate } from "./restart-gate.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
@@ -51,6 +52,7 @@ const options = {
 };
 
 let runtime: Runtime | null = null;
+let search: ReturnType<typeof createSearch> | null = null;
 // Why the engine is not running, such as another engine holding data/engine.lock or a refused config.
 let refused: string | null = null;
 let starting: Promise<void> | null = null;
@@ -117,6 +119,8 @@ function boot(): Promise<void> {
 
 async function shutdown(restart = false): Promise<void> {
   await starting;
+  search?.close();
+  search = null;
   closingRuntime = runtime;
   runtime = null;
   const closingApprovals = approvals;
@@ -176,6 +180,11 @@ const handlers: Record<string, (input: unknown) => unknown> = {
     // The first tick can finish without a valuation, or keep working after the positions are ready.
     await Promise.race([service.accountValued, started]);
     return state();
+  },
+  "trader.search"(input) {
+    if (!runtime || restarting) throw new Error("History is unavailable.");
+    search ??= createSearch(runtime.service.history);
+    return search.read(input);
   },
   // HALT never waits for a restart. On the closing engine it also stops the orders its last tick
   // would still send, and its risk store keeps the switch for the next engine; the next engine sets

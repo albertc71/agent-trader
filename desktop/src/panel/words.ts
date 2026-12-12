@@ -1,6 +1,6 @@
 import type { Direction } from "../../../src/jev/client.ts"
 import type { LoopEvent, LoopEventKind } from "../../../src/loop/store.ts"
-import type { ExitReason, IntentKind, IntentState } from "../../../src/orders/journal.ts"
+import type { ExitReason, FillRow, IntentKind, IntentState } from "../../../src/orders/journal.ts"
 import type { PlannerMode } from "../../../src/planner/config.ts"
 import type { EntryCondition, PlanTrigger } from "../../../src/planner/schema.ts"
 import type { EventKind } from "../../../src/risk/store.ts"
@@ -34,6 +34,9 @@ export const terms = {
   "Kill switch": "HALT switch",
 }
 
+export const fillKey = (fill: FillRow) => fill.intentId ?? `venue:${fill.positionId}`
+export const stockName = (symbol: string | null) => !symbol || symbol === "UNKNOWN" || symbol.startsWith("ID:") ? "Unknown stock" : symbol
+export const gateName = (gate: string) => gate === "kill switch" ? terms["Kill switch"] : gate
 export const venueName = (venue: string) => venue === "etoro" ? "eToro" : venue
 export function pauseReason(reason: string) {
   if (reason.startsWith("kill switch on (")) return "HALT switch on"

@@ -7,8 +7,9 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Kbd } from "@/components/ui/kbd"
 
-import { stopped } from "./model"
+import { request, stopped, type SearchKind, type SearchResults, type View } from "./model"
 import { usePanel } from "./panel-state"
+import { groups, searchResults } from "./search-results"
 import { SCREENS } from "./shell"
 import { terms } from "./words"
 
@@ -17,13 +18,18 @@ type PaletteItem = {
   title: string
   hint?: string
   subtitle: string
+  group?: string
   badge: string
   icon: React.ReactNode
   run: () => void
 }
 
+const screens: Record<SearchKind, View> = {
+  positions: "overview", plans: "plans", orders: "orders", fills: "orders", risk: "risk", events: "activity",
+}
+
 export function CommandPalette() {
-  const { ui, set } = usePanel()
+  const { trader, ui, set } = usePanel()
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -37,13 +43,41 @@ export function CommandPalette() {
   }, [set])
 
   if (!ui.paletteOpen) return null
-  return <CommandPaletteDialog />
+  return <CommandPaletteDialog key={trader?.engine.startedAt} />
 }
 
 function CommandPaletteDialog() {
   const { trader, ui, set, actions } = usePanel()
+  // Opening even the same result again must clear its filters and scroll to it.
+  const visit = React.useId()
   const [query, setQuery] = React.useState("")
   const [activeIndex, setActiveIndex] = React.useState(0)
+  const [answer, setAnswer] = React.useState<SearchResults | null>(null)
+  const [error, setError] = React.useState(false)
+  const [more, setMore] = React.useState<{ kind: SearchKind; limit: number }>()
+  const q = query.trim().toLowerCase()
+  const list = React.useRef<HTMLUListElement>(null)
+
+  const warmed = React.useRef(false)
+  React.useEffect(() => {
+    let current = true
+    if (!warmed.current) {
+      warmed.current = true
+      request("trader.search", { query: "" }).catch(() => { if (current) setError(true) })
+    }
+    if (q.length < 2) return () => { current = false }
+    let timer: ReturnType<typeof setTimeout>
+    function search() {
+      request("trader.search", { query: q, ...more }).then(result => {
+        if (!current) return
+        setError(false)
+        setAnswer(result)
+        if (result.reading) timer = setTimeout(search, 250)
+      }, () => { if (current) setError(true) })
+    }
+    search()
+    return () => { current = false; clearTimeout(timer) }
+  }, [query, more])
   const close = () => set({ paletteOpen: false })
   const icon = (Icon: React.ComponentType<{ className?: string }>) => <Icon className="size-4 text-muted-foreground" />
 
@@ -60,9 +94,28 @@ function CommandPaletteDialog() {
     items.push({ id: `view:${view}`, title: name, subtitle: sub, hint, badge: "Screen", icon: icon(Icon as React.ComponentType<{ className?: string }>), run: () => actions.go(view) })
   }
 
-  const q = query.trim().toLowerCase()
   const results = q ? items.filter((item) => `${item.title} ${item.subtitle} ${item.hint ?? ""}`.toLowerCase().includes(q)) : items
+  if (answer) {
+    const found = searchResults(answer, q)
+    for (const kind of Object.keys(groups) as SearchKind[]) {
+      const label = groups[kind]
+      const group = found.filter(item => item.target.kind === kind)
+      for (const { target, title, subtitle, hint } of group) {
+        results.push({ id: `${kind}:${target.key}`, title, subtitle, hint, badge: label, group: target === group[0].target ? label : undefined,
+          icon: icon(SearchIcon), run: () => actions.go(screens[kind], undefined, { ...target, visit }) })
+      }
+      if (answer[kind].more && group.length < 100) {
+        results.push({ id: `more:${kind}`, title: `More ${label.toLowerCase()}`, subtitle: `Showing ${group.length}`, badge: label,
+          icon: icon(SearchIcon), run: () => setMore({ kind, limit: group.length + 5 }) })
+      }
+    }
+  }
   const clampedIndex = activeIndex >= results.length ? 0 : activeIndex
+  const waiting = q.length >= 2 && !answer && !error
+  React.useLayoutEffect(() => {
+    if (clampedIndex === 0) list.current?.scrollTo(0, 0)
+    else list.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" })
+  }, [clampedIndex])
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "ArrowDown") {
@@ -91,20 +144,32 @@ function CommandPaletteDialog() {
             id="palette-search"
             autoFocus
             aria-label="Command palette search"
-            placeholder="Search commands and screens..."
+            placeholder="Search commands, screens, stocks, orders and history…"
+            maxLength={200}
             className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
             value={query}
-            onChange={(e) => { setQuery(e.target.value); setActiveIndex(0) }}
+            onChange={(e) => {
+              setQuery(e.target.value)
+              setActiveIndex(0)
+              setAnswer(null)
+              setMore(undefined)
+              setError(false)
+              if (list.current) list.current.scrollTop = 0
+            }}
             onKeyDown={onInputKeyDown}
           />
           <Kbd>Esc</Kbd>
         </div>
-        <ul role="listbox" aria-label="Command palette results" className="m-0 max-h-[360px] list-none overflow-auto p-1.5">
+        {error && <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">History search is unavailable.</p>}
+        {answer?.reading && <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">Reading older history…</p>}
+        <ul ref={list} data-settled-query={waiting || answer?.reading || error ? undefined : q} role="listbox" aria-label="Command palette results" className="m-0 max-h-[360px] list-none overflow-auto p-1.5">
           {results.length ? results.map((item, idx) => (
             <li key={item.id} role="option" aria-selected={idx === clampedIndex} data-command={item.id} title={item.hint}>
+              {item.group && <div className="px-2.5 pt-2 pb-1 text-[11px] font-semibold text-muted-foreground">{item.group}</div>}
               <button
                 type="button"
-                onMouseEnter={() => setActiveIndex(idx)}
+                onMouseMove={() => setActiveIndex(idx)}
+                onMouseDown={event => event.preventDefault()}
                 onClick={item.run}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"}`}
               >
@@ -116,8 +181,8 @@ function CommandPaletteDialog() {
                 <Badge variant="secondary" className="shrink-0 text-[10px]">{item.badge}</Badge>
               </button>
             </li>
-          )) : (
-            <li className="flex items-center justify-center gap-1.5 px-3 py-6 text-xs text-muted-foreground"><CommandIcon className="size-3.5" />No matching commands or screens.</li>
+          )) : !error && !answer?.reading && (
+            <li className="flex items-center justify-center gap-1.5 px-3 py-6 text-xs text-muted-foreground"><CommandIcon className="size-3.5" />{waiting ? "Searching…" : "No matching commands, screens or history."}</li>
           )}
         </ul>
       </DialogContent>

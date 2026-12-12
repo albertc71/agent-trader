@@ -228,3 +228,9 @@
     line-height: 1.45;
   }
 }
+
+/* Keep the blur static while the first key changes the palette's size. */
+body:has(.command-palette) [data-slot="dialog-overlay"],
+.command-palette {
+  animation: none;
+}

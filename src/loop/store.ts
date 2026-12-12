@@ -99,7 +99,7 @@ export function openLoopStore(dbPath: string) {
   const recordDecisionStmt = db.prepare('INSERT OR IGNORE INTO decisions (symbol, fire_at, decided_at) VALUES (?, ?, ?)');
   // The latest failure can predate the Activity page. Searching for it on every poll would scan an error-free history.
   let lastError: LoopEvent | null | undefined;
-  const listEventsStmt = db.prepare('SELECT seq, at, kind, symbol, summary, detail FROM loop_events ORDER BY seq DESC LIMIT ?');
+  const listEventsStmt = db.prepare('SELECT * FROM loop_events WHERE seq <= ? AND seq > ? ORDER BY seq DESC LIMIT ?');
 
   return {
     isNewsScreened(newsId: number, symbol: string, generation?: string | null): boolean {
@@ -157,8 +157,8 @@ export function openLoopStore(dbPath: string) {
       }
       return lastError;
     },
-    events(limit = 50): LoopEvent[] {
-      return listEventsStmt.all(limit).map(toEvent);
+    events(limit = 50, from = Number.MAX_SAFE_INTEGER, after = 0): LoopEvent[] {
+      return listEventsStmt.all(from, after, limit).map(toEvent);
     },
     close() {
       db.close();

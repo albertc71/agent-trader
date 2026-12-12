@@ -4,7 +4,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { createActivation } from "./activation"
-import { request, type TraderState, type View } from "./model"
+import { request, type SearchKind, type TraderState, type View } from "./model"
 import { terms } from "./words"
 
 const POLL_MS = 2000
@@ -20,7 +20,8 @@ type Ui = {
 }
 
 export type ErrorLink = { message: string; title?: string; detail?: string | null; symbol?: string | null }
-type Destination = { view: View; linkedError?: ErrorLink }
+export type Target = { kind: SearchKind; key: string | number; symbol?: string; visit: string }
+type Destination = { view: View; linkedError?: ErrorLink; target?: Target }
 
 type Panel = {
   trader: TraderState | null
@@ -29,7 +30,7 @@ type Panel = {
   ui: Ui
   set: (patch: Partial<Ui> | ((ui: Ui) => Partial<Ui>)) => void
   actions: {
-    go: (view: View, linkedError?: ErrorLink) => void
+    go: (view: View, linkedError?: ErrorLink, target?: Target) => void
     halt: () => void
     resume: (confirm: string) => Promise<boolean>
     flatten: () => Promise<boolean>
@@ -102,8 +103,8 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   }, [apply, set])
 
   const actions = React.useMemo<Panel["actions"]>(() => ({
-    go: (view, linkedError) => flushSync(() => {
-      setDestination({ view, linkedError })
+    go: (view, linkedError, target) => flushSync(() => {
+      setDestination({ view, linkedError, target })
       setUi(current => current.paletteOpen ? { ...current, paletteOpen: false } : current)
     }),
     // HALT is one click with no dialog, and it goes out even while another request runs (the engine answers

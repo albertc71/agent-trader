@@ -68,7 +68,19 @@ async function panelTimings() {
   input.dispatchEvent(new Event("input", { bubbles: true }));
   while (!screenIds.every(listed)) await frame();
   const pacedKeystrokes = await typeOverview(true);
-  return { screenSwitchMs, open, keystrokes, pacedKeystrokes };
+  setValue.call(input, "");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  while (!screenIds.every(listed)) await frame();
+  const searchKeystrokes: Record<string, number> = {};
+  for (const query of ["a", "aa", "aap", "aapl"]) {
+    await pause();
+    const start = performance.now();
+    setValue.call(input, query);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    do { await frame(); } while (!document.querySelector(`[data-settled-query="${query}"]`));
+    searchKeystrokes[query] = performance.now() - start;
+  }
+  return { screenSwitchMs, open, keystrokes, pacedKeystrokes, searchKeystrokes };
 }
 
 // Playwright's default timeout does not cover page.evaluate or page.close.
@@ -171,7 +183,7 @@ async function measure() {
     const histories = [];
     for (const days of [1, 250, 1250]) {
       if (signal.aborted) return;
-      histories.push(listReads(scratch, days));
+      histories.push(await listReads(scratch, days));
       await delay(0); // Let signals and stop messages queued during synchronous seeding through.
     }
     if (signal.aborted) return;
@@ -195,6 +207,7 @@ async function measure() {
         keystrokes: byName((run) => run.keystrokes),
         slowestKeystroke: pick((run) => Math.max(...Object.values(run.keystrokes))),
         pacedKeystrokes: byName((run) => run.pacedKeystrokes),
+        searchKeystrokes: byName((run) => run.searchKeystrokes),
         slowestPacedKeystroke: pick((run) => Math.max(...Object.values(run.pacedKeystrokes))),
       },
       listReads: histories,
