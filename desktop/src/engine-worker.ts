@@ -124,8 +124,9 @@ async function engine(): Promise<Runtime> {
 
 async function state() {
   const { service, broker, lock } = await engine();
+  const snapshot = service.getState();
   return {
-    ...service.getState(),
+    ...snapshot,
     engine: {
       pid: process.pid,
       environment,
@@ -135,7 +136,7 @@ async function state() {
       venue: broker.venue,
       recorded: Boolean(options.fixturesPath),
       // The service's own arming, so the panel shows what the engine does, recorded or live.
-      realOrdersArmed: service.getState().real?.ordersArmed === true,
+      realOrdersArmed: snapshot.real?.ordersArmed === true,
       startedAt,
       haltFile: existsSync(path.join(dataDir, "HALT")),
     },

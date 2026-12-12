@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS ai_spend (
   micros INTEGER NOT NULL CHECK (micros >= 0),
   purpose TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ai_spend_day ON ai_spend (day);
 CREATE TABLE IF NOT EXISTS intent_costs (intent_id TEXT PRIMARY KEY, cents INTEGER NOT NULL CHECK (cents > 0), at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS buy_reservations (approval INTEGER PRIMARY KEY, day TEXT NOT NULL, instrument TEXT NOT NULL, cents INTEGER NOT NULL CHECK (cents > 0), intent_id TEXT);
 CREATE TABLE IF NOT EXISTS equity_readings (

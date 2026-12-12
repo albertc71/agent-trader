@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS intent_events (
   detail TEXT
 );
 CREATE INDEX IF NOT EXISTS intents_open ON intents (subject, state);
+CREATE INDEX IF NOT EXISTS intents_recent ON intents (updated_at, created_at, id);
+CREATE INDEX IF NOT EXISTS intents_state ON intents (state);
+CREATE INDEX IF NOT EXISTS intents_open_position ON intents (position_id) WHERE kind = 'open';
 CREATE TABLE IF NOT EXISTS fills (
   intent_id TEXT PRIMARY KEY REFERENCES intents(id),
   kind TEXT NOT NULL CHECK (kind IN ('open', 'close')),
@@ -121,6 +124,7 @@ CREATE TABLE IF NOT EXISTS fills (
   recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS fills_position ON fills (position_id, kind);
+CREATE INDEX IF NOT EXISTS fills_executed ON fills (executed_at);
 CREATE TABLE IF NOT EXISTS operator_actions (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -145,6 +149,7 @@ CREATE TABLE IF NOT EXISTS venue_closes (
   realized_pnl_cents INTEGER NOT NULL,
   recorded_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS venue_closes_closed ON venue_closes (closed_at);
 CREATE TABLE IF NOT EXISTS attributions (
   intent_id TEXT PRIMARY KEY REFERENCES intents(id),
   strategy_id TEXT,
@@ -388,20 +393,28 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return Math.round((proceeds - cost - fees) * 100);
   }
 
-  function fills(limit = 50): FillRow[] {
-    const rows = db.prepare(`SELECT * FROM (
+  // A row past the limit on either side cannot make the merged list. Equal times must
+  // break the same way in both sorts, including the text order of venue position numbers.
+  const listFills = db.prepare(`
+      WITH own AS (
         SELECT f.intent_id, f.kind, f.order_id, f.position_id, f.instrument, f.price, f.units, f.conversion_rate, f.fees_usd, f.executed_at,
           f.slippage_bps, f.realized_pnl_cents, a.strategy_id, a.plan_seq, a.entry_condition, a.conviction, a.exit_reason, a.git_head,
           a.risk_config_sha256, a.planner_config_sha256,
           COALESCE(json_extract(i.payload, '$.symbol'), (SELECT json_extract(oi.payload, '$.symbol') FROM intents oi
             WHERE oi.kind = 'open' AND oi.position_id = f.position_id LIMIT 1)) AS symbol
         FROM fills f JOIN intents i ON i.id = f.intent_id LEFT JOIN attributions a ON a.intent_id = f.intent_id
-        UNION ALL
+        ORDER BY f.executed_at DESC, f.intent_id DESC LIMIT :limit
+      ), venue AS (
         SELECT NULL, 'close', NULL, v.position_id, v.instrument, v.close_rate, v.units, NULL, v.fees_usd, v.closed_at,
           NULL, v.realized_pnl_cents, a.strategy_id, a.plan_seq, NULL, NULL, 'venue-' || v.exit, a.git_head,
           a.risk_config_sha256, a.planner_config_sha256, json_extract(o.payload, '$.symbol')
-        FROM venue_closes v JOIN intents o ON o.id = v.open_intent_id LEFT JOIN attributions a ON a.intent_id = v.open_intent_id)
-      ORDER BY executed_at DESC, COALESCE(intent_id, 'venue:' || position_id) DESC LIMIT ?`).all(limit) as Record<string, any>[];
+        FROM venue_closes v JOIN intents o ON o.id = v.open_intent_id LEFT JOIN attributions a ON a.intent_id = v.open_intent_id
+        ORDER BY v.closed_at DESC, 'venue:' || v.position_id DESC LIMIT :limit
+      )
+      SELECT * FROM (SELECT * FROM own UNION ALL SELECT * FROM venue)
+      ORDER BY executed_at DESC, COALESCE(intent_id, 'venue:' || position_id) DESC LIMIT :limit`);
+  function fills(limit = 50): FillRow[] {
+    const rows = listFills.all({ limit }) as Record<string, any>[];
     return rows.map(row => ({ intentId: row.intent_id ?? null, kind: row.kind, symbol: row.symbol ?? null, orderId: row.order_id ?? null, positionId: row.position_id,
       instrument: row.instrument, price: row.price, units: row.units, conversionRate: row.conversion_rate ?? null, feesUsd: row.fees_usd,
       executedAt: row.executed_at, slippageBps: row.slippage_bps ?? null, realizedPnlCents: row.realized_pnl_cents ?? null,
