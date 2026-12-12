@@ -16,8 +16,8 @@ function table(name: Kind) {
   return { put, remove, find };
 }
 
-// Slots distinguish simultaneous executions, but only the journal's full tuple decides their order.
-// Read through the last millisecond on both sides of a page boundary before trimming to the limit.
+// The journal sorts timestamp text, so offsets must not shift a row into another wall-clock second.
+// Read the whole boundary second and let the full tuple order fractions, offsets and ties.
 function journal(name: "orders" | "fills") {
   const index = table(name);
   index.find.setReadBigInts(true);
@@ -27,18 +27,18 @@ function journal(name: "orders" | "fills") {
   const slots = new Map<bigint, bigint>();
   return {
     put(key: string, time: string, sort: string, words: string) {
-      const ms = BigInt(Date.parse(time));
+      const second = BigInt(Date.parse(time.slice(0, 19) + "Z") / 1000);
       const old = byKey.get(key);
       let id = old?.id;
-      if (id === undefined || id >> 20n !== ms) {
+      if (id === undefined || id >> 20n !== second) {
         if (old) {
           index.remove.run(old.id);
           byId.delete(old.id);
         }
-        const slot = slots.get(ms) ?? 0n;
-        if (slot >= 1n << 20n) throw new Error("Too many journal entries in one millisecond.");
-        slots.set(ms, slot + 1n);
-        id = (ms << 20n) + slot;
+        const slot = slots.get(second) ?? 0n;
+        if (slot >= 1n << 20n) throw new Error("Too many journal entries in one second.");
+        slots.set(second, slot + 1n);
+        id = (second << 20n) + slot;
       }
       const entry = { id, key, sort };
       byKey.set(key, entry);

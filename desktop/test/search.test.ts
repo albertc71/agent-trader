@@ -171,7 +171,7 @@ function generated(t: TestContext, seed: number, count: number) {
     add(19);
   }
   add(count);
-  return { search, rows, update, add, instruments, intent, change, own, stores, root, file };
+  return { search, rows, update, add, instruments, intent, change, own, venue, stores, root, file };
 }
 
 const text: { [K in SearchKind]: (row: HistoryRows[K][number]) => string } = {
@@ -241,6 +241,30 @@ test("R1 A search returns, for each kind, the newest stored rows that contain ev
     assert.equal(current[0].id, moved);
     assert.deepEqual((await search.read({ query: "buy", kind: "orders", after: moved })).orders.rows, current.slice(1, 6));
     for (const query of queries) await compare("fills", query);
+  }
+});
+
+// User request — search returns matches in the list's own order.
+test("Orders and fills page by saved timestamp text even when offsets reverse the order of instants", async t => {
+  const { search, intent, change, own, venue } = generated(t, 0x515, 0);
+  const payload = JSON.stringify({ symbol: "AAPL", instrument: "etoro:1001", units: 2, limitRate: 200 });
+  for (const [i, at] of ["2026-12-04T16:30:00+01:00", "2026-12-04T16:00:00Z", "2026-12-04T15:30:00-01:00"].entries()) {
+    const id = `buy-${i}`;
+    const state = i === 0 ? "filled-closed" : "filled";
+    intent.run(id, "open", "instrument:etoro:1001", payload, state, 13900000 + i, 3384520391 + i, null, at, at);
+    change.run(id, at, state, null);
+    own.run(id, "open", 13900000 + i, 3384520391 + i, "etoro:1001", at, at);
+  }
+  venue.run(3384520391, "buy-0", "etoro:1001", "2026-12-04T16:30:00.500+01:00", "2026-12-04T16:31:00Z");
+  await search.read({ query: "" });
+  await search.ready();
+  for (const kind of ["orders", "fills"] as const) {
+    const expected = kind === "orders" ? ["buy-0", "buy-1", "buy-2"] : ["venue:3384520391", "buy-0", "buy-1", "buy-2"];
+    for (const [i, id] of expected.entries()) {
+      const page = (await search.read({ query: "aapl", kind, limit: 1, after: expected[i - 1] }))[kind];
+      assert.deepEqual(page.rows.map(row => "intentId" in row ? fillId(row) : row.id), [id]);
+      assert.equal(page.more, i + 1 < expected.length);
+    }
   }
 });
 

@@ -615,6 +615,7 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   }
 
   await open("aapl");
+  const found = page.locator('[role="listbox"] [role="option"]');
   for (const kind of ["positions", "plans", "orders", "fills", "risk", "events"]) {
     const matches = await page.locator(`[data-command^="${kind}:"]`).allInnerTexts();
     assert.ok(matches.length, kind);
@@ -623,6 +624,15 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
       assert.doesNotMatch(row, /MSFT/, kind);
     }
   }
+  const selected = page.locator('[data-command][aria-selected="true"]');
+  const commands = await found.evaluateAll(items => items.map(item => item.getAttribute("data-command")));
+  const fillIndex = commands.indexOf("fills:buy-88");
+  assert.ok(commands.includes("more:orders") && fillIndex > commands.indexOf("more:orders"));
+  for (let i = 0; i < fillIndex; i++) await page.keyboard.press("ArrowDown");
+  assert.equal(await selected.getAttribute("data-command"), "fills:buy-88");
+  await page.locator('[data-command="more:orders"] button').evaluate(button => (button as HTMLButtonElement).click());
+  await page.locator('[data-command^="orders:"]').nth(5).waitFor();
+  assert.equal(await selected.getAttribute("data-command"), "fills:buy-88");
   await page.locator('[data-command="positions:3384520391"] button').click();
   assert.match(await marked("overview"), /3384520391[\s\S]*AAPL/);
 
@@ -662,7 +672,6 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   await page.getByRole("tab", { name: "Fills" }).click();
   await stock("Fills").selectOption("MSFT");
   await open("13900000");
-  const found = page.locator('[role="listbox"] [role="option"]');
   assert.deepEqual(await found.evaluateAll(items => items.map(item => item.getAttribute("data-command"))), ["orders:buy-0", "fills:buy-0"]);
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");

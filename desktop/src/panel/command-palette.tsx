@@ -51,7 +51,7 @@ function CommandPaletteDialog() {
   // Each visit bypasses the normal filters and scrolls even when reopening the same row.
   const visit = React.useId()
   const [query, setQuery] = React.useState("")
-  const [activeIndex, setActiveIndex] = React.useState(0)
+  const [activeId, setActiveId] = React.useState<string>()
   const [answer, setAnswer] = React.useState<SearchResults | null>(null)
   const [error, setError] = React.useState(false)
   const [more, setMore] = React.useState<{ kind: SearchKind; after: string | number; previous: SearchResults }>()
@@ -124,23 +124,24 @@ function CommandPaletteDialog() {
       }
     }
   }
-  const clampedIndex = activeIndex >= results.length ? 0 : activeIndex
+  if (activeId === undefined && results.length) setActiveId(results[0].id)
+  const activeIndex = results.findIndex(item => item.id === activeId)
   const waiting = q.length >= 2 && !answer && !error
   React.useLayoutEffect(() => {
-    if (clampedIndex === 0) list.current?.scrollTo(0, 0)
+    if (activeIndex === 0) list.current?.scrollTo(0, 0)
     else list.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" })
-  }, [clampedIndex])
+  }, [activeId, activeIndex, answer])
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "ArrowDown") {
       event.preventDefault()
-      setActiveIndex((i) => (results.length ? (i + 1) % results.length : 0))
+      if (results.length) setActiveId(results[(activeIndex + 1) % results.length].id)
     } else if (event.key === "ArrowUp") {
       event.preventDefault()
-      setActiveIndex((i) => (results.length ? (i - 1 + results.length) % results.length : 0))
-    } else if (event.key === "Enter" && results[clampedIndex]) {
+      if (results.length) setActiveId(results[activeIndex <= 0 ? results.length - 1 : activeIndex - 1].id)
+    } else if (event.key === "Enter" && activeIndex >= 0) {
       event.preventDefault()
-      results[clampedIndex].run()
+      results[activeIndex].run()
     }
   }
 
@@ -164,7 +165,7 @@ function CommandPaletteDialog() {
             value={query}
             onChange={(e) => {
               setQuery(e.target.value)
-              setActiveIndex(0)
+              setActiveId(undefined)
               setAnswer(null)
               setMore(undefined)
               setError(false)
@@ -177,15 +178,15 @@ function CommandPaletteDialog() {
         {error && <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">History search is unavailable.</p>}
         {answer?.reading && <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">Reading older history…</p>}
         <ul ref={list} data-settled-query={waiting || answer?.reading || error ? undefined : q} role="listbox" aria-label="Command palette results" className="m-0 max-h-[360px] list-none overflow-auto p-1.5">
-          {results.length ? results.map((item, idx) => (
-            <li key={item.id} role="option" aria-selected={idx === clampedIndex} data-command={item.id} title={item.hint}>
+          {results.length ? results.map(item => (
+            <li key={item.id} role="option" aria-selected={item.id === activeId} data-command={item.id} title={item.hint}>
               {item.group && <div className="px-2.5 pt-2 pb-1 text-[11px] font-semibold text-muted-foreground">{item.group}</div>}
               <button
                 type="button"
-                onMouseMove={() => setActiveIndex(idx)}
+                onMouseMove={() => setActiveId(item.id)}
                 onMouseDown={event => event.preventDefault()}
                 onClick={item.run}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"}`}
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${item.id === activeId ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"}`}
               >
                 {item.icon}
                 <div className="min-w-0 flex-1">

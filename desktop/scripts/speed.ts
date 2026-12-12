@@ -15,7 +15,7 @@ const linux = process.platform === "linux";
 const base = process.env.AGENT_TRADER_SPEED_BASE;
 
 // Keep the debugger round trip out of the click and input times.
-async function panelTimings({ base, seeded }: { base: boolean; seeded: boolean }) {
+async function panelTimings({ base, seeded, cold }: { base: boolean; seeded: boolean; cold: boolean }) {
   // Keep the lab's 150 ms pause. Idle callbacks align clicks with frames and hide differences between screens.
   const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 150));
   const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -30,7 +30,7 @@ async function panelTimings({ base, seeded }: { base: boolean; seeded: boolean }
 
   const screens = ["Plans", "Orders", "Signals", "Models", "Schedule", "Risk", "Activity", "Overview"];
   const screenSwitchMs: Record<string, number> = {};
-  for (const name of screens) {
+  for (const name of cold ? [] : screens) {
     await pause();
     const buttons = document.querySelectorAll<HTMLButtonElement>('nav[aria-label="agent-trader screens"] button');
     const button = [...buttons].find((item) => item.textContent?.trim() === name);
@@ -65,26 +65,37 @@ async function panelTimings({ base, seeded }: { base: boolean; seeded: boolean }
     }
     return keystrokes;
   };
-  const keystrokes = await typeOverview(false);
-  setValue.call(input, "");
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-  while (!screenIds.every(listed)) await frame();
-  const pacedKeystrokes = await typeOverview(true);
-  setValue.call(input, "");
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-  while (!screenIds.every(listed)) await frame();
+  let keystrokes: Record<string, number> = {}, pacedKeystrokes: Record<string, number> = {};
+  if (!cold) {
+    keystrokes = await typeOverview(false);
+    setValue.call(input, "");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    while (!screenIds.every(listed)) await frame();
+    pacedKeystrokes = await typeOverview(true);
+    setValue.call(input, "");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    while (!screenIds.every(listed)) await frame();
+  }
   const searchKeystrokes: Record<string, number> = {};
+  let completeMs: number | undefined;
   for (const query of ["a", "aa", "aap", "aapl"]) {
-    const answered = () => base
+    const settled = () => base
       ? query === "a" ? screenIds.every(listed) : document.querySelector('[role="listbox"]')?.textContent?.trim() === "No matching commands or screens."
       : document.querySelector(`[data-settled-query="${query}"]`);
+    const answered = cold && !base && query.length >= 2
+      ? () => document.querySelector('[role="listbox"] [data-command]')?.textContent?.includes("AAPL")
+      : settled;
     await pause();
     const start = performance.now();
     setValue.call(input, query);
     input.dispatchEvent(new Event("input", { bubbles: true }));
     do { await frame(); } while (!answered());
     searchKeystrokes[query] = performance.now() - start;
-    if (seeded && !base && query.length >= 2) {
+    if (cold && query === "aapl") {
+      while (!settled()) await frame();
+      completeMs = performance.now() - start;
+    }
+    if (seeded && !cold && !base && query.length >= 2) {
       for (const kind of ["orders", "fills", "plans", "risk", "events"]) {
         if (!document.querySelector(`[data-command^="${kind}:"]`)?.textContent?.includes("AAPL")) {
           throw new Error(`Missing seeded ${kind} result for ${query}`);
@@ -92,7 +103,7 @@ async function panelTimings({ base, seeded }: { base: boolean; seeded: boolean }
       }
     }
   }
-  return { screenSwitchMs, open, keystrokes, pacedKeystrokes, searchKeystrokes };
+  return { screenSwitchMs, open, keystrokes, pacedKeystrokes, searchKeystrokes, completeMs };
 }
 
 async function seededTimings(queries: string[]) {
@@ -140,7 +151,7 @@ function within<T>(what: string, task: Promise<T>, ms = 60_000) {
   return Promise.race([task, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function launch(root: string, interrupted: AbortSignal, seeded = false) {
+async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "seeded" | "cold" = "empty") {
   const { app } = scratchApp(root, base);
   const panelUrl = pathToFileURL(fs.realpathSync(path.join(app, "dist", "panel", "panel.html"))).href;
   const run = recordedRun(root);
@@ -190,9 +201,11 @@ async function launch(root: string, interrupted: AbortSignal, seeded = false) {
 
     // Switch screens on the first tick's results, even if the initial state arrived sooner.
     await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { polling: 10 });
-    // Opening Ctrl+K would warm the index before the first timed request.
-    const search = seeded && !base ? await within("seeded history search", page.evaluate(seededTimings, searchQueries)) : undefined;
-    const panel = await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings, { base: !!base, seeded }));
+    // The first timed request and the first palette opening each need a fresh engine.
+    const search = mode === "seeded" && !base ? await within("seeded history search", page.evaluate(seededTimings, searchQueries)) : undefined;
+    const panel = await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings, {
+      base: !!base, seeded: mode !== "empty", cold: mode === "cold",
+    }));
     if (page.url() !== panelUrl) throw new Error("Refusing to close a page outside this launch's scratch app");
     await within("the window to close", page.close());
     await within("the desktop app to exit", closed, process.platform === "win32" ? 240_000 : 120_000);
@@ -237,7 +250,12 @@ async function measure() {
       await delay(0); // Let signals and stop messages queued during synchronous seeding through.
     }
     if (signal.aborted) return;
-    const seeded = await launch(path.join(scratch, "history-1250"), signal, true);
+    const history = path.join(scratch, "history-1250");
+    const coldRoot = path.join(scratch, "cold-1250");
+    fs.cpSync(path.join(history, "data"), path.join(coldRoot, "data"), { recursive: true });
+    const seeded = await launch(history, signal, "seeded");
+    if (signal.aborted) return;
+    const cold = await launch(coldRoot, signal, "cold");
     const pick = (read: (run: Launch) => number) => Math.round(median(runs.map(read)));
     const byName = (read: (run: Launch) => Record<string, number>) =>
       Object.fromEntries(Object.keys(read(runs[0])).map((name) => [name, pick((run) => read(run)[name])]));
@@ -263,6 +281,7 @@ async function measure() {
       },
       listReads: histories,
       seededSearch: { tradingDays: 1250, ...seeded.search, searchKeystrokes: seeded.searchKeystrokes },
+      coldPalette: { tradingDays: 1250, firstResultMs: cold.searchKeystrokes, completeMs: cold.completeMs },
     };
   } catch (error) {
     if (!signal.aborted) throw error;
