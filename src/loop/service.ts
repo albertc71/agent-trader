@@ -303,6 +303,7 @@ export function createTradingService(options: TradingServiceOptions) {
   let reconcilePromise: Promise<Intent[]> | null = null;
   const plannerInFlight = new Map<'uk' | 'us', Promise<void>>();
   let feedActivePlan: SessionPlan | null = null;
+  let feedWaitingDay: string | null = null;
   // A catch-up waits this long after its market's last scheduled run finished; the licensed feed's in-window
   // retries wait it from the last start.
   const CATCH_UP_RETRY_MS = 300_000;
@@ -558,7 +559,7 @@ export function createTradingService(options: TradingServiceOptions) {
     const next = nextScheduledPlan(plans, plannerConfig, now, {
       decisionAhead: aheadFor, feed: licensed ? feedDue : undefined, ready: readyForPlan, retries,
     });
-    return licensed && next.at === null && !feedPlanSnapshots(now) ? { ...next, status: 'waiting' } : next;
+    return licensed && next.at === null && feedWaitingDay === londonDate(now) ? { ...next, status: 'waiting' } : next;
   }
 
   // entryOf, when given, is read again on the clock the planner starts at: building its snapshots takes
@@ -609,11 +610,13 @@ export function createTradingService(options: TradingServiceOptions) {
       const context = options.feedPlanning;
       const generation = options.feedPolicy.generation;
       if (market !== 'us' || !context || !generation) return null;
-      const feedSnapshots = feedPlanSnapshots(now);
-      if (!feedSnapshots) return null;
-      const clock = plannerClock(market, stillDue);
-      if (!clock) return null;
+      feedWaitingDay = londonDate(now);
       try {
+        const feedSnapshots = feedPlanSnapshots(now);
+        if (!feedSnapshots) return null;
+        feedWaitingDay = null;
+        const clock = plannerClock(market, stillDue);
+        if (!clock) return null;
         const plan = await runPlanner({ config: plannerConfig, market: 'us', trigger, snapshots: [], store: context.plans,
           apiKey: anthropicApiKey, llmConfig, readLlmKey, spendCap, now: clock, date,
           licensedFeed: { binding: context.binding, generation, datasets: Object.keys(TIINGO_PRODUCTS) as FeedDataset[], snapshots: feedSnapshots } });
