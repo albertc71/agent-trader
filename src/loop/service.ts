@@ -30,12 +30,12 @@ import type { openFeedScreenStore } from '../market/feed-screen-store.ts';
 import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { intentInstrument, RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
-import type { FillRow, Intent, Journal, Lookups } from '../orders/journal.ts';
+import type { Intent, Journal, Lookups } from '../orders/journal.ts';
 import { isFeedPlan, runSessionPlan } from '../planner/agents.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
 import type { PlanTrigger, SessionPlan } from '../planner/schema.ts';
-import { admitEscalation, planEntry, planningTime, scheduledPlansDue } from '../planner/scheduler.ts';
+import { admitEscalation, nextScheduledPlan, planEntry, planningTime, scheduledPlansDue } from '../planner/scheduler.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
 import { createRiskEngine } from '../risk/engine.ts';
@@ -47,6 +47,7 @@ import { NO_PROVENANCE } from '../provenance.ts';
 import type { Provenance } from '../provenance.ts';
 import { hasNewsFeed, marketOfSymbol, WATCHLIST } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
+import { nameOrders } from './order-symbols.ts';
 import type { LoopStore } from './store.ts';
 import { closedBarRead, decisionBarEnd, decisionGate, scheduleCron } from './decisions.ts';
 import { checkSchedule, DECISION_WINDOW_MS, decisionAhead } from '../schedule/config.ts';
@@ -146,7 +147,9 @@ export interface DashboardState {
   };
   flatten: { on: boolean; readable: boolean; by: string | null; at: string | null };
   aiPausedFor: string | null;
+  markets: { uk: boolean; us: boolean };
   plans: {
+    next: ReturnType<typeof nextScheduledPlan> | null;
     today: string;
     // Each scheduled plan's start, as the running planner config reads it, such as 09:00 New York.
     times: { uk: string; us: string };
@@ -159,10 +162,7 @@ export interface DashboardState {
     escalationsToday: number;
     maxEscalationsPerDay: number;
   };
-  orders: {
-    unresolved: Intent[];
-    recentIntents: Intent[];
-    fills: FillRow[];
+  orders: ReturnType<typeof nameOrders> & {
     riskEvents: ReturnType<RiskStore['events']>;
   };
   spend: {
@@ -172,6 +172,7 @@ export interface DashboardState {
   limits: RiskConfig;
   schedule: { config: DecisionSchedule } & Pick<ScheduleReview, 'reading' | 'nextRuns' | 'warnings'>;
   loopEvents: ReturnType<LoopStore['events']>;
+  lastLoopError: ReturnType<LoopStore['lastError']>;
   // Present on a Real engine only.
   real: RealDashboard | null;
 }
@@ -1619,11 +1620,11 @@ export function createTradingService(options: TradingServiceOptions) {
 
   // A Real engine not armed for orders may buy nothing, and its eToro-derived charts and plans may not
   // go to a model provider before eToro's clearance, so it sends no planner or Jev call either.
-  function aiPauseReason(): string | null {
+  function aiPauseReason(state?: Pick<DashboardState, 'killSwitch' | 'flatten'>): string | null {
     if (real && !real.ordersArmed) return 'Real order writes are not armed';
-    const switchState = riskEngine.killSwitch();
+    const switchState = state?.killSwitch ?? riskEngine.killSwitch();
     if (switchState.on) return `kill switch on (${switchState.reasons.join('; ')})`;
-    const flattenState = riskEngine.flatten();
+    const flattenState = state?.flatten ?? riskEngine.flatten();
     if (!flattenState.readable) return 'flatten state cannot be read';
     if (flattenState.on) return 'flatten on';
     try { if (riskStore.lossHalted()) return 'drawdown halt'; } catch { return 'loss state cannot be read'; }
@@ -1650,6 +1651,18 @@ export function createTradingService(options: TradingServiceOptions) {
     const today = londonDate(now);
     const loss = riskStore.lossState();
     const killSwitch = riskEngine.killSwitch();
+    const flatten = riskEngine.flatten();
+    const licensed = options.feedPolicy?.source === 'tiingo';
+    const plans = licensed ? options.feedPlanning?.plans : plannerStore;
+    const paused = aiPauseReason({ killSwitch, flatten }) ?? (!plans ? 'licensed feed planning is not ready' : null);
+    const positions = lastAccount?.positions ?? [];
+    const instruments = new Map<InstrumentKey, string>();
+    for (const [id, symbol] of symbolByInstrumentId) instruments.set(broker.key(id), symbol);
+    for (const stock of stocks) {
+      const id = marketStore.instrumentId(stock.symbol);
+      if (id !== null) instruments.set(broker.key(id), stock.symbol);
+    }
+    const at = now.toISOString();
     const dayStartCents = loss.day === today ? loss.dayStartCents : null;
     const equityCents = lastAccount?.equityCents ?? loss.lastCents;
     const pnlCents = equityCents !== null && dayStartCents !== null ? equityCents - dayStartCents : null;
@@ -1674,27 +1687,27 @@ export function createTradingService(options: TradingServiceOptions) {
         pnlCents,
         drawdownHalted: loss.halted,
         dayPaused: loss.pausedDay === today,
-        positions: lastAccount?.positions ?? [],
+        positions,
       },
       killSwitch,
-      flatten: riskEngine.flatten(),
-      aiPausedFor,
+      flatten,
+      aiPausedFor: paused,
+      markets: { uk: inRegularHours('UK', at), us: inRegularHours('US', at) },
       plans: {
+        next: !paused && plans ? nextScheduledPlan(plans, plannerConfig, now, licensed) : null,
         today,
         times: { uk: planningTime(plannerConfig.schedule, 'UK'), us: planningTime(plannerConfig.schedule, 'US') },
-        uk: options.feedPolicy?.source === 'tiingo' ? null : plannerStore.latestPlan(today, 'uk'),
-        us: options.feedPolicy?.source === 'tiingo' ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
+        uk: licensed ? null : plannerStore.latestPlan(today, 'uk'),
+        us: licensed ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
       },
       jev: {
-        newsScreens: options.feedPolicy?.source === 'tiingo' ? [] : jevStore.recentNewsScreens(40),
-        chartScreens: options.feedPolicy?.source === 'tiingo' ? [] : jevStore.recentChartScreens(40),
+        newsScreens: licensed ? [] : jevStore.recentNewsScreens(40),
+        chartScreens: licensed ? [] : jevStore.recentChartScreens(40),
         escalationsToday: plannerStore.escalationsOn(today),
         maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
       },
       orders: {
-        unresolved: journal.unresolved(),
-        recentIntents: journal.recent(40),
-        fills: journal.fills(40),
+        ...nameOrders(journal.recent(40), journal.unresolved(), journal.fills(40), positions, instruments),
         riskEvents: riskStore.events(50),
       },
       spend: {
@@ -1704,6 +1717,7 @@ export function createTradingService(options: TradingServiceOptions) {
       limits: riskConfig,
       schedule: scheduleState(now),
       loopEvents: loopStore.events(40),
+      lastLoopError: loopStore.lastError(),
       real: realState(),
     };
   }

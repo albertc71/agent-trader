@@ -1,5 +1,5 @@
-// The frame around the screens: sidebar with its Engine and Lanes footer, top bar with the controls,
-// and the notices line, laid out as Packdeck's shell.
+// The frame around the screens follows Packdeck's shell, with an Engine and AI footer in the sidebar,
+// controls in the top bar and a line for notices.
 import * as React from "react"
 
 import {
@@ -33,18 +33,23 @@ import {
 } from "@/components/ui/sidebar"
 
 import { stopped, time, type View } from "./model"
-import { usePanel } from "./panel-state"
-import { Cap } from "./parts"
+import { usePanel, useView } from "./panel-state"
+import { Cap, Term } from "./parts"
+import { modes, pauseReason, terms, venueName } from "./words"
 import { usePlannerTimeOffer } from "./planner-time"
 
-export const SCREENS: Array<[View, string, React.ComponentType, string]> = [
+function description(original: keyof typeof terms): [string, string] {
+  return [terms[original], original]
+}
+
+export const SCREENS: Array<[View, string, React.ComponentType, string, string?]> = [
   ["overview", "Overview", LayoutDashboardIcon, "Account, positions and controls"],
   ["plans", "Plans", ClipboardListIcon, "Today's UK and US session plans"],
-  ["orders", "Orders", ActivityIcon, "Order journal, fills and unresolved orders"],
-  ["signals", "Signals", CandlestickChartIcon, "Five-minute chart and Jev news and chart screens"],
+  ["orders", "Orders", ActivityIcon, ...description("Order journal, fills and unresolved orders")],
+  ["signals", "Signals", CandlestickChartIcon, ...description("Five-minute chart and Jev news and chart screens")],
   ["models", "Models", BotIcon, "Planner mode and each role's route"],
   ["schedule", "Schedule", CalendarClockIcon, "When buys are decided"],
-  ["risk", "Risk", ShieldIcon, "Limits, loss state, kill switch and risk gates"],
+  ["risk", "Risk", ShieldIcon, ...description("Limits, loss state, kill switch and risk gates")],
   ["activity", "Activity", RefreshCwIcon, "Loop events"],
 ]
 
@@ -62,8 +67,25 @@ function FooterRow({ tone, name, value, title }: { tone: "ok" | "warn" | "off"; 
   )
 }
 
+const NavItem = React.memo(function NavItem({ screen, active, go }: { screen: typeof SCREENS[number]; active: boolean; go: (view: View) => void }) {
+  const [id, name, Icon] = screen
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton aria-label={name} isActive={active} aria-current={active ? "page" : undefined} tooltip={name} onClick={() => go(id)}>
+        <Icon />
+        <span>{name}</span>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
+  )
+})
+
+function Navigation({ go }: { go: (view: View) => void }) {
+  const view = useView()
+  return <SidebarMenu>{SCREENS.map(screen => <NavItem key={screen[0]} screen={screen} active={view === screen[0]} go={go} />)}</SidebarMenu>
+}
+
 export function PanelSidebar() {
-  const { trader, engineError, ui, actions } = usePanel()
+  const { trader, engineError, actions } = usePanel()
   const s = trader?.status
   return (
     <Sidebar role="complementary">
@@ -73,16 +95,7 @@ export function PanelSidebar() {
       <SidebarContent>
         <SidebarGroup>
           <nav id="nav" aria-label="agent-trader screens">
-            <SidebarMenu>
-              {SCREENS.map(([id, name, Icon]) => (
-                <SidebarMenuItem key={id}>
-                  <SidebarMenuButton isActive={ui.view === id} aria-current={ui.view === id ? "page" : undefined} tooltip={name} onClick={() => actions.go(id)}>
-                    <Icon />
-                    <span>{name}</span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              ))}
-            </SidebarMenu>
+            <Navigation go={actions.go} />
           </nav>
         </SidebarGroup>
       </SidebarContent>
@@ -90,18 +103,18 @@ export function PanelSidebar() {
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Engine</Cap>
         {trader ? (
           <>
-            <FooterRow tone={s!.running ? "ok" : "warn"} name={`${trader.engine.recorded ? "Recorded" : trader.engine.venue} ${trader.engine.environment === "real" ? (trader.engine.realOrdersArmed ? "Real" : "Real, orders held") : "Demo"}`} value={s!.running ? `pid ${trader.engine.pid}` : "stopped"} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}${trader.engine.approvalsUrl ? `; approve the first orders at ${trader.engine.approvalsUrl}` : ""}`} />
+            <FooterRow tone={s!.running ? "ok" : "warn"} name={`${trader.engine.recorded ? "Recorded" : venueName(trader.engine.venue)} ${trader.engine.environment === "real" ? (trader.engine.realOrdersArmed ? "Real" : "Real, orders held") : "Demo"}`} value={s!.running ? `pid ${trader.engine.pid}` : "stopped"} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}${trader.engine.approvalsUrl ? `; approve the first orders at ${trader.engine.approvalsUrl}` : ""}`} />
             {trader.engine.approvalsUrl && trader.real && trader.real.approvals.length > 0 && <FooterRow tone="warn" name="Approvals" value={`${trader.real.approvals.length} waiting at ${trader.engine.approvalsUrl}`} />}
-            <FooterRow tone="off" name="Last tick" value={time(s!.lastTickAt)} />
+            <FooterRow tone="off" name={terms["Last tick"]} title="Last tick" value={time(s!.lastTickAt)} />
           </>
         ) : (
           <FooterRow tone="warn" name="Engine" value={engineError ? "not running" : "starting"} title={engineError ?? undefined} />
         )}
-        <Cap className="mt-1 px-1.5 group-data-[collapsible=icon]:hidden">Lanes</Cap>
+        <Cap className="mt-1 px-1.5 group-data-[collapsible=icon]:hidden"><Term name="Lanes" /></Cap>
         {trader ? (
           <>
-            <FooterRow tone={trader.aiPausedFor ? "warn" : "ok"} name="Planner" value={s!.plannerMode} title={trader.aiPausedFor ? `Paused: ${trader.aiPausedFor}` : undefined} />
-            <FooterRow tone={!s!.jevConfigured ? "off" : trader.aiPausedFor ? "warn" : "ok"} name="Jev" value={s!.jevConfigured ? (trader.aiPausedFor ? "paused" : "screening") : "not set up"} />
+            <FooterRow tone={trader.aiPausedFor ? "warn" : "ok"} name="Planner" value={modes[s!.plannerMode]} title={trader.aiPausedFor ? `${s!.plannerMode} · Paused: ${pauseReason(trader.aiPausedFor)}` : s!.plannerMode} />
+            <FooterRow tone={!s!.jevConfigured ? "off" : trader.aiPausedFor ? "warn" : "ok"} name={terms.Jev} title="Jev" value={s!.jevConfigured ? (trader.aiPausedFor ? "paused" : "on") : "not set up"} />
           </>
         ) : null}
       </SidebarFooter>
@@ -109,25 +122,34 @@ export function PanelSidebar() {
   )
 }
 
-// HALT, Flatten, Resume and Run tick sit in the top bar on every screen, so stopping is always one click.
+function Heading() {
+  const view = useView()
+  const [, title, , sub, hint] = SCREENS.find(([id]) => id === view)!
+  return (
+    <>
+      <h1 className="shrink-0 text-lg font-semibold tracking-tight">{title}</h1>
+      <span title={hint} className="sub min-w-0 text-xs text-muted-foreground max-[1100px]:hidden">{sub}</span>
+    </>
+  )
+}
+
+// HALT, Flatten, Resume and Check now sit in the top bar on every screen, so stopping is always one click.
 export function TopBar() {
   const { trader, ui, set, actions } = usePanel()
-  const [, title, , sub] = SCREENS.find(([id]) => id === ui.view)!
   const halted = trader?.killSwitch.on ?? false
   const isStopped = trader ? stopped(trader) : false
   const busy = ui.busy !== null
   return (
     <header id="top" className="flex min-w-0 items-center gap-2 px-[18px] pt-3.5 pb-2.5">
-      <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">{title}</h1>
-      <span className="sub min-w-0 truncate text-xs text-muted-foreground max-[1100px]:hidden">{sub}</span>
+      <Heading />
       <div className="ml-auto flex shrink-0 items-center gap-1.5">
         <Button variant="outline" size="sm" aria-label="Open command palette" onClick={() => set({ paletteOpen: true })} className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground">
           <CommandIcon className="size-3.5" />
           <span className="max-[900px]:hidden">Command</span>
           <Kbd className="max-[900px]:hidden">Ctrl+K</Kbd>
         </Button>
-        <Button id="tick" variant="outline" disabled={!trader || busy} onClick={actions.tick}>
-          <PlayIcon data-icon="inline-start" />Run tick
+        <Button id="tick" title="Run tick" variant="outline" disabled={!trader || busy} onClick={actions.tick}>
+          <PlayIcon data-icon="inline-start" />{terms["Run tick"]}
         </Button>
         {isStopped ? (
           <Button id="resume" variant="outline" disabled={!trader || busy} onClick={() => set({ resumeOpen: true, error: null })}>
@@ -178,8 +200,8 @@ export function Notices() {
   }
   if (plannerTime) lines.push(plannerTime)
   if (ui.error) lines.push(<p key="error" id="error" role="alert" className="error rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground">{ui.error}</p>)
-  if (ui.notice) lines.push(<p key="notice" id="notice" role="status" className="rounded-lg bg-brand-soft px-3 py-2 text-xs text-brand-foreground">{ui.notice}</p>)
-  if (ui.busy) lines.push(<Badge key="busy" variant="secondary" className="w-fit">{ui.busy}…</Badge>)
+  if (ui.notice) lines.push(<p key="notice" title={ui.notice === terms["Tick finished."] ? "Tick finished." : undefined} id="notice" role="status" className="rounded-lg bg-brand-soft px-3 py-2 text-xs text-brand-foreground">{ui.notice}</p>)
+  if (ui.busy) lines.push(<Badge key="busy" title={ui.busy === terms["Run tick"] ? "Run tick" : undefined} variant="secondary" className="w-fit">{ui.busy}…</Badge>)
   if (!lines.length) return null
   return (
     <div id="messages" className="flex flex-col gap-2 px-[18px] pb-2.5" onClick={() => (ui.notice ? set({ notice: null }) : undefined)}>

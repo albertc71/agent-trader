@@ -59,25 +59,28 @@ export function request<N extends keyof Requests>(name: N, input?: Requests[N][0
   return window.traderRequest(name, input) as Promise<Requests[N][1]>
 }
 
+const dollars = new Intl.NumberFormat("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
 export const usd = (cents: number | null | undefined) =>
-  cents == null ? "--" : `${cents < 0 ? "-" : ""}US$${(Math.abs(cents) / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  cents == null ? "--" : `${cents < 0 ? "-" : ""}US$${dollars.format(Math.abs(cents) / 100)}`
 
 export const signedUsd = (cents: number | null | undefined) => (cents == null ? "--" : `${cents > 0 ? "+" : ""}${usd(cents)}`)
 
 export const microsUsd = (micros: number) => `US$${(micros / 1e6).toFixed(4)}`
 
 // Times show in London time, which the loss day and each plan's date are kept in.
+const clock = { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit", second: "2-digit" } as const
+const timeOnly = new Intl.DateTimeFormat("en-GB", clock)
+const dated = new Intl.DateTimeFormat("en-GB", { ...clock, day: "numeric", month: "short" })
+const planDate = new Intl.DateTimeFormat("en-GB", { timeZone: clock.timeZone, weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+
+export const planTime = (iso: string) => planDate.format(new Date(iso)).replaceAll(",", "")
+
 export function time(iso: string | null | undefined, withDate = false): string {
   if (!iso) return "--"
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return iso
-  return date.toLocaleString("en-GB", {
-    timeZone: "Europe/London",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    ...(withDate ? { day: "numeric", month: "short" } : {}),
-  })
+  return (withDate ? dated : timeOnly).format(date)
 }
 
 export const fixed = (n: number | null | undefined, digits = 2) => (n == null ? "--" : n.toFixed(digits))

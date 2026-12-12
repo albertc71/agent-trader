@@ -3,7 +3,7 @@ import { initializeLegacyStore } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
-import type { BrokerAdapter, ClosedPosition, Fill, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
+import type { BrokerAdapter, ClosedPosition, Fill, InstrumentKey, OpenOrder, VenueExit } from '../broker/adapter.ts';
 import type { CloseRecord, TradeHistory } from '../risk/brakes.ts';
 
 // Every order intent is written to SQLite before it is sent, and what is sent is the saved copy, so
@@ -164,13 +164,15 @@ CREATE TABLE IF NOT EXISTS attributions (
 );
 `;
 
+export type ExitReason = 'flatten' | 'drawdown-halt' | 'news-early-exit' | `venue-${VenueExit}`;
+
 // Why an order was placed and what code and settings placed it. Every field may be unknown.
 export interface Attribution {
   strategyId?: string | null;
   planSeq?: number | null;
   entryCondition?: string | null;
   conviction?: number | null;
-  exitReason?: string | null;
+  exitReason?: ExitReason | null;
   gitHead?: string | null;
   riskConfigSha256?: string | null;
   plannerConfigSha256?: string | null;

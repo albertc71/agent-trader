@@ -11,7 +11,7 @@ import { runSessionPlan } from './agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from './config.ts';
 import type { PlannerConfig } from './config.ts';
 import { openPlannerStore } from './store.ts';
-import { dueScheduledMarkets, scheduledPlansDue } from './scheduler.ts';
+import { dueScheduledMarkets, nextScheduledPlan, scheduledPlansDue } from './scheduler.ts';
 import { seedScheduledPlan } from './test-plans.ts';
 import { londonDate } from '../risk/store.ts';
 import { decisionAhead } from '../schedule/config.ts';
@@ -350,5 +350,43 @@ test('Spec catch-up: under a cron decision schedule a catch-up waits for a decis
     assert.deepEqual(dueScheduledMarkets(store, config, new Date('2026-12-09T20:00:00.000Z'), ahead), []);
     // In its own window a plan is due whatever the decisions.
     assert.deepEqual(dueScheduledMarkets(store, config, new Date('2026-12-09T07:35:00.000Z'), () => false), ['uk']);
+  });
+});
+
+// Intent: the status line must name the time the scheduler will really plan, even when the markets change clocks on different days.
+test('the next plan agrees with every half hour of the 2026–2028 schedule', async () => {
+  await withStore(store => {
+    const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
+    const start = Date.UTC(2026, 0, 1);
+    const end = Date.UTC(2029, 0, 1);
+    const step = 30 * 60_000;
+    for (const config of [shipped, withUsWindow(shipped, 'Europe/London', '14:00')]) {
+      const expected = [];
+      for (let ms = start; ms < end + 7 * DAY_MS; ms += step) {
+        const at = new Date(ms);
+        const due = scheduledPlansDue(store, config, at).find(plan => !plan.catchUp);
+        if (due) expected.push({ market: due.market, at: at.toISOString() });
+      }
+      let index = 0;
+      for (let ms = start; ms < end; ms += step) {
+        const at = new Date(ms);
+        if (expected[index].at === at.toISOString()) index++;
+        assert.deepEqual(nextScheduledPlan(store, config, at), expected[index], `${config.schedule.timeZone} ${at.toISOString()}`);
+      }
+    }
+  });
+});
+
+test('a saved plan or a US-only feed takes the UK window out of the next plan', async () => {
+  await withStore(store => {
+    const config = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
+    const morning = new Date('2026-12-08T07:29:59.999Z');
+    const us = { market: 'us', at: '2026-12-08T14:00:00.000Z' };
+    assert.deepEqual(nextScheduledPlan(store, config, morning), { market: 'uk', at: '2026-12-08T07:30:00.000Z' });
+    assert.deepEqual(nextScheduledPlan(store, config, morning, true), us);
+    seedScheduledPlan(store, 'uk', '2026-12-08');
+    assert.deepEqual(nextScheduledPlan(store, config, morning), us);
+    seedScheduledPlan(store, 'us', '2026-12-08');
+    assert.deepEqual(nextScheduledPlan(store, config, morning, true), { market: 'us', at: '2026-12-09T14:00:00.000Z' });
   });
 });

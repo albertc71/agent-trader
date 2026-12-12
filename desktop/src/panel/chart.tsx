@@ -6,7 +6,8 @@ import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type Se
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { request, SYMBOLS, type ChartData } from "./model"
-import { usePanel } from "./panel-state"
+import { useView } from "./panel-state"
+import { events, orderKinds } from "./words"
 
 const BAR_SECONDS = 5 * 60
 
@@ -21,22 +22,24 @@ function cssVar(name: string): string {
 
 export function markersFor(data: ChartData): SeriesMarker<UTCTimestamp>[] {
   const fills = data.fills.map((fill): SeriesMarker<UTCTimestamp> => fill.kind === "open"
-    ? { time: barTime(fill.executedAt), position: "belowBar", shape: "arrowUp", color: cssVar("--success"), text: `Buy ${fill.price}` }
-    : { time: barTime(fill.executedAt), position: "aboveBar", shape: "arrowDown", color: cssVar("--destructive"), text: `Sell ${fill.price}` })
+    ? { time: barTime(fill.executedAt), position: "belowBar", shape: "arrowUp", color: cssVar("--success"), text: `${orderKinds.open} ${fill.price}` }
+    : { time: barTime(fill.executedAt), position: "aboveBar", shape: "arrowDown", color: cssVar("--destructive"), text: `${orderKinds.close} ${fill.price}` })
   const jev = data.jev.map((screen): SeriesMarker<UTCTimestamp> => ({
-    time: barTime(screen.screenedAt), position: "aboveBar", shape: "circle", color: cssVar("--brand"), text: `Jev ${screen.entryMatch.toFixed(2)}`,
+    time: barTime(screen.screenedAt), position: "aboveBar", shape: "circle", color: cssVar("--brand"), text: `${events["jev-chart"]} ${screen.entryMatch.toFixed(2)}`,
   }))
   return [...fills, ...jev].sort((a, b) => a.time - b.time)
 }
 
-export function PriceChart() {
-  const { trader } = usePanel()
+export function PriceChart({ tick }: { tick: string | null }) {
+  return useView() === "signals" ? <StockChart tick={tick} /> : null
+}
+
+// New bars, fills and chart checks arrive with each tick, so the chart is requested again when the tick changes.
+function StockChart({ tick }: { tick: string | null }) {
   const [symbol, setSymbol] = React.useState(SYMBOLS[0])
   const [data, setData] = React.useState<ChartData | null>(null)
   const [error, setError] = React.useState<string | null>(null)
   const box = React.useRef<HTMLDivElement>(null)
-  // New bars, fills and screens arrive with each tick; the chart is asked again when the tick changes.
-  const tick = trader?.status.lastTickAt
 
   React.useEffect(() => {
     let current = true
@@ -83,7 +86,7 @@ export function PriceChart() {
         </NativeSelect>
         {data ? (
           <span id="chart-counts" className="text-xs text-muted-foreground">
-            {count(data.bars.length, "five-minute bar")} · {count(data.fills.length, "fill")} · {count(data.jev.length, "Jev screen")}
+            {count(data.bars.length, "five-minute bar")} · {count(data.fills.length, "fill")} · <span title="Jev screens">{count(data.jev.length, "chart check")}</span>
           </span>
         ) : null}
       </div>
@@ -91,7 +94,7 @@ export function PriceChart() {
       {data && !data.bars.length ? (
         <p className="empty rounded-lg bg-muted px-3 py-2 text-xs text-muted-foreground">No five-minute bars stored for {data.symbol} yet.</p>
       ) : (
-        <div ref={box} id="price-chart" className="h-[300px] w-full overflow-hidden rounded-lg border" />
+        <div ref={box} id="price-chart" title="Buy (open) · Sell (close) · Chart check (Jev)" className="h-[300px] w-full overflow-hidden rounded-lg border" />
       )}
       <p id="chart-notice" className="text-[11px] text-muted-foreground">
         TradingView Lightweight Charts™ Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/

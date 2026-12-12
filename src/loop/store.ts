@@ -53,13 +53,24 @@ CREATE TABLE IF NOT EXISTS loop_events (
 );
 `;
 
+export type LoopEventKind =
+  | 'planner' | 'error' | 'early-exit' | 'jev-news' | 'jev-chart' | 'blocked' | 'approval' | 'order'
+  | 'decision-waits' | 'flatten' | 'ai-paused' | 'ai-resumed' | 'decision' | 'proposal' | 'kill-switch' | 'dashboard-refused';
+
 export interface LoopEvent {
   seq: number;
   at: string;
-  kind: string;
+  kind: LoopEventKind;
   symbol: string | null;
   summary: string;
   detail: string | null;
+}
+
+function toEvent(row: Record<string, any>): LoopEvent {
+  return {
+    seq: row.seq, at: row.at, kind: row.kind, symbol: row.symbol ?? null,
+    summary: row.summary, detail: row.detail ?? null,
+  };
 }
 
 export function openLoopStore(dbPath: string) {
@@ -84,6 +95,8 @@ export function openLoopStore(dbPath: string) {
   const insertEventStmt = db.prepare('INSERT INTO loop_events (at, kind, symbol, summary, detail) VALUES (?, ?, ?, ?, ?)');
   const lastDecisionStmt = db.prepare('SELECT fire_at, decided_at FROM decisions WHERE symbol = ? ORDER BY decided_at DESC LIMIT 1');
   const recordDecisionStmt = db.prepare('INSERT OR IGNORE INTO decisions (symbol, fire_at, decided_at) VALUES (?, ?, ?)');
+  // The latest failure can predate the Activity page. Searching for it on every poll would scan an error-free history.
+  let lastError: LoopEvent | null | undefined;
   const listEventsStmt = db.prepare('SELECT seq, at, kind, symbol, summary, detail FROM loop_events ORDER BY seq DESC LIMIT ?');
 
   return {
@@ -131,18 +144,19 @@ export function openLoopStore(dbPath: string) {
     recordDecision(symbol: string, fireAt: string, decidedAt: string) {
       recordDecisionStmt.run(symbol, fireAt, decidedAt);
     },
-    logEvent(at: string, kind: string, symbol: string | null, summary: string, detail: string | null = null) {
-      insertEventStmt.run(at, kind, symbol, summary, detail);
+    logEvent(at: string, kind: LoopEventKind, symbol: string | null, summary: string, detail: string | null = null) {
+      const result = insertEventStmt.run(at, kind, symbol, summary, detail);
+      if (kind === 'error') lastError = { seq: Number(result.lastInsertRowid), at, kind, symbol, summary, detail };
+    },
+    lastError(): LoopEvent | null {
+      if (lastError === undefined) {
+        const row = db.prepare("SELECT seq, at, kind, symbol, summary, detail FROM loop_events WHERE kind = 'error' ORDER BY seq DESC LIMIT 1").get();
+        lastError = row ? toEvent(row) : null;
+      }
+      return lastError;
     },
     events(limit = 50): LoopEvent[] {
-      return (listEventsStmt.all(limit) as Record<string, any>[]).map(row => ({
-        seq: row.seq as number,
-        at: row.at as string,
-        kind: row.kind as string,
-        symbol: (row.symbol as string | null) ?? null,
-        summary: row.summary as string,
-        detail: (row.detail as string | null) ?? null,
-      }));
+      return listEventsStmt.all(limit).map(toEvent);
     },
     close() {
       db.close();

@@ -238,7 +238,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
     return state();
   },
   // Five-minute bars of one watched stock as stored, with its fills and Jev chart screens.
-  // Fills are matched on their instrument, since a close of a position the app did not open carries no symbol.
+  // Fills are matched on their instrument, since a close can outlive the position that named the stock.
   async "trader.chart"(input) {
     const { service, broker, marketStore } = await engine();
     const symbol = String((input as { symbol?: unknown } | null)?.symbol ?? "");
