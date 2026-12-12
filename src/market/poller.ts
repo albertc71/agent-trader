@@ -82,19 +82,25 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
   const stamp = () => new Date(clock.now()).toISOString();
 
   // Logs each call under the moment it started; an answer that arrived but lacks something asked for
-  // is logged as failed with what was missing, and its usable part is still returned.
-  async function attempt<T>(source: string, target: string, run: () => Promise<T>, describe: (value: T) => string, missing?: (value: T) => string | null): Promise<T | null> {
+  // is logged as failed with what was missing, and its usable part is still saved.
+  async function attempt<T>(source: string, target: string, run: () => Promise<T>, describe: (value: T) => string,
+    save: (value: T) => undefined, missing?: (value: T) => string | null): Promise<void> {
     const started = stamp();
     const call = ++lastCall;
+    let saving = false;
     try {
       const value = await calls.run(call, run);
       const gap = missing?.(value) ?? null;
-      store.log(source, target, gap === null, gap ?? describe(value), started, call);
-      return value;
+      store.batch(() => {
+        store.log(source, target, gap === null, gap ?? describe(value), started, call);
+        saving = true;
+        save(value);
+      });
     } catch (error) {
+      // The lane logs a failed save. The provider's answer already has its own row.
+      if (saving) throw error;
       if (error instanceof NotDueError) store.log('poller', target, true, error.message, started, call);
       else store.log(source, target, false, reason(error), started, call);
-      return null;
     }
   }
 
@@ -111,14 +117,14 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
         const ids = [...new Set(items.map(item => item.instrumentId))];
         return ids.length === 1 ? ids[0] : null;
       };
-      const found = await attempt('etoro', target, () => broker.search(stock.symbol), items => `${items.length} exact matches`,
-        items => idOf(items) !== null ? null : cached !== null ? `instrument ${cached} missing from the answer` : `expected one instrument, found ${new Set(items.map(item => item.instrumentId)).size}`);
-      const id = found ? idOf(found) : null;
-      if (!found || id === null) continue;
-      const item = found.find(entry => entry.instrumentId === id)!;
-      const at = stamp();
-      if (cached === null) store.putInstrument(stock.symbol, id, item.displayName?.trim() || null, at);
-      noteSearchFlag(store, item, at);
+      await attempt('etoro', target, () => broker.search(stock.symbol), items => `${items.length} exact matches`, found => {
+        const id = idOf(found);
+        if (id === null) return;
+        const item = found.find(entry => entry.instrumentId === id)!;
+        const at = stamp();
+        if (cached === null) store.putInstrument(stock.symbol, id, item.displayName?.trim() || null, at);
+        noteSearchFlag(store, item, at);
+      }, items => idOf(items) !== null ? null : cached !== null ? `instrument ${cached} missing from the answer` : `expected one instrument, found ${new Set(items.map(item => item.instrumentId)).size}`);
     }
   }
 
@@ -150,15 +156,15 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
         lapsed = true;
         throw new NotDueError(`Not sent: at the request ${gone.map(({ stock, state }) => `${stock.symbol} read ${state}`).join(', ')}`);
       };
-      const rates = await attempt('etoro', target, () => withSendCheck(recheck, () => broker.rates(ids)), items => `${items.length} quotes`, items => {
+      await attempt('etoro', target, () => withSendCheck(recheck, () => broker.rates(ids)), items => `${items.length} quotes`, rates => {
+        if (!lapsed) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId) && quotes(rates, rate.instrumentId) === 1), stamp());
+      }, items => {
         const absent = ids.filter(id => quotes(items, id) === 0);
         const gaps = [...(absent.length > 0 ? [`no quote for ${absent.join(',')}`] : []),
           ...ids.filter(id => quotes(items, id) > 1).map(id => `${quotes(items, id)} quotes for ${id}`)];
         return gaps.length > 0 ? gaps.join('; ') : null;
       });
-      if (lapsed) continue;
-      if (rates) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId) && quotes(rates, rate.instrumentId) === 1), stamp());
-      return;
+      if (!lapsed) return;
     }
   }
 
@@ -177,12 +183,11 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
       if (lastStart !== null) asked = new Date(lastStart).toISOString();
       return value;
     };
-    const candles = await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, read, reply => `${reply.bars.length} bars`,
-      reply => reply.rejected > 0 ? `${reply.rejected} unreadable bars dropped, ${reply.bars.length} kept` : reply.bars.length === 0 ? 'no bars for this instrument' : null);
-    if (candles && candles.bars.length > 0) {
+    await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, read, reply => `${reply.bars.length} bars`, candles => {
+      if (candles.bars.length === 0) return;
       const added = store.putCandles(id, interval, candles.bars, stamp(), asked);
       store.log('store', `candles ${stock.symbol} ${interval}`, true, `${added} new versions`, stamp());
-    }
+    }, reply => reply.rejected > 0 ? `${reply.rejected} unreadable bars dropped, ${reply.bars.length} kept` : reply.bars.length === 0 ? 'no bars for this instrument' : null);
     return asked;
   }
 
@@ -194,14 +199,14 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     if (!finnhub) return;
     const now = clock.now();
     for (const stock of stocks.filter(hasNewsFeed)) {
-      const items = await attempt('finnhub', `company-news ${stock.symbol}`, () => finnhub.companyNews(stock.symbol, new Date(now - NEWS_LOOKBACK_MS), new Date(now)), list => `${list.length} items`);
-      if (!items) continue;
-      const at = stamp();
-      const added = items.filter(item => store.putNews(item, stock.symbol, at).added);
-      const seen = items.filter(item => !added.includes(item));
-      // The feed ids, up to ten of each, let two runs be shown to have read the same story.
-      const ids = (list: readonly NewsInput[]) => list.length === 0 ? '' : ` (feed ids ${list.slice(0, 10).map(item => item.externalId).join(', ')}${list.length > 10 ? ` and ${list.length - 10} more` : ''})`;
-      store.log('store', `news ${stock.symbol}`, true, `${added.length} new${ids(added)}, ${seen.length} seen again${ids(seen)}, of ${items.length} read`, at);
+      await attempt('finnhub', `company-news ${stock.symbol}`, () => finnhub.companyNews(stock.symbol, new Date(now - NEWS_LOOKBACK_MS), new Date(now)), list => `${list.length} items`, items => {
+        const at = stamp();
+        const added = items.filter(item => store.putNews(item, stock.symbol, at).added);
+        const seen = items.filter(item => !added.includes(item));
+        // The feed ids, up to ten of each, let two runs be shown to have read the same story.
+        const ids = (list: readonly NewsInput[]) => list.length === 0 ? '' : ` (feed ids ${list.slice(0, 10).map(item => item.externalId).join(', ')}${list.length > 10 ? ` and ${list.length - 10} more` : ''})`;
+        store.log('store', `news ${stock.symbol}`, true, `${added.length} new${ids(added)}, ${seen.length} seen again${ids(seen)}, of ${items.length} read`, at);
+      });
     }
   }
 
@@ -211,18 +216,20 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     for (const stock of stocks.filter(hasNewsFeed)) {
       if (stock.cik === undefined) continue;
       const cik = stock.cik;
-      const filings = await attempt('sec', `submissions ${stock.symbol}`, () => edgar.recentFilings({ symbol: stock.symbol, cik }, new Date(now - FILINGS_LOOKBACK_MS)), list => `${list.length} filings`);
-      if (!filings) continue;
-      const at = stamp();
-      const added = filings.filter(filing => store.putFiling(filing, at)).length;
-      store.log('store', `filings ${stock.symbol}`, true, `${added} new of ${filings.length}`, at);
+      await attempt('sec', `submissions ${stock.symbol}`, () => edgar.recentFilings({ symbol: stock.symbol, cik }, new Date(now - FILINGS_LOOKBACK_MS)), list => `${list.length} filings`, filings => {
+        const at = stamp();
+        const added = filings.filter(filing => store.putFiling(filing, at)).length;
+        store.log('store', `filings ${stock.symbol}`, true, `${added} new of ${filings.length}`, at);
+      });
     }
   }
 
   const snapshot = (stock: WatchedStock, now: Date) => store.putSnapshot(stock.symbol, now.toISOString(), SNAPSHOT_RULES, () => buildSnapshot(store, stock, now));
   function takeSnapshots() {
     const now = new Date(clock.now());
-    for (const stock of stocks) snapshot(stock, now);
+    store.batch(() => {
+      for (const stock of stocks) snapshot(stock, now);
+    });
   }
 
   // Each stock's snapshot is taken right after its own 5-minute read, since a bar counts as finished
