@@ -30,14 +30,18 @@ const STARTS_ENGINE = new Set(["trader.restart", "trader.halt"]);
 const KILL_WAIT_MS = 10_000;
 
 // Hands the panel's requests to the engine process and decides when a quit may go ahead, as Packdeck's
-// createRequests does. fork starts the engine, with HALT on before its first tick when halt is true;
+// createRequests does. fork starts the engine, with HALT on before its first tick when halt is true, and leaving
+// its loop for the panel to start when awaitPanel is true;
 // quit is asked for again once the last request a quit waits on has answered. The engine watchdog
 // starts the engine again when its heartbeat goes missing. haltOwedPath is a file beside the engine's
 // stores that holds a HALT no engine has confirmed yet.
-export function createRequests(options: { fork: (halt: boolean) => EngineProcess; quit: () => void; watchdog: WatchdogSetup; haltOwedPath: string }) {
+export function createRequests(options: { fork: (halt: boolean, awaitPanel: boolean) => EngineProcess; quit: () => void; watchdog: WatchdogSetup; haltOwedPath: string }) {
   let quitting = false;
   // Opening the window is a person's start: the panel's first request starts the engine.
   let opened = false;
+  // Only the first engine waits for the panel: the window that shows HALT may not be painted yet. A later
+  // one must trade unasked, since a hidden window stops the polls that would start it.
+  let awaitPanel = true;
   let nextId = 1;
   const pending = new Map<number, (answer: Answer) => void>();
   let label = "Demo";
@@ -97,7 +101,8 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
     ...options.watchdog,
     launch() {
       let halt = haltOwed;
-      const child = options.fork(halt);
+      const child = options.fork(halt, awaitPanel);
+      awaitPanel = false;
       let exited = false;
       let reaped = () => {};
       const exit = new Promise<void>((resolve) => { reaped = resolve; });

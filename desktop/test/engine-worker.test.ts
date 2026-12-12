@@ -38,7 +38,7 @@ for (const { sequence, queued } of cases) {
       },
       postMessage(answer: Answer & { id: number }) { port.emit(String(answer.id), answer); },
     };
-    Object.assign(process, { argv: [...argv.slice(0, 2), ...run.args], parentPort });
+    Object.assign(process, { argv: [...argv.slice(0, 2), ...run.args, "--await-panel"], parentPort });
     t.after(async () => {
       try {
         if (port.listenerCount("message")) await request("trader.stop");
@@ -67,6 +67,49 @@ for (const { sequence, queued } of cases) {
       assert.deepEqual(intents.all().map(row => [row.kind, row.symbol]), halt ? [] : [["open", "AAPL"]]);
       assert.equal(before.killSwitch.on, halt);
       assert.equal(after.killSwitch.on, halt);
+    } finally {
+      db.close();
+    }
+  });
+}
+
+// The approved plan's watchdog brings a stalled engine back to trading, so an engine started without
+// --await-panel runs its loop with no request from the window, after any HALT it is owed.
+for (const halt of [false, true]) {
+  test(`started later${halt ? " with HALT owed" : ""}, the loop runs unasked`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-worker-"));
+    const run = recordedRun(root);
+    const { argv } = process;
+    const port = new EventEmitter();
+    async function request(name: string) {
+      const reply = once(port, name);
+      port.emit("message", { data: { id: name, name, input: {} } });
+      const [answer] = await reply as [Answer];
+      if (!answer.ok) throw new Error(answer.message);
+      return answer.value as TraderState;
+    }
+    const parentPort = {
+      on: (event: string, listener: (event: unknown) => void) => port.on(event, listener),
+      postMessage(answer: Answer & { id?: string }) { if (answer.id) port.emit(answer.id, answer); },
+    };
+    Object.assign(process, { argv: [...argv.slice(0, 2), ...run.args, ...(halt ? ["--halt-on-start"] : [])], parentPort });
+    t.after(async () => {
+      try {
+        if (port.listenerCount("message")) await request("trader.stop");
+      } finally {
+        process.argv = argv;
+        Reflect.deleteProperty(process, "parentPort");
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    await import(`../src/engine-worker.ts?run=${path.basename(root)}`);
+    assert.equal((await request("trader.state")).status.running, true);
+    assert.ok((await request("trader.tick")).status.lastTickAt);
+    const db = new DatabaseSync(path.join(run.data, "orders.sqlite"), { readOnly: true });
+    try {
+      const intents = db.prepare("SELECT kind, json_extract(payload, '$.symbol') AS symbol FROM intents").all();
+      assert.deepEqual(intents.map(row => [row.kind, row.symbol]), halt ? [] : [["open", "AAPL"]]);
     } finally {
       db.close();
     }
