@@ -103,7 +103,7 @@ export function storeKeys(Entry: EntryConstructor, keys: KeySet, environment: En
 }
 
 // The Finnhub key is read from FINNHUB_API_KEY when set, so a one-off run can be given it, and
-// otherwise from its own Credential Manager entry. Without either, US news is not polled.
+// otherwise from its own key store entry. Without either, US news is not polled.
 export const FINNHUB_ENTRY = 'finnhub-api-key';
 export const TYPESAFE_ENTRY = 'typesafe-api-key';
 

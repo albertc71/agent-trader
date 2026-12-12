@@ -1,4 +1,4 @@
-// Read-only check against eToro Demo with the Demo Read key from Credential Manager: the
+// Read-only check against eToro Demo with the Demo Read key from the key store: the
 // portfolio, eligibility for the watchlist, and market data for one US and one UK stock.
 // It sends no order. Set PROBE_OUT to a folder to keep the parsed answers as JSON. A stock whose
 // market data is incomplete is marked so and fails the run, while every answer read is still kept.

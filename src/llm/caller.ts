@@ -44,7 +44,7 @@ export interface LlmCallerOptions {
   routes: Record<string, Route>;
   allowFableModels: boolean;
   spendCap?: SpendCap;
-  // Reads a route's key from Windows Credential Manager; null when none is stored.
+  // Reads a route's key from the key store; null when none is stored.
   readKey: (route: Route) => string | null;
   purposePrefix: string;
   timeoutMs: number;

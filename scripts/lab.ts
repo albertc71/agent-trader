@@ -29,6 +29,7 @@ import { exportMarket } from '../src/lab/market-export.ts';
 import { demoteForDrift, LADDER_RULES, loadLadder, parityDays, promote } from '../src/lab/ladder.ts';
 import { parityReplay } from '../src/lab/parity.ts';
 import type { ApprovedEntry } from '../src/lab/registry.ts';
+import { KEY_STORE } from '../src/keystore.ts';
 import { approve, credentialKeys, generateOperatorKey, loadRegistry, PUBLIC_ENTRY } from '../src/lab/registry.ts';
 import { parseTemplate } from '../src/lab/templates.ts';
 import { costsFor, parseAssumptions } from '../src/lab/venues.ts';
@@ -143,7 +144,7 @@ switch (command) {
   }
   case 'keygen': {
     const { publicKeyPem } = generateOperatorKey(await keyring());
-    console.log(`Stored a new operator signing key and its public half (${PUBLIC_ENTRY}) in Credential Manager.`);
+    console.log(`Stored a new operator signing key and its public half (${PUBLIC_ENTRY}) in ${KEY_STORE}.`);
     console.log(publicKeyPem.trim());
     break;
   }

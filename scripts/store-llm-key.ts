@@ -1,4 +1,4 @@
-// Copies one LLM provider key from its environment variable into Windows Credential Manager:
+// Copies one LLM provider key from its environment variable into the key store:
 //   npm run keys:store-llm -- openai              (OPENAI_API_KEY)
 //   npm run keys:store-llm -- xai                 (XAI_API_KEY)
 //   npm run keys:store-llm -- google              (GEMINI_API_KEY)

@@ -1,4 +1,4 @@
-// Copies the TypeSafe key from TYPESAFE_API_KEY into this app's Credential Manager entry. It
+// Copies the TypeSafe key from TYPESAFE_API_KEY into this app's key store entry. It
 // prints the entry name only, never the value; copyTypesafeKey says what each exit code means.
 import { Entry } from '../src/keyring.ts';
 import { copyTypesafeKey } from '../src/secrets.ts';

@@ -1,4 +1,4 @@
-// The Credential Manager entries that are not broker keys: the LLM provider keys and the SEC contact
+// The key store entries that are not broker keys: the LLM provider keys and the SEC contact
 // User-Agent. Kept apart from src/secrets.ts, which also reads the eToro Write pair, so the offline
 // research plane can read its own keys without importing any code that can reach a broker key.
 
@@ -51,7 +51,7 @@ export function copyKey(Entry: EntryConstructor, raw: string | undefined, envNam
 
 export const ANTHROPIC_ENTRY = 'anthropic-api-key';
 
-// Keys for the provider-agnostic LLM layer. These are read from Credential Manager only: an
+// Keys for the provider-agnostic LLM layer. These are read from the key store only: an
 // environment variable is copied in once by npm run keys:store-llm and never read at run time, so no
 // key lives in a shell profile or a dotenv file.
 export const LLM_KEY_ENTRIES = Object.freeze({
@@ -94,7 +94,7 @@ export function copyLlmKey(Entry: EntryConstructor, raw: string | undefined, pro
 
 // The SEC refuses www.sec.gov/Archives requests whose User-Agent names no contact (HTTP 403, seen on
 // 7 Dec 2026 with the generic agent data.sec.gov accepts). The contact is the person's own choice, so
-// it lives in Credential Manager rather than the repository, and is read only to send to the SEC.
+// it lives in the key store rather than the repository, and is read only to send to the SEC.
 export const SEC_CONTACT_ENTRY = 'sec-contact-user-agent';
 export const SEC_CONTACT_ENV = 'SEC_CONTACT_USER_AGENT';
 
