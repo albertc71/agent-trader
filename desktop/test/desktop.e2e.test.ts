@@ -16,139 +16,19 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
+import { desktop, freePort, recordedRun, repo, scratchApp } from "./recorded-run.ts";
 
-const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const repo = path.resolve(desktop, "..");
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
 const packaged = process.env.AGENT_TRADER_DESKTOP_EXE;
 const shotScale = Number(process.env.AGENT_TRADER_DESKTOP_SHOT_SCALE ?? 0);
 const shotTheme = process.env.AGENT_TRADER_DESKTOP_SHOT_THEME as "light" | "dark" | undefined;
 const scaled = new WeakMap<Page, CDPSession>();
 const NOTICE = "TradingView Lightweight Charts™ Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/";
-
-// Each five-minute close's distance below the recorded price, oldest first: a climb with pullbacks into
-// that price, so the chart pictures read as a market. The newest close is the recorded price itself.
-const CLIMB = [2.6, 2.35, 2.5, 2.1, 1.85, 2, 1.7, 1.45, 1.6, 1.2, 1.3, 0.95, 1.05, 0.7, 0.8, 0.45, 0.55, 0.25, 0.1, 0];
-
-// Five-minute bars ending at the recorded moment, as eToro's candles answer them, newest first. Each
-// opens at the close before it.
-function bars(instrumentId: number, nowMs: number, count: number, close: number) {
-  const cent = (value: number) => Math.round(value * 100) / 100;
-  const closes = CLIMB.slice(-count).map((below) => cent(close - below));
-  return closes.map((barClose, oldest) => {
-    const open = oldest === 0 ? cent(barClose - 0.2) : closes[oldest - 1];
-    const wick = 0.12 + (oldest % 3) * 0.08;
-    return {
-      instrumentId,
-      fromDate: new Date(nowMs - (count - oldest) * 5 * 60_000).toISOString(),
-      open, high: cent(Math.max(open, barClose) + wick), low: cent(Math.min(open, barClose) - wick), close: barClose,
-      volume: 8_000 + (oldest % 4) * 1_500,
-    };
-  }).reverse();
-}
-
-function eligible(symbol: string, instrumentId: number) {
-  return {
-    symbol, instrumentId, canOpen: true, canClose: true, allowOpenPosition: true, allowEntryOrders: true, fractionalUnits: true,
-    maxUnits: 1000, minimumCents: 1000, allowedOrderQuantityType: "All", unitsQuantityType: "Fractional",
-  };
-}
-
-// Recorded eToro, news, Jev and planner answers at 14:45 London time on a trading day, inside New York's
-// regular hours: an MSFT position Flatten can close, and an AAPL buy plan the first tick can act on.
-function recordedRun(root: string) {
-  const now = "2026-12-07T14:45:00.000Z";
-  const nowMs = Date.parse(now);
-  const daily = (instrumentId: number, close: number) => [
-    { instrumentId, fromDate: "2026-12-07T00:00:00.000Z", open: close - 2, high: close + 1, low: close - 3, close, volume: 100_000 },
-    { instrumentId, fromDate: "2026-12-04T00:00:00.000Z", open: close - 7, high: close - 3, low: close - 8, close: close - 5, volume: 100_000 },
-  ];
-  const fixtures = {
-    now,
-    portfolio: { cashCents: 1_000_000, heldOrders: [], positions: [{ positionId: 3384520392, instrumentId: 1002, units: 2, openRate: 410, stopLossRate: 389.5, takeProfitRate: 451, currentPrice: 415 }] },
-    eligibility: { AAPL: eligible("AAPL", 1001), MSFT: eligible("MSFT", 1002) },
-    search: {
-      AAPL: [{ instrumentId: 1001, symbol: "AAPL", displayName: "Apple Inc", exchangeId: 4, isCurrentlyTradable: true, currentRate: 205 }],
-      MSFT: [{ instrumentId: 1002, symbol: "MSFT", displayName: "Microsoft Corp", exchangeId: 4, isCurrentlyTradable: true, currentRate: 415 }],
-    },
-    rates: {
-      "1001": { instrumentId: 1001, ask: 205, bid: 204.9, lastExecution: 205, date: "2026-12-07T14:44:55.000Z" },
-      "1002": { instrumentId: 1002, ask: 415, bid: 414.8, lastExecution: 415, date: "2026-12-07T14:44:55.000Z" },
-    },
-    candles: {
-      "1001": { OneDay: daily(1001, 205), FiveMinutes: bars(1001, nowMs, 20, 205) },
-      "1002": { OneDay: daily(1002, 415), FiveMinutes: bars(1002, nowMs, 20, 415) },
-    },
-    // The AAPL buy the plan permits is numbered as eToro's Demo numbered a filled AAPL buy, and its lookup
-    // answers as that buy's did, priced, so reconciling it records a fill.
-    firstOrderId: 13902598,
-    openLookups: {
-      "13902598": {
-        orderId: 13902598, status: { id: 3, name: "Filled", errorCode: 0 }, action: "open", transaction: "buy", type: "limitIOC",
-        asset: { symbol: "AAPL", instrumentId: 1001, currency: "usd", side: "long", settlementType: "REAL", leverage: 1 },
-        positionExecutions: [{ positionId: 3384520391, state: "open", remainingUnits: 0.0487, openingData: { orderId: 13902598, units: 0.0487, avgPrice: 205.02, executionTime: now, avgConversionRate: 1, fees: 0, taxes: 0 } }],
-      },
-    },
-    // Flatten's close of the MSFT position is numbered and answered as eToro's Demo answered a filled close.
-    closeOrderIds: [13904638],
-    closeLookups: {
-      "13904638": { orderID: 13904638, statusID: 3, positions: [{ positionID: 3384520392, units: 2, rate: 414.8, occurred: now, conversionRate: 1 }] },
-    },
-    news: { AAPL: [], MSFT: [] },
-    filings: { AAPL: [], MSFT: [] },
-    jevNews: { ticker: "none", tickerAgreed: true, material: 0.1, direction: "neutral", contradicts: 0, promo: 0, escalate: 0, model: "jev-latest", inputTokens: 50, outputTokens: 5, costMicros: 2 },
-    jevChart: { entryMatch: 0.9, invalidated: 0.05, model: "jev-latest", inputTokens: 80, outputTokens: 5, costMicros: 3 },
-    plan: {
-      version: "tradingagents-v0.7.1",
-      date: "2026-12-07",
-      generatedAt: now,
-      mode: "jev-only",
-      marketView: "Recorded desktop run: Apple breaking out, Microsoft held",
-      noTradeReasons: [],
-      stocks: {
-        AAPL: { symbol: "AAPL", rating: "Buy", conviction: 0.8, thesis: "Breakout above Friday's high", entryCondition: "breakout_above_prior_high", invalidation: "Below 200", positionSharePct: 4 },
-      },
-      ratings: { AAPL: "Buy" },
-      usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
-    },
-  };
-  const config = path.join(root, "config");
-  fs.mkdirSync(config, { recursive: true });
-  for (const file of ["risk.json", "llm.json", "schedule.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
-  // The recorded clock stands still at 14:45, after the US plan's 09:00-09:30 New York window (14:00-14:30
-  // London in December): the first tick catches the plan up.
-  fs.copyFileSync(path.join(repo, "config", "planner.json"), path.join(config, "planner.json"));
-  const fixturesPath = path.join(root, "fixtures.json");
-  fs.writeFileSync(fixturesPath, JSON.stringify(fixtures));
-  return {
-    data: path.join(root, "data"),
-    config,
-    fixturesPath,
-    args: [
-      "--data", path.join(root, "data"),
-      "--risk-config", path.join(config, "risk.json"),
-      "--planner-config", path.join(config, "planner.json"),
-      "--llm-config", path.join(config, "llm.json"),
-      "--schedule-config", path.join(config, "schedule.json"),
-      "--max-order-cents", "1000",
-      "--fixtures", fixturesPath,
-    ],
-  };
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer().listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const { port } = server.address() as net.AddressInfo;
-  server.close();
-  return port;
-}
 
 type App = { page: Page; quit: () => Promise<void> };
 
@@ -161,19 +41,6 @@ async function waitFor(what: string, ms: number, done: Promise<void>): Promise<v
   } finally {
     clearTimeout(timer);
   }
-}
-
-// The built app run from a copy in a scratch folder, so the repository it would otherwise take as its
-// home, and the config files there it falls back to, stay out of reach; it loads its packages from
-// the desktop folder's own through a junction.
-function scratchApp(root: string): { app: string; home: string } {
-  const home = path.join(root, "app");
-  const app = path.join(home, "desktop");
-  fs.mkdirSync(app, { recursive: true });
-  fs.cpSync(path.join(desktop, "dist"), path.join(app, "dist"), { recursive: true });
-  fs.copyFileSync(path.join(desktop, "package.json"), path.join(app, "package.json"));
-  fs.symlinkSync(path.join(desktop, "node_modules"), path.join(app, "node_modules"), "junction");
-  return { app, home };
 }
 
 async function launch(t: import("node:test").TestContext, root: string, args: string[], appFolder = desktop): Promise<App> {
