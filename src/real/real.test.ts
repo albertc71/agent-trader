@@ -14,7 +14,7 @@ import { once } from 'node:events';
 import { Script } from 'node:vm';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,7 +26,7 @@ import { manualClock, scriptedRequest } from '../broker/test-request.ts';
 import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import { claimStore, claimStores, EnvironmentMismatchError } from '../environment.ts';
 import { createDashboardServer } from '../loop/dashboard.ts';
-import { createRuntime, EngineLockedError, REAL_LOCK_PORT, recordedParts } from '../loop/runtime.ts';
+import { acquireEngineLock, createRuntime, EngineLockedError, launchLockPort, REAL_LOCK_PORT, recordedParts } from '../loop/runtime.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { openJournal } from '../orders/journal.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig, parseRealRiskConfig } from './config.ts';
@@ -278,42 +278,51 @@ test('Spec approvals: the dashboard takes an answer only from its own page, with
   assert.match(page, /Real/);
 });
 
-// The page is one template literal, so an escape written for the browser's script can be eaten on
-// the server; a script that does not parse leaves HALT, Flatten and the approvals unbound.
-// The Real lock port is held for the whole check, so a start that wrongly takes the live path stops
-// at the lock, before it reads any key or reaches eToro.
-async function holdPort(t: { after(fn: () => Promise<void>): void }, port: number) {
+// A Real lock port held for the whole check, as an engine holds it, so a start that wrongly takes the
+// live path on it stops at the lock, before it reads any key or reaches eToro. Answers false when
+// another program already holds the port.
+async function holdPort(t: { after(fn: () => Promise<void>): void }, port: number): Promise<boolean> {
   const server = createServer(socket => socket.destroy());
-  await new Promise<void>(resolve => {
-    server.once('error', () => resolve());
-    server.listen({ port, host: '127.0.0.1', exclusive: true }, () => resolve());
+  const held = await new Promise<boolean>(resolve => {
+    server.once('error', () => resolve(false));
+    server.listen({ port, host: '127.0.0.1', exclusive: true }, () => resolve(true));
   });
   t.after(() => new Promise<void>(resolve => { if (server.listening) server.close(() => resolve()); else resolve(); }));
+  return held;
+}
+
+// npm start's own script run to its exit, for a start that is to be refused. One that wrongly starts
+// is stopped after 20 seconds, so the check fails instead of waiting forever.
+async function startToExit(args: string[]): Promise<{ code: number | null; out: string }> {
+  const child = spawn(process.execPath, ['scripts/start.ts', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', chunk => { out += chunk; });
+  child.stderr.on('data', chunk => { out += chunk; });
+  const stopLate = setTimeout(() => child.kill(), 20_000);
+  const [code] = await once(child, 'exit') as [number | null];
+  clearTimeout(stopLate);
+  return { code, out };
 }
 
 test('Spec recorded runs: a fixtures path given empty is refused before anything starts, in the runtime and in npm start', async t => {
   const { dir } = scratch(t);
   const machineLockPort = await freePort();
   await holdPort(t, machineLockPort);
-  // npm start takes the default lock port; it is held too, by this check or by an engine already running.
-  await holdPort(t, REAL_LOCK_PORT);
   for (const fixturesPath of ['', '  ']) {
     await assert.rejects(createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort, fixturesPath, log: () => {}, armRealOrders: true,
       riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath: 'config/planner.json', llmConfigPath: 'config/llm.json' }), /--fixtures needs the path of a recorded answers file/);
     assert.equal(existsSync(join(dir, 'data-real')), false, JSON.stringify(fixturesPath));
   }
-  const child = spawn(process.execPath, ['scripts/start.ts', '--env', 'real', '--arm-real-orders', '--port', '0', '--data', join(dir, 'cli-real'), '--fixtures', ''], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let out = '';
-  child.stdout.on('data', chunk => { out += chunk; });
-  child.stderr.on('data', chunk => { out += chunk; });
-  const stopLate = setTimeout(() => child.kill(), 20_000);
-  const [code] = await once(child, 'exit');
-  clearTimeout(stopLate);
+  // npm start is given the held port too, so it never takes the computer's own.
+  const { code, out } = await startToExit(['--env', 'real', '--arm-real-orders', '--port', '0', '--data', join(dir, 'cli-real'), '--fixtures', '',
+    '--real-lock-port', String(machineLockPort)]);
   assert.notEqual(code, 0, out);
   assert.match(out, /--fixtures needs the path of a recorded answers file/);
   assert.equal(existsSync(join(dir, 'cli-real')), false);
 });
 
+// The page is one template literal, so an escape written for the browser's script can be eaten on
+// the server; a script that does not parse leaves HALT, Flatten and the approvals unbound.
 test('Spec dashboard: the served page script parses on Demo and on Real', async t => {
   for (const environment of ['demo', 'real'] as const) {
     const dashboard = createDashboardServer({ getState: () => ({}) } as never, { environment });
@@ -494,7 +503,7 @@ test('Spec schedule: launched with no schedule file named, a Real engine decides
       await runtime.close();
     }
   }
-  const started = await startScript(t, ['--env', 'real', '--port', '0', '--data', join(dir, 'data-script'), '--fixtures', fixturesPath]);
+  const started = await startScript(t, ['--env', 'real', '--port', '0', '--data', join(dir, 'data-script'), '--fixtures', fixturesPath, '--real-lock-port', String(machineLockPort)]);
   assert.deepEqual((await started.state()).schedule.config, TWICE_DAILY);
   await started.stop();
 });
@@ -759,7 +768,7 @@ test('Spec recorded runs: recorded answers with no plan fail the planning run on
 
 // npm start's own script on recorded answers, as a person starts it: the dashboard address and the
 // line saying whether Real orders are armed, read from its output.
-// The engine holds the computer's one Real lock from its start, so it is stopped on every way out,
+// The engine holds its Real lock from its start, so it is stopped on every way out,
 // a failed start included, and killed outright if it ignores the stop.
 // onSpawn hands over the child as soon as it starts; afterAddress runs once the dashboard address is
 // read and before the first page is fetched, so a test can make the start fail there.
@@ -816,24 +825,18 @@ test('Spec order writes: npm start on recorded Real answers holds every order an
   const plannerConfigPath = join(dir, 'planner.json');
   writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }));
   // Deciding on every check, a person's choice, so the recorded clock's 14:45 weighs a buy.
+  const lockPort = await freePort();
   const args = (data: string) => ['--env', 'real', '--port', '0', '--data', join(dir, data), '--fixtures', fixturesPath, '--planner-config', plannerConfigPath,
-    '--schedule-config', everyCheckSchedule(dir)];
+    '--schedule-config', everyCheckSchedule(dir), '--real-lock-port', String(lockPort)];
 
   const held = await startScript(t, args('held'));
   try {
     assert.match(held.output(), /Real order writes are held/);
-    // A second Real engine launched on its own, with its own folder and port, meets the computer's one
+    // A second Real engine launched on its own, with its own folder and port, meets the first one's
     // Real lock, which is a loopback port and so names no process.
-    const second = spawn(process.execPath, ['scripts/start.ts', ...args('second')], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let secondOut = '';
-    second.stdout.on('data', chunk => { secondOut += chunk; });
-    second.stderr.on('data', chunk => { secondOut += chunk; });
-    // A second engine that wrongly starts is stopped, so the check fails instead of waiting forever.
-    const stopLate = setTimeout(() => second.kill(), 20_000);
-    const [code] = await once(second, 'exit');
-    clearTimeout(stopLate);
+    const { code, out: secondOut } = await startToExit(args('second'));
     assert.equal(code, 1, secondOut);
-    assert.match(secondOut, /A Real engine already runs on this computer, or another program holds its lock port: 127.0.0.1:47301 is held by a process whose number could not be read/);
+    assert.match(secondOut, new RegExp(`A Real engine already runs on this computer, or another program holds its lock port: 127\\.0\\.0\\.1:${lockPort} is held by a process whose number could not be read`));
     for (let tick = 0; tick < 3; tick++) assert.equal((await held.tick()).status, 200);
     const state = await held.state();
     assert.equal(state.real.ordersArmed, false);
@@ -867,7 +870,8 @@ test('Spec engines: npm start that fails after it took the Real lock is stopped,
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
   writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
-  const args = (data: string) => ['--env', 'real', '--port', '0', '--data', join(dir, data), '--fixtures', fixturesPath];
+  const lockPort = String(await freePort());
+  const args = (data: string) => ['--env', 'real', '--port', '0', '--data', join(dir, data), '--fixtures', fixturesPath, '--real-lock-port', lockPort];
   let failed: ChildProcess | null = null;
   // The engine is up and holds the lock when its first page cannot be read.
   await assert.rejects(startScript(t, args('failed'), { onSpawn: child => { failed = child; }, afterAddress: async () => { throw new Error('the first page could not be read'); } }),
@@ -889,6 +893,75 @@ test('Spec engines: npm start that fails after it took the Real lock is stopped,
       child.kill('SIGKILL');
       await gone;
     }
+  }
+});
+
+// Intent: one Real engine per computer (the README's Real engine section), kept whole now that the
+// checks that start npm start give it their own lock port, so they pass beside another run holding
+// the computer's. Every start takes the computer's lock port except a recorded Real run, one given a
+// named recorded answers file, which may name its own; a port named on any other start is refused.
+// The check runs the launch rule on every combination of these shapes of its three inputs.
+test('Spec engines: only a recorded Real run moves its lock port; every other start takes the computer\'s, or is refused for naming one', () => {
+  const valid: Record<string, number> = { '1': 1, '8080': 8080, '47301': 47301, '65535': 65535 };
+  const malformed = ['', ' ', '0', '65536', '100000', '-1', '1.5', '1e3', '0x10', ' 8080', 'abc'];
+  let cases = 0;
+  for (const environment of ['demo', 'real'] as const) {
+    for (const fixturesPath of [undefined, '', '   ', 'fixtures.json']) {
+      for (const given of [undefined, ...Object.keys(valid), ...malformed]) {
+        cases++;
+        const label = JSON.stringify({ environment, fixturesPath, given });
+        const recorded = environment === 'real' && fixturesPath === 'fixtures.json';
+        const launch = () => launchLockPort(given, environment, fixturesPath);
+        if (given === undefined) assert.equal(launch(), REAL_LOCK_PORT, label);
+        else if (!recorded) assert.throws(launch, /--real-lock-port needs --env real and --fixtures with a recorded answers file/, label);
+        else if (Object.hasOwn(valid, given)) assert.equal(launch(), valid[given], label);
+        else assert.throws(launch, /--real-lock-port must be a whole number from 1 to 65535/, label);
+      }
+    }
+  }
+  assert.equal(cases, 2 * 4 * 16);
+});
+
+// Intent: as above, through npm start as a person runs it: a lock port named on a live Real start or
+// on a Demo start stops the start before it takes any lock, reads a key or stamps a store.
+test('Spec engines: npm start refuses --real-lock-port on a live Real start and on a Demo start, before anything starts', async t => {
+  const { dir } = scratch(t);
+  const fixturesPath = join(dir, 'fixtures.json');
+  writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
+  const lockPort = String(await freePort());
+  for (const [name, launch] of [['live-real', ['--env', 'real']], ['demo', ['--env', 'demo', '--fixtures', fixturesPath]]] as const) {
+    const data = join(dir, name);
+    mkdirSync(data);
+    // The check holds the folder's engine.lock, which a start takes before the Real lock, so a start
+    // that wrongly went on stops there, before it reads a key or reaches eToro.
+    const folderLock = acquireEngineLock(data);
+    try {
+      const { code, out } = await startToExit([...launch, '--port', '0', '--data', data, '--real-lock-port', lockPort]);
+      assert.notEqual(code, 0, out);
+      assert.match(out, /--real-lock-port needs --env real and --fixtures with a recorded answers file/, name);
+    } finally {
+      folderLock.release();
+    }
+    assert.deepEqual(readdirSync(data).filter(file => file.endsWith('.sqlite')), [], name);
+  }
+});
+
+// Intent: one Real engine per computer: with no lock port named, npm start's Real engine, live or
+// recorded, takes the computer's. The check holds that port itself, so the start meets it at once.
+// When another program, such as a Real engine or another test run, already holds it, the check is
+// skipped: that program could let the port go while the start is on its way, and the start would run.
+test('Spec engines: npm start with no --real-lock-port takes the computer\'s one Real lock port, live or recorded', async t => {
+  if (!await holdPort(t, REAL_LOCK_PORT)) {
+    t.skip(`another program holds 127.0.0.1:${REAL_LOCK_PORT}`);
+    return;
+  }
+  const { dir } = scratch(t);
+  const fixturesPath = join(dir, 'fixtures.json');
+  writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
+  for (const [name, launch] of [['live', []], ['recorded', ['--fixtures', fixturesPath]]] as const) {
+    const { code, out } = await startToExit(['--env', 'real', '--port', '0', '--data', join(dir, name), ...launch]);
+    assert.equal(code, 1, out);
+    assert.match(out, new RegExp(`A Real engine already runs on this computer, or another program holds its lock port: 127\\.0\\.0\\.1:${REAL_LOCK_PORT} is held`), name);
   }
 });
 

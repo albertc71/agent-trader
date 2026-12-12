@@ -5,9 +5,11 @@
 // folder (data-real), port (3001), risk config (config/risk-real.json) and eToro keys. A Real engine
 // reads the account and asks eToro's costs, but places, cancels, closes and edits no order unless it
 // is started with --arm-real-orders, which the pilot gives only after eToro has said yes.
+// --real-lock-port moves a recorded Real run's computer-wide lock off its fixed port, so test runs
+// that start this script side by side do not refuse each other; any other start refuses it.
 import { parseArgs } from 'node:util';
 import { createDashboardServer } from '../src/loop/dashboard.ts';
-import { assertFixturesDataDir, createRuntime, EngineLockedError } from '../src/loop/runtime.ts';
+import { assertFixturesDataDir, createRuntime, EngineLockedError, launchLockPort } from '../src/loop/runtime.ts';
 import { DEFAULT_LLM_CONFIG_PATH } from '../src/llm/config.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH } from '../src/planner/config.ts';
 import { DEFAULT_CONFIG_PATH } from '../src/risk/config.ts';
@@ -26,6 +28,7 @@ const { values } = parseArgs({
     'max-order-cents': { type: 'string' },
     fixtures: { type: 'string' },
     'arm-real-orders': { type: 'boolean', default: false },
+    'real-lock-port': { type: 'string' },
   },
 });
 
@@ -43,6 +46,7 @@ if (values['arm-real-orders'] && environment !== 'real') throw new Error('--arm-
 
 const dataDir = values.data ?? defaults.dataDir;
 assertFixturesDataDir(dataDir, defaults.dataDir, values.fixtures);
+const machineLockPort = launchLockPort(values['real-lock-port'], environment, values.fixtures);
 
 // Takes the data folder's engine.lock first, and for Real the computer's one Real lock: a second
 // engine on the same folder, such as the desktop app's, or a second Real engine anywhere, is refused
@@ -57,6 +61,7 @@ const runtime = await createRuntime({
   maxOrderCents: values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null,
   fixturesPath: values.fixtures,
   armRealOrders: values['arm-real-orders'],
+  machineLockPort,
 }).catch((error: unknown) => {
   if (!(error instanceof EngineLockedError) && !(error instanceof EnvironmentMismatchError)) throw error;
   console.error(error.message);
