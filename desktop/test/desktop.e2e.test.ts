@@ -302,6 +302,10 @@ async function npmStart(args: string[]): Promise<{ code: number | null; output: 
 test("desktop window drives every screen and control through its own engine", { timeout: 360_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
+  // eToro's portfolio answers as slowly as a real call can, so the restart step below has a tick to wait
+  // for on any computer, however fast.
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fs.writeFileSync(run.fixturesPath, JSON.stringify({ ...fixtures, portfolioDelayMs: 1500 }));
   const app = await launch(t, root, run.args);
   const { page } = app;
 
@@ -434,7 +438,15 @@ test("desktop window drives every screen and control through its own engine", { 
   const enginePid = (await state(page)).engine.pid;
   // While the restart runs, every other control waits, but HALT stays one click away, and pressing it
   // then leaves the restarted engine halted (the approved plan's one-click HALT).
+  // A restart with nothing in flight can finish within the two frames the panel takes to show it busy, so
+  // a tick is in flight when it starts, as the loop's own timer can leave one: the old engine closes only
+  // after that tick's 1.5 s portfolio read, and the controls are read and HALT pressed before then.
+  // The tick awaited first ends any tick already in flight, so the next one holds the restart for the
+  // whole delay rather than joining a tick that is nearly done.
   const during = await page.evaluate(async () => {
+    const request = (window as any).traderRequest;
+    await request("trader.tick");
+    void request("trader.tick").catch(() => undefined);
     (document.querySelector("#engine-restart") as HTMLButtonElement).click();
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const disabled = (selector: string) => (document.querySelector(selector) as HTMLButtonElement).disabled;
