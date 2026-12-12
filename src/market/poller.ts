@@ -97,7 +97,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
         save(value);
       });
     } catch (error) {
-      // The lane logs a failed save. The provider's answer already has its own row.
+      // Leave save failures to the lane. The provider's log row survives only if the batch commits.
       if (saving) throw error;
       if (error instanceof NotDueError) store.log('poller', target, true, error.message, started, call);
       else store.log(source, target, false, reason(error), started, call);
