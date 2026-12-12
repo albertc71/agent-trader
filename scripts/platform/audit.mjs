@@ -3,18 +3,36 @@ import { createInterface } from 'node:readline';
 // Observe the whole process tree, independently of whether an npm script catches a denial.
 // Discard each trace line immediately. Only fixed reason codes leave the supervisor.
 export async function audit(stream, port) {
-  let witnessed = false, violation;
+  let started = false, witnessed = false, violation;
+  const endpoints = new Set();
+  const dynamic = new Set();
   for await (const line of createInterface({ input: stream })) {
     const command = line.match(/execve(?:at)?\((?:[A-Z_0-9-]+, )?"([^"\n]*)"/u)?.[1];
+    if (command === '/usr/bin/node' && line.includes('"scripts/platform/worker.mjs"') && / = 0$/.test(line)) started = true;
     if (command && /(?:^|\/)(?:codex|claude|agy|antigravity|grok|secret-tool|keyctl|kwallet-query|pass|git-credential[^/]*)$/i.test(command)) {
       violation = 'forbidden-program';
     }
     if (/\b(?:keyctl|add_key|request_key)\(/.test(line)) violation = 'credential-attempt';
-    if (!/\b(?:connect|sendto|sendmsg|sendmmsg)\(/.test(line)) continue;
-    if (line.includes(`sin_port=htons(${port})`) && line.includes('inet_addr("127.0.0.1")')) witnessed = true;
-    for (const [, address] of line.matchAll(/(?:inet_addr\(|inet_pton\(AF_INET6, )"([^"]+)"/g)) {
-      if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address) || line.includes('htons(53)')) violation = 'forbidden-network';
+    const call = line.match(/^(?:\[pid\s+(\d+)\]\s+)?(bind|getsockname|connect|sendto|sendmsg|sendmmsg)\((\d+),/);
+    if (!call) continue;
+    const [, pid, operation, fd] = call;
+    const socket = `${pid}:${fd}`;
+    for (const [, number, address] of line.matchAll(/sin6?_port=htons\((\d+)\), [^{}]*?(?:inet_addr\(|inet_pton\(AF_INET6, )"([^"]+)"/g)) {
+      const target = Number(number);
+      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address);
+      // A port-zero listener learns its actual port in getsockname. The desktop also reserves
+      // debugger ports this way before launching Electron, so connect can precede its second bind.
+      if (operation === 'bind' || operation === 'getsockname') {
+        if (!/ = 0$/.test(line) || !local) continue;
+        if (operation === 'getsockname' && !dynamic.has(socket)) continue;
+        if (target === 0) dynamic.add(socket);
+        else { dynamic.delete(socket); endpoints.add(target); }
+        continue;
+      }
+      if (!witnessed && operation === 'connect' && target === port && address === '127.0.0.1') witnessed = true;
+      else if (!local || !endpoints.has(target) || [53, 4001, 4002, 7496, 7497].includes(target)) violation = 'forbidden-network';
     }
   }
+  if (!started) return 'launcher-unavailable';
   return violation ?? (witnessed ? null : 'audit-unavailable');
 }

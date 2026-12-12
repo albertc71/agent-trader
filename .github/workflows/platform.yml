@@ -123,10 +123,10 @@ jobs:
           done
           if [[ $trusted == HEAD ]]; then
           (cd "$bootstrap" && sha256sum -c - <<'CHECKSUMS'
-          458ecc9225b6c4e28baca2ba75f61a3e1a136590f702b177556e836c6049a2b1  audit.mjs
-          98e5628bcc55b43c9f711f6fc0b8896c496aec10f7c75050f7248a0baca719f8  check.mjs
+          292fade29761e6194da4e187856f498f6ca7745dc018692a2534f3eb828b10fc  audit.mjs
+          55a291eeac0b683e0c0f3e565999209ba0b65f212e0d83cb7f0843d888322668  check.mjs
           95dc7f780014b485d2a013f10215a2ba7ee533579558d820ab9f1fdb0b1572ff  evidence.mjs
-          e9bb474e9d543ad77b810f5be129d8239d330b9aa86da7ca5f0d3264eb7205e4  linux.mjs
+          05848cf456fe9ea7726796a4089f938cc5ff8fae6675cc04886c9bd9926a31ba  linux.mjs
           91dd6fb9e7a826c97e60ef3fb91e2f3ef94746107d8dda731f615cea57b055c4  results.mjs
           d1967e632781a119788c338d9cac811217cdabd9c39410ba9746900155463dd3  snapshot.mjs
           CHECKSUMS

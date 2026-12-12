@@ -31,6 +31,8 @@ export async function boundary() {
   assert(!fs.existsSync('/run/user') && !fs.existsSync('/home'));
   assert.equal(fs.readFileSync('/proc/self/status', 'utf8').match(/^CapEff:\s*(\w+)/m)[1], '0000000000000000');
   assert.deepEqual(fs.readdirSync(process.env.HOME), []);
+  const display = process.env.DISPLAY?.match(/^:(\d+)$/);
+  assert(display && fs.statSync(`/tmp/.X11-unix/X${display[1]}`, { throwIfNoEntry: false })?.isSocket());
   await requireDenied(Number(process.env.PLATFORM_PROBE));
   const local = net.createServer().listen(0, '127.0.0.1');
   await once(local, 'listening');

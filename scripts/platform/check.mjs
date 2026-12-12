@@ -37,10 +37,10 @@ try {
   }
   summary.stage = 'isolation';
   summary.installedCoverage = candidate ? 'pending' : 'not requested; no Linux package built';
-  summary.display = 'private Xvfb';
   const report = await linux(work, scratch, scope, candidate, controller.signal);
   Object.assign(summary, report);
   assert.equal(report.stage, 'complete');
+  summary.display = 'private Xvfb';
   if (candidate) {
     assert(report.installed && report.executable === candidate.sha);
     summary.installedCoverage = 'guarded package checks passed';

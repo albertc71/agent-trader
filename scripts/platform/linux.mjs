@@ -89,8 +89,8 @@ export async function linux(work, scratch, scope, candidate, signal) {
     for (const [key, value] of Object.entries(env)) args.push('--setenv', key, value);
     args.push('/usr/bin/xvfb-run', '-a', '-s', '-screen 0 1600x1000x24 -nolisten tcp',
       'strace', '-f', '-qq', '--seccomp-bpf', '-s', '256',
-      '-e', 'trace=connect,sendto,sendmsg,sendmmsg,execve,execveat,keyctl,add_key,request_key',
-      'node', 'scripts/platform/worker.mjs');
+      '-e', 'trace=bind,getsockname,connect,sendto,sendmsg,sendmmsg,execve,execveat,keyctl,add_key,request_key',
+      '/usr/bin/node', 'scripts/platform/worker.mjs');
     signal.throwIfAborted();
     const child = spawn('/usr/bin/bwrap', args, { env: {}, stdio: ['ignore', 'pipe', 'pipe'], timeout: 35 * 60_000, killSignal: 'SIGKILL' });
     const stop = () => child.kill('SIGKILL');
@@ -102,6 +102,7 @@ export async function linux(work, scratch, scope, candidate, signal) {
     signal.removeEventListener('abort', stop);
     signal.throwIfAborted();
     const violation = await audited;
+    if (violation === 'launcher-unavailable') return { result: 'blocked', stage: 'isolation', reason: violation };
     if (fs.existsSync(path.join(scratch, 'credential-attempt'))) return { result: 'failed', stage: 'audit', reason: 'credential-attempt' };
     if (violation && violation !== 'audit-unavailable') return { result: 'failed', stage: 'audit', reason: violation };
     const report = evidence(text, code, scope, candidate);

@@ -77,3 +77,19 @@ test('source evidence requires each stage and a clean exit and strips unknown fi
   assert.equal(read({ ...complete, source: { ...complete.source, exceptions: ['private', 'text'] } }).result, 'failed');
   assert.equal(evidence('', null, 'source').reason, 'worker-exit');
 });
+
+// Loopback is not a blanket exception. Exercise the trace grammar without opening broker ports.
+test('only the outside denial probe and test-bound destinations pass the audit', async () => {
+  const { audit } = await import('./audit.mjs');
+  const { Readable } = await import('node:stream');
+  const start = 'execve("/usr/bin/node", ["/usr/bin/node", "scripts/platform/worker.mjs"], 0x0) = 0';
+  const call = (op, port) => `[pid     6] ${op}(35, {sa_family=AF_INET, sin_port=htons(${port}), sin_addr=inet_addr("127.0.0.1")}, 16) = ${op === 'connect' ? '-1 ECONNREFUSED' : '0'}`;
+  const check = (...rows) => audit(Readable.from([rows.join('\n')]), 32147);
+  const probe = [start, call('connect', 32147)];
+  assert.equal(await check(), 'launcher-unavailable');
+  assert.equal(await check(start), 'audit-unavailable');
+  assert.equal(await check(...probe, call('bind', 0), call('getsockname', 34577), call('connect', 34577)), null);
+  for (const port of [4001, 4002, 7496, 7497, 11434, 32147, 34577]) {
+    assert.equal(await check(...probe, call('connect', port)), 'forbidden-network');
+  }
+});
