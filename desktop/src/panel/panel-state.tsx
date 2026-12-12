@@ -75,27 +75,23 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
     if (trader?.status.running === false) void refresh("trader.start")
   }, [trader?.status.running, trader?.engine.startedAt, refresh])
 
-  // Positions can arrive before the first tick finishes, but a slow tick shouldn't keep polling fast.
-  const status = trader?.status
-  const waitingForTick = status?.running && status.lastTickAt === null && status.lastError === null
-  const initial = trader === null
+  // The engine is asked every two seconds while the window is visible, and at once when it shows again.
   React.useEffect(() => {
-    const fastUntil = waitingForTick ? performance.now() + 5000 : 0
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const poll = () => schedule(true)
-    function schedule(immediate: boolean) {
-      clearTimeout(timer)
+    let timer: ReturnType<typeof setInterval> | null = null
+    const schedule = () => {
+      if (timer) clearInterval(timer)
+      timer = null
       if (document.visibilityState !== "visible") return
-      if (immediate) void refresh()
-      timer = setTimeout(poll, performance.now() < fastUntil ? 250 : POLL_MS)
+      void refresh()
+      timer = setInterval(() => void refresh(), POLL_MS)
     }
-    schedule(initial)
-    document.addEventListener("visibilitychange", poll)
+    schedule()
+    document.addEventListener("visibilitychange", schedule)
     return () => {
-      document.removeEventListener("visibilitychange", poll)
-      clearTimeout(timer)
+      document.removeEventListener("visibilitychange", schedule)
+      if (timer) clearInterval(timer)
     }
-  }, [refresh, initial, waitingForTick])
+  }, [refresh])
 
   // A control's request: its answer replaces the state at once rather than at the next poll, and its
   // refusal shows as the error.

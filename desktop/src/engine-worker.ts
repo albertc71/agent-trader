@@ -77,8 +77,6 @@ async function serveApprovals(next: Runtime): Promise<void> {
 function boot(): Promise<void> {
   starting ??= (async () => {
     try {
-      // A restart already waits at the gate while the old engine closes.
-      if (options.fixturesPath && !restarting) await waitAtRestartGate(dataDir);
       const next = await createRuntime(options);
       // An engine that cannot serve its approvals or turn on a HALT it owes does not start, and lets its
       // stores, lock and approval port go, so Restart engine can start one.
@@ -165,7 +163,6 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   "trader.state": state,
   async "trader.start"() {
     const { service } = await engine();
-    if (options.fixturesPath) await waitAtRestartGate(dataDir, "start-hold");
     const started = service.start().catch((error: unknown) => {
       refused = error instanceof Error ? error.message : String(error);
       throw error;

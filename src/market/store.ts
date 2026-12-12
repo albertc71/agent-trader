@@ -291,19 +291,11 @@ export function openMarketStore(path: string) {
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   initializeLegacyStore(db, path, SCHEMA);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA journal_mode = WAL;');
 
   function transaction<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE');
     try { const result = run(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
-  }
-
-  // Losing a news item could reuse an id kept in loop.sqlite. Losing a session flag could leave
-  // the buy and close gates trusting an older open flag.
-  // SQLite only allows changing synchronous outside a transaction.
-  function durableTransaction<T>(run: () => T): T {
-    db.exec('PRAGMA synchronous = FULL');
-    try { return transaction(run); } finally { db.exec('PRAGMA synchronous = NORMAL'); }
   }
 
   transaction(() => {
@@ -370,7 +362,7 @@ export function openMarketStore(path: string) {
     },
 
     putSessionFlag(instrumentId: number, open: boolean | null, source: string, at: string) {
-      durableTransaction(() => {
+      transaction(() => {
         db.prepare('INSERT INTO session_flags (instrument_id, open, source, at, ord) VALUES (?, ?, ?, ?, ?)').run(instrumentId, open === null ? null : open ? 1 : 0, source, iso(at), nextOrd());
       });
     },
@@ -470,7 +462,7 @@ export function openMarketStore(path: string) {
     // id, link or headline on the same day is not stored again; it gains the symbol and this read's
     // keys, unless the read matches two stored stories, when which one its keys belong to is unclear.
     putNews(item: NewsInput, symbol: string, at: string): { id: number; added: boolean } {
-      return durableTransaction(() => {
+      return transaction(() => {
         at = iso(at);
         const published = iso(item.publishedAt);
         const keys = { url: urlKey(item.url), headline: headlineKey(item.headline, published) };
