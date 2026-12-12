@@ -46,6 +46,12 @@ test('Spec cron: times are read in the chosen zone, across the clocks going forw
   // They went back at 02:00 BST on 25 October 2026, so 01:30 was shown twice.
   assert.deepEqual(iso(fireTimes(cron, 'Europe/London', at('2026-10-24T12:00:00Z'), at('2026-10-26T12:00:00Z'))),
     ['2026-10-25T00:30:00.000Z', '2026-10-25T01:30:00.000Z', '2026-10-26T01:30:00.000Z']);
+  // Chatham clocks go forward and back inside an hour. On 27 September 2026 they went from 02:45 to
+  // 03:45 at 14:00 UTC, so 03:50 still came, at 14:05 UTC.
+  assert.deepEqual(iso(fireTimes(parseCron('50 3 * * *'), 'Pacific/Chatham', at('2026-09-26T13:00:00Z'), at('2026-09-26T16:00:00Z'))), ['2026-09-26T14:05:00.000Z']);
+  // On 5 April 2026 they went from 03:45 back to 02:45 at 14:00 UTC, so 02:50 was shown twice.
+  assert.deepEqual(iso(fireTimes(parseCron('50 2 * * *'), 'Pacific/Chatham', at('2026-04-04T12:00:00Z'), at('2026-04-04T16:00:00Z'))),
+    ['2026-04-04T13:05:00.000Z', '2026-04-04T14:05:00.000Z']);
   // 11:00 in New York is 16:00 UTC in December.
   assert.deepEqual(iso(fireTimes(parseCron('0 11 * * 1-5'), 'America/New_York', at('2026-12-07T00:00:00Z'), at('2026-12-08T00:00:00Z'))), ['2026-12-07T16:00:00.000Z']);
 });
