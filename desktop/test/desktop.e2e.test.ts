@@ -14,6 +14,7 @@ import net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import fuses from "@electron/fuses";
@@ -69,6 +70,8 @@ function recordedRun(root: string) {
   ];
   const fixtures = {
     now,
+    // While this file exists eToro's portfolio answer waits, so a tick stays in flight until the test deletes it.
+    portfolioHoldFile: path.join(root, "portfolio-hold"),
     portfolio: { cashCents: 1_000_000, heldOrders: [], positions: [{ positionId: 3384520392, instrumentId: 1002, units: 2, openRate: 410, stopLossRate: 389.5, takeProfitRate: 451, currentPrice: 415 }] },
     eligibility: { AAPL: eligible("AAPL", 1001), MSFT: eligible("MSFT", 1002) },
     search: {
@@ -130,6 +133,7 @@ function recordedRun(root: string) {
     data: path.join(root, "data"),
     config,
     fixturesPath,
+    hold: fixtures.portfolioHoldFile,
     args: [
       "--data", path.join(root, "data"),
       "--risk-config", path.join(config, "risk.json"),
@@ -281,6 +285,17 @@ async function until(what: string, deadline: number, done: () => boolean | Promi
   }
 }
 
+// The kill switch as the engine's risk store saved it, read beside the engine that holds the store open.
+function savedKillSwitch(data: string): { on: boolean } {
+  const db = new DatabaseSync(path.join(data, "risk.sqlite"), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT value FROM risk_state WHERE key = 'killSwitch'").get() as { value: string } | undefined;
+    return row ? JSON.parse(row.value) : { on: false };
+  } finally {
+    db.close();
+  }
+}
+
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
@@ -302,10 +317,6 @@ async function npmStart(args: string[]): Promise<{ code: number | null; output: 
 test("desktop window drives every screen and control through its own engine", { timeout: 360_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
-  // eToro's portfolio answers as slowly as a real call can, so the restart step below has a tick to wait
-  // for on any computer, however fast.
-  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
-  fs.writeFileSync(run.fixturesPath, JSON.stringify({ ...fixtures, portfolioDelayMs: 1500 }));
   const app = await launch(t, root, run.args);
   const { page } = app;
 
@@ -438,23 +449,31 @@ test("desktop window drives every screen and control through its own engine", { 
   const enginePid = (await state(page)).engine.pid;
   // While the restart runs, every other control waits, but HALT stays one click away, and pressing it
   // then leaves the restarted engine halted (the approved plan's one-click HALT).
-  // A restart with nothing in flight can finish within the two frames the panel takes to show it busy, so
-  // a tick is in flight when it starts, as the loop's own timer can leave one: the old engine closes only
-  // after that tick's 1.5 s portfolio read, and the controls are read and HALT pressed before then.
-  // The tick awaited first ends any tick already in flight, so the next one holds the restart for the
-  // whole delay rather than joining a tick that is nearly done.
-  const during = await page.evaluate(async () => {
-    const request = (window as any).traderRequest;
-    await request("trader.tick");
-    void request("trader.tick").catch(() => undefined);
-    (document.querySelector("#engine-restart") as HTMLButtonElement).click();
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const disabled = (selector: string) => (document.querySelector(selector) as HTMLButtonElement).disabled;
-    const seen = { tick: disabled("#tick"), halt: disabled("#halt") };
-    (document.querySelector("#halt") as HTMLButtonElement).click();
-    return seen;
-  });
-  assert.deepEqual(during, { tick: true, halt: false });
+  // A restart with nothing in flight can be over before the window shows it, so a tick is held in flight,
+  // as one the loop's own timer starts can be: the old engine closes only once that tick ends. The tick is
+  // let go only after the closing engine has saved HALT, so a HALT the panel holds back until the restart
+  // answers fails here rather than reaching only the new engine.
+  fs.writeFileSync(run.hold, "");
+  try {
+    // A tick the loop's own timer started just before the hold file existed may end without waiting, and
+    // a tick asked for meanwhile joins it, so ticks are asked for until one waits on the held answer.
+    await until("a tick to wait on the held portfolio answer", Date.now() + 30_000, async () => {
+      if (fs.existsSync(`${run.hold}.waiting`)) return true;
+      await page.evaluate(() => void (window as any).traderRequest("trader.tick").catch(() => undefined));
+      return false;
+    });
+    await page.click("#engine-restart");
+    await page.locator("#app[aria-busy=true]").waitFor();
+    const during = await page.evaluate(() => {
+      const disabled = (selector: string) => (document.querySelector(selector) as HTMLButtonElement).disabled;
+      return { tick: disabled("#tick"), halt: disabled("#halt") };
+    });
+    assert.deepEqual(during, { tick: true, halt: false });
+    await page.click("#halt");
+    await until("HALT to reach the closing engine", Date.now() + 30_000, () => savedKillSwitch(run.data).on);
+  } finally {
+    fs.rmSync(run.hold, { force: true });
+  }
   await idle(page);
   await page.locator("#halt-banner").waitFor();
   assert.equal(await page.locator("#error").count(), 0);

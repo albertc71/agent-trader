@@ -1,6 +1,6 @@
 // Builds the trading service the way npm start and the desktop app both run it: one engine lock per
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { claimStores } from '../environment.ts';
@@ -371,6 +371,12 @@ export function recordedParts(fx: Record<string, any>, plannerStore: () => Plann
       // portfolioDelayMs answers as slowly as a real eToro call can, so a tick can still be running
       // when something else happens, such as a restart.
       if (Number.isInteger(fx.portfolioDelayMs)) await new Promise(resolve => setTimeout(resolve, fx.portfolioDelayMs));
+      // portfolioHoldFile holds the answer for as long as that file exists, so a test, not a clock, decides
+      // when the tick in flight ends; the read creates `<file>.waiting` first, to say a tick is being held.
+      if (typeof fx.portfolioHoldFile === 'string' && existsSync(fx.portfolioHoldFile)) {
+        writeFileSync(`${fx.portfolioHoldFile}.waiting`, '');
+        while (existsSync(fx.portfolioHoldFile)) await new Promise(resolve => setTimeout(resolve, 50));
+      }
       return { ...fx.portfolio, positions: (fx.portfolio?.positions ?? []).map((p: Record<string, any>) => ({ ...p, instrument: keyOf(p) })) };
     },
     async eligibility(symbols: readonly string[]) {
