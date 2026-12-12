@@ -16,6 +16,7 @@
     "dist": "node build.mjs && electron-builder --win --publish never",
     "icons": "node scripts/generate-icons.mjs",
     "check": "tsc --noEmit",
+    "speed": "node build.mjs && node scripts/speed.ts",
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts"
   },
   "devDependencies": {
