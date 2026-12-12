@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../../../sqlite.ts';
 import { claimOpenStore } from '../../../environment.ts';
 import { executionIdentity, projectRecordedLots, sameEconomics } from './execution-reconciliation.ts';
 import type { RecordedExecution, RecordedOrderBinding } from './execution-reconciliation.ts';
@@ -27,6 +28,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 // stamp, in the same write that creates the tables.
 export function openRecordedJournal(path: string) {
   const db = new DatabaseSync(path);
+  cacheStatements(db);
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
     try {

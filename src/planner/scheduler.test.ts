@@ -4,9 +4,6 @@
 // saved, so the UK plan too is looked up and written under the London date it serves.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { runSessionPlan } from './agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from './config.ts';
 import type { PlannerConfig } from './config.ts';
@@ -15,31 +12,20 @@ import { dueScheduledMarkets, nextScheduledPlan, scheduledPlansDue } from './sch
 import { seedScheduledPlan } from './test-plans.ts';
 import { TIINGO_PRODUCTS } from '../market/clearance.ts';
 import { scheduledFeedState } from '../market/feed-plan-schedule.ts';
-import { londonDate } from '../risk/store.ts';
 import { decisionAhead } from '../schedule/config.ts';
 import { parseCron } from '../schedule/cron.ts';
-import { LSE_HALF_DAYS, LSE_HOLIDAYS } from '../market/test-lse-days.ts';
+import { LSE_HOLIDAYS } from '../market/test-lse-days.ts';
 import { NYSE_EARLY_CLOSES, NYSE_HOLIDAYS } from '../market/test-nyse-days.ts';
+import { withUsWindow, withUkWindow, LONDON_SUMMER, NEW_YORK_SUMMER, inSummer, DAY_MS, weekdayOf, shift,
+  atLondon, atNewYork, atOffset, usCatchUpEnd } from './test-scheduler.ts';
 
 async function withStore(fn: (store: ReturnType<typeof openPlannerStore>) => void | Promise<void>) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agt-scheduler-test-'));
-  const store = openPlannerStore(path.join(dir, 'planner.sqlite'));
+  const store = openPlannerStore(':memory:');
   try {
     await fn(store);
   } finally {
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-}
-
-function withUsWindow(config: PlannerConfig, timeZone: string, usTime: string): PlannerConfig {
-  return { ...config, schedule: { ...config.schedule, timeZone, usTime } };
-}
-
-// The window is pinned to 30 minutes, which the London dates the UK check expects assume: a Tokyo window
-// from 07:30 that ran past 08:00 there would reach the next London date in summer.
-function withUkWindow(config: PlannerConfig, timeZone: string, ukTime: string): PlannerConfig {
-  return { ...config, schedule: { ...config.schedule, timeZone, ukTime, windowMinutes: 30 } };
 }
 
 test('Spec schedule: on Thanksgiving, a New York holiday, London still gets its scheduled plan', async () => {
@@ -63,29 +49,6 @@ test('Spec schedule: a 02:00 Tokyo US window starts no plan on Thanksgiving even
     assert.deepEqual(dueScheduledMarkets(store, tokyo, new Date('2026-12-08T17:10:00.000Z')), []);
   });
 });
-
-// London's clock changes, as dates: British Summer Time from the last Sunday of March to the last Sunday
-// of October, each change at 01:00 UTC, before any London window this check reads.
-const LONDON_SUMMER = [['2026-03-29', '2026-10-25'], ['2027-03-28', '2027-10-31'], ['2028-03-26', '2028-10-29']];
-// New York's clock changes, as dates: daylight time from the second Sunday of March to the first Sunday of
-// November, each change at 02:00 New York, before any New York window this check reads.
-const NEW_YORK_SUMMER = [['2026-03-08', '2026-11-01'], ['2027-03-14', '2027-11-07'], ['2028-03-12', '2028-11-05']];
-const inSummer = (changes: string[][], date: string) => changes.some(([from, to]) => date >= from && date < to);
-const DAY_MS = 86_400_000;
-const weekdayOf = (date: string) => new Date(`${date}T00:00:00Z`).getUTCDay();
-const shift = (date: string, days: number) => new Date(Date.parse(`${date}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
-// The moment a minute of a date falls on London's or New York's clock, or on the clock of a zone that keeps
-// one offset all year, such as Tokyo (+09:00) or Honolulu (-10:00).
-const atLondon = (date: string, minute: number) => new Date(Date.parse(`${date}T00:00:00Z`) + (minute - (inSummer(LONDON_SUMMER, date) ? 60 : 0)) * 60_000);
-const atNewYork = (date: string, minute: number) => new Date(Date.parse(`${date}T00:00:00Z`) + (minute + (inSummer(NEW_YORK_SUMMER, date) ? 240 : 300)) * 60_000);
-const atOffset = (offset: string) => (date: string, minute: number) => new Date(Date.parse(`${date}T00:00:00${offset}`) + minute * 60_000);
-
-// The first moment a missed plan is no longer caught up: 30 minutes before the session ends, read in the
-// exchange's own zone. The LSE closes 16:30 London, 12:30 on a half day; NYSE 16:00 New York, 13:00 on an
-// early close.
-const MARGIN = 30;
-const ukCatchUpEnd = (sessionDay: string) => atLondon(sessionDay, (LSE_HALF_DAYS.includes(sessionDay) ? 12 * 60 + 30 : 16 * 60 + 30) - MARGIN);
-const usCatchUpEnd = (sessionDay: string) => atNewYork(sessionDay, (NYSE_EARLY_CLOSES.includes(sessionDay) ? 13 * 60 : 16 * 60) - MARGIN);
 
 // Intent (README: before London and New York open, AI analysts write the day's plan): the shipped US plan
 // starts before New York opens on every NYSE trading day, including the weeks when New York and London
@@ -139,7 +102,7 @@ test('Formal schedule: across every day of 2026 to 2028 the US plan is due exact
 
     // On the trading days when New York is on daylight time and London is not, New York opens at 13:30
     // London. The plan is due from 13:00 London, and the window ending at the open leaves it due as a
-    // catch-up at 13:30 until the span ends. The two tables above give 20 weekdays in 2026, 15 in 2027 and 15
+    // catch-up at 13:30 until the span ends. The two summer time tables give 20 weekdays in 2026, 15 in 2027 and 15
     // in 2028; Good Friday, 26 March 2027, is an NYSE holiday, leaving 49.
     const gapWeeks = { wrong: [] as string[], days: 0 };
     for (let day = Date.parse('2026-01-01T00:00:00Z'); day < Date.parse('2029-01-01T00:00:00Z'); day += DAY_MS) {
@@ -245,79 +208,6 @@ test('Formal schedule: on every London date of 2026 to 2028 a UK plan is due onl
     tokyo: { wrong: [], planned: 606 },
     honolulu: { wrong: [], planned: 618 },
   });
-});
-
-// Rule: whatever zone the window is set in, a scheduled plan is due at a moment exactly when all of these
-// hold: the market has a session on that moment's London date, no scheduled plan is saved for the date, and
-// the window's start, on a Monday to Friday of the window's own clock, has come and its London date is that
-// date, with the moment before the catch-up span ends 30 minutes before the exchange closes, or the moment is
-// inside the window itself. It is never due once a plan is saved. Read at the minutes either side of each
-// edge, for the LSE and NYSE, every trading day of 2026 to 2028, with windows set in London, Tokyo and Honolulu.
-test('Formal schedule: on every day of 2026 to 2028 a plan is due exactly in its window or catch-up span while none is saved, and never once one is, across three time zones', async () => {
-  const shipped = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
-  const holidays = { UK: new Set(LSE_HOLIDAYS), US: new Set(NYSE_HOLIDAYS) };
-  const isWeekday = (date: string) => weekdayOf(date) >= 1 && weekdayOf(date) <= 5;
-  type Setup = { market: 'UK' | 'US'; config: PlannerConfig; instant: (date: string, minute: number) => Date; windowDateOf: (sessionDay: string) => string };
-  const check = (setup: Setup) => {
-    const { market, config, instant, windowDateOf } = setup;
-    const key = market === 'UK' ? 'uk' : 'us';
-    const [hour, minute] = (market === 'UK' ? config.schedule.ukTime : config.schedule.usTime).split(':').map(Number);
-    const start = hour * 60 + minute;
-    const window = config.schedule.windowMinutes;
-    const open = openPlannerStore(':memory:');
-    const saved = openPlannerStore(':memory:');
-    const wrong: string[] = [];
-    let probes = 0;
-    let dueProbes = 0;
-    let beyondWindow = 0;
-    try {
-      for (let day = Date.parse('2026-01-01T00:00:00Z'); day < Date.parse('2029-01-01T00:00:00Z'); day += DAY_MS) {
-        const sessionDay = new Date(day).toISOString().slice(0, 10);
-        const date = windowDateOf(sessionDay);
-        const hasSession = isWeekday(sessionDay) && !holidays[market].has(sessionDay);
-        const first = instant(date, start);
-        const spanEnd = (market === 'UK' ? ukCatchUpEnd : usCatchUpEnd)(sessionDay);
-        const windowEnd = first.getTime() + window * 60_000;
-        seedScheduledPlan(saved, key, sessionDay);
-        const moments = [first.getTime() - 60_000, first.getTime(), windowEnd - 60_000, windowEnd, (first.getTime() + spanEnd.getTime()) / 2, spanEnd.getTime() - 60_000, spanEnd.getTime(), spanEnd.getTime() + 60_000];
-        for (const ms of moments) {
-          const at = new Date(Math.floor(ms / 60_000) * 60_000);
-          // A moment on another London date belongs to that date's session, read by its own iteration.
-          if (londonDate(at) !== sessionDay) continue;
-          const inWindow = ms >= first.getTime() && ms < windowEnd;
-          const inSpan = ms >= first.getTime() && at.getTime() < spanEnd.getTime();
-          const expected = hasSession && isWeekday(date) && (inWindow || inSpan);
-          const label = `${market} ${config.schedule.timeZone} ${at.toISOString()}`;
-          probes++;
-          const actual = dueScheduledMarkets(open, config, at).includes(key);
-          if (actual !== expected) wrong.push(`${label}: expected ${expected ? 'due' : 'not due'}`);
-          if (actual) { dueProbes++; if (!inWindow) beyondWindow++; }
-          if (dueScheduledMarkets(saved, config, at).includes(key)) wrong.push(`${label}: due with a plan saved`);
-        }
-      }
-    } finally {
-      open.close();
-      saved.close();
-    }
-    return { wrong: wrong.slice(0, 20), probes, dueProbes, beyondWindow };
-  };
-  const withUs = (zone: string, time: string) => withUsWindow(shipped, zone, time);
-  const withUk = (zone: string, time: string) => withUkWindow(shipped, zone, time);
-  const results = {
-    ukLondon: check({ market: 'UK', config: withUk('Europe/London', '07:30'), instant: atLondon, windowDateOf: date => date }),
-    ukTokyo: check({ market: 'UK', config: withUk('Asia/Tokyo', '07:30'), instant: atOffset('+09:00'), windowDateOf: date => shift(date, 1) }),
-    ukHonolulu: check({ market: 'UK', config: withUk('Pacific/Honolulu', '21:30'), instant: atOffset('-10:00'), windowDateOf: date => shift(date, -1) }),
-    usLondon: check({ market: 'US', config: withUs('Europe/London', '14:00'), instant: atLondon, windowDateOf: date => date }),
-    usTokyo: check({ market: 'US', config: withUs('Asia/Tokyo', '02:00'), instant: atOffset('+09:00'), windowDateOf: date => shift(date, 1) }),
-    usHonolulu: check({ market: 'US', config: withUs('Pacific/Honolulu', '14:30'), instant: atOffset('-10:00'), windowDateOf: date => shift(date, -1) }),
-  };
-  for (const [name, result] of Object.entries(results)) assert.deepEqual(result.wrong, [], name);
-  // A catch-up span past the window exists wherever the window starts before the exchange's last start:
-  // London and Honolulu for both markets; for Tokyo only the US window, since 07:30 Tokyo is after the
-  // LSE's day ends in London.
-  assert.equal(results.ukLondon.beyondWindow > 0 && results.ukHonolulu.beyondWindow > 0 && results.usLondon.beyondWindow > 0
-    && results.usTokyo.beyondWindow > 0 && results.usHonolulu.beyondWindow > 0, true);
-  assert.equal(results.ukTokyo.beyondWindow, 0);
 });
 
 // Intent (the missed-plan fix): a plan whose window passed while the engine was stopped is built on the first

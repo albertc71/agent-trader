@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
@@ -233,6 +234,7 @@ type OpenedFill = { price: number; units: number; conversion_rate: number; fees_
 // and the rest of a position eToro closed after the bot's own partial close. Demo does none of it.
 export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: 'ibkr-recorded' } = {}) {
   const db = new DatabaseSync(path);
+  cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   initializeLegacyStore(db, path, SCHEMA, options.owner);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');

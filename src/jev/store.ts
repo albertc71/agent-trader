@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -58,6 +59,7 @@ CREATE TABLE IF NOT EXISTS legacy_screen_fences (generation TEXT PRIMARY KEY, la
 export function openJevStore(dbPath: string, legacyGeneration?: string | null) {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
+  cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000;');
   initializeLegacyStore(db, dbPath, SCHEMA);
   db.exec('PRAGMA journal_mode = WAL;');

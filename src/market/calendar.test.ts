@@ -40,18 +40,26 @@ function everyMinute(market: Market, exchange: {
   const wrong: string[] = [];
   let minutes = 0;
   let open = 0;
-  for (let at = from; at < to; at += 60_000) {
+  // The typed offset changes and both local midnights fall on UTC hour boundaries.
+  // Only the minute varies within each hour, including the hour repeated in autumn.
+  const suffixes = Array.from({ length: 60 }, (_, m) => `${String(m).padStart(2, '0')}:00.000Z`);
+  for (let at = from; at < to; at += 3_600_000) {
     const offset = exchange.winterOffsetHours + (summer.some(([start, end]) => at >= start && at < end) ? 1 : 0);
     const local = new Date(at + offset * 3_600_000);
     const date = local.toISOString().slice(0, 10);
-    const minute = local.getUTCHours() * 60 + local.getUTCMinutes();
+    const first = local.getUTCHours() * 60;
     const weekday = local.getUTCDay();
     const close = earlyCloses.has(date) ? exchange.earlyClose : exchange.close;
-    const expected = weekday >= 1 && weekday <= 5 && !holidays.has(date) && minute >= exchange.open && minute < close;
-    const iso = new Date(at).toISOString();
-    if (inRegularHours(market, iso) !== expected) wrong.push(`${iso} (${date} ${hhmm(minute)} ${exchange.city}) expected ${expected ? 'open' : 'closed'}`);
-    minutes++;
-    if (expected) open++;
+    const tradingDay = weekday >= 1 && weekday <= 5 && !holidays.has(date);
+    const hour = new Date(at).toISOString().slice(0, 14);
+    for (let m = 0; m < 60; m++) {
+      const minute = first + m;
+      const expected = tradingDay && minute >= exchange.open && minute < close;
+      const iso = hour + suffixes[m];
+      if (inRegularHours(market, iso) !== expected) wrong.push(`${iso} (${date} ${hhmm(minute)} ${exchange.city}) expected ${expected ? 'open' : 'closed'}`);
+      minutes++;
+      if (expected) open++;
+    }
   }
   return { holidays: holidays.size, earlyCloses: earlyCloses.size, wrong, minutes, open };
 }
@@ -102,15 +110,27 @@ function sessionFigures(market: Market, exchange: {
     const read = new Date(at + 300_000).toISOString();
     return { fromDate: new Date(at).toISOString(), open: 1000 + minute, high: 1001 + minute, low: 999 + minute, close: 1000 + minute, volume: minute / 5 + 1, fetchedAt: read, askedAt: read };
   };
-  const days = new Map<string, StoredCandle[]>();
   const summerTime = exchange.summer.map(([from, to]) => [Date.parse(from), Date.parse(to)]);
   const winter = exchange.winterOffsetHours * 3_600_000;
-  for (let at = Date.parse('2026-01-01T00:00:00Z') - winter; at < Date.parse('2029-01-01T00:00:00Z') - winter; at += 300_000) {
-    const summer = summerTime.some(([start, end]) => at >= start && at < end);
-    const local = new Date(at + winter + (summer ? 3_600_000 : 0));
-    const date = local.toISOString().slice(0, 10);
-    if (!days.has(date)) days.set(date, []);
-    days.get(date)!.push(bar(at, local.getUTCHours() * 60 + local.getUTCMinutes()));
+  // A history check needs only the previous day. Both typed clocks change on whole UTC hours.
+  function* localDays() {
+    const end = Date.UTC(2029, 0, 1) - winter;
+    let date = '';
+    let bars: StoredCandle[] = [];
+    for (let at = Date.UTC(2026, 0, 1) - winter; at < end; at += 3_600_000) {
+      const summer = summerTime.some(([start, end]) => at >= start && at < end);
+      const local = new Date(at + winter + (summer ? 3_600_000 : 0));
+      const day = local.toISOString().slice(0, 10);
+      if (day !== date) {
+        if (date) yield { date, bars };
+        date = day;
+        bars = [];
+      }
+      for (let minute = 0; minute < 60; minute += 5) {
+        bars.push(bar(at + minute * 60_000, local.getUTCHours() * 60 + minute));
+      }
+    }
+    yield { date, bars };
   }
   // Three ordinary sessions before the range, Monday 1 to Wednesday 3 Dec 2025 (on winter time), so every
   // day has the three earlier sessions a volume average needs.
@@ -123,17 +143,20 @@ function sessionFigures(market: Market, exchange: {
     return total;
   };
   const near = (actual: number | null, expected: number) => actual !== null && Math.abs(actual - expected) < 1e-9 * expected;
-  const dates = [...days.keys()];
+  let days = 0;
+  let previous: { date: string; bars: StoredCandle[] } | undefined;
   const wrong: string[] = [];
   let trading = 0;
   let history = 0;
-  for (const [i, date] of dates.entries()) {
-    const bars = days.get(date)!;
-    const before = i > 0 ? dates[i - 1] : null;
+  for (const current of localDays()) {
+    days++;
+    const { date, bars } = current;
+    const before = previous?.date ?? null;
     const withHistory = exchange.historyOn?.(date, before) ?? true;
     // 23:59:59 local time, after the day's last bar began.
     const now = new Date(Date.parse(bars[bars.length - 1].fromDate) + 299_000);
-    const fiveMinute = withHistory ? [...references, ...(before ? days.get(before)! : []), ...bars] : bars;
+    const fiveMinute = withHistory ? [...references, ...(previous?.bars ?? []), ...bars] : bars;
+    previous = current;
     const figures = computeIndicators({ market, daily: [], fiveMinute, quote: null, now });
     const hours = hoursOf(date);
     const today = [figures.sessionToday, figures.sessionOpen, figures.sessionHigh, figures.sessionLow, figures.volumeToday, figures.minutesSinceOpen];
@@ -156,7 +179,7 @@ function sessionFigures(market: Market, exchange: {
       if (!near(figures.volumeRatio, volumeIn(hours, hours.close) / usual)) wrong.push(`${date} ratio ${figures.volumeRatio}, expected ${volumeIn(hours, hours.close) / usual}`);
     }
   }
-  return { days: dates.length, trading, history, wrong };
+  return { days, trading, history, wrong };
 }
 
 // Rule: a 5-minute bar counts in a US stock's session figures and volume history only when it starts

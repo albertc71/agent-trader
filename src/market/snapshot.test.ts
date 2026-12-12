@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openMarketStore } from './store.ts';
+import { resetMarketStore } from './test-store.ts';
 import type { MarketStore } from './store.ts';
 import { buildSnapshot, FIVE_MINUTE_HISTORY, replayOutcome, SNAPSHOT_RULES, UK_NEWS_NOTE } from './snapshot.ts';
 import { computeIndicators } from './indicators.ts';
@@ -40,10 +41,10 @@ test('Formal replay: a snapshot rebuilt at its moment equals the one built then,
   const pick = <T,>(items: readonly T[]) => items[Math.floor(random() * items.length)];
   const between = (low: number, high: number) => low + random() * (high - low);
   const cents = (value: number) => Math.round(value * 100) / 100;
-  for (let n = 0; n < 200; n++) {
-    const dir = mkdtempSync(join(tmpdir(), 'agent-trader-replay-'));
-    const store = openMarketStore(join(dir, 'market.sqlite'));
-    try {
+  const store = openMarketStore(':memory:');
+  try {
+    for (let n = 0; n < 200; n++) {
+      resetMarketStore(store);
       const start = Date.parse('2026-12-03T14:00:00Z');
       const history: Candle[] = [];
       let close = between(220, 250);
@@ -93,8 +94,8 @@ test('Formal replay: a snapshot rebuilt at its moment equals the one built then,
       for (let r = moment; r < reads.length; r++) reads[r](store, new Date(times[r]).toISOString());
       const rebuilt = JSON.parse(JSON.stringify(buildSnapshot(store, AAPL, at)));
       assert.deepEqual(rebuilt, then, `case ${n}`);
-    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
-  }
+    }
+  } finally { store.close(); }
 });
 
 // The fixture holds the generated AAPL and VOD.L bars, cut at noon New York and noon London on Friday

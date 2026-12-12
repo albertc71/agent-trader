@@ -7,33 +7,24 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { inspect } from 'node:util';
 import { claimStore } from '../environment.ts';
 import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED, stuckReason } from './journal.ts';
 import type { Intent, Journal, Lookups } from './journal.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
-import { documentedHistoryTrade } from '../broker/adapters/etoro/documented-history.ts';
 import { RECORDED_CLOSE_ORDER_ID, RECORDED_LONDON_ORDER, RECORDED_LONDON_POSITION_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup,
   recordedHistoryTrade, recordedLondonClosedLookup, recordedLondonHistoryTrade, recordedLondonOpenLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
 import type { InstrumentKey, OpenOrder, OpenState } from '../broker/adapter.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
-import { BrokerStatusError, BrokerUnconfirmedError } from '../broker/errors.ts';
+import { BrokerUnconfirmedError } from '../broker/errors.ts';
 import { scriptedRequest } from '../broker/test-request.ts';
 import type { Answer, Sent } from '../broker/test-request.ts';
+import { AAPL, keys, tempDir, historyRow, placeBuy, closesOf, venue } from './test-journal.ts';
 
-const AAPL: OpenOrder = { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 238.5, stopLossRate: 233.73, takeProfitRate: 248.04 };
 const MSFT: OpenOrder = { symbol: 'MSFT', instrument: 'etoro:1004', units: 0.5, limitRate: 410.2, stopLossRate: 401.99, takeProfitRate: 426.6 };
-const keys = { read: async () => ({ app: 'example-public-key', user: 'example-demo-read-key' }), write: async () => ({ app: 'example-public-key', user: 'example-demo-write-key' }) };
 // The live Demo lookup of order 13902598, a filled 0.25-unit AAPL buy.
 const liveFilledBuy = { orderId: 13902598, status: { id: 3, name: 'Filled', errorCode: 0 }, action: 'open', transaction: 'buy', type: 'limitIOC',
   asset: { symbol: 'AAPL', instrumentId: 1001, currency: 'usd', side: 'long', settlementType: 'REAL', leverage: 1 },
   positionExecutions: [{ positionId: 3384520391, state: 'open', remainingUnits: 0.25, openingData: { orderId: 13902598, units: 0.25 } }] };
-
-function tempDir(t: { after(fn: () => void): void }) {
-  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-journal-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
 
 test('Spec journal journey: lost answers, a restart and reconciliation never send an order twice', async t => {
   const path = join(tempDir(t), 'journal.sqlite');
@@ -534,51 +525,6 @@ test('Spec never resend: a 5xx, 408 or 409 answer leaves the order unknown and i
   }
 });
 
-// Intent: the follow-up on raw eToro error bodies, with the choice made on its review to keep
-// eToro's error code when it is letters alone - the journal keeps an error answer's HTTP status and
-// that code, never the rest of its body, which can echo the request, keys included. Rule: for every
-// status from 300 to 599, whatever the body says, the intent and its events save "HTTP <status>",
-// followed by eToro's errorCode only when that is 1 to 64 letters, and the error the journal was
-// handed holds nothing else from the body.
-const LETTERS_64 = 'Unauthorized'.repeat(6).slice(0, 64);
-const ERROR_BODIES: { name: string; code: string | null; body: (sent: Sent) => string; marks: (sent: Sent) => string[] }[] = [
-  // eToro's answer to made-up keys on the Demo order route, read on 7 Dec 2026.
-  { name: 'eToro refusal', code: 'Unauthorized', body: () => '{"errorCode":"Unauthorized","errorMessage":"Unauthorized"}', marks: () => ['errorCode', 'errorMessage'] },
-  { name: 'request echo', code: 'InvalidRequest', marks: sent => [sent.headers['x-user-key'], sent.headers['x-request-id'], 'errorMessage'],
-    body: sent => JSON.stringify({ errorCode: 'InvalidRequest', errorMessage: `Request ${sent.headers['x-request-id']} with key ${sent.headers['x-user-key']} refused: ${sent.body}` }) },
-  { name: 'code echoing the key', code: null, marks: sent => [sent.headers['x-user-key'], 'InvalidKey'],
-    body: sent => JSON.stringify({ errorCode: `InvalidKey ${sent.headers['x-user-key']}` }) },
-  { name: 'code of 64 letters', code: LETTERS_64, body: () => JSON.stringify({ errorCode: LETTERS_64 }), marks: () => ['errorCode'] },
-  { name: 'code of 65 letters', code: null, body: () => JSON.stringify({ errorCode: `${LETTERS_64}X` }), marks: () => [`${LETTERS_64}X`] },
-  // A number, as eToro's order lookups give their own errorCode.
-  { name: 'numeric code', code: null, body: () => '{"errorCode":0,"errorMessage":"Instrument 1001 is not tradable"}', marks: () => ['errorMessage', 'tradable'] },
-  // nginx's default error page, as a gateway in front of a service sends it.
-  { name: 'gateway page', code: null, marks: () => ['Bad Gateway', 'nginx'],
-    body: () => '<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n' },
-];
-
-test(`Formal verification (bounded, every status from 300 to 599 with each of ${ERROR_BODIES.length} error bodies): an eToro error answer reaches the journal as its status and a letters-only error code alone`, async () => {
-  for (let status = 300; status <= 599; status++) {
-    for (const shape of ERROR_BODIES) {
-      const label = `HTTP ${status}, ${shape.name}`;
-      const expected = shape.code === null ? `HTTP ${status}` : `HTTP ${status} ${shape.code}`;
-      let marks: string[] = [];
-      const { request } = scriptedRequest(sent => { marks = shape.marks(sent); return { status, body: shape.body(sent) }; });
-      const broker = createEtoroBroker({ send: createTransport({ request }), vault: keys });
-      let handed: unknown;
-      const watched = { open: (...args: Parameters<typeof broker.open>) => broker.open(...args).catch(error => { handed = error; throw error; }) };
-      const journal = openJournal(':memory:');
-      const intent = await journal.submitOpen(watched, AAPL);
-      assert.ok(handed instanceof BrokerStatusError && handed.status === status, label);
-      const held = inspect(handed, { depth: null, maxStringLength: null });
-      for (const mark of marks) assert.ok(!held.includes(mark), `${label}: the error holds ${mark}`);
-      assert.equal(intent.detail, expected, label);
-      assert.deepEqual(journal.events(intent.id).map(event => event.detail), [null, expected], label);
-      journal.close();
-    }
-  }
-});
-
 // The live Demo close of position 3384520391 answered order 13904638.
 function closeBroker() {
   const answers: { state: string; positionId?: number; remainingUnits?: number }[] = [];
@@ -867,171 +813,6 @@ test('Spec journal: reconciliation runs every minute', async t => {
   journal.close();
 });
 
-// Rule: each saved intent reaches eToro at most once, and while an intent for a stock or position is
-// unresolved no new order for it is sent, whatever the order of submits, eToro answers, lookups and
-// restarts. Checked for opens and for closes. Here each answer arrives before the next step; the
-// spec check replays at the end of this file cover answers that arrive late, with an open and a
-// close in flight together.
-type Step = 'submit:accepted' | 'submit:refused' | 'submit:lost' | 'submit:5xx' | 'submit:crash' | 'restart'
-  | 'lookup:pending' | 'lookup:filled' | 'lookup:cancelled' | 'lookup:terminal' | 'lookup:fails';
-const STEPS: Step[] = ['submit:accepted', 'submit:refused', 'submit:lost', 'submit:5xx', 'submit:crash', 'restart',
-  'lookup:pending', 'lookup:filled', 'lookup:cancelled', 'lookup:terminal', 'lookup:fails'];
-const DEPTH = 3;
-const KINDS = ['open', 'close'] as const;
-type Kind = typeof KINDS[number];
-const POSITION = 3384520391;
-
-async function runSequence(path: string, kind: Kind, sequence: Step[]) {
-  const label = `${kind}: ${sequence.join(' > ')}`;
-  const sentIds: string[] = [];
-  let lookupAnswer: Step = 'lookup:pending';
-  let nextOrder = 13902598;
-  const lookups: Lookups = {
-    lookupOpen: async ({ orderId }) => {
-      if (lookupAnswer === 'lookup:fails') throw new Error('ECONNRESET');
-      if (lookupAnswer === 'lookup:filled') return { state: 'filled', orderId, positionId: POSITION };
-      if (lookupAnswer === 'lookup:terminal') return { state: 'partial-terminal', orderId, positionId: POSITION };
-      if (lookupAnswer === 'lookup:cancelled') return { state: 'cancelled', executed: false };
-      return { state: 'pending', waitingForMarket: false };
-    },
-    lookupClose: async () => {
-      if (lookupAnswer === 'lookup:fails') throw new Error('ECONNRESET');
-      if (lookupAnswer === 'lookup:filled') return { state: 'filled', positionId: POSITION, remainingUnits: 0 };
-      if (lookupAnswer === 'lookup:terminal') return { state: 'terminal-partial' };
-      if (lookupAnswer === 'lookup:cancelled') return { state: 'cancelled', executed: false };
-      return { state: 'pending' };
-    },
-    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
-    closedPositions: async () => [],
-  };
-  // Model of the rule, kept apart from the journal: each sent intent that may have made an order,
-  // and whether a lookup by order number can still settle it. The subject is busy while any is open.
-  const model: { settleable: boolean; open: boolean }[] = [];
-  const busy = () => model.some(intent => intent.open);
-  let journal = openJournal(path);
-  const journals = [journal];
-  for (const step of sequence) {
-    if (step.startsWith('submit:')) {
-      const allowed = !busy();
-      const before = sentIds.length;
-      const outcome = step.slice('submit:'.length);
-      const answer = async (requestId: string) => {
-        sentIds.push(requestId);
-        if (outcome === 'accepted') return { orderId: nextOrder++ };
-        if (outcome === 'refused') throw new BrokerStatusError(400, null);
-        if (outcome === '5xx') throw new BrokerStatusError(503, null);
-        if (outcome === 'lost') throw new BrokerUnconfirmedError('connection failed');
-        return new Promise<never>(() => {});
-      };
-      const submit = () => kind === 'open'
-        ? journal.submitOpen({ open: (_order: OpenOrder, requestId: string) => answer(requestId) }, AAPL)
-        : journal.submitClose({ close: (_position: number, _instrument: InstrumentKey, requestId: string) => answer(requestId) }, POSITION, 'etoro:1001');
-      if (outcome === 'crash') {
-        void submit().catch(() => undefined);
-        await new Promise(resolve => setImmediate(resolve));
-        journal = openJournal(path);
-        journals.push(journal);
-      } else {
-        await submit().catch(() => undefined);
-      }
-      assert.equal(sentIds.length - before, allowed ? 1 : 0, `send allowed=${allowed} in ${label}`);
-      if (allowed && outcome !== 'refused') model.push({ settleable: outcome === 'accepted', open: true });
-    } else if (step === 'restart') {
-      journal = openJournal(path);
-      journals.push(journal);
-    } else {
-      lookupAnswer = step;
-      await journal.reconcile(lookups);
-      for (const intent of model) {
-        if (!intent.settleable || !intent.open) continue;
-        if (step === 'lookup:filled' || step === 'lookup:cancelled') intent.open = false;
-        // An open that ended part-filled holds a position and is settled; a close that ended
-        // part-filled needs a person and is never settled by a later lookup.
-        if (step === 'lookup:terminal') { if (kind === 'open') intent.open = false; else intent.settleable = false; }
-      }
-    }
-    assert.equal(new Set(sentIds).size, sentIds.length, `an intent was sent twice in ${label}`);
-  }
-  for (const item of journals) item.close();
-}
-
-test(`Formal verification (bounded, every sequence of ${DEPTH} steps over ${STEPS.length} events, for opens and closes): an unresolved intent is never sent again`, { timeout: 600_000 }, async t => {
-  const dir = tempDir(t);
-  let run = 0;
-  const walk = async (kind: Kind, prefix: Step[]): Promise<void> => {
-    if (prefix.length === DEPTH) { await runSequence(join(dir, `run-${run++}.sqlite`), kind, prefix); return; }
-    for (const step of STEPS) await walk(kind, [...prefix, step]);
-  };
-  for (const kind of KINDS) await walk(kind, []);
-  assert.equal(run, KINDS.length * STEPS.length ** DEPTH);
-});
-
-// Spec check replays. Rule they cover: no new order for a stock or position is sent while an
-// earlier one for it may still be live and unsettled. A written spec of that rule (two subjects,
-// answers that arrive late and in any order, restarts, lookups) was explored over every order of
-// events up to 7 steps. With each safeguard removed it found the shortest order below that sends a
-// second live order; these replay those orders, and one where a new order is allowed, on the real
-// journal. "sent" or "held" is the spec's answer for that submit.
-// The spec treats saving and sending as one step, has no resend of an existing intent, and gives
-// no answer after a restart. Saving before the send is checked by the two journeys above, and
-// at-most-once sending of each intent by the bounded check above.
-const REPLAYS: [string, string[]][] = [
-  ['a 5xx answer keeps the stock locked', ['submit S sent', 'answer S 5xx', 'submit S held']],
-  ['a send still awaiting its answer keeps the stock locked', ['submit S sent', 'submit S held']],
-  ['a restart during a send keeps the stock locked', ['submit S sent', 'restart', 'submit S held']],
-  ['a close that ended part-filled keeps its position locked', ['submit P sent', 'answer P accepted', 'lookup terminal', 'submit P held']],
-  ['a filled order frees its stock while a close is still waiting', ['submit S sent', 'submit P sent', 'answer S accepted', 'lookup filled', 'submit S sent', 'submit P held']],
-];
-
-for (const [name, steps] of REPLAYS) {
-  test(`Spec check replay: ${name}`, { timeout: 5_000 }, async t => {
-    const path = join(tempDir(t), 'journal.sqlite');
-    const waiting: Record<'S' | 'P', { resolve: (value: { orderId: number }) => void; reject: (error: Error) => void }[]> = { S: [], P: [] };
-    const sends = { S: 0, P: 0 };
-    const deferred = (subject: 'S' | 'P') => {
-      sends[subject]++;
-      return new Promise<{ orderId: number }>((resolve, reject) => { waiting[subject].push({ resolve, reject }); });
-    };
-    const broker = { open: () => deferred('S'), close: () => deferred('P') };
-    let result = 'pending';
-    const lookups: Lookups = {
-      lookupOpen: async ({ orderId }) => result === 'filled' ? { state: 'filled', orderId, positionId: 3384520391 }
-        : result === 'terminal' ? { state: 'partial-terminal', orderId, positionId: 3384520391 } : { state: 'pending', waitingForMarket: false },
-      lookupClose: async () => result === 'filled' ? { state: 'filled', positionId: 3384520391, remainingUnits: 0 }
-        : result === 'terminal' ? { state: 'terminal-partial' } : { state: 'pending' },
-      portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
-      closedPositions: async () => [],
-    };
-    let journal = openJournal(path);
-    const journals = [journal];
-    const settling: Promise<unknown>[] = [];
-    for (const step of steps) {
-      const [verb, a, b] = step.split(' ');
-      if (verb === 'submit') {
-        const subject = a as 'S' | 'P';
-        const before = sends[subject];
-        settling.push((subject === 'S' ? journal.submitOpen(broker, AAPL) : journal.submitClose(broker, 3384520391, 'etoro:1001')).catch(() => undefined));
-        await new Promise(resolve => setImmediate(resolve));
-        assert.equal(sends[subject] - before, b === 'sent' ? 1 : 0, step);
-      } else if (verb === 'answer') {
-        const answer = waiting[a as 'S' | 'P'].shift()!;
-        if (b === 'accepted') answer.resolve({ orderId: a === 'S' ? 13902598 : 13904638 });
-        else if (b === '5xx') answer.reject(new BrokerStatusError(503, null));
-        else if (b === '4xx') answer.reject(new BrokerStatusError(400, null));
-        else answer.reject(new BrokerUnconfirmedError('connection failed'));
-        await new Promise(resolve => setImmediate(resolve));
-      } else if (verb === 'restart') {
-        journal = openJournal(path);
-        journals.push(journal);
-      } else {
-        result = a;
-        await journal.reconcile(lookups);
-      }
-    }
-    for (const item of journals) item.close();
-  });
-}
-
 // An open as the eToro-only build saved it, before instrument keys: its subject names eToro's
 // numeric id alone and its payload carries that id as instrumentId.
 function savePreKeyOpen(path: string, instrumentId: number, state: string, orderId: number | null) {
@@ -1100,35 +881,6 @@ test('Spec journal upgrade: a pre-key open gets its etoro: subject and is looked
 // in the order journal with the close rate, time, exit reason and realized US dollar P&L, so
 // telemetry and the real-money gate do not miss them. The buy is the 4 Dec 2026 AAPL buy of recorded-lookups.ts, with made-up prices;
 // eToro's history rows are in its documented shape (documented-history.ts).
-const VENUE_BUY: OpenOrder = { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 };
-const HELD = { positionId: RECORDED_POSITION_ID, instrument: 'etoro:1001' as const, units: 0.25, openRate: 236.44, stopLossRate: 231.73, takeProfitRate: 245.53 };
-const historyRow = (closeRate: number, closeTimestamp: string) =>
-  documentedHistoryTrade({ positionId: RECORDED_POSITION_ID, closeRate, closeTimestamp, stopLossRate: 231.73, takeProfitRate: 245.53 });
-const placeBuy = (journal: Journal) => journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) }, VENUE_BUY);
-const closesOf = (journal: Journal) => journal.fills().filter(fill => fill.kind === 'close');
-
-// eToro as the journal reads it for the recorded buy: held until closed, then gone from the
-// portfolio with the buy's own lookup answering closed, and in the history once history is set.
-function venue() {
-  const state = { closed: false, history: [] as unknown[], historyReads: [] as string[], historyFails: false };
-  const openLookup = () => {
-    const answer = structuredClone(recordedOpenLookup);
-    answer.positionExecutions[0].state = state.closed ? 'closed' : 'open';
-    return answer;
-  };
-  const lookups: Lookups = {
-    lookupOpen: async expected => parseOpenLookup(openLookup(), { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId }),
-    lookupClose: async orderId => parseCloseLookup(recordedCloseLookup, orderId),
-    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: state.closed ? [] : [HELD] }),
-    closedPositions: async since => {
-      state.historyReads.push(since);
-      if (state.historyFails) throw new Error('ECONNRESET');
-      return parseTradeHistory(state.history).trades;
-    },
-  };
-  return { state, lookups };
-}
-
 for (const exit of [
   // 0.25 x (231.73 - 236.44) = -US$1.1775, which rounds to -118 cents.
   { closeRate: 231.73, at: '2026-12-04T14:31:05.112Z', reason: 'venue-stop-loss', cents: -118 },
@@ -1249,166 +1001,6 @@ test("Spec venue closes: a round while the app's close is being sent records not
   await journal.reconcile(lookups);
   assert.deepEqual(closesOf(journal).map(fill => [fill.intentId, fill.price, fill.realizedPnlCents]), [[close.id, 235.69, -19]]);
   journal.close();
-});
-
-// Rule: a position the app bought gets at most one close record, and once it has closed and
-// eToro's history lists it, exactly one: the app's own close fill when it has one, otherwise
-// eToro's history row, its exit reason read from the close rate. Checked over every order of
-// VENUE_DEPTH events after a filled buy, then the history listing it and a round: eToro closing it
-// at its stop, the history listing a close, the app sending a close that eToro fills, refuses, or
-// answers with no answer whether or not it acted, reconcile rounds and restarts.
-type VenueStep = 'venue-closes' | 'history-lists' | 'app-close:filled' | 'app-close:refused' | 'app-close:lost-acted' | 'app-close:lost' | 'round' | 'restart';
-const VENUE_STEPS: VenueStep[] = ['venue-closes', 'history-lists', 'app-close:filled', 'app-close:refused', 'app-close:lost-acted', 'app-close:lost', 'round', 'restart'];
-const VENUE_DEPTH = 4;
-
-async function runVenueSequence(path: string, sequence: VenueStep[]) {
-  const label = sequence.join(' > ');
-  const { state, lookups } = venue();
-  // Model, kept apart from the journal: who closed the position, and whether the app's own close
-  // came back with an order number that eToro filled.
-  let closedBy: 'venue' | 'app' | null = null;
-  let appFilled = false;
-  // eToro's history row for each closer, as the history-lists event writes it: closed at the stop,
-  // or at 235.69 by the app, under the stop's 231.73 and the target's 245.53.
-  // 0.25 x (231.73 - 236.44) = -US$1.1775 and 0.25 x (235.69 - 236.44) = -US$0.1875.
-  const expectedFromHistory = { venue: ['venue-stop-loss', 231.73, -118], app: ['venue-other', 235.69, -19] };
-  let journal = openJournal(path);
-  const journals = [journal];
-  await placeBuy(journal);
-  await journal.reconcile(lookups);
-  const step = async (event: VenueStep) => {
-    if (event === 'venue-closes') {
-      if (closedBy === null) { closedBy = 'venue'; state.closed = true; }
-    } else if (event === 'history-lists') {
-      if (closedBy !== null) state.history = [closedBy === 'venue' ? historyRow(231.73, '2026-12-04T14:31:05.112Z') : historyRow(235.69, '2026-12-04T02:21:02.947Z')];
-    } else if (event.startsWith('app-close:')) {
-      const outcome = event.slice('app-close:'.length);
-      await journal.submitClose({ close: async () => {
-        const held = closedBy === null;
-        // eToro refuses to close a position it no longer holds; a lost answer says nothing either way.
-        if (outcome === 'refused' || (outcome === 'filled' && !held)) throw new BrokerStatusError(400, null);
-        if (held && (outcome === 'filled' || outcome === 'lost-acted')) { closedBy = 'app'; state.closed = true; appFilled = outcome === 'filled'; }
-        if (outcome === 'filled') return { orderId: RECORDED_CLOSE_ORDER_ID };
-        throw new BrokerUnconfirmedError('connection reset');
-      } }, RECORDED_POSITION_ID, 'etoro:1001').catch(() => undefined);
-    } else if (event === 'restart') {
-      journal = openJournal(path);
-      journals.push(journal);
-    } else {
-      await journal.reconcile(lookups);
-    }
-    const closes = closesOf(journal);
-    assert.ok(closes.length <= 1, `two close records in ${label}`);
-    for (const fill of closes) {
-      if (fill.intentId !== null) { assert.ok(appFilled, `an app close record with no fill from eToro in ${label}`); continue; }
-      assert.ok(closedBy !== null && !appFilled, `a close from the history for a position open or closed by the app's filled close in ${label}`);
-      assert.deepEqual([fill.exitReason, fill.price, fill.realizedPnlCents], expectedFromHistory[closedBy], label);
-    }
-  };
-  for (const event of sequence) await step(event);
-  await step('history-lists');
-  await step('round');
-  const closes = closesOf(journal);
-  if (closedBy === null) assert.deepEqual(closes, [], label);
-  else if (appFilled) assert.ok(closes.length === 1 && closes[0].intentId !== null, `the app's own close not recorded alone in ${label}`);
-  else assert.deepEqual(closes.map(fill => [fill.intentId, fill.exitReason, fill.price, fill.realizedPnlCents]), [[null, ...expectedFromHistory[closedBy]]], `eToro's close not recorded in ${label}`);
-  for (const item of journals) item.close();
-}
-
-test(`Formal verification (bounded, every order of ${VENUE_DEPTH} events over ${VENUE_STEPS.length}, then the history listing and a round): a position gets at most one close record, and once it has closed and eToro's history lists it, exactly one`, { timeout: 900_000 }, async t => {
-  const dir = tempDir(t);
-  let run = 0;
-  const walk = async (prefix: VenueStep[]): Promise<void> => {
-    if (prefix.length === VENUE_DEPTH) { await runVenueSequence(join(dir, `venue-${run++}.sqlite`), prefix); return; }
-    for (const event of VENUE_STEPS) await walk([...prefix, event]);
-  };
-  await walk([]);
-  assert.equal(run, VENUE_STEPS.length ** VENUE_DEPTH);
-});
-
-// Rule, from the captain's choice on the split-close review: on Real, when the bot sold part of a
-// position and eToro sold the rest, the rest is recorded once from eToro's history and no unit is
-// counted twice. Checked over every order of SPLIT_DEPTH events after the bot's own 0.125-unit close of
-// the 0.25-unit buy, then eToro's listing of the rest and a round: eToro's history listing the bot's
-// own close again (a row of the same 0.125 units at that close's moment), eToro closing the rest at
-// its stop, the history listing that close, reconcile rounds and restarts.
-type SplitStep = 'own-row-listed' | 'rest-closes' | 'rest-listed' | 'round' | 'restart';
-const SPLIT_STEPS: SplitStep[] = ['own-row-listed', 'rest-closes', 'rest-listed', 'round', 'restart'];
-const SPLIT_DEPTH = 4;
-
-async function runSplitSequence(path: string, sequence: SplitStep[]) {
-  const label = sequence.join(' > ');
-  const half = (row: Record<string, unknown>, netProfit: number) => ({ ...row, units: 0.125, netProfit, investment: 29.56, initialInvestment: 29.56 });
-  // 0.125 x (235.69 - 236.44) = -US$0.09375, the bot's own close; 0.125 x (231.73 - 236.44) = -US$0.58875 at the stop.
-  const ownRow = half(historyRow(235.69, '2026-12-04T02:21:02.947Z'), -0.0938);
-  const restRow = half(historyRow(231.73, '2026-12-04T14:31:05.112Z'), -0.5888);
-  const partial = structuredClone(recordedCloseLookup);
-  partial.positions[0].units = 0.125;
-  let restClosed = false;
-  let goneUnrecorded = false;
-  let history: unknown[] = [];
-  const lookups: Lookups = {
-    lookupOpen: async expected => {
-      const answer = structuredClone(recordedOpenLookup);
-      answer.positionExecutions[0].state = restClosed ? 'closed' : 'open';
-      return parseOpenLookup(answer, { ...expected, instrumentId: RECORDED_OPEN_ORDER.instrumentId });
-    },
-    lookupClose: async orderId => parseCloseLookup(partial, orderId),
-    portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: restClosed ? [] : [{ ...HELD, units: 0.125 }] }),
-    closedPositions: async () => parseTradeHistory(history).trades,
-  };
-  let journal = openJournal(path, undefined, { recoverOwnBook: true });
-  const journals = [journal];
-  await placeBuy(journal);
-  await journal.reconcile(lookups);
-  await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
-  await journal.reconcile(lookups);
-  const step = async (event: SplitStep) => {
-    if (event === 'own-row-listed') history = [...history, ownRow];
-    else if (event === 'rest-closes') restClosed = true;
-    else if (event === 'rest-listed') { if (restClosed && !history.includes(restRow)) history = [...history, restRow]; }
-    else if (event === 'restart') { journal = openJournal(path, undefined, { recoverOwnBook: true }); journals.push(journal); }
-    else {
-      await journal.reconcile(lookups);
-      if (restClosed && !history.includes(restRow)) goneUnrecorded = true;
-    }
-    const closes = closesOf(journal);
-    const fromHistory = closes.filter(fill => fill.intentId === null);
-    if (event === 'round' && restClosed && history.includes(restRow)) assert.equal(fromHistory.length, 1, `a listed rest not recorded by a round in ${label}`);
-    assert.ok(closes.reduce((sum, fill) => sum + fill.units!, 0) <= 0.25 + 1e-9, `more units closed than bought in ${label}`);
-    assert.ok(fromHistory.length <= 1, `two history records in ${label}`);
-    for (const fill of fromHistory) {
-      assert.ok(restClosed, `a history record while eToro still holds the rest in ${label}`);
-      assert.deepEqual([fill.units, fill.price, fill.realizedPnlCents], [0.125, 231.73, -59], label);
-    }
-    const realized = journal.realizedPnlCents();
-    // Before the rest is recorded the closed result is the bot's own close, and unknown once a round saw
-    // eToro no longer hold the rest; after, both closes, each counted once.
-    if (fromHistory.length) assert.equal(realized, -9 - 59, label);
-    else if (goneUnrecorded) assert.equal(realized, null, `a known result while the rest is unrecorded in ${label}`);
-    else assert.equal(realized, -9, label);
-  };
-  for (const event of sequence) await step(event);
-  await step('rest-listed');
-  await step('round');
-  const fromHistory = closesOf(journal).filter(fill => fill.intentId === null);
-  if (restClosed) {
-    assert.equal(fromHistory.length, 1, `eToro's close of the rest not recorded in ${label}`);
-    assert.equal(journal.realizedPnlCents(), -68, label);
-    assert.deepEqual(journal.awaitingCloseRecord(), [], label);
-  } else assert.deepEqual(fromHistory, [], label);
-  for (const item of journals) item.close();
-}
-
-test(`Formal verification (bounded, every order of ${SPLIT_DEPTH} events over ${SPLIT_STEPS.length} on Real, then the history listing and a round): after the bot's partial close, eToro's close of the rest is recorded once and no unit is counted twice`, { timeout: 900_000 }, async t => {
-  const dir = tempDir(t);
-  let run = 0;
-  const walk = async (prefix: SplitStep[]): Promise<void> => {
-    if (prefix.length === SPLIT_DEPTH) { await runSplitSequence(join(dir, `split-${run++}.sqlite`), prefix); return; }
-    for (const event of SPLIT_STEPS) await walk([...prefix, event]);
-  };
-  await walk([]);
-  assert.equal(run, SPLIT_STEPS.length ** SPLIT_DEPTH);
 });
 
 // Intent: a caller that pins a reconcile round to one connection (the IBKR paper engine) stops it as soon as the connection changes, and Demo/eToro callers, which pass no guard, are unchanged.

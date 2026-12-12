@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../sqlite.ts';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { openFeedPlanReceipts, isRestoredFeedPlan } from './feed-plan-receipts.ts';
 import { isFeedPlan } from '../planner/agents.ts';
@@ -26,6 +27,7 @@ export function openFeedScreenStore(path: ':memory:') {
 
 function openStore(path: string, effectMac: (data: string) => string | null) {
   const db = new DatabaseSync(path);
+  cacheStatements(db);
   db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS news_screens (
       generation TEXT NOT NULL, plan_id TEXT NOT NULL, plan_seq INTEGER NOT NULL, symbol TEXT NOT NULL,

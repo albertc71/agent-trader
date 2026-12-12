@@ -173,6 +173,33 @@ test('Spec instrument ids: the first id kept for a symbol is never replaced, so 
   } finally { cleanup(); }
 });
 
+// Each bar uses the last visible finished version, or the last visible forming one
+// when none has finished. Visibility depends on both the read time and the write order.
+test('Formal verification (bounded, all six orders of three AAPL revisions at every read and write cutoff): the last visible finished bar wins over forming bars', t => {
+  const time = (seconds: number) => new Date(Date.UTC(2026, 11, 4, 14, 35, seconds)).toISOString();
+  const revisions = [-1, 0, 1].map((sent, i) => ({
+    fromDate: time(-300), open: 236.8, high: 237.2, low: 236.6, close: 237 + i / 100,
+    volume: 960_000 + i, askedAt: time(sent), fetchedAt: time(i + 1),
+  }));
+  let compared = 0;
+  for (const first of revisions) for (const second of revisions) {
+    if (first === second) continue;
+    const order = [first, second, revisions.find(r => r !== first && r !== second)!];
+    const store = openMarketStore(':memory:');
+    t.after(() => store.close());
+    for (const bar of order) store.putCandles(1001, 'FiveMinutes', [bar], bar.fetchedAt, bar.askedAt);
+    for (let written = 0; written <= 3; written++) for (let elapsed = 0; elapsed <= 3; elapsed++) {
+      const at = time(elapsed);
+      const visible = order.slice(0, written).filter(bar => bar.fetchedAt <= at);
+      const expected = visible.findLast(bar => bar.askedAt >= time(0)) ?? visible.at(-1);
+      const actual = store.readThrough(written, () => store.candles(1001, 'FiveMinutes', at));
+      assert.deepEqual(actual, expected ? [expected] : []);
+      compared++;
+    }
+  }
+  assert.equal(compared, 96);
+});
+
 test('Spec replay: a candle limit returns the newest bars as they stood at the moment asked', () => {
   const { store, cleanup } = tempStore();
   try {

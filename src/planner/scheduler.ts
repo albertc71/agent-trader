@@ -64,6 +64,7 @@ function windowStarts(timeZone: string, startMinute: number, ms: number, daily =
   return starts;
 }
 
+// When a clock change repeats a window, catch up from its latest start at or before `at`.
 function lastWindowStart(at: Date, timeZone: string, startMinute: number): number | null {
   const ms = at.getTime();
   return windowStarts(timeZone, startMinute, ms).findLast(start => start <= ms && start >= ms - START_LOOKBACK_MS) ?? null;
