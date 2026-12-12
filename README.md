@@ -2,7 +2,7 @@
 
 ![agent-trader, a multi-agent trader for eToro's Demo account](docs/media/banner.png)
 
-agent-trader is an open-source, multi-agent trader for eToro, with a Windows desktop app. It trades eToro's Demo account unless it is started as a capped Real engine, described under [Real engine](#real-engine), which sends no order until it is also started armed. Before London and New York open, AI analysts write the day's plan. During the session a buy goes out only when the plan allows it, a chart condition holds in code and the Jev fast screen agrees, and then only after nine risk gates. Every order is saved to a journal before it is sent, sent at most once and checked against eToro every minute.
+agent-trader is an open-source, multi-agent trader for eToro, with a Windows desktop app. It trades eToro's Demo account unless it is started as a capped Real engine, described under [Real engine](#real-engine), which sends no order until it is also started armed. AI analysts write the day's plan in a window before London and New York open, and a plan missed in that window is caught up later in the session. During the session a buy goes out only when the plan allows it, a chart condition holds in code and the Jev fast screen agrees, and then only after nine risk gates. Every order is saved to a journal before it is sent, sent at most once and checked against eToro every minute.
 
 https://github.com/user-attachments/assets/c5d37253-f041-4afb-96ed-e48ba0e8bc19
 

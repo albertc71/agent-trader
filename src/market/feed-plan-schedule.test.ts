@@ -138,7 +138,7 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
       assert.deepEqual(plannerReads, runs ? [builtAt ?? readReturnsAt, PAST_OPEN] : [], label);
       const summaries = loopStore.events(50).map(event => event.summary);
       const count = (match: (summary: string) => boolean) => summaries.filter(match).length;
-      assert.equal(count(summary => summary === 'US planning span ended before the plan started'), runs || pause ? 0 : 1, label);
+      assert.equal(count(summary => summary === 'US plan not started: past its catch-up cutoff or last decision'), runs || pause ? 0 : 1, label);
       assert.equal(count(summary => summary.startsWith('US plan not started: planner paused')), pause ? 1 : 0, label);
       // A catch-up is named only when the plan starts after its window: every case but the in-window one.
       assert.equal(count(summary => summary.startsWith('Catching up the US plan')), runs && builtAt !== '2027-03-15T13:29:59.000Z' ? 1 : 0, label);

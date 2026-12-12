@@ -542,20 +542,22 @@ export function createTradingService(options: TradingServiceOptions) {
   // The planner's clock, or null when the plan may no longer start. Its first read, which the planner dates
   // and stamps the plan with, is the instant that was checked, so a plan is never stamped after the span it
   // started in; its later reads stay live. The pause is read here too: a kill switch, flatten or halt that
-  // came on while snapshots were built stops the model call. A catch-up is logged here, as it starts.
+  // came on while snapshots were built stops the model call. A catch-up is logged here, as it starts, but
+  // after this returns, so a slow or failing event write neither delays the start nor rejects the run.
   function plannerClock(market: 'uk' | 'us', stillDue?: EntryOf): (() => Date) | null {
     const start = nowDate();
+    const note = (summary: string) => { try { loopStore.logEvent(start.toISOString(), 'planner', null, summary); } catch { /* the event is a record, not a condition of the run */ } };
     const entry = stillDue ? stillDue(start) : null;
     if (stillDue && !entry) {
-      loopStore.logEvent(start.toISOString(), 'planner', null, `${market.toUpperCase()} planning span ended before the plan started`);
+      note(`${market.toUpperCase()} plan not started: past its catch-up cutoff or last decision`);
       return null;
     }
     const paused = aiPauseReason();
     if (paused) {
-      loopStore.logEvent(start.toISOString(), 'planner', null, `${market.toUpperCase()} plan not started: planner paused (${paused})`);
+      note(`${market.toUpperCase()} plan not started: planner paused (${paused})`);
       return null;
     }
-    if (entry?.catchUp) loopStore.logEvent(start.toISOString(), 'planner', null, `Catching up the ${market.toUpperCase()} plan: its window${entry.missed ? ` starting ${entry.missed}` : ''} was missed`);
+    if (entry?.catchUp) queueMicrotask(() => note(`Catching up the ${market.toUpperCase()} plan: its window${entry.missed ? ` starting ${entry.missed}` : ''} was missed`));
     let started = false;
     return () => {
       if (started) return nowDate();

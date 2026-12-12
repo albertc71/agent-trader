@@ -335,6 +335,31 @@ test('Spec catch-up: under a cron decision schedule a US catch-up starts while a
   assert.equal(await usRunsFrom('2026-12-09T19:59:30.000Z'), 0);
 });
 
+// Intent (the missed-plan fix, cron rule, read as the planner starts): a catch-up admitted a moment before
+// the schedule's last decision, whose snapshots finish at that decision, starts no plan, though the session
+// cutoff (20:30 London) is still ahead; admitted the same way with the fire a minute further off, it starts.
+test('Spec catch-up: under a cron decision schedule a US catch-up admitted before the last fire starts no plan when its snapshots reach that fire', async () => {
+  const usRunsFrom = async (builtAt: string) => {
+    const state = { nowMs: Date.parse('2026-12-09T19:59:30.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+    const slow = slowSnapshots(state);
+    slow.builtAt = Date.parse(builtAt);
+    let usRuns = 0;
+    const runPlanner = (async (options: { market: 'uk' | 'us' }) => { if (options.market === 'us') usRuns++; throw new Error('not saved'); }) as any;
+    let ended = 0;
+    await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state, slow.arm), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+      extra: { runPlanner, schedule: { mode: 'cron', cron: '0 20 * * 1-5', timeZone: 'Europe/London' } } }, async ({ service, plannerStore, marketStore, loopStore }) => {
+      seedScheduledPlan(plannerStore, 'uk', '2026-12-09');
+      slow.install(marketStore);
+      await service.tick();
+      await service.flush();
+      ended = loopStore.events(50).filter(event => event.summary === 'US plan not started: past its catch-up cutoff or last decision').length;
+    });
+    return { usRuns, ended };
+  };
+  assert.deepEqual(await usRunsFrom('2026-12-09T20:00:00.000Z'), { usRuns: 0, ended: 1 });
+  assert.deepEqual(await usRunsFrom('2026-12-09T19:59:45.000Z'), { usRuns: 1, ended: 0 });
+});
+
 // Intent: a window missed while the kill switch held the AI paused is planned once the pause lifts.
 test('Spec catch-up: a US window missed during a kill switch is planned once, after it is switched off', async () => {
   const state = { nowMs: Date.parse('2026-12-09T14:05:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
@@ -454,7 +479,7 @@ test('Spec schedule: a US plan is read again as the planner starts: caught up pa
       const summaries = loopStore.events(50).map(event => event.summary);
       assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt ?? null, runs ? builtAt : null, label);
       assert.deepEqual(summaries.filter(summary => summary.startsWith('Catching up the US plan')).length, catchUp ? 1 : 0, label);
-      assert.deepEqual(summaries.filter(summary => summary === 'US planning span ended before the plan started').length, !pause && !runs ? 1 : 0, label);
+      assert.deepEqual(summaries.filter(summary => summary === 'US plan not started: past its catch-up cutoff or last decision').length, !pause && !runs ? 1 : 0, label);
       assert.deepEqual(summaries.filter(summary => summary.startsWith('US plan not started: planner paused')).length, pause ? 1 : 0, label);
     });
   }
