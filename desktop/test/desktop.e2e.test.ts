@@ -672,8 +672,8 @@ test("a kept planner.json with the old 14:00 London US time is offered 09:00 New
 });
 
 // Intent: an Update the person chose is saved to planner.json and still needs a restart, so the app keeps
-// asking for that restart even when the answer cannot be kept beside planner.json, as on a full disk. A link
-// at the answer's place into a missing folder makes that one write fail; Windows needs Developer Mode to make
+// asking for that restart even when the answer cannot be kept beside planner.json. A link someone left at the
+// answer's place, here into a missing folder, makes that one write fail; Windows needs Developer Mode to make
 // such a link.
 test("a saved update whose answer cannot be kept still asks for the restart that applies it", { timeout: 120_000, skip: process.platform === "win32" && "a file link needs Developer Mode on Windows" }, async (t) => {
   const shipped = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
@@ -688,7 +688,7 @@ test("a saved update whose answer cannot be kept still asks for the restart that
   await page.click("#planner-time-update");
   await page.locator("#planner-time-restart").waitFor();
   assert.equal(await page.locator("#notice").innerText(), "Saved planner.json. Restart the engine to use it.");
-  assert.match(await page.locator("#error").innerText(), /^The answer could not be kept beside planner\.json: ENOENT/);
+  assert.match(await page.locator("#error").innerText(), /^The answer could not be kept beside planner\.json: EEXIST/);
   assert.deepEqual(JSON.parse(fs.readFileSync(planner, "utf8")), shipped);
   await page.click("#planner-time-restart");
   await idle(page);

@@ -1,7 +1,8 @@
 // The desktop app's Models screen, as the captain chose for it: planner mode and each role's provider,
 // model and effort may be changed, checked by npm start's own loaders before anything is written.
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -107,36 +108,81 @@ test('a schedule edited by hand after the offer was shown is kept when Update is
 });
 
 // Intent: an Update the person chose stands once planner.json is saved, even when its answer cannot be
-// kept beside it, as on a full disk, so the app still asks for the restart that applies it; a Keep whose
-// answer cannot be kept changed nothing, so the offer still stands. A link at the answer's place into a
-// missing folder makes that one write fail; Windows needs Developer Mode to make such a link.
+// kept beside it, so the app still asks for the restart that applies it; a Keep whose answer cannot be kept
+// changed nothing, so the offer still stands. A link someone left at the answer's place, here into a missing
+// folder, makes that one write fail, and it is left as it is; Windows needs Developer Mode to make such a link.
 test('an update whose answer cannot be kept is still saved and answered with the error, and a keep that cannot be kept stays offered', { skip: process.platform === 'win32' && 'a file link needs Developer Mode on Windows' }, t => {
   const { plannerConfigPath, shipped } = installedCopy(t, OLD);
-  symlinkSync(join(dirname(plannerConfigPath), 'missing', 'answer.json'), plannerTimeAnswerPath(plannerConfigPath));
+  const missing = join(dirname(plannerConfigPath), 'missing', 'answer.json');
+  symlinkSync(missing, plannerTimeAnswerPath(plannerConfigPath));
   const before = readFileSync(plannerConfigPath, 'utf8');
-  assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'keep'), /ENOENT/);
+  assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'keep'), /EEXIST/);
   assert.equal(readFileSync(plannerConfigPath, 'utf8'), before);
   assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true);
   const { answerError, ...saved } = answerPlannerTimeUpdate(plannerConfigPath, 'update');
   assert.deepEqual(saved, { changed: [plannerConfigPath], schedule: shipped.schedule });
-  assert.match(answerError ?? '', /ENOENT/);
+  assert.match(answerError ?? '', /EEXIST/);
   assert.deepEqual(JSON.parse(readFileSync(plannerConfigPath, 'utf8')), shipped);
   assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
+  assert.equal(readlinkSync(plannerTimeAnswerPath(plannerConfigPath)), missing);
+  assert.equal(existsSync(dirname(missing)), false);
 });
 
-// Intent: only a whole answer uses up the one-time offer. An interrupted write of a Keep, as on a full disk,
-// can leave the answer file empty or cut short; then the offer still stands, planner.json is unchanged, and
-// Keep can be answered again.
-test('an answer left empty or cut short by an interrupted write does not use up the offer, which can be answered again', t => {
-  for (const left of ['', '{"answer":"ke']) {
-    const { plannerConfigPath } = installedCopy(t, OLD);
-    const before = readFileSync(plannerConfigPath, 'utf8');
-    writeFileSync(plannerTimeAnswerPath(plannerConfigPath), left);
-    assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true, JSON.stringify(left));
-    assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'keep'), { changed: [], schedule: OLD, answerError: null }, JSON.stringify(left));
-    assert.equal(readFileSync(plannerConfigPath, 'utf8'), before, JSON.stringify(left));
-    assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false, JSON.stringify(left));
+// Intent: either answer changes only planner.json and its own answer. Another planner config given the answer's
+// name, or a link there to one, belongs to someone else and is left byte for byte: Update is still saved and
+// answered with the error, and Keep fails, changes nothing and stays offered. Windows needs Developer Mode to
+// make the link.
+test("a planner config at the answer's place, or a link there to one, is left byte for byte by either answer", t => {
+  const occupants: [string, (place: string, neighbour: string) => void][] = [['a planner config', (place, neighbour) => copyFileSync(neighbour, place)]];
+  if (process.platform !== 'win32') occupants.push(['a link to one', (place, neighbour) => symlinkSync(neighbour, place)]);
+  for (const [occupant, occupy] of occupants) {
+    for (const answer of ['keep', 'update'] as const) {
+      const label = `${occupant}, ${answer}`;
+      const { plannerConfigPath, shipped } = installedCopy(t, OLD);
+      const folder = dirname(plannerConfigPath);
+      const neighbour = join(folder, 'neighbour.json');
+      copyFileSync(new URL('planner.json', config), neighbour);
+      const place = plannerTimeAnswerPath(plannerConfigPath);
+      occupy(place, neighbour);
+      const held = readFileSync(place, 'utf8');
+      const linked = lstatSync(place).isSymbolicLink();
+      const before = readFileSync(plannerConfigPath, 'utf8');
+      assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true, label);
+      if (answer === 'keep') {
+        assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'keep'), /EEXIST/, label);
+        assert.equal(readFileSync(plannerConfigPath, 'utf8'), before, label);
+        assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true, label);
+      } else {
+        const { answerError, ...saved } = answerPlannerTimeUpdate(plannerConfigPath, 'update');
+        assert.deepEqual(saved, { changed: [plannerConfigPath], schedule: shipped.schedule }, label);
+        assert.match(answerError ?? '', /EEXIST/, label);
+      }
+      assert.equal(readFileSync(place, 'utf8'), held, label);
+      assert.equal(readFileSync(neighbour, 'utf8'), held, label);
+      assert.equal(lstatSync(place).isSymbolicLink(), linked, label);
+      assert.deepEqual(readdirSync(folder).sort(), ['llm.json', 'neighbour.json', 'planner.json', 'planner.json.time-update.json'], label);
+    }
   }
+});
+
+// Intent: only a whole answer uses up the one-time offer. A Keep whose write is refused after its file was
+// created, as on a full disk, leaves no answer and nothing else beside planner.json: the offer still stands,
+// planner.json is unchanged, and Keep can be answered again. A child process with a file size limit of zero,
+// and the signal for it ignored, has each write refused after the file is created; Windows has no such limit.
+test('a keep whose write is refused after its file was created leaves no answer, and the offer can be answered again', { skip: process.platform === 'win32' && 'Windows has no file size limit' }, t => {
+  const { plannerConfigPath } = installedCopy(t, OLD);
+  const before = readFileSync(plannerConfigPath, 'utf8');
+  const keep = [
+    `import { answerPlannerTimeUpdate } from ${JSON.stringify(new URL('./route-settings.ts', import.meta.url).href)};`,
+    `try { answerPlannerTimeUpdate(${JSON.stringify(plannerConfigPath)}, 'keep'); console.log('kept'); } catch (error) { console.log(error.code); }`,
+  ].join('\n');
+  const child = spawnSync('/bin/sh', ['-c', 'ulimit -f 0; trap "" XFSZ; exec "$0" --input-type=module -e "$1"', process.execPath, keep], { encoding: 'utf8' });
+  assert.equal(child.stdout.trim(), 'EFBIG', child.stderr);
+  assert.deepEqual(readdirSync(dirname(plannerConfigPath)).sort(), ['llm.json', 'planner.json']);
+  assert.equal(readFileSync(plannerConfigPath, 'utf8'), before);
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true);
+  assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'keep'), { changed: [], schedule: OLD, answerError: null });
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
 });
 
 // The installed app's layout: planner.json in <home>/config and each engine's data folder beside it, as

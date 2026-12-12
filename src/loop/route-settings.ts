@@ -3,7 +3,8 @@
 // time below. Risk limits and the AI spend cap live in config/risk.json, which nothing here reads or
 // writes. A save is checked with the same loaders npm start uses before any file is touched, and each
 // file is replaced whole by a rename.
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { linkSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseLlmConfig } from '../llm/config.ts';
 import { EFFORTS, PROVIDERS } from '../llm/models.ts';
@@ -117,14 +118,28 @@ const holdsOldSchedule = (planner: Record<string, any>) => {
     && Object.entries(OLD_PLANNER_SCHEDULE).every(([key, value]) => schedule[key] === value);
 };
 
-// Only a whole answer counts: a file left empty or cut short by an interrupted write, or one that cannot be
-// read, holds none, so the offer stands and can be answered again.
+// Only a whole answer counts. Anything else at the answer's place, such as another planner config given that
+// name or a file that cannot be read, holds none, so the offer stands; keepAnswer never writes over it.
 function answered(answerPath: string): boolean {
   try {
     const kept = JSON.parse(readFileSync(answerPath, 'utf8')) as { answer?: unknown } | null;
     return kept?.answer === 'update' || kept?.answer === 'keep';
   } catch {
     return false;
+  }
+}
+
+// The answer is written whole to a file of its own and only then linked in at its place. A link is never made
+// over anything already there and never follows a link found there, so a file or link someone else keeps at
+// that place is left as it is, and a write that fails or is cut short leaves no answer, so the offer can be
+// answered again.
+function keepAnswer(answerPath: string, answer: PlannerTimeAnswer): void {
+  const written = `${answerPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(written, `${JSON.stringify({ answer, at: new Date().toISOString() })}\n`, { flag: 'wx' });
+    linkSync(written, answerPath);
+  } finally {
+    rmSync(written, { force: true });
   }
 }
 
@@ -159,8 +174,7 @@ export function answerPlannerTimeUpdate(plannerConfigPath: string, answer: Plann
   // again anyway, since the schedule no longer matches. A keep whose answer cannot be kept changed nothing
   // and fails, so the offer stands.
   try {
-    mkdirSync(dirname(answerPath), { recursive: true });
-    writeFileSync(answerPath, `${JSON.stringify({ answer, at: new Date().toISOString() })}\n`);
+    keepAnswer(answerPath, answer);
   } catch (error) {
     if (answer === 'keep') throw error;
     return { changed, schedule, answerError: error instanceof Error ? error.message : String(error) };
