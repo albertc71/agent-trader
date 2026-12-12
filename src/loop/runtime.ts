@@ -346,10 +346,10 @@ export async function createRuntime(options: RuntimeOptions) {
 
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>;
 
-// The files by which a test holds a recorded run's eToro portfolio answer, in the run's own data folder,
-// which a recorded run never shares with a live one: while `hold` exists every portfolio read waits, and
-// the first read held creates `waiting`. Reconcile rounds read the portfolio as ticks do, so `waiting`
-// says that some read is held, not which.
+// The files by which a test holds a recorded run's eToro portfolio answer, in the data folder the run is
+// started with, which the desktop journey makes in its own scratch folder: while `hold` exists every
+// portfolio read waits, and the first read held creates `waiting`. Reconcile rounds read the portfolio as
+// ticks do, so `waiting` says that some read is held, not which.
 export function portfolioHoldFiles(dataDir: string) {
   return { hold: join(dataDir, 'portfolio-hold'), waiting: join(dataDir, 'portfolio-hold.waiting') };
 }
