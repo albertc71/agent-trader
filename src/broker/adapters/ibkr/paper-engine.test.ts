@@ -601,3 +601,23 @@ test('Approved offline paper plan: a stop that sold part of the lot and a sale o
   assert.deepEqual(saved(), exits, 'a second tick records nothing again');
   assert.equal(journal.unresolved().length, 0);
 });
+
+// Intent: finding "paper-session-epoch" - a round pinned to a connection that has ended starts no Gateway call and writes nothing to the journal or the lot ledger.
+test('Approved offline paper plan: a reconcile or settle round pinned to an expired token starts no Gateway call and leaves the saved rows untouched', async t => {
+  const { engine, state, calls, placed, disconnect, managedAccounts } = ready(t, { summary: SUMMARY });
+  assert.equal((await engine.buy(ibkrInputs().proposal, BUY_CONTEXT())).admitted, true);
+  const parent = placed[0].orders[0];
+  state.statuses = [{ orderId: parent.orderId, permId: 7100, status: 'Filled', filled: parent.totalQuantity, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY }];
+  state.executions = [{ execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: parent.totalQuantity, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' }];
+  const journal = engine.standIn!.journal;
+  const saved = () => JSON.stringify([journal.unresolved().map(item => [item.state, item.lookups, item.detail]), engine.standIn!.lots.bindings(), engine.standIn!.lots.trustedExecutions()]);
+  const before = saved(), callsBefore = calls.length;
+  const stale = engine.session.begin();
+  disconnect();
+  managedAccounts(ACCOUNT);
+  await assert.rejects(() => engine.reconcile(stale), /changed|not current|ended/i);
+  await assert.rejects(() => engine.settle(stale), /changed|not current|ended/i);
+  assert.equal(calls.length, callsBefore, 'no Gateway call started on the old token');
+  assert.equal(saved(), before, 'no row was written on the old token');
+  assert.equal(await engine.reconcile(), 1, 'the same round on a current token settles');
+});

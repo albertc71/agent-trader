@@ -628,7 +628,7 @@ test('Approved offline paper plan: a cancel names the client it is for, so the s
 });
 
 // Intent: finding "paper-session-epoch" - a request whose connection ended starts no further Gateway call and writes no binding.
-test('Approved offline paper plan: a request whose connection ended starts no later Gateway call and binds nothing', async () => {
+test('Approved offline paper plan: a request whose connection ended during a read uses none of its answers and binds nothing', async () => {
   let armed = false, fired = false;
   const t = build({ afterCall: call => { if (armed && !fired && call === 'openOrderStatuses') { fired = true; t.disconnect(); t.managedAccounts(ACCOUNT); } } });
   t.managedAccounts(ACCOUNT);
@@ -638,7 +638,7 @@ test('Approved offline paper plan: a request whose connection ended starts no la
   const before = t.calls.length;
   armed = true;
   await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /connection changed|changed during/);
-  assert.ok(!t.calls.slice(before).includes('completedOrders'), 'the next read never started on the new connection');
+  assert.ok(!t.calls.slice(before).includes('completedOrders'), 'no later read of that request was used');
   assert.deepEqual(t.ledger.bindings(), [], 'nothing was bound from the old connection');
 });
 
