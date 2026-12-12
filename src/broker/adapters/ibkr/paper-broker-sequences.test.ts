@@ -29,6 +29,8 @@ const execution = (orderId: number, side: 'BOT' | 'SLD', shares: number): IbExec
 // while the connection is confirmed, at most once per lot, and never for more than the lot holds, counting
 // a stop fill Gateway has reported even when its execution is not listed yet. This is bounded testing of
 // serial event sequences against a stand-in, not a model check of every interleaving of concurrent steps.
+// Bounded sequences were chosen over a written event-order spec because the rule lives in the real broker, ledger and
+// stand-in dispatch together, and a spec of them would restate the code; each guard has a break that fails it.
 function run(sequence: readonly Event[]) {
   const folder = mkdtempSync(join(tmpdir(), 'ibkr-sequence-'));
   const file = join(folder, 'lots.sqlite');

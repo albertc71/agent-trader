@@ -291,8 +291,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       const members = [opened, ...guards];
       expectation = { lot: {
         units: lot.remaining,
-        orders: ended.map(({ item, status }) => ({ clientId: item.clientId, orderId: item.orderId, permId: status!.permId, filled: status!.filled })),
-        executions: after.trusted.filter(item => members.some(entry => entry.clientId === item.clientId && entry.orderId === item.orderId)).map(item => ({ execId: item.execId, clientId: item.clientId, orderId: item.orderId, side: item.side, shares: item.shares })),
+        orders: ended.map(({ item, status }) => ({ clientId: item.clientId, orderId: item.orderId, permId: status!.permId, filled: status!.filled, conId, account: session.account, action: item.side === 'BOT' ? 'BUY' as const : 'SELL' as const })),
+        executions: after.trusted.filter(item => members.some(entry => entry.clientId === item.clientId && entry.orderId === item.orderId)),
       } };
     } catch (error) { ledger.releaseSale(opened.lotId); throw error; }
     const lotUnits = sale.units;

@@ -2,6 +2,8 @@
 // events (documented at interactivebrokers.github.io/tws-api). A stand-in implements it for offline
 // checks; stoqey-gateway.ts implements it over @stoqey/ib. Nothing here connects to anything.
 
+import type { RecordedExecution } from './execution-reconciliation.ts';
+
 export type IbSide = 'BUY' | 'SELL';
 
 export interface IbContract { conId: number; symbol: string; currency: string; exchange: string }
@@ -29,10 +31,12 @@ export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitte
 // What a sale of a lot was sized from: the lot's orders as the caller corroborated them (the protective ones
 // have to still be ended, every one still carrying the fill count that was checked) and the validated
 // executions behind the units, trusted ones that Gateway no longer lists included.
+// What the caller corroborated about the lot it sized a sale to: each order's full identity and fill count, and the
+// validated executions (full rows, trusted ones Gateway no longer lists included) behind the units.
 export interface IbPlaceExpectation {
   lot: {
-    orders: readonly { clientId: number; orderId: number; permId: number; filled: number }[];
-    executions: readonly { execId: string; clientId: number; orderId: number; side: 'BOT' | 'SLD'; shares: number }[];
+    orders: readonly { clientId: number; orderId: number; permId: number; filled: number; conId: number; account: string; action: IbSide }[];
+    executions: readonly RecordedExecution[];
     units: number;
   };
 }

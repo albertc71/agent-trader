@@ -821,7 +821,7 @@ test('Approved offline paper plan: a direct cancel is refused at dispatch when a
 test('Approved offline paper plan: a protective order that works again, or reports a fill no execution shows, stops the sale at dispatch', async () => {
   for (const [name, change, message] of [
     ['working again', (row: IbOrderStatus) => ({ ...row, status: 'Submitted' as const }), /working again/],
-    ['fill without an execution', (row: IbOrderStatus) => ({ ...row, status: 'Cancelled' as const, filled: 1, remaining: 3 }), /another fill/],
+    ['fill without an execution', (row: IbOrderStatus) => ({ ...row, status: 'Cancelled' as const, filled: 1, remaining: 3 }), /another identity or fill/],
   ] as const) {
     let reads = 0;
     let t: Awaited<ReturnType<typeof heldLot>>;
@@ -841,10 +841,15 @@ test('Approved offline paper plan: a protective order that works again, or repor
 test('Approved offline paper plan: a late contradictory row or execution for the lot stops the sale at dispatch, wherever it sits in the answer', async () => {
   const cases: [string, (t: Awaited<ReturnType<typeof heldLot>>) => void, RegExp][] = [
     ['a working row after the cancelled child', t => { t.state.completed = [...t.state.completed, completedRow({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 })]; }, /working again/],
-    ['a filled row after the cancelled child', t => { t.state.completed = [...t.state.completed, completedRow({ orderId: 101, permId: 7101, status: 'Cancelled', filled: 1, remaining: 3 })]; }, /another fill/],
+    ['a filled row after the cancelled child', t => { t.state.completed = [...t.state.completed, completedRow({ orderId: 101, permId: 7101, status: 'Cancelled', filled: 1, remaining: 3 })]; }, /another identity or fill/],
     ['the buy working again', t => { t.state.statuses = t.state.statuses.map(item => item.orderId === 100 ? { ...item, status: 'Submitted' as const } : item); }, /working again/],
-    ['another order row under the number of the stop', t => { t.state.statuses = [...t.state.statuses, status({ orderId: 101, permId: 9101, status: 'Cancelled', filled: 0, remaining: 4 })]; }, /another fill/],
+    ['another order row under the number of the stop', t => { t.state.statuses = [...t.state.statuses, status({ orderId: 101, permId: 9101, status: 'Cancelled', filled: 0, remaining: 4 })]; }, /another identity or fill/],
     ['an execution id re-attributed to the stop with the same shares', t => { t.state.executions = t.state.executions.map(item => ({ ...item, orderId: 101, permId: 7101 })); }, /differs from the one checked/],
+    ['a terminal row for the stop with the same permanent id and fill under another account', t => { t.state.completed = [...t.state.completed, completedRow({ orderId: 101, permId: 7101, status: 'Cancelled', filled: 0, remaining: 4, account: 'DU7654321' })]; }, /another identity or fill/],
+    ['a terminal row for the stop with the same permanent id and fill under another contract', t => { t.state.completed = [...t.state.completed, completedRow({ orderId: 101, permId: 7101, status: 'Cancelled', filled: 0, remaining: 4, conId: 1 })]; }, /another identity or fill/],
+    ['the validated execution reported again under another permanent id with the same shares', t => { t.state.executions = t.state.executions.map(item => ({ ...item, permId: 7999 })); }, /differs from the one checked/],
+    ['the validated execution reported again with another price', t => { t.state.executions = t.state.executions.map(item => ({ ...item, price: 240 })); }, /differs from the one checked/],
+    ['the validated execution reported again with another time', t => { t.state.executions = t.state.executions.map(item => ({ ...item, at: '2026-12-09T15:00:09Z' })); }, /differs from the one checked/],
     ['a new execution naming the permanent id of the stop under another order', t => { t.state.executions = [...t.state.executions, exec({ execId: '0000e0d5.65a19999.01.01', orderId: 555, permId: 7101, side: 'SLD', shares: 1 })]; }, /differs from the one checked/],
   ];
   for (const [name, change, message] of cases) {
@@ -855,6 +860,26 @@ test('Approved offline paper plan: a late contradictory row or execution for the
     await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), error => error instanceof NotSentError && message.test(error.message), name);
     assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 0, name);
   }
+});
+
+// the same corroboration applies to every row for the order being cancelled, not only the first, and a pending fee is no change.
+test('Approved offline paper plan: a cancel is refused when any row for the number carries another identity, and a fee still pending is not one', async () => {
+  for (const [name, change] of [
+    ['a row under the permanent id for another account', (t: Awaited<ReturnType<typeof heldLot>>) => { t.state.completed = [completedRow({ orderId: 101, permId: 7101, status: 'Cancelled', filled: 0, remaining: 4, account: 'DU7654321' })]; }],
+    ['a row under the permanent id for another contract', (t: Awaited<ReturnType<typeof heldLot>>) => { t.state.completed = [completedRow({ orderId: 101, permId: 7101, status: 'Cancelled', filled: 0, remaining: 4, conId: 1 })]; }],
+    ['a row of another client under the permanent id', (t: Awaited<ReturnType<typeof heldLot>>) => { t.state.statuses = [...t.state.statuses, status({ orderId: 101, permId: 7101, clientId: 9, status: 'Cancelled', filled: 0, remaining: 4 })]; }],
+  ] as const) {
+    let armed = false;
+    let t: Awaited<ReturnType<typeof heldLot>>;
+    t = await heldLot({ afterCall: call => { if (armed && call === 'completedOrders') { armed = false; change(t); } } });
+    armed = true;
+    await assert.rejects(() => t.broker.cancel(101, 'r'), error => error instanceof NotSentError, name);
+    assert.deepEqual(t.cancelled, [], name);
+  }
+  const control = await heldLot();
+  control.state.executions = control.state.executions.map(item => ({ ...item, commission: null, commissionCurrency: null }));
+  await control.broker.close(100, order.instrument, 'c');
+  assert.equal(control.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 1, 'a fee not reported again is no change');
 });
 
 // a whole answer that the replay refuses leaves no binding and no trusted fill behind.
@@ -877,6 +902,35 @@ test('Approved offline paper plan: an execution of a new order that the lot repl
     t.reconcile();
     assert.equal(t.ledger.bindings().length, 3, `${name}: the sound answer binds the order and both children`);
   }
+});
+
+// the same refusal the append would give is given before anything is bound, whether the answer carries executions or not.
+test('Approved offline paper plan: an answer the ledger would refuse binds nothing, an order-only one and one with a fill whose fee is pending included', async () => {
+  const rows = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+  for (const [name, statuses, executions, message] of [
+    ['a fractional permanent id with no executions', [status({ permId: 7100.5 }), ...rows.slice(1)], [], /Invalid recorded order binding/],
+    ['a zero permanent id counts as not named', rows.map(item => item.orderId === 100 ? { ...item, permId: 0 } : item), [], null],
+    ['a new fill whose fee is pending', rows, [exec({ commission: null, commissionCurrency: null })], /lacks trusted baseline/],
+  ] as const) {
+    const t = build();
+    t.managedAccounts(ACCOUNT);
+    await t.broker.open(order, 'a');
+    t.state.statuses = [...statuses];
+    t.state.executions = [...executions];
+    if (message) assert.throws(() => t.reconcile(), message, name);
+    else t.reconcile();
+    assert.equal(t.ledger.bindings().length, message ? 0 : 2, name);
+    assert.equal(t.ledger.trustedExecutions().length, 0, name);
+  }
+  const t = build();
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = rows;
+  t.state.executions = [exec({ commission: null, commissionCurrency: null })];
+  assert.throws(() => t.reconcile(), /lacks trusted baseline/);
+  t.state.executions = [exec({})];
+  t.reconcile();
+  assert.deepEqual([t.ledger.bindings().length, t.ledger.trustedExecutions().length], [3, 1], 'the fee arriving settles it');
 });
 
 // a filled sale whose fill cannot be valued is not a settled close: the journal asks again until it can.

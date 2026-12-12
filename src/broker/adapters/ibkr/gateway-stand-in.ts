@@ -1,5 +1,7 @@
 import { NotSentError } from '../../errors.ts';
-import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPriceIncrement, IbQuote, IbWhatIf } from './gateway.ts';
+import { executionIdentity, sameEconomics } from './execution-reconciliation.ts';
+import { toRecorded } from './own-orders.ts';
+import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPriceIncrement, IbQuote, IbSide, IbWhatIf } from './gateway.ts';
 
 // Marks a Gateway that answers from a script and opens no socket. Only such a gateway may be given
 // simulated writes or the verified-protection setting: a real connection stays read-only until a paper
@@ -33,6 +35,11 @@ export function createGatewayStandIn(script: {
   let onAccounts: (list: string) => void = () => {};
   const contracts = script.contracts ?? [];
   const note = <T>(call: string, value: T): T => { calls.push(call); queueMicrotask(() => script.afterCall?.(call)); return value; };
+  // Every row that names an order, open or completed: by its client and number, or by its permanent id. A row that
+  // names it carries the whole identity the caller checked, or it is a conflict; the first row does not stand for the rest.
+  const namedRows = (order: { clientId?: number; orderId: number; permId: number }) => [...state.statuses, ...state.completed].filter(item => (!item.completed && item.clientId === order.clientId && item.orderId === order.orderId) || item.permId === order.permId);
+  const isTheOrder = (row: IbOrderStatus, order: { clientId?: number; orderId: number; permId: number; conId: number; account: string; action: IbSide }) =>
+    row.permId === order.permId && row.conId === order.conId && row.account === order.account && row.action === order.action && (row.completed || (row.clientId === order.clientId && row.orderId === order.orderId));
   const gateway: IbGateway = {
     async nextOrderId() { const id = state.nextId; state.nextId += 3; return note('nextOrderId', id); },
     async managedAccounts() { return note('managedAccounts', ''); },
@@ -56,15 +63,18 @@ export function createGatewayStandIn(script: {
         const stale = (why: string): never => { calls.push('place-refused'); throw new NotSentError(`The lot changed after the sale was sized: ${why}`); };
         const ended = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'];
         for (const order of expect.lot.orders) {
-          const rows = [...state.statuses, ...state.completed].filter(item => (item.clientId === order.clientId && item.orderId === order.orderId) || item.permId === order.permId);
-          if (rows.length === 0 || rows.some(row => row.permId !== order.permId || row.filled !== order.filled)) stale('an order of the lot reports another fill');
+          const rows = namedRows(order);
+          if (rows.length === 0 || rows.some(row => !isTheOrder(row, order) || row.filled !== order.filled)) stale('an order of the lot reports another identity or fill');
           if (rows.some(row => !ended.includes(row.status))) stale('an order of the lot is working again');
         }
+        // A listed execution is compared as a whole with the validated one under its id (identity and economics, a
+        // pending fee excepted); one of the lot that was not validated is a change too.
         const checked = new Map(expect.lot.executions.map(item => [item.execId, item]));
         const ofLot = (item: IbExecution) => expect.lot.orders.some(order => (order.clientId === item.clientId && order.orderId === item.orderId) || order.permId === item.permId);
         for (const item of state.executions) {
           const known = checked.get(item.execId);
-          if (known ? known.clientId !== item.clientId || known.orderId !== item.orderId || known.side !== item.side || known.shares !== item.shares : ofLot(item)) stale('an execution of the lot differs from the one checked');
+          const seen = toRecorded(item);
+          if (known ? executionIdentity(known) !== executionIdentity(seen) || !sameEconomics(known, seen) : ofLot(item)) stale('an execution of the lot differs from the one checked');
         }
         const left = expect.lot.executions.reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
         if (left !== expect.lot.units) stale('the lot holds other units');
@@ -76,9 +86,12 @@ export function createGatewayStandIn(script: {
     // A cancel moves the order to Cancelled the way Gateway reports it, unless the check scripted otherwise.
     async cancel(orderId, clientId, expect) {
       const status = state.statuses.find(item => item.orderId === orderId && item.clientId === clientId);
-      if (expect && (!status || status.permId !== expect.permId || status.conId !== expect.conId || status.account !== expect.account || status.action !== expect.action)) {
-        calls.push('cancel-refused');
-        throw new NotSentError('The order now carrying that number is not the one that was checked');
+      if (expect) {
+        const rows = namedRows({ clientId, orderId, permId: expect.permId });
+        if (!status || rows.some(row => !isTheOrder(row, { clientId, orderId, ...expect }))) {
+          calls.push('cancel-refused');
+          throw new NotSentError('The order now carrying that number is not the one that was checked');
+        }
       }
       cancelled.push(orderId);
       if (status && status.status !== 'Filled') status.status = 'Cancelled';

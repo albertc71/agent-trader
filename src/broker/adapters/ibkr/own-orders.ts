@@ -131,15 +131,16 @@ export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatu
     if (binding && (item.permId !== binding.permId || item.contractId !== binding.contractId || item.side !== binding.side || item.account !== binding.account)) throw new Error('IBKR execution contradicts the identity of the order it belongs to');
     if (!binding && prospective.some(entry => entry.permId === item.permId)) throw new Error('IBKR execution claims the permanent id of another order');
   }
-  // The whole answer is replayed as it would stand once kept, economics included, so a price, time, fee or
-  // size that the replay refuses leaves no binding behind. A row not trusted yet counts as its own baseline,
-  // since only a disagreement with an earlier trusted row or with the bindings is what is being looked for.
+  // The whole answer is replayed exactly as the append that follows will see it: the bindings as they would stand,
+  // the rows that append would store (the same filter), and everything reported, so a refusal the append would give
+  // is given here, before any binding is written, whether or not the answer carries executions.
   const account = intents[0]?.account;
-  if (account && reported.length > 0) {
+  if (account) {
     const trusted = ledger.trustedExecutions();
     const known = new Set(trusted.map(item => item.execId));
     const present = new Set(reported.map(item => item.execId));
-    projectRecordedLots(account, prospective, [...reported, ...trusted.filter(item => !present.has(item.execId))], [...trusted, ...reported.filter(item => !known.has(item.execId))]);
+    const storable = storableOwn(reported, new Set(prospective.map(item => `${item.clientId}:${item.orderId}`))).filter(item => !known.has(item.execId));
+    projectRecordedLots(account, prospective, [...reported, ...trusted.filter(item => !present.has(item.execId))], [...trusted, ...storable]);
   }
   for (const binding of pending) ledger.bind(binding);
 }
@@ -164,11 +165,14 @@ export function checkAgainstTrusted(account: string, executions: readonly IbExec
 export function reconcileOwn(account: string, executions: readonly IbExecution[], ledger: LotLedger): number {
   const reported = validatedExecutions(executions).map(toRecorded);
   checkSizes(ledger, reported);
-  // Only a bound pair is trusted: an execution of an intended order with no permanent id yet stays untrusted
-  // and keeps blocking reads, rather than entering the ledger without a corroborated identity.
-  const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
-  // An execution whose commission has not been reported stays untrusted until it has, so what is stored is final.
-  return ledger.appendTrusted(account, reported, reported.filter(item => bound.has(`${item.clientId}:${item.orderId}`) && item.commission !== null && item.commission !== undefined && Number.isFinite(item.price) && !!item.commissionCurrency));
+  return ledger.appendTrusted(account, reported, storableOwn(reported, new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`))));
+}
+
+// What of Gateway's answer the ledger may store as trusted: only a bound pair is trusted (an execution of an
+// intended order with no permanent id yet stays untrusted and keeps blocking reads), and only once its commission
+// is reported, so what is stored is final. The commit and the check before any binding share this one filter.
+function storableOwn(reported: readonly RecordedExecution[], bound: ReadonlySet<string>): RecordedExecution[] {
+  return reported.filter(item => bound.has(`${item.clientId}:${item.orderId}`) && item.commission !== null && item.commission !== undefined && Number.isFinite(item.price) && !!item.commissionCurrency);
 }
 
 // Gateway's time for an execution as an ISO string, or null when it names no zone this engine can read.
