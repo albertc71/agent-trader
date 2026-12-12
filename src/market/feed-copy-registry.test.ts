@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openFeedCopyRegistry } from './feed-copy-registry.ts';
 import { acquireEngineLock } from '../loop/engine-lock.ts';
+import { watchdogFiles } from '../watchdog/local.ts';
 
 test('approved licensed-feed plan: purge registered generated copies without deleting execution state', () => {
   const dir = mkdtempSync(join(tmpdir(), 'feed-purge-'));
@@ -45,5 +46,26 @@ test('approved licensed-feed plan: purge registered generated copies without del
     assert.deepEqual(registry.list(), []);
     registry.purge();
     assert.throws(() => registry.register('../risk.sqlite'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Intent: the engine watchdog keeps its log and its restarts of the past hour in the engine's data folder,
+// and the desktop app keeps a HALT it owes there across closing the app; none stops the purge, and the
+// purge leaves them.
+test('the watchdog\'s log and restart record and a HALT the desktop app owes do not stop the purge', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'feed-purge-'));
+  try {
+    const registry = openFeedCopyRegistry(dir);
+    const copy = registry.register('output/run.txt');
+    writeFileSync(copy, 'generated');
+    const files = watchdogFiles(dir);
+    files.log('No heartbeat for 120 s: force-stopping the engine to start it again.');
+    files.keepRestarts([120_000]);
+    writeFileSync(files.haltOwedPath, 'HALT pressed at 2026-12-07T14:45:00.000Z; no engine has confirmed it yet.\n');
+    registry.purge();
+    assert.equal(existsSync(copy), false);
+    assert.equal(existsSync(files.logPath), true);
+    assert.equal(existsSync(files.restartsPath), true);
+    assert.equal(existsSync(files.haltOwedPath), true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

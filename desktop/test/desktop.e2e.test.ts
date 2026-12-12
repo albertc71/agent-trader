@@ -879,6 +879,32 @@ test("an empty or bare order cap stops the engine from starting", { timeout: 120
   }
 });
 
+// The approved plan's engine watchdog starts the app's engine again only after its heartbeat is missing
+// for two minutes; until then a crashed engine stays down, the panel's polling starts nothing, and the
+// error banner's Restart engine, a person's start, starts it at once.
+test("a crashed engine is started again by Restart engine, not by the panel's polling", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const run = recordedRun(root);
+  const { page } = await launch(t, root, run.args);
+  const first = (await state(page)).engine.pid;
+  process.kill(first, "SIGKILL");
+  await page.locator("#engine-error").waitFor();
+  assert.match(await page.locator("#engine-error").innerText(), /The agent-trader engine is stopped\. Restart engine starts it\./);
+  // Three polls later the engine is still down: the lock's process number is still the killed engine's,
+  // which a new engine would have replaced.
+  await new Promise((resolve) => setTimeout(resolve, 6_500));
+  assert.equal(Number(fs.readFileSync(path.join(run.data, "engine.lock.pid"), "utf8")), first);
+  assert.equal(alive(first), false);
+  assert.equal(await page.locator("#engine-error").isVisible(), true);
+
+  await page.locator("#engine-error").getByRole("button", { name: "Restart engine" }).click();
+  await page.locator("#engine-error").waitFor({ state: "detached" });
+  const second = (await state(page)).engine.pid;
+  assert.notEqual(second, first);
+  const log = fs.readFileSync(path.join(run.data, "watchdog.log"), "utf8");
+  assert.equal(log.match(/Watching the engine a person started on 2026-12-07/g)?.length, 2, log);
+});
+
 // A restart waits for the tick in flight before the old engine closes; HALT pressed in that wait is not
 // lost, and the restarted engine starts halted (the approved plan's one-click HALT).
 test("HALT pressed while a restart waits for a tick leaves the restarted engine halted", { timeout: 120_000 }, async (t) => {

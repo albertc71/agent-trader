@@ -4,9 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { app, BrowserWindow, ipcMain, nativeTheme, session, utilityProcess } from "electron";
+import { performance } from "node:perf_hooks";
+import { app, BrowserWindow, ipcMain, nativeTheme, Notification, session, utilityProcess } from "electron";
 import { createRequests, type EngineProcess } from "./requests.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
+import { inEngineSession, londonDay, notifyRestart, restartNotice, watchdogFiles } from "../../src/watchdog/local.ts";
+import { CHECK_EVERY_MS } from "../../src/watchdog/supervisor.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
@@ -76,10 +79,57 @@ if (typeof values.fixtures === "string" && engineArgs[3] === liveData) {
 
 let window: BrowserWindow | null = null;
 
+// The engine watchdog keeps its log and switches HALT on in the engine's data folder.
+const watchdogStore = watchdogFiles(engineArgs[3]);
+const watchdogLog = (line: string) => {
+  try {
+    watchdogStore.log(line);
+  } catch (error) {
+    console.error(`${watchdogStore.logPath} cannot be written: ${error instanceof Error ? error.message : String(error)}`);
+  }
+};
 const requests = createRequests({
-  fork: () => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), engineArgs, { serviceName: "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
+  fork: (halt) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), halt ? [...engineArgs, "--halt-on-start"] : engineArgs, { serviceName: "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
   quit: () => app.quit(),
+  haltOwedPath: watchdogStore.haltOwedPath,
+  watchdog: {
+    monotonic: () => performance.now(),
+    londonDay,
+    inSession: inEngineSession,
+    log: watchdogLog,
+    halt: (reason) => watchdogStore.halt(reason),
+    keptRestarts: () => watchdogStore.keptRestarts(),
+    keepRestarts: (ago) => watchdogStore.keepRestarts(ago),
+    alert(label, restart, halted) {
+      // Windows shows a notification only for an app id a Start menu shortcut registers. The installer
+      // registers the packaged app's; run from the repository, the app has none, so its notification is
+      // npm start's, shown under Windows PowerShell's registered id.
+      if (process.platform === "win32" && !app.isPackaged) {
+        notifyRestart(restartNotice(label, restart, halted), watchdogLog);
+        return;
+      }
+      if (!Notification.isSupported()) {
+        watchdogLog("This computer shows no notifications; the restart goes ahead without one.");
+        return;
+      }
+      const notification = new Notification({ ...restartNotice(label, restart, halted), urgency: "critical" });
+      notification.on("failed", (_event, error) => watchdogLog(`The restart notification failed: ${error}`));
+      notification.show();
+    },
+    forceKill(child) {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(child.pid, "SIGKILL");
+      } catch (error) {
+        // Already gone between the check and the kill.
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    },
+  },
 });
+setInterval(() => {
+  requests.check().catch((error: unknown) => watchdogLog(`The watchdog check failed: ${error instanceof Error ? error.message : String(error)}`));
+}, CHECK_EVERY_MS).unref();
 
 function isFromPanel(event: Electron.IpcMainInvokeEvent): boolean {
   const frame = event.senderFrame;
@@ -117,6 +167,9 @@ function createWindow(): void {
   window.on("closed", () => { window = null; });
   void window.loadURL(panelUrl);
 }
+
+// The installer's Start menu shortcut carries this app id, which Windows needs to show the app's notifications.
+if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId("dev.agent-trader.desktop");
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {

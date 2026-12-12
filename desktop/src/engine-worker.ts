@@ -11,6 +11,7 @@ import { createDashboardServer } from "../../src/loop/dashboard.ts";
 import { waitAtRestartGate } from "./restart-gate.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
+import { beatEvery, type EngineMessage } from "../../src/watchdog/messages.ts";
 
 type Message = { id: number; name: string; input: unknown };
 
@@ -27,6 +28,8 @@ const { values } = parseArgs({
     "max-order-cents": { type: "string" },
     fixtures: { type: "string" },
     "arm-real-orders": { type: "boolean" },
+    // A HALT pressed that no engine confirmed, such as one an ended engine never answered.
+    "halt-on-start": { type: "boolean" },
   },
 });
 const environment = parseEnvironment(values.env);
@@ -55,10 +58,14 @@ let restarting: Promise<void> | null = null;
 // The engine being closed; its stores stay open until the work it has in flight finishes.
 let closingRuntime: Runtime | null = null;
 // HALT pressed while no engine was up; the next engine turns its switch on before its loop starts.
-let haltOnStart = false;
+let haltOnStart = values["halt-on-start"] === true;
 // The Real engine's first orders are approved on its local dashboard, which checks each answer's
 // Origin, CSRF token and single-use approval token; the panel only links to it.
 let approvals: { url: string; close(): Promise<void> } | null = null;
+// The engine's clock, the recording's on recorded answers, which the heartbeat carries to the watchdog in
+// the main process; it stays the last engine's while a restart has none running.
+let clock: () => number = Date.now;
+const tell = (message: EngineMessage) => process.parentPort.postMessage(message);
 
 async function serveApprovals(next: Runtime): Promise<void> {
   if (environment !== "real") return;
@@ -71,19 +78,27 @@ function boot(): Promise<void> {
   starting ??= (async () => {
     try {
       const next = await createRuntime(options);
+      // An engine that cannot serve its approvals or turn on a HALT it owes does not start, and lets its
+      // stores, lock and approval port go, so Restart engine can start one.
       try {
         await serveApprovals(next);
+        if (haltOnStart) next.service.setKillSwitch(true, "desktop");
       } catch (error) {
-        await next.close();
+        const served = approvals;
+        approvals = null;
+        try {
+          await served?.close();
+        } finally {
+          await next.close();
+        }
         throw error;
       }
+      haltOnStart = false;
       runtime = next;
+      clock = next.now;
       refused = null;
       startedAt = new Date().toISOString();
-      if (haltOnStart) {
-        runtime.service.setKillSwitch(true, "desktop");
-        haltOnStart = false;
-      }
+      tell({ type: "ready", at: clock(), dataDir: path.resolve(dataDir), label: ENVIRONMENT_DEFAULTS[environment].label });
       // The loop runs on its own timers once its first reconcile and tick finish; requests answer meanwhile.
       runtime.service.start().catch((error: unknown) => { refused = error instanceof Error ? error.message : String(error) });
     } catch (error) {
@@ -262,6 +277,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   },
 };
 
+beatEvery(tell, () => clock());
 void boot();
 
 // Requests are awaited so a slow tick does not hold the others, such as HALT.
