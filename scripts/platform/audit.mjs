@@ -1,12 +1,26 @@
 import { createInterface } from 'node:readline';
 
 // Observe the whole process tree, independently of whether an npm script catches a denial.
-// Discard each trace line immediately. Only fixed reason codes leave the supervisor.
+// Keep only incomplete listener calls until their results arrive. Only fixed reason codes leave the supervisor.
 export async function audit(stream, port) {
   let started = false, witnessed = false, violation;
   const endpoints = new Set();
   const dynamic = new Set();
-  for await (const line of createInterface({ input: stream })) {
+  const pending = new Map();
+  for await (let line of createInterface({ input: stream })) {
+    // strace interleaves threads even when they use identical descriptor numbers.
+    const split = line.match(/^(?:\[pid\s+(\d+)\]\s+)?(?:(bind|getsockname)\(.*<unfinished \.\.\.>$|<\.\.\. (bind|getsockname) resumed>)/);
+    if (split) {
+      const [, tid, begin, end] = split;
+      const key = `${tid}:${begin ?? end}`;
+      if (begin) {
+        pending.set(key, line.slice(0, -'<unfinished ...>'.length));
+        continue;
+      }
+      if (!pending.has(key)) continue;
+      line = pending.get(key) + line.slice(split[0].length);
+      pending.delete(key);
+    }
     const command = line.match(/execve(?:at)?\((?:[A-Z_0-9-]+, )?"([^"\n]*)"/u)?.[1];
     if (command === '/usr/bin/node' && line.includes('"scripts/platform/worker.mjs"') && / = 0$/.test(line)) started = true;
     if (command && /(?:^|\/)(?:codex|claude|agy|antigravity|grok|secret-tool|keyctl|kwallet-query|pass|git-credential[^/]*)$/i.test(command)) {
