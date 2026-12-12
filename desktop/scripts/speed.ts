@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -199,28 +199,43 @@ async function measure() {
   }
 }
 
-async function stopXvfb(tmp: string) {
-  const pids = fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid));
-  await Promise.all(pids.map(async (pid) => {
-    const belongsToRun = () => {
-      try {
-        return fs.readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`TMPDIR=${tmp}`);
-      } catch {
-        return false;
-      }
-    };
-    if (!belongsToRun()) return;
-    try {
-      process.kill(Number(pid), "SIGTERM");
-      for (let i = 0; i < 20; i++) {
-        await delay(50);
-        if (!belongsToRun()) return;
-      }
-      process.kill(Number(pid), "SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+type Xvfb = { pid: number; start: string };
+
+function xvfbStart(pid: number, parent?: number) {
+  let stat: string;
+  try { stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { return; }
+  const end = stat.lastIndexOf(")");
+  if (stat.slice(0, end + 1) !== `${pid} (Xvfb)`) return;
+  // After the command name, stat starts at field 3 (state). Start time is field 22.
+  const fields = stat.slice(end + 1).trim().split(/\s+/);
+  if (fields[0] === "Z" || (parent !== undefined && fields[1] !== String(parent))) return;
+  return fields[19];
+}
+
+async function trackXvfb(wrapper: ChildProcess): Promise<Xvfb | undefined> {
+  const parent = wrapper.pid;
+  while (parent !== undefined && wrapper.exitCode === null && wrapper.signalCode === null) {
+    let children: string;
+    try { children = fs.readFileSync(`/proc/${parent}/task/${parent}/children`, "utf8"); } catch { return; }
+    for (const id of children.match(/\d+/g) ?? []) {
+      const pid = Number(id);
+      const start = xvfbStart(pid, parent);
+      if (start) return { pid, start };
     }
-  }));
+    await delay(50);
+  }
+}
+
+async function stopXvfb({ pid, start }: Xvfb) {
+  const running = () => xvfbStart(pid) === start;
+  try {
+    if (!running()) return;
+    process.kill(pid, "SIGTERM");
+    for (let i = 0; i < 20 && running(); i++) await delay(50);
+    if (running()) process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
 }
 
 if (linux && process.argv[2] !== "--under-xvfb") {
@@ -234,10 +249,12 @@ if (linux && process.argv[2] !== "--under-xvfb") {
   let interrupted: number | undefined;
   let report: unknown;
   let closed: Promise<void> | undefined;
+  let tracking: Promise<Xvfb | undefined> | undefined;
   try {
     const child = spawn("xvfb-run", [
       "-a", "-s", "-screen 0 1280x900x24", "env", ...restore, process.execPath, import.meta.filename, "--under-xvfb",
     ], { env, stdio: ["inherit", "inherit", "inherit", "ipc"] });
+    tracking = trackXvfb(child);
     child.once("message", (value) => { report = value; });
     if (child.pid !== undefined) closed = new Promise<void>((resolve) => child.once("close", resolve));
     const interrupt = (signal: NodeJS.Signals) => {
@@ -252,9 +269,13 @@ if (linux && process.argv[2] !== "--under-xvfb") {
   } catch (error) {
     throw new Error("Could not start xvfb-run, required for desktop speed measurements on Linux", { cause: error });
   } finally {
-    await stopXvfb(tmp);
-    await closed;
-    await fs.promises.rm(tmp, { recursive: true, force: true });
+    try {
+      const xvfb = await tracking;
+      if (xvfb) await stopXvfb(xvfb);
+      if (closed) await within("xvfb-run to close", closed);
+    } finally {
+      await fs.promises.rm(tmp, { recursive: true, force: true });
+    }
   }
   if (interrupted) process.exitCode = interrupted;
   else if (process.exitCode === 0) {
