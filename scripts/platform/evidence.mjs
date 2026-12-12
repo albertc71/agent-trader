@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { windowsOnly, packages, journeys } from './results.mjs';
+import { failureDetails, windowsOnly, packages, journeys } from './results.mjs';
 
 const stages = ['isolation', 'npm', 'guards', 'rootInstall', 'desktopInstall', 'rootCheck', 'root', 'dashboard', 'paper',
   'desktopCheck', 'dependencies', 'source', 'candidate', 'installed', 'cleanup'];
@@ -29,6 +29,7 @@ export function evidence(text, code, scope, candidate) {
     }
     if (code !== 0 || 'failure' in raw) return {
       result: 'failed', stage: stages.includes(raw.stage) ? raw.stage : 'worker',
+      ...(raw.details && { details: failureDetails(raw.stage, raw.details) }),
       reason: raw.failure === 'assertion' ? 'assertion-failed' : 'worker-exit',
     };
     assert.equal(raw.stage, 'complete');

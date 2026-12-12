@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { boundary, workers } from './isolation.mjs';
 import os from 'node:os';
 import path from 'node:path';
-import { digest, results } from './results.mjs';
+import { digest, failedSuite, results } from './results.mjs';
 
 const windows = process.platform === 'win32';
 const status = { stage: 'isolation', node: process.version, platform: process.platform, arch: process.arch };
@@ -24,7 +24,7 @@ async function run(stage, args, suite, env = {}) {
   child.stderr.resume();
   const [code] = await once(child, 'close');
   if (code !== 0) {
-    status.failedRows = [...output.matchAll(/^not ok (\d+) - /gm)].map(match => Number(match[1]));
+    status.details = failedSuite(stage, suite ? output : '', code);
     throw new Error(stage);
   }
   if (suite) status[stage] = results(output, suite);

@@ -106,3 +106,44 @@ test('only the outside denial probe and test-bound destinations pass the audit',
     assert.equal(await check(...probe, call('connect', port)), 'forbidden-network');
   }
 });
+
+// Public failure reports must identify known tests without forwarding TAP or arbitrary worker fields.
+test('failed suites disclose only fixed identifiers, error classes and bounded exits', async () => {
+  const { failedSuite } = await import('./results.mjs');
+  const { evidence } = await import('./evidence.mjs');
+  const secret = '/home/private/account?token=private-value';
+  const tap = `not ok 10 - HALT pressed while a restart waits for a tick leaves the restarted engine halted
+  ---
+  location: '${secret}:123:1'
+  error: '${secret}'
+  name: 'TimeoutError'
+  ...
+not ok 580 - ${secret}
+  ---
+  location: '/work/src/orders/journal.test.ts:151:1'
+  name: 'AssertionError'
+  ...
+not ok 999 - ${secret}
+  ---
+  name: '${secret}'
+  ...`;
+  for (const [stage, ids] of [['source', ['halt']], ['installed', ['halt']], ['root', ['journal']], ['guards', []]]) {
+    const details = failedSuite(stage, tap, 1);
+    assert.deepEqual(details, { ids, errors: ['AssertionError', 'TimeoutError'], exit: 1 });
+  }
+  for (const stage of ['source', 'root', secret]) {
+    for (const exit of [0, 1, 255, 256, -1, null, 1.5, secret]) {
+      for (const bad of [secret, null, { private: secret }, Array(1000).fill(secret)]) {
+        for (const code of [0, 1, null]) {
+          const details = { ids: ['journal', 'halt', 'halt', bad], errors: [bad, 'TimeoutError', 'TimeoutError'], exit, log: secret };
+          const text = JSON.stringify({ stage, details, failure: secret, env: secret });
+          assert.deepEqual(evidence(text, code, 'source'), {
+            result: 'failed', stage: stage === secret ? 'worker' : stage, reason: 'worker-exit',
+            details: { ids: stage === 'root' ? ['journal'] : stage === 'source' ? ['halt'] : [], errors: ['TimeoutError'],
+              exit: exit === 1 || exit === 255 ? exit : 'unknown' },
+          });
+        }
+      }
+    }
+  }
+});

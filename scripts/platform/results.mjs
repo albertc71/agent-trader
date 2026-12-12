@@ -63,3 +63,51 @@ export function results(tap, suite, windows = process.platform === 'win32') {
   }
   return { passed, skipped, exceptions: omitted, ...(desktop && { journeys: suite === 'installed' ? [...journeys, ...packages] : journeys }) };
 }
+
+// Never derive a public identifier from the TAP ordinal, title or diagnostic text.
+const desktopIds = new Map([
+  [journeys[0], 'window'],
+  ["desktop filters narrow Orders, Signals and Risk, and Plans keeps its filters while both markets are closed overnight", 'filters'],
+  ["Flatten shows the resting buy's stock and order number on its Cancel row", 'flatten'],
+  ["the Overview error opens the recorded failure in Activity", 'activity'],
+  ["a Real window reads and saves the schedule file it is given and leaves the Demo's file alone", 'schedule'],
+  ["a kept planner.json with the old 14:00 London US time is offered 09:00 New York time once", 'planner'],
+  ["a saved update whose answer cannot be kept still asks for the restart that applies it", 'restart-save'],
+  ["the window loads only its own panel and only the panel reaches the engine", 'panel'],
+  ["an empty or bare order cap stops the engine from starting", 'order-cap'],
+  [journeys[1], 'halt'],
+  [journeys[2], 'close'],
+  [packages[0], 'fuses'],
+  [packages[1], 'config'],
+]);
+const rootIds = new Map([
+  ['/work/src/orders/journal.test.ts', 'journal'],
+  ['/work/src/real/real.test.ts', 'real'],
+  ['/work/src/broker/adapters/ibkr/paper-engine.test.ts', 'paper-engine'],
+]);
+const classes = ['AssertionError', 'TypeError', 'RangeError', 'SyntaxError', 'TimeoutError', 'Error'];
+
+// Repeat validation in the trusted supervisor: the worker can supply arbitrary JSON.
+export function failureDetails(stage, details) {
+  const allowed = stage === 'source' || stage === 'installed' ? desktopIds.values() : stage === 'root' ? rootIds.values() : [];
+  const ids = [...allowed].filter(id => Array.isArray(details?.ids) && details.ids.includes(id));
+  const errors = classes.filter(name => Array.isArray(details?.errors) && details.errors.includes(name));
+  const exit = details?.exit;
+  return { ids, errors, exit: Number.isInteger(exit) && exit > 0 && exit <= 255 ? exit : 'unknown' };
+}
+
+export function failedSuite(stage, tap, exit) {
+  const ids = new Set(), errors = new Set();
+  for (const row of tap.split(/^not ok \d+ - /m).slice(1)) {
+    const [title, ...lines] = row.split(/\r?\n/);
+    ids.add(desktopIds.get(title));
+    for (const line of lines) {
+      if (line === '  ...' || /^ok \d+ - /.test(line)) break;
+      const location = /^  location: '([^']+):\d+:\d+'$/.exec(line);
+      if (location) ids.add(rootIds.get(location[1]));
+      const name = /^  name: '([^']+)'$/.exec(line);
+      if (name) errors.add(name[1]);
+    }
+  }
+  return failureDetails(stage, { ids: [...ids], errors: [...errors], exit });
+}
