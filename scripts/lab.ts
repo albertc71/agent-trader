@@ -55,7 +55,7 @@ function gitHead(): string | null {
 }
 
 async function keyring() {
-  const { Entry } = await import('@napi-rs/keyring');
+  const { Entry } = await import('../src/keyring.ts');
   return Entry;
 }
 

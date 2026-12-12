@@ -12,7 +12,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { createVault, readFinnhubKey } from '../src/secrets.ts';
 import { createTransport } from '../src/broker/adapters/etoro/transport.ts';
 import type { RequestStart } from '../src/broker/budget.ts';

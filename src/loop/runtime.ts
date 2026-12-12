@@ -10,7 +10,7 @@ import { openRealStore } from '../real/store.ts';
 import { parseCostQuote } from '../broker/adapters/etoro/broker.ts';
 import { acquireEngineLock, EngineLockedError } from './engine-lock.ts';
 import type { EngineLock } from './engine-lock.ts';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../keyring.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';

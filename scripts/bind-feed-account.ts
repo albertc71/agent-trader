@@ -1,5 +1,5 @@
 import { parseArgs } from 'node:util';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { readAnthropicKey, readTypesafeKey } from '../src/secrets.ts';
 import { setDeploymentBinding } from '../src/market/deployment-binding-store.ts';
 import { readTiingoKey } from '../src/market/tiingo.ts';

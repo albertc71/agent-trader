@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { readSecContact } from '../src/keystore.ts';
 import { loadDataset } from '../src/lab/data.ts';
 import { DEFAULT_OPTIONS } from '../src/lab/gates.ts';

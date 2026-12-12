@@ -1,7 +1,7 @@
 # Vision
 
 `agent-trader` exists so that one operator can let AI analysts plan a day's trades on their own eToro account without an order leaving the computer unless code has checked it.
-It serves that operator, who runs it on a Windows computer against a Demo account or a capped Real account.
+It serves that operator, who runs it on a Windows or Linux computer against a Demo account or a capped Real account.
 It turns a plan, live quotes and news into an order that the code approves, or into a recorded refusal.
 It owns exactly one thing: the path from a proposed order to eToro, and the checks it must pass first.
 
@@ -42,7 +42,7 @@ It owns exactly one thing: the path from a proposed order to eToro, and the chec
 
 ## Keys and licensed data stay where the operator put them
 
-- Broker keys are read from Windows Credential Manager, and an environment variable never replaces a stored eToro key.
+- Broker keys are read from the system's key store (Windows Credential Manager, or the Secret Service keyring on Linux), and an environment variable never replaces a stored eToro key.
 - Licensed market data is not sent to a model until written, dataset-specific clearance is recorded for that deployment.
 - A read-only probe sends no order.
 - The ops monitor can only switch HALT or FLATTEN on, and it may clear a HALT it set itself once its readings have been clean for thirty minutes; it never clears a HALT an operator set.

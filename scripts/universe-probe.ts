@@ -4,7 +4,7 @@
 //   npm run probe:universe -- <symbols.txt> --out <eligibility.json>
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { createVault } from '../src/secrets.ts';
 import { createTransport } from '../src/broker/adapters/etoro/transport.ts';
 import { createEtoroBroker } from '../src/broker/adapters/etoro/broker.ts';

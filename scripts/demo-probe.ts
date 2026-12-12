@@ -4,7 +4,7 @@
 // market data is incomplete is marked so and fails the run, while every answer read is still kept.
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { createVault } from '../src/secrets.ts';
 import { createTransport } from '../src/broker/adapters/etoro/transport.ts';
 import { BrokerStatusError } from '../src/broker/errors.ts';

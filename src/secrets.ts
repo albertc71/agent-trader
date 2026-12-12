@@ -1,18 +1,19 @@
 import type { Credentials } from './broker/adapters/etoro/transport.ts';
 import type { Vault } from './broker/adapters/etoro/broker.ts';
-import { ANTHROPIC_ENTRY, copyKey, SERVICE, storeKey, usable } from './keystore.ts';
+import { ANTHROPIC_ENTRY, copyKey, KEY_STORE, SERVICE, storeKey, usable } from './keystore.ts';
 import type { EntryConstructor } from './keystore.ts';
 import type { Environment } from './environment.ts';
 
 export {
-  ANTHROPIC_ENTRY, COMPATIBLE_KEY_ENV, copyLlmKey, LLM_KEY_ENTRIES, LLM_KEY_ENV, llmKeyEntry, readLlmKey, SERVICE,
+  ANTHROPIC_ENTRY, COMPATIBLE_KEY_ENV, copyLlmKey, KEY_STORE, LLM_KEY_ENTRIES, LLM_KEY_ENV, llmKeyEntry, readLlmKey, SERVICE,
 } from './keystore.ts';
 export type { CopyResult, EntryConstructor, EntryLike, KeyedProvider } from './keystore.ts';
 
 // Each eToro key comes as a public key, sent as x-api-key, and a private key, sent as x-user-key.
 // Each account's Read pair serves every read and its Write pair every order, so each account keeps
-// two separate pairs in Windows Credential Manager under this app's own service name. eToro keys
-// are read only from there: no environment variable stands in for one.
+// two separate pairs in the system's key store (keyStoreName: Credential Manager on Windows, the
+// Secret Service keyring on Linux) under this app's own service name. eToro keys are read only from
+// there: no environment variable stands in for one.
 export const ENTRIES = Object.freeze({
   readApi: 'etoro-demo-read-api-key',
   readUser: 'etoro-demo-read-user-key',
@@ -38,7 +39,7 @@ const labelOf = (environment: Environment) => environment === 'real' ? 'Real' : 
 
 function getEntry(Entry: EntryConstructor, name: EntryName): string {
   const value = new Entry(SERVICE, name).getPassword();
-  if (!usable(value)) throw new Error(`Credential Manager entry ${name} is missing`);
+  if (!usable(value)) throw new Error(`${KEY_STORE} entry ${name} is missing`);
   return value;
 }
 

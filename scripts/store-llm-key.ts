@@ -5,7 +5,7 @@
 //   npm run keys:store-llm -- anthropic-api       (ANTHROPIC_API_KEY)
 //   npm run keys:store-llm -- openai-compatible <endpoint>   (LLM_API_KEY)
 // Prints the entry name only, never the key.
-import { Entry } from '@napi-rs/keyring';
+import { Entry } from '../src/keyring.ts';
 import { COMPATIBLE_KEY_ENV, copyLlmKey, LLM_KEY_ENTRIES, LLM_KEY_ENV } from '../src/secrets.ts';
 import type { KeyedProvider } from '../src/secrets.ts';
 

@@ -16,7 +16,7 @@ The pictures show the desktop app on recorded eToro answers, not a live account.
 
 ## Quick start
 
-Requirements: Windows, Node 22.18 or newer.
+Requirements: Node 22.18 or newer, on Windows or Linux. The desktop app runs on Windows; on Linux, run the engine with `npm start`, which keeps its keys in the desktop's keyring (see [Keys](#keys)).
 
 ```
 git clone https://github.com/albertc71/agent-trader.git
@@ -33,7 +33,7 @@ npm run desktop           # the desktop app
 ## Safety
 
 - **Demo by default.** An engine trades the account it starts with and never another. Without `--env real` it is the Demo engine, which may call only the Demo account's routes listed in `src/broker/adapters/etoro/routes.ts`; its transport refuses every other route, every Real-money route included, before anything reaches the network. A Real engine's transport likewise refuses every Demo route. See Real engine below.
-- **Keys stay on your computer.** The engines read eToro keys from Windows Credential Manager alone. The Finnhub, TypeSafe and Anthropic keys come from Credential Manager too, unless `FINNHUB_API_KEY`, `TYPESAFE_API_KEY` or `ANTHROPIC_API_KEY` is set for a run.
+- **Keys stay on your computer.** The engines read eToro keys from the system's key store alone: Windows Credential Manager, or on Linux the desktop's Secret Service keyring. The Finnhub, TypeSafe and Anthropic keys come from that store too, unless `FINNHUB_API_KEY`, `TYPESAFE_API_KEY` or `ANTHROPIC_API_KEY` is set for a run.
 - **Not financial advice.** This is experimental software, provided as is under the MIT licence, with no warranty. Nothing it shows or does is a recommendation to buy or sell anything.
 
 ## What is in the repository
@@ -53,6 +53,8 @@ The tests' price bars in `src/fixtures/generated-candles.json` are made up, not 
 ## Keys
 
 The adapter reads eToro keys from Windows Credential Manager under the service `agent-trader`. Each eToro key has a public key, sent as `x-api-key`, and a private key, sent as `x-user-key`. The Demo Read pair is stored as `etoro-demo-read-api-key` and `etoro-demo-read-user-key`; the Demo Write pair as `etoro-demo-write-api-key` and `etoro-demo-write-user-key`. Every read uses the Read pair and every order uses the Write pair. A Write private key equal to the Read private key is refused.
+
+On Linux the same entries live in the desktop session's Secret Service keyring, such as GNOME Keyring or KWallet, under the service `agent-trader`, and every Credential Manager entry this README names is kept there under the same name; the commands say "keyring" where they say "Credential Manager" on Windows. The keyring must be running and unlocked when a key is stored and while the engine runs; a desktop session usually unlocks it at sign-in. Without one, a store command fails and the engine shows the error and sends nothing, rather than use the kernel keyring, which forgets its keys at the next restart. A server with no desktop session has no keyring for them.
 
 `npm run keys:store` writes the four entries from the environment variables `ETORO_APPLICATION_KEY`, `ETORO_DEMO_READ_KEY`, `ETORO_DEMO_WRITE_PUBLIC_KEY` and `ETORO_DEMO_WRITE_PRIVATE_KEY`, and prints entry names only. It writes nothing when any value is missing.
 
