@@ -182,6 +182,8 @@ else {
     if (process.platform === "linux" && process.env.PLATFORM_PROBE && app.commandLine.hasSwitch("user-data-dir")) {
       session.defaultSession.setSpellCheckerLanguages([]);
     }
+    // The first request starts the engine while the window loads. The panel asks for its own state.
+    void requests.request("trader.state", {});
     // The panel needs only its own files; nothing else loads, so the page stays offline.
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));

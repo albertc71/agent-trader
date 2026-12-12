@@ -291,11 +291,18 @@ export function openMarketStore(path: string) {
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   initializeLegacyStore(db, path, SCHEMA);
-  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
 
   function transaction<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE');
     try { const result = run(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+
+  // loop.sqlite keeps screened news ids. Losing an item could give its id to a different story.
+  // SQLite only allows changing synchronous outside a transaction.
+  function newsTransaction<T>(run: () => T): T {
+    db.exec('PRAGMA synchronous = FULL');
+    try { return transaction(run); } finally { db.exec('PRAGMA synchronous = NORMAL'); }
   }
 
   transaction(() => {
@@ -462,7 +469,7 @@ export function openMarketStore(path: string) {
     // id, link or headline on the same day is not stored again; it gains the symbol and this read's
     // keys, unless the read matches two stored stories, when which one its keys belong to is unclear.
     putNews(item: NewsInput, symbol: string, at: string): { id: number; added: boolean } {
-      return transaction(() => {
+      return newsTransaction(() => {
         at = iso(at);
         const published = iso(item.publishedAt);
         const keys = { url: urlKey(item.url), headline: headlineKey(item.headline, published) };
