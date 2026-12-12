@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
-import { acquireEngineLock } from "../../src/loop/runtime.ts";
+import { acquireEngineLock, portfolioHoldFiles } from "../../src/loop/runtime.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repo = path.resolve(desktop, "..");
@@ -70,8 +70,9 @@ function recordedRun(root: string) {
   ];
   const fixtures = {
     now,
-    // While this file exists eToro's portfolio answer waits, so a tick stays in flight until the test deletes it.
-    portfolioHoldFile: path.join(root, "portfolio-hold"),
+    // While the data folder's hold file exists, eToro's portfolio answer waits, so a tick reading it stays
+    // in flight until the test deletes the file.
+    portfolioHold: true,
     portfolio: { cashCents: 1_000_000, heldOrders: [], positions: [{ positionId: 3384520392, instrumentId: 1002, units: 2, openRate: 410, stopLossRate: 389.5, takeProfitRate: 451, currentPrice: 415 }] },
     eligibility: { AAPL: eligible("AAPL", 1001), MSFT: eligible("MSFT", 1002) },
     search: {
@@ -133,7 +134,6 @@ function recordedRun(root: string) {
     data: path.join(root, "data"),
     config,
     fixturesPath,
-    hold: fixtures.portfolioHoldFile,
     args: [
       "--data", path.join(root, "data"),
       "--risk-config", path.join(config, "risk.json"),
@@ -453,14 +453,24 @@ test("desktop window drives every screen and control through its own engine", { 
   // as one the loop's own timer starts can be: the old engine closes only once that tick ends. The tick is
   // let go only after the closing engine has saved HALT, so a HALT the panel holds back until the restart
   // answers fails here rather than reaching only the new engine.
-  fs.writeFileSync(run.hold, "");
+  const { hold, waiting } = portfolioHoldFiles(run.data);
+  fs.writeFileSync(hold, "");
   try {
-    // A tick the loop's own timer started just before the hold file existed may end without waiting, and
-    // a tick asked for meanwhile joins it, so ticks are asked for until one waits on the held answer.
-    await until("a tick to wait on the held portfolio answer", Date.now() + 30_000, async () => {
-      if (fs.existsSync(`${run.hold}.waiting`)) return true;
-      await page.evaluate(() => void (window as any).traderRequest("trader.tick").catch(() => undefined));
-      return false;
+    // A held read alone does not show a held tick: the reconciler's rounds read the portfolio too, and a
+    // tick asked for while the loop's own tick runs joins that tick, which may be past its read already.
+    // So the test asks for a tick of its own whenever its last one has ended, and goes on once a read is
+    // held while that tick still runs.
+    await until("a tick of the test's own to run while the portfolio answer is held", Date.now() + 30_000, async () => {
+      const readHeld = fs.existsSync(waiting);
+      const tickRunning = await page.evaluate(() => {
+        const panel = window as any;
+        if (panel.heldTick?.running) return true;
+        const tick = { running: true };
+        panel.heldTick = tick;
+        panel.traderRequest("trader.tick").catch(() => undefined).finally(() => { tick.running = false; });
+        return false;
+      });
+      return readHeld && tickRunning;
     });
     await page.click("#engine-restart");
     await page.locator("#app[aria-busy=true]").waitFor();
@@ -472,7 +482,7 @@ test("desktop window drives every screen and control through its own engine", { 
     await page.click("#halt");
     await until("HALT to reach the closing engine", Date.now() + 30_000, () => savedKillSwitch(run.data).on);
   } finally {
-    fs.rmSync(run.hold, { force: true });
+    fs.rmSync(hold, { force: true });
   }
   await idle(page);
   await page.locator("#halt-banner").waitFor();

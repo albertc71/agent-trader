@@ -173,7 +173,7 @@ export async function createRuntime(options: RuntimeOptions) {
     let plannerStoreRef: PlannerStore | null = null;
 
     if (fixturesPath) {
-      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment);
+      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment, dataDir);
       ({ broker, finnhub, edgar, jevScreener } = recorded);
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
@@ -346,8 +346,22 @@ export async function createRuntime(options: RuntimeOptions) {
 
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>;
 
+// The files by which a test holds a recorded run's eToro portfolio answer, in the run's own data folder,
+// which a recorded run never shares with a live one: while `hold` exists every portfolio read waits, and
+// the first read held creates `waiting`. Reconcile rounds read the portfolio as ticks do, so `waiting`
+// says that some read is held, not which.
+export function portfolioHoldFiles(dataDir: string) {
+  return { hold: join(dataDir, 'portfolio-hold'), waiting: join(dataDir, 'portfolio-hold.waiting') };
+}
+
+// A hold its test never lets go of, as when the test is stopped midway, fails the read here, so the run's
+// close, which waits for the tick in flight, still ends. Longer than every wait the desktop journey makes
+// while it holds a read, so it never ends a hold a test still keeps.
+const PORTFOLIO_HOLD_LIMIT_MS = 300_000;
+
 // Recorded eToro, news and Jev answers for a run that sends nothing, read from a --fixtures file.
-export function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment) {
+// dataDir is the run's data folder; without it portfolioHold holds nothing.
+export function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment, dataDir?: string) {
   const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
   const clock: Clock = { now: () => fixedNowMs, sleep: async () => {} };
   // Recorded eToro lookup answers, keyed by order number, go through the same parsers as live ones.
@@ -371,11 +385,21 @@ export function recordedParts(fx: Record<string, any>, plannerStore: () => Plann
       // portfolioDelayMs answers as slowly as a real eToro call can, so a tick can still be running
       // when something else happens, such as a restart.
       if (Number.isInteger(fx.portfolioDelayMs)) await new Promise(resolve => setTimeout(resolve, fx.portfolioDelayMs));
-      // portfolioHoldFile holds the answer for as long as that file exists, so a test, not a clock, decides
-      // when the tick in flight ends; the read creates `<file>.waiting` first, to say a tick is being held.
-      if (typeof fx.portfolioHoldFile === 'string' && existsSync(fx.portfolioHoldFile)) {
-        writeFileSync(`${fx.portfolioHoldFile}.waiting`, '');
-        while (existsSync(fx.portfolioHoldFile)) await new Promise(resolve => setTimeout(resolve, 50));
+      // portfolioHold lets a test, not a clock, decide when a read in flight ends (portfolioHoldFiles).
+      if (fx.portfolioHold === true && dataDir !== undefined) {
+        const { hold, waiting } = portfolioHoldFiles(dataDir);
+        if (existsSync(hold)) {
+          try {
+            writeFileSync(waiting, '', { flag: 'wx' });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
+          }
+          const giveUpAt = Date.now() + PORTFOLIO_HOLD_LIMIT_MS;
+          while (existsSync(hold)) {
+            if (Date.now() > giveUpAt) throw new Error(`The recorded portfolio answer was held for more than ${PORTFOLIO_HOLD_LIMIT_MS / 1000} s`);
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+        }
       }
       return { ...fx.portfolio, positions: (fx.portfolio?.positions ?? []).map((p: Record<string, any>) => ({ ...p, instrument: keyOf(p) })) };
     },
