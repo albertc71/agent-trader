@@ -1,9 +1,34 @@
-import { time, type SearchKind, type SearchResults } from "./model.ts"
+import { time, type HistoryRows, type SearchKind, type SearchQuery, type SearchResults } from "./model.ts"
 import type { Target } from "./panel-state"
 import { activitySummary, entries, events, exits, fillKey, gateName, modes, orderKinds, orderStates, planText, riskKinds, searchWords, stockName, stockText, triggers } from "./words.ts"
 
 export const groups: Record<SearchKind, string> = {
   positions: "Positions", plans: "Plans", orders: "Orders", fills: "Fills", risk: "Risk gates", events: "Events",
+}
+
+function rowKey(row: HistoryRows[SearchKind][number]) {
+  return "seq" in row ? row.seq : "intentId" in row ? fillKey(row) : "id" in row ? row.id : row.positionId
+}
+
+// Reads the first page and every group More has grown, and starts over if a stored list changed
+// between those reads, so no row on screen is from an older state than another.
+export async function readResults(query: string, shown: Partial<Record<SearchKind, number>>, read: (input: SearchQuery) => Promise<SearchResults>) {
+  for (;;) {
+    const answer = await read({ query })
+    let moved = false
+    for (const [kind, count] of Object.entries(shown) as [SearchKind, number][]) {
+      let last = answer[kind]
+      const rows: HistoryRows[SearchKind][number][] = [...last.rows]
+      while (!moved && last.more && rows.length < count) {
+        const next = await read({ query, kind, after: rowKey(rows.at(-1)!), limit: Math.min(100, count - rows.length) })
+        moved = next.revision !== answer.revision
+        last = next[kind]
+        rows.push(...last.rows)
+      }
+      Object.assign(answer, { [kind]: { rows, more: last.more } })
+    }
+    if (!moved) return answer
+  }
 }
 
 export function searchResults(answer: SearchResults, query: string) {

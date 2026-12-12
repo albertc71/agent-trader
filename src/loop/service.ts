@@ -202,6 +202,7 @@ export function storedHistory(
     news: jevStore.index, charts: jevStore.index, plans: plannerStore.index };
   return {
     indexes, positions, instruments, named,
+    revision: (list: keyof DashboardState['older']) => licensed && (list === 'news' || list === 'charts') ? 0 : indexes[list].revision(list),
     changes: (list: keyof DashboardState['older'], since: number) =>
       licensed && (list === 'news' || list === 'charts') ? [] : indexes[list].changes(list, since),
     orders: (limit: number, from?: Parameters<Journal['recent']>[1], match?: string, lookup = instruments()) =>
@@ -1732,7 +1733,7 @@ export function createTradingService(options: TradingServiceOptions) {
     const lookup = history.instruments();
     const revisions = {} as DashboardState['revisions'];
     for (const list of Object.keys(history.indexes) as (keyof typeof history.indexes)[]) {
-      if (list !== 'plans') revisions[list] = options.feedPolicy?.source === 'tiingo' && (list === 'news' || list === 'charts') ? 0 : history.indexes[list].revision(list);
+      if (list !== 'plans') revisions[list] = history.revision(list);
     }
     const fills = page('fills', journal.fills);
     const chartScreens = page('charts', history.charts);

@@ -196,8 +196,14 @@ async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "s
     await page.waitForFunction(() => document.querySelector("[data-testid=positions]")?.textContent?.includes("MSFT"), undefined, { polling: 10 });
     const firstData = performance.now() - start;
 
-    const backfilling = mode === "unindexed"
-      ? await page.evaluate(async () => (await window.traderRequest("trader.search", { query: "" }) as SearchResults).reading) : undefined;
+    // How long after launch an unindexed history first shows a real match, and answers in full.
+    let backfilling: boolean | undefined, firstMatch: number | undefined, complete: number | undefined;
+    while (mode === "unindexed" && complete === undefined) {
+      const found = await page.evaluate(async () => await window.traderRequest("trader.search", { query: "aapl" }) as SearchResults);
+      backfilling ??= found.reading;
+      if (found.orders.rows.length) firstMatch ??= performance.now() - start;
+      if (!found.reading) complete = performance.now() - start;
+    }
     // Switch screens on the first tick's results, even if the initial state arrived sooner.
     await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { polling: 10 });
     // The first timed request and the first palette opening each need a fresh engine.
@@ -209,7 +215,7 @@ async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "s
     await within("the window to close", page.close());
     await within("the desktop app to exit", closed, process.platform === "win32" ? 240_000 : 120_000);
     if (child.exitCode !== 0) throw exitError();
-    return { appUp, windowDrawn, firstData, backfilling, search, panel };
+    return { appUp, windowDrawn, firstData, backfilling, firstMatch, complete, search, panel };
   } finally {
     await stop();
     interrupted.removeEventListener("abort", stop);
@@ -291,7 +297,7 @@ async function measure() {
         slowestPacedKeystroke: pick((run) => Math.max(...Object.values(run.panel!.pacedKeystrokes))),
       },
       listReads: histories,
-      unindexedStartMs: unindexed && { firstData: unindexed.firstData, stillBackfilling: unindexed.backfilling },
+      unindexedStartMs: unindexed && { firstData: unindexed.firstData, stillBackfilling: unindexed.backfilling, firstMatch: unindexed.firstMatch, complete: unindexed.complete },
       seededSearch: {
         tradingDays: 1250,
         firstData: median(seeded.map(run => run.firstData)),

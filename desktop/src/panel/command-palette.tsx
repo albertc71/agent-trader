@@ -7,11 +7,11 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Kbd } from "@/components/ui/kbd"
 
-import { request, stopped, type HistoryRows, type SearchKind, type SearchResults, type View } from "./model"
+import { request, stopped, type SearchKind, type SearchResults, type View } from "./model"
 import { usePanel } from "./panel-state"
-import { groups, searchResults } from "./search-results"
+import { groups, readResults, searchResults } from "./search-results"
 import { SCREENS } from "./shell"
-import { fillKey, terms } from "./words"
+import { terms } from "./words"
 
 type PaletteItem = {
   id: string
@@ -54,7 +54,8 @@ function CommandPaletteDialog() {
   const [activeId, setActiveId] = React.useState<string>()
   const [answer, setAnswer] = React.useState<SearchResults | null>(null)
   const [error, setError] = React.useState(false)
-  const [more, setMore] = React.useState<{ kind: SearchKind; after: string | number; previous: SearchResults }>()
+  // How many rows More has asked each group to show.
+  const [shown, setShown] = React.useState<Partial<Record<SearchKind, number>>>({})
   const q = query.trim().toLowerCase()
   const list = React.useRef<HTMLUListElement>(null)
 
@@ -63,30 +64,16 @@ function CommandPaletteDialog() {
     let current = true
     let timer: ReturnType<typeof setTimeout>
     function search() {
-      request("trader.search", { query: q, kind: more?.kind, after: more?.after }).then(result => {
+      readResults(q, shown, input => request("trader.search", input)).then(result => {
         if (!current) return
         setError(false)
-        if (more) {
-          const { kind, previous } = more
-          const rows = new Map<string | number, HistoryRows[SearchKind][number]>()
-          for (const row of [...previous[kind].rows, ...result[kind].rows]) {
-            const key = "seq" in row ? row.seq : "intentId" in row ? fillKey(row) : "id" in row ? row.id : row.positionId
-            // A moved order can bring back an earlier match. Keep the returned tail as the next cursor.
-            rows.delete(key)
-            rows.set(key, row)
-          }
-          const combined = { ...result, [kind]: { rows: [...rows.values()], more: result[kind].more } }
-          for (const other of Object.keys(groups) as SearchKind[]) {
-            if (other !== kind && previous[other].rows.length > 5) Object.assign(combined, { [other]: previous[other] })
-          }
-          setAnswer(combined)
-        } else setAnswer(result)
+        setAnswer(result)
         if (result.reading) timer = setTimeout(search, 250)
       }, () => { if (current) setError(true) })
     }
     search()
     return () => { current = false; clearTimeout(timer) }
-  }, [query, more])
+  }, [query, shown])
   const close = () => set({ paletteOpen: false })
   const icon = (Icon: React.ComponentType<{ className?: string }>) => <Icon className="size-4 text-muted-foreground" />
 
@@ -115,7 +102,7 @@ function CommandPaletteDialog() {
       }
       if (answer[kind].more) {
         results.push({ id: `more:${kind}`, title: `More ${label.toLowerCase()}`, subtitle: `Showing ${group.length}`, badge: label,
-          icon: icon(SearchIcon), run: () => setMore({ kind, after: group.at(-1)!.target.key, previous: answer }) })
+          icon: icon(SearchIcon), run: () => setShown(counts => ({ ...counts, [kind]: group.length + 5 })) })
       }
     }
   }
@@ -162,7 +149,7 @@ function CommandPaletteDialog() {
               setQuery(e.target.value)
               setActiveId(undefined)
               setAnswer(null)
-              setMore(undefined)
+              setShown({})
               setError(false)
               if (list.current) list.current.scrollTop = 0
             }}

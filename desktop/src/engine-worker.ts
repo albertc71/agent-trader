@@ -120,7 +120,8 @@ function boot(): Promise<void> {
 
 async function shutdown(restart = false): Promise<void> {
   await starting;
-  search?.close();
+  // The indexer writes to the same stores, so it stops before they close.
+  await search?.close();
   search = null;
   closingRuntime = runtime;
   runtime = null;

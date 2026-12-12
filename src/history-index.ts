@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { foldText } from './fold-text.ts';
 
 // The journal's text primary keys leave the FTS links dependent on implicit rowids.
 // Never rebuild or VACUUM these tables without rebuilding their indexes too.
@@ -31,8 +32,14 @@ const lists: Partial<Record<Table, LongList>> = { intents: 'orders', fills: 'fil
 function put(table: Table, where: string) {
   const id = table === 'fills' ? 't.intent_id' : table === 'venue_closes' ? 't.open_intent_id' : '';
   return `INSERT OR REPLACE INTO ${table}_fts(rowid,words)
-    SELECT t.rowid, concat_ws(' ',${words[table]}) FROM ${table} t
+    SELECT t.rowid, fold(concat_ws(' ',${words[table]})) FROM ${table} t
     ${id ? `JOIN intents i ON i.id=${id} LEFT JOIN attributions a ON a.intent_id=${id}` : ''} WHERE ${where};`;
+}
+
+// Triggers run inside trading writes, so they only note which rows changed, in tables with no
+// constraint to refuse a row. Reading and indexing the words happens later, on the indexer's connection.
+function mark(table: Table, row: string, from = '') {
+  return words[table] ? `INSERT INTO history_dirty SELECT '${table}',${row}.rowid ${from};` : '';
 }
 
 function change(table: Table, old: string, next: string, from = '') {
@@ -53,24 +60,26 @@ function install(db: DatabaseSync, table: Table) {
     const old = event === 'INSERT' ? '' : 'old';
     const next = event === 'DELETE' ? '' : 'new';
     db.exec(`CREATE TRIGGER ${table}_history_${event} AFTER ${event} ON ${table} BEGIN
-      ${old && words[table] ? `DELETE FROM ${table}_fts WHERE rowid=old.rowid;` : ''}
-      ${next && words[table] ? put(table, 't.rowid=new.rowid') : ''}
+      ${old && words[table] ? `INSERT INTO history_dirty VALUES('${table}',old.rowid);` : ''}
+      ${next && words[table] ? `INSERT INTO history_dirty VALUES('${table}',new.rowid);` : ''}
       ${change(table, old, next)} END`);
     if (table !== 'intents') continue;
     const refresh = (source: string, condition: string) => {
       const own = `t.intent_id=${source} AND (${condition})`;
       const venue = `t.position_id=(SELECT position_id FROM intents WHERE id=${source}) AND t.open_intent_id=${source} AND (${condition})`;
-      return put('fills', own) + put('venue_closes', venue)
+      return mark('fills', 't', `FROM fills t WHERE ${own}`) + mark('venue_closes', 't', `FROM venue_closes t WHERE ${venue}`)
         + change('fills', 't', 't', `FROM fills t WHERE ${own}`)
         + change('venue_closes', 't', 't', `FROM venue_closes t WHERE ${venue}`);
     };
+    const dependent = "new.kind='open' AND t.subject IN ('position:'||new.position_id,'position-stops:'||new.position_id)";
+    const closes = "new.kind='open' AND t.position_id=new.position_id AND t.kind='close'";
     if (event === 'UPDATE') db.exec(`CREATE TRIGGER fill_symbols AFTER UPDATE OF payload ON intents
-      WHEN (old.payload->>'symbol') IS NOT (new.payload->>'symbol') BEGIN
+      WHEN old.payload IS NOT new.payload BEGIN
       ${refresh('new.id','1')}
-      ${put('intents', "new.kind='open' AND t.subject IN ('position:'||new.position_id,'position-stops:'||new.position_id)")}
-      ${put('fills', "new.kind='open' AND t.position_id=new.position_id AND t.kind='close'")}
-      ${change('fills','t','t',"FROM fills t WHERE new.kind='open' AND t.position_id=new.position_id AND t.kind='close'")}
-      ${change('intents','t','t',"FROM intents t WHERE new.kind='open' AND t.subject IN ('position:'||new.position_id,'position-stops:'||new.position_id)")}
+      ${mark('intents', 't', `FROM intents t WHERE ${dependent}`)}
+      ${mark('fills', 't', `FROM fills t WHERE ${closes}`)}
+      ${change('fills','t','t',`FROM fills t WHERE ${closes}`)}
+      ${change('intents','t','t',`FROM intents t WHERE ${dependent}`)}
       END`);
     const changed = ['intent_id','strategy_id','plan_seq','entry_condition','conviction','exit_reason','git_head','risk_config_sha256','planner_config_sha256']
       .map(k => `old.${k} IS NOT new.${k}`).join(' OR ');
@@ -82,42 +91,55 @@ function install(db: DatabaseSync, table: Table) {
 
 export function historyIndex(db: DatabaseSync, ...tables: Table[]) {
   let installed = false;
+  db.function('fold', { deterministic: true }, text => foldText(String(text)));
   function hasIndex() {
     return installed ||= !!db.prepare("SELECT 1 FROM sqlite_master WHERE name='history_progress'").get();
   }
   function ready() {
     return hasIndex() && !db.prepare('SELECT 1 FROM history_progress WHERE through IS NOT NULL').get();
   }
+  // One bounded piece of work in its own transaction: install, a backfill batch, or changed rows.
+  // True while work remains. A failure rolls back and leaves the trading tables as they are.
   function step() {
-    if (ready()) return false;
     if (db.isTransaction) return true;
-    // The rebuildable index and its progress commit together. Restore durability before yielding to trading writes.
-    const synchronous = db.prepare('PRAGMA synchronous').get()!.synchronous;
-    // Never wait behind another writer for background work.
-    db.exec('PRAGMA busy_timeout=0');
     try {
-      db.exec('PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE');
-      if (!installed) {
-        db.exec('CREATE TABLE history_progress(name TEXT PRIMARY KEY, through INTEGER)');
+      db.exec('BEGIN IMMEDIATE');
+      if (!hasIndex()) {
+        db.exec(`CREATE TABLE history_progress(name TEXT PRIMARY KEY, through INTEGER);
+          CREATE TABLE history_dirty(name, id)`);
         for (const table of tables) install(db, table);
-      } else {
-        const row = db.prepare('SELECT name,through FROM history_progress WHERE through IS NOT NULL LIMIT 1').get();
-        if (row) {
-          const table = row.name as Table;
-          if (!tables.includes(table)) throw new Error("Invalid history progress.");
-          const first = db.prepare(`SELECT min(rowid) AS id FROM (SELECT rowid FROM ${table} WHERE rowid<=? ORDER BY rowid DESC LIMIT ${table === 'session_plans' ? 16 : 128})`).get(row.through)!.id;
-          if (first !== null) db.prepare(put(table, 't.rowid BETWEEN ? AND ? ORDER BY t.rowid')).run(first, row.through);
-          db.prepare(`UPDATE history_progress SET through=(SELECT max(rowid) FROM ${table} WHERE rowid<?) WHERE name=?`).run(first, table);
-        }
-      }
+      } else if (!backfill()) refresh();
       db.exec('COMMIT');
       installed = true;
-      return !ready();
+      return !ready() || !!db.prepare('SELECT 1 FROM history_dirty LIMIT 1').get();
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK');
+      // The rollback can take back the installation this object has already seen.
+      installed = false;
       if ((error as { errcode?: number }).errcode === 5) return true;
       throw error;
-    } finally { db.exec(`PRAGMA synchronous=${synchronous}; PRAGMA busy_timeout=5000`); }
+    }
+  }
+  function backfill() {
+    const row = db.prepare('SELECT name,through FROM history_progress WHERE through IS NOT NULL LIMIT 1').get();
+    if (!row) return false;
+    const table = row.name as Table;
+    if (!tables.includes(table)) throw new Error("Invalid history progress.");
+    const first = db.prepare(`SELECT min(rowid) AS id FROM (SELECT rowid FROM ${table} WHERE rowid<=? ORDER BY rowid DESC LIMIT ${table === 'session_plans' ? 16 : 128})`).get(row.through)!.id;
+    if (first !== null) db.prepare(put(table, 't.rowid BETWEEN ? AND ? ORDER BY t.rowid')).run(first, row.through);
+    db.prepare(`UPDATE history_progress SET through=(SELECT max(rowid) FROM ${table} WHERE rowid<?) WHERE name=?`).run(first, table);
+    return true;
+  }
+  function refresh() {
+    const table = db.prepare('SELECT name FROM history_dirty LIMIT 1').get()?.name as Table | undefined;
+    if (!table) return;
+    if (!tables.includes(table)) throw new Error("Invalid history change.");
+    const ids = JSON.stringify(db.prepare('SELECT DISTINCT id FROM history_dirty WHERE name=? LIMIT ?')
+      .all(table, table === 'session_plans' ? 16 : 128).map(row => row.id));
+    const listed = 'IN (SELECT value FROM json_each(?))';
+    db.prepare(`DELETE FROM ${table}_fts WHERE rowid ${listed}`).run(ids);
+    db.prepare(put(table, `t.rowid ${listed}`)).run(ids);
+    db.prepare(`DELETE FROM history_dirty WHERE name=? AND id ${listed}`).run(table, ids);
   }
   function revision(list: LongList) {
     return hasIndex() ? Number(db.prepare(`SELECT max(seq) AS seq FROM ${list}_changes`).get()!.seq) : -1;
@@ -134,12 +156,22 @@ export function historyIndex(db: DatabaseSync, ...tables: Table[]) {
     db.exec('BEGIN');
     try { return query(); } finally { db.exec('ROLLBACK'); }
   }
-  return { step, ready, revision, changes, read, get installed() { return installed; } };
+  return { step, ready, revision, changes, read, tables, file: () => String(db.prepare('PRAGMA database_list').get()!.file), get installed() { return hasIndex(); } };
+}
+
+// The rows that may hold the words: the indexed hits, and rows changed since they were indexed.
+// The caller checks each row's own words.
+export function candidates(db: DatabaseSync, table: Table, match: string) {
+  const changed = db.prepare('SELECT 1 FROM history_dirty WHERE name=? LIMIT 1').get(table);
+  return `SELECT rowid FROM ${table}_fts(${match})` + (changed ? ` UNION ALL SELECT id FROM history_dirty WHERE name='${table}'` : '');
 }
 
 export function sequenceRows(db: DatabaseSync, table: 'risk_events' | 'loop_events' | 'session_plans', limit: number, from: number, after: number, match?: string) {
-  const key = match ? 'hit.rowid' : 'seq';
-  const source = match ? `${table}_fts(?) hit CROSS JOIN ${table} t ON t.seq=hit.rowid` : `${table} t`;
-  return db.prepare(`SELECT t.* FROM ${source} WHERE ${key}<=? AND ${key}>? ORDER BY ${key} DESC LIMIT ?`)
+  // With nothing waiting to be indexed, walking the hits themselves is the fast path.
+  const changed = match && db.prepare('SELECT 1 FROM history_dirty WHERE name=? LIMIT 1').get(table);
+  const key = match && !changed ? 'hit.rowid' : 'seq';
+  const source = !match || changed ? `${table} t` : `${table}_fts(?) hit CROSS JOIN ${table} t ON t.seq=hit.rowid`;
+  const among = changed ? `seq IN (${candidates(db, table, '?')}) AND ` : '';
+  return db.prepare(`SELECT t.* FROM ${source} WHERE ${among}${key}<=? AND ${key}>? ORDER BY ${key} DESC LIMIT ?`)
     .all(...(match ? [match] : []), from, after, limit);
 }

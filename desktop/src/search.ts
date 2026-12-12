@@ -1,4 +1,7 @@
+import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
+import type { IndexedStore } from "./search-worker.ts";
 import type { History } from "../../src/loop/service.ts";
 import type { ChangedKeys, Changes, HistoryRows, List, ListQuery, Page, SearchKind, SearchQuery, SearchResults } from "./panel/model.ts";
 import { activitySummary, entries, events, exits, failures, gateName, modes, orderKinds, orderStates, planText, riskKinds, searchWords, stockName, stockText, terms, triggers } from "./panel/words.ts";
@@ -134,33 +137,51 @@ function search(h: History, { query, kind, after, limit }: SearchQuery, reading:
   const cursor = kind === "positions" && after !== undefined ? held.findIndex(p => p.positionId === after) : -1;
   const positions = words.length && !(kind === "positions" && after && cursor < 0)
     ? held.slice(cursor + 1).filter(p => matches([stockName(p.symbol), p.instrument, p.positionId])) : [];
+  // Changes whenever rows a later page continues from may have moved.
+  const revision = [...(["orders", "fills", "risk", "events"] as const).map(list => h.revision(list)),
+    h.plans(1)[0]?.seq, ...held.map(p => p.positionId)].join(":");
   return {
-    reading, positions: { rows: positions.slice(0, count("positions")), more: positions.length > count("positions") },
+    reading, revision, positions: { rows: positions.slice(0, count("positions")), more: positions.length > count("positions") },
     orders: find("orders"), fills: find("fills"), plans: find("plans"), risk: find("risk"), events: find("events"),
   };
 }
 
+function startIndexer(stores: IndexedStore[], answered: (ask: number) => void, failed: (error: Error) => void) {
+  const url = new URL(import.meta.url.endsWith(".ts") ? "./search-worker.ts" : "./search-worker.mjs", import.meta.url);
+  // The worker's Node loader cannot rely on Electron's archive-aware filesystem.
+  const worker = new Worker(url.pathname.includes(".asar/") ? new URL("data:text/javascript;base64," + readFileSync(url, "base64")) : url, { workerData: stores });
+  worker.on("message", answered);
+  worker.on("error", error => failed(new Error(`History indexing failed: ${error.message}`)));
+  const exited = new Promise<void>(resolve => worker.once("exit", () => resolve()));
+  return { worker, exited };
+}
+
 export function createSearch(history: History) {
   const indexes = [...new Set(Object.values(history.indexes))];
-  let installed = false, reading = true, closed = false;
-  let failure: unknown;
-  async function backfill() {
-    const work = indexes.slice();
-    while (work.length) {
-      await setImmediate();
-      if (closed) return;
-      const index = work.shift()!;
-      if (index.step()) work.push(index);
-      installed ||= indexes.every(index => index.installed);
-    }
-    reading = false;
+  let indexer: ReturnType<typeof startIndexer> | undefined;
+  let ready = false, closed = false, warmed = false, asked = 0;
+  let failure: Error | undefined;
+  const waiting: { ask: number; resolve: () => void; reject: (error: Error) => void }[] = [];
+  function fail(error: Error) {
+    failure ??= error;
+    for (const request of waiting.splice(0)) request.reject(failure);
+  }
+  function answered(ask: number) {
+    for (let i = waiting.length - 1; i >= 0; i--) if (waiting[i].ask <= ask) waiting.splice(i, 1)[0].resolve();
+    if (warmed) return;
+    warmed = true;
+    // The first search would otherwise prepare every statement while someone waits for it.
     void setImmediate().then(() => {
       if (!closed) read({ query: "aapl" });
     }).catch(() => {});
   }
-  let pending: Promise<void> | undefined;
+  // Starts indexing, or asks the indexer to take up the rows changed since it last ran.
   function start() {
-    if (!closed) pending ??= backfill().catch(error => { failure = error; });
+    if (closed || failure) return;
+    try {
+      indexer ??= startIndexer(indexes.map(index => ({ file: index.file(), tables: index.tables })), answered, fail);
+      indexer.worker.postMessage(++asked);
+    } catch (error) { fail(error as Error); }
   }
   function read(input: SearchQuery): SearchResults;
   function read<K extends List>(input: ListQuery<K>): Page<K>;
@@ -168,15 +189,35 @@ export function createSearch(history: History) {
   function read(input: unknown): SearchResults | Page<List> | ChangedKeys;
   function read(input: unknown) {
     const request = checked(input);
-    if ("list" in request) return history.indexes[request.list].read(() => page(history, request));
-    if ("changes" in request) return history.changes(request.changes, request.since);
-    start();
-    if (failure) throw failure;
-    if (!installed && indexes.every(index => index.ready())) {
-      installed = true;
-      reading = false;
+    if ("list" in request) {
+      const { list } = request;
+      // The rows and their log position come from one snapshot, so Show older can tell whether
+      // a change landed between two of its reads.
+      return history.indexes[list].read(() => ({ ...page(history, request),
+        ...(list !== "plans" && { revision: history.revision(list) }) }));
     }
-    return history.indexes.orders.read(() => search(history, request, reading, installed));
+    if ("changes" in request) return history.changes(request.changes, request.since);
+    // A search only reads: indexing starts from the engine's own schedule.
+    if (failure) throw failure;
+    ready ||= indexes.every(index => index.ready());
+    const installed = ready || indexes.every(index => index.installed);
+    return history.indexes.orders.read(() => search(history, request, !ready, installed));
   }
-  return { start, read, async ready() { start(); await pending; if (failure) throw failure; }, close() { closed = true; } };
+  return {
+    start,
+    read,
+    // Resolves when the indexer has taken up everything stored before this call.
+    ready: () => new Promise<void>((resolve, reject) => {
+      start();
+      if (failure) return reject(failure);
+      if (closed) return resolve();
+      waiting.push({ ask: asked, resolve, reject });
+    }),
+    async close() {
+      closed = true;
+      for (const request of waiting.splice(0)) request.resolve();
+      indexer?.worker.postMessage("stop");
+      await indexer?.exited;
+    },
+  };
 }

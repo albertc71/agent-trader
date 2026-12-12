@@ -41,7 +41,7 @@ export const SYMBOLS = WATCHLIST.map((stock) => stock.symbol)
 export type HistoryRows = { [K in keyof DashboardState["older"] | "plans" | "positions"]: ReturnType<History[K]> }
 export type SearchKind = Exclude<keyof HistoryRows, "news" | "charts">
 export type List = Exclude<keyof HistoryRows, "positions">
-export type Page<K extends keyof HistoryRows> = { rows: HistoryRows[K]; more: boolean }
+export type Page<K extends keyof HistoryRows> = { rows: HistoryRows[K]; more: boolean; revision?: number }
 export type SearchQuery = { query: string; kind?: SearchKind; limit?: number; after?: string | number }
 type ListCursor = number | Pick<HistoryRows["orders"][number], "updatedAt" | "createdAt" | "id">
   | Pick<HistoryRows["fills"][number], "executedAt" | "intentId" | "positionId">
@@ -58,7 +58,7 @@ export type ListQuery<K extends List = List> = {
 }
 export type Changes = { changes: keyof DashboardState["older"]; since: number }
 export type ChangedKeys = ReturnType<History["changes"]>
-export type SearchResults = { reading: boolean } & { [K in SearchKind]: Page<K> }
+export type SearchResults = { reading: boolean; revision: string } & { [K in SearchKind]: Page<K> }
 
 type Requests = {
   "trader.search": [SearchQuery | ListQuery | Changes, SearchResults | Page<List> | ChangedKeys]

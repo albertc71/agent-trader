@@ -4,8 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { setImmediate } from "node:timers/promises";
-import { historyIndex } from "../../src/history-index.ts";
 import { openJevStore } from "../../src/jev/store.ts";
 import { recordedParts } from "../../src/loop/runtime.ts";
 import { createTradingService, storedHistory } from "../../src/loop/service.ts";
@@ -17,7 +15,8 @@ import { openPlannerStore } from "../../src/planner/store.ts";
 import { loadRiskConfig } from "../../src/risk/config.ts";
 import { openRiskStore } from "../../src/risk/store.ts";
 import { random } from "../../src/risk/test-inputs.ts";
-import { searchResults } from "../src/panel/search-results.ts";
+import { readList, type Loaded } from "../src/panel/read-list.ts";
+import { readResults, searchResults } from "../src/panel/search-results.ts";
 import { listChanges, listCursor, type HistoryRows, type SearchKind } from "../src/panel/model.ts";
 import { createSearch } from "../src/search.ts";
 
@@ -35,6 +34,8 @@ const position = (positionId: number, symbol: string, instrument: `etoro:${numbe
   positionId, instrument, symbol, units: 2, openRate: 200, currentPrice: 205, stopLossRate: 196, takeProfitRate: 208, valueCents: 41000,
 });
 const fillId = (f: FillRow) => f.intentId ?? `venue:${f.positionId}`;
+// A list page also names its log position, which these expectations leave to the Show older test.
+const shownPage = (answer: { rows: unknown[]; more: boolean }) => ({ rows: answer.rows, more: answer.more });
 const desc = (a: string, b: string) => a === b ? 0 : a > b ? -1 : 1;
 
 function generated(t: TestContext, seed: number, count: number) {
@@ -54,8 +55,8 @@ function generated(t: TestContext, seed: number, count: number) {
   const instruments = new Map<`etoro:${number}`, string>();
   const history = storedHistory(stores, () => rows.positions, () => new Map(instruments));
   const search = createSearch(history);
-  t.after(() => {
-    search.close();
+  t.after(async () => {
+    await search.close();
     db.close();
     for (const store of Object.values(stores)) store.close();
     rmSync(root, { recursive: true, force: true });
@@ -331,23 +332,36 @@ test("Orders and fills become searchable by their newly known stock and stop mat
   await check("unknown stock", []);
 });
 
-// User request — a faster cold start: indexing waits for the first state reply unless a search needs it sooner.
-test("Creating search leaves history unindexed until start or the first query, and closing prevents a deferred start", async t => {
-  const idle = generated(t, 0x526, 4);
-  const early = generated(t, 0x527, 4);
-  const closed = generated(t, 0x528, 4);
-  const indexing = ({ stores }: typeof idle) => Object.values(stores).some(store => "index" in store && store.index.installed);
-  await setImmediate();
-  assert.deepEqual([idle, early, closed].map(indexing), [false, false, false]);
-  idle.search.start();
-  idle.search.start();
-  assert.equal(early.search.read({ query: "timeout" }).reading, true);
-  closed.search.close();
-  closed.search.start();
-  await setImmediate();
-  assert.deepEqual([idle, early, closed].map(indexing), [true, true, false]);
-  await early.search.ready();
-  assert.deepEqual(early.search.read({ query: "timeout" }).orders.rows.map(o => o.id), ["intent-4"]);
+// User request — "search reads stored data only": a search never starts or writes an index.
+test("Searching before indexing starts writes nothing, and closing prevents a later start", async t => {
+  const data = generated(t, 0x527, 4);
+  const closed = generated(t, 0x529, 4);
+  const indexed = ({ stores }: typeof data) => Object.values(stores).some(store => "index" in store && store.index.installed);
+  assert.equal(data.search.read({ query: "timeout" }).reading, true);
+  await closed.search.close();
+  await closed.search.ready();
+  // Another index built from start to end gives a wrongly started one the time to show itself.
+  await generated(t, 0x528, 4).search.ready();
+  assert.deepEqual([data, closed].map(indexed), [false, false]);
+  await data.search.ready();
+  assert.equal(indexed(data), true);
+  assert.deepEqual(data.search.read({ query: "timeout" }).orders.rows.map(o => o.id), ["intent-4"]);
+});
+
+// Captain's review decision — keep index build work off the queue that takes HALT.
+test("Indexing finishes while the engine thread is busy", t => {
+  const data = generated(t, 0x525, 600);
+  data.search.start();
+  const db = new DatabaseSync(data.file("orders"), { readOnly: true });
+  t.after(() => db.close());
+  const done = () => {
+    try { return !db.prepare("SELECT 1 FROM history_progress WHERE through IS NOT NULL").get(); } catch { return false; }
+  };
+  // This thread never yields below, so only another thread can finish the index.
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 30_000;
+  while (!done() && Date.now() < deadline) Atomics.wait(pause, 0, 0, 20);
+  assert.equal(done(), true);
 });
 
 // First start — changes before the log exists cannot be recovered from its first revision.
@@ -390,13 +404,16 @@ test("Backfilled and trigger-built indexes match a scan after order changes, att
     check();
     old.update(true);
     live.update(true);
+    // Changed rows are found both before and after the indexer takes them up.
+    check();
+    await Promise.all([old.search.ready(), live.search.ready()]);
     check();
     const journal = openJournal(old.file("orders"), undefined, { recoverSaved: false });
     const reopened = createSearch(storedHistory({ ...old.stores, journal }, () => old.rows.positions, () => new Map()));
     try {
       assert.equal(reopened.read({ query: "aapl" }).reading, false);
       assert.deepEqual(reopened.read({ query: "momentum" }).fills.rows, old.rows.fills.filter(f => f.strategyId === "momentum"));
-    } finally { reopened.close(); journal.close(); }
+    } finally { await reopened.close(); journal.close(); }
   }
 });
 
@@ -407,33 +424,6 @@ test("An order stops matching timeout as soon as its detail is cleared", async t
   assert.deepEqual(search.read({ query: "timeout" }).orders.rows.map(o => o.id), ["intent-4"]);
   db.exec("UPDATE intents SET detail=NULL WHERE id='intent-4'");
   assert.deepEqual(search.read({ query: "timeout" }).orders.rows, []);
-});
-
-// User request — a faster app: only a rebuildable backfill step may lower durability, and no trading write may.
-test("Backfill restores the connection's synchronous setting after success, a busy writer and a failed step", t => {
-  const { db, file, search } = generated(t, 0x525, 2);
-  search.close();
-  const index = historyIndex(db, "intents", "fills", "venue_closes");
-  const synchronous = () => db.prepare("PRAGMA synchronous").get()!.synchronous;
-  db.exec("PRAGMA synchronous=FULL");
-  assert.equal(index.step(), true);
-  assert.equal(synchronous(), 2);
-
-  const writer = new DatabaseSync(file("orders"));
-  try {
-    writer.exec("BEGIN IMMEDIATE");
-    assert.equal(index.step(), true);
-    assert.equal(synchronous(), 2);
-  } finally { writer.close(); }
-
-  db.exec(`PRAGMA synchronous=EXTRA;
-    CREATE TEMP TRIGGER fault BEFORE UPDATE ON history_progress
-    WHEN (SELECT synchronous FROM pragma_synchronous)=1 BEGIN SELECT RAISE(ABORT,'backfill failure'); END`);
-  assert.throws(() => index.step(), /backfill failure/);
-  assert.equal(synchronous(), 3);
-  db.exec("DROP TRIGGER fault");
-  assert.equal(index.step(), false);
-  assert.equal(synchronous(), 3);
 });
 
 // User request — search reads stored data: a search index that cannot be built must not stop trading writes.
@@ -447,21 +437,92 @@ test("An index installation error leaves journal writes and list reads available
   assert.throws(() => search.read({ query: "aapl" }), /fills_fts/);
 });
 
-// Bug guard — an index trigger runs inside the journal's write, so its failure must keep save-before-send.
-test("A failed history trigger aborts the attempted journal insert before a send", async t => {
-  const { search, db, stores } = generated(t, 0x523, 0);
+// Review — index-failure-blocks-trading-writes. A broken index may end search, never a trading write.
+test("A broken history index refuses no order, audit or approval write, before or after a send, or on reopening", async t => {
+  const { search, stores, db, file } = generated(t, 0x523, 0);
   await search.ready();
-  db.exec("CREATE TRIGGER fault BEFORE INSERT ON orders_changes BEGIN SELECT RAISE(ABORT,'history failure'); END");
+  for (const [name, tables] of [["orders", ["intents", "fills", "venue_closes"]], ["risk", ["risk_events"]],
+    ["loop", ["loop_events"]], ["planner", ["session_plans"]]] as const) {
+    const broken = new DatabaseSync(file(name));
+    for (const table of tables) broken.exec(`DROP TABLE ${table}_fts`);
+    broken.close();
+  }
   let sends = 0;
-  const submit = () => stores.journal.submitOpen({ open: async () => { sends++; return { orderId: 13900001 }; } },
+  const submitted = await stores.journal.submitOpen({ open: async () => { sends++; return { orderId: 13900001 }; } },
     { symbol: "AAPL", instrument: "etoro:1001", units: 2, limitRate: 200, stopLossRate: 196, takeProfitRate: 208 });
-  await assert.rejects(submit(), /history failure/);
-  assert.equal(sends, 0);
-  assert.deepEqual(stores.journal.recent(), []);
-  assert.deepEqual(search.read({ query: "aapl" }).orders.rows, []);
-  db.exec("DROP TRIGGER fault");
-  assert.equal((await submit()).state, "accepted");
+  assert.equal(submitted.state, "accepted");
   assert.equal(sends, 1);
+  stores.journal.recordAttribution(submitted.id, { strategyId: "breakout" });
+  const approval = stores.riskStore.logEvent(new Date("2026-12-07T14:00:00Z"), { symbol: "AAPL", kind: "approve", gate: 9,
+    gateName: "churn brakes", limit: "buy", beforeCents: 40000, afterCents: 40000, detail: null });
+  stores.riskStore.releaseApproval(approval);
+  stores.loopStore.logEvent("2026-12-07T14:00:00Z", "order", "AAPL", "HALT turned on");
+  db.prepare("INSERT INTO intents (id,kind,subject,payload,state,lookups,created_at,updated_at) VALUES ('left','open','instrument:etoro:1002','{}','saved',0,?,?)")
+    .run("2026-12-07T13:00:00Z", "2026-12-07T13:00:00Z");
+  const reopened = openJournal(file("orders"));
+  try { assert.equal(reopened.get("left")!.state, "unknown"); } finally { reopened.close(); }
+  await assert.rejects(search.ready(), /History indexing failed/);
+  assert.throws(() => search.read({ query: "aapl" }), /History indexing failed/);
+  assert.equal(search.read({ list: "orders", limit: 1 }).rows.length, 1);
+});
+
+// Review — fts-prefilter-drops-normalized-words. The index and the typed words lose the same accents.
+test("A word is found with or without its accents, in Greek as in Latin letters", async t => {
+  const { search, db } = generated(t, 0x52a, 4);
+  db.exec("UPDATE intents SET detail='Ήρεμη αγορά, café' WHERE id='intent-4'");
+  await search.ready();
+  for (const query of ["ήρεμη", "ηρε", "cafe", "CAFÉ"]) {
+    assert.deepEqual(search.read({ query }).orders.rows.map(o => o.id), ["intent-4"], query);
+  }
+});
+
+// Captain's review decision — "Retry affected reads before showing complete results".
+test("More starts over when a list changes between its reads, so no match is skipped", async t => {
+  const { search, db } = generated(t, 0x52b, 120);
+  await search.ready();
+  const shown = () => search.read({ query: "aapl", kind: "orders", limit: 10 }).orders.rows.map(o => o.id);
+  const older = search.read({ query: "aapl", kind: "orders", limit: 40 }).orders.rows.at(-1)!.id;
+  let reads = 0;
+  const answer = await readResults("aapl", { orders: 10 }, async input => {
+    const result = search.read(input);
+    // The order moves above the first page after that page was read.
+    if (++reads === 1) {
+      db.prepare("UPDATE intents SET updated_at='2027-01-01T00:00:00.000Z' WHERE id=?").run(older);
+      db.prepare("INSERT INTO intent_events (intent_id,at,state,detail) VALUES (?,'2027-01-01T00:00:00.000Z','done',NULL)").run(older);
+    }
+    return result;
+  });
+  assert.equal(answer.orders.rows[0].id, older);
+  assert.deepEqual(answer.orders.rows.map(o => o.id), shown());
+});
+
+// Review — older-refresh-replays-future-revision.
+test("Show older repeats no row when a fill lands between the poll and the refresh", async t => {
+  const data = generated(t, 0x52c, 200);
+  await data.search.ready();
+  const { service } = recordedService(data);
+  const target = globalThis as { window?: unknown };
+  target.window = { traderRequest: async (_name: string, input: unknown) => data.search.read(input) };
+  t.after(() => { delete target.window; });
+  type Fills = Loaded<"fills">;
+  const load = async (page: Fills | undefined, polled: number, count: number): Promise<Fills> => ({
+    ...await readList("fills", count, undefined, service.getState().orders.fills, page, polled, "", () => false),
+    engine: null, polled, names: "", limit: count,
+  });
+  const count = Math.min(80, data.search.read({ list: "fills", limit: 400 }).rows.length - 10);
+  assert.ok(count > 40, "needs more than one chunk");
+  const page = await load(undefined, service.getState().revisions.fills, count);
+  const late = (n: number) => data.own.run(`late-${n}`, "close", 1, 3384520391, "etoro:1001", `2027-01-0${n}T15:00:00.000Z`, "2027-01-05T00:00:00.000Z");
+  for (const n of [1, 2]) data.intent.run(`late-${n}`, "close", "position:3384520391", JSON.stringify({ symbol: "AAPL", instrument: "etoro:1001" }),
+    "closed", 1, 3384520391, null, "2027-01-01T00:00:00.000Z", "2027-01-01T00:00:00.000Z");
+  late(1);
+  const polled = service.getState().revisions.fills;
+  late(2);
+  const refreshed = await load(page, polled, count);
+  const again = await load(refreshed, service.getState().revisions.fills, count);
+  const stored = data.search.read({ list: "fills", limit: count }).rows.map(fillId);
+  assert.deepEqual(refreshed.rows.map(fillId), stored);
+  assert.deepEqual(again.rows.map(fillId), stored);
 });
 
 // User request — "long lists get Show older through the same request"
@@ -482,10 +543,10 @@ test("R2 Showing older rows of a list, or opening it at a row, gives exactly the
       } while (i < all.length);
       for (let j = 0; j < all.length; j += 7) {
         const limit = 40;
-        assert.deepEqual(search.read({ list, from: key(all[j]), limit }), { rows: all.slice(j, j + limit), more: j + limit < all.length });
+        assert.deepEqual(shownPage(search.read({ list, from: key(all[j]), limit })), { rows: all.slice(j, j + limit), more: j + limit < all.length });
       }
     }
-    for (const entry of rows.plans) assert.deepEqual(search.read({ list: "plans", from: entry.seq, limit: 1 }), { rows: [entry], more: false });
+    for (const entry of rows.plans) assert.deepEqual(shownPage(search.read({ list: "plans", from: entry.seq, limit: 1 })), { rows: [entry], more: false });
   }
 });
 
@@ -598,6 +659,8 @@ test("R3 Searching and paging change no stored row and make no broker, news or A
     const data = generated(t, 0x3344 + count, count);
     const { service, calls } = recordedService(data);
     const search = createSearch(service.history);
+    // A failed assertion must not leave the indexing thread holding the process open.
+    t.after(() => search.close());
     const snapshot = () => ["orders", "loop", "risk", "planner", "jev", "market"].map(name => {
       const db = new DatabaseSync(data.file(name), { readOnly: true });
       try {
@@ -611,7 +674,7 @@ test("R3 Searching and paging change no stored row and make no broker, news or A
     for (const query of ["aapl", "buy", "13900008", "screen", "earnings"]) await search.read({ query });
     for (const list of ["orders", "fills", "events", "risk", "news", "charts"] as const) search.read({ list, limit: 80 });
     search.read({ list: "plans", limit: 1, from: 1 });
-    search.close();
+    await search.close();
     assert.deepEqual(snapshot(), before);
     assert.deepEqual(calls, []);
   }
@@ -622,11 +685,12 @@ test("Licensed history hides saved plans, news and chart checks and honours the 
   const data = generated(t, 0x5544, 60);
   const { service, calls } = recordedService(data, true);
   const search = createSearch(service.history);
+  t.after(() => search.close());
   await search.ready();
   assert.deepEqual((await search.read({ query: "earnings" })).plans, { rows: [], more: false });
   assert.equal((await search.read({ query: "buy" })).orders.rows.length, 5);
   for (const list of ["news", "charts", "plans"] as const) {
-    assert.deepEqual(search.read({ list, limit: 1, from: 2 }), { rows: [], more: false });
+    assert.deepEqual(shownPage(search.read({ list, limit: 1, from: 2 })), { rows: [], more: false });
   }
   for (const input of [null, [], {}, { list: "news", limit: -1 }, { list: "charts", limit: 401 }, { list: "risk", from: 3.5, limit: 1 },
     { query: "aapl", list: "orders" }, { query: "buy", kind: "news" }, { query: "buy", limit: 1.5 }, { query: "aapl", after: 2 },
@@ -634,7 +698,7 @@ test("Licensed history hides saved plans, news and chart checks and honours the 
     { list: "events", from: 2, after: 1, limit: 40 }, { list: "orders", from: {}, limit: 5 }]) {
     assert.throws(() => search.read(input), /Invalid history request/);
   }
-  search.close();
+  await search.close();
   const plannerStore = openPlannerStore(data.file("planner"), undefined, "next-generation");
   const jevStore = openJevStore(data.file("jev"), "next-generation");
   const next = createSearch(storedHistory({ ...data.stores, plannerStore, jevStore }, () => [], () => new Map()));
@@ -642,11 +706,11 @@ test("Licensed history hides saved plans, news and chart checks and honours the 
     await next.ready();
     assert.equal((await next.read({ query: "earnings" })).plans.rows.length, 0);
     for (const list of ["news", "charts", "plans"] as const) {
-      assert.deepEqual(next.read({ list, limit: 1, from: 2 }), { rows: [], more: false });
+      assert.deepEqual(shownPage(next.read({ list, limit: 1, from: 2 })), { rows: [], more: false });
     }
     assert.deepEqual(calls, []);
   } finally {
-    next.close();
+    await next.close();
     plannerStore.close();
     jevStore.close();
   }

@@ -4,6 +4,7 @@ import type { ExitReason, FillRow, IntentKind, IntentState } from "../../../src/
 import type { PlannerMode } from "../../../src/planner/config.ts"
 import type { EntryCondition, PlannedStock, PlanTrigger, SessionPlan } from "../../../src/planner/schema.ts"
 import type { EventKind } from "../../../src/risk/store.ts"
+import { foldText } from "../../../src/fold-text.ts"
 
 export const terms = {
   "Run tick": "Check now",
@@ -125,7 +126,7 @@ export const modes: Record<PlannerMode, string> = {
 }
 
 export function searchWords(text: string) {
-  return text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").match(/[\p{L}\p{N}]+/gu) ?? []
+  return foldText(text).match(/[\p{L}\p{N}]+/gu) ?? []
 }
 
 export function planText(plan: SessionPlan) {

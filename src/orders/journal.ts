@@ -1,4 +1,4 @@
-import { historyIndex } from '../history-index.ts';
+import { candidates, historyIndex } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
@@ -436,8 +436,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   function fills(limit = 50, from?: Pick<FillRow, 'executedAt' | 'intentId' | 'positionId'>, match?: string): FillRow[] {
     if (!from && !match) return listFills.all({ limit }).map(toFill);
-    const where = (table: string, alias: string, tuple: string) => 'WHERE ' + [
-      match && `${alias}.rowid IN (SELECT rowid FROM ${table}_fts(:match))`,
+    const where = (table: 'fills' | 'venue_closes', alias: string, tuple: string) => 'WHERE ' + [
+      match && `${alias}.rowid IN (${candidates(db, table, ':match')})`,
       from && `(${tuple}) <= (:at, :key)`,
     ].filter(Boolean).join(' AND ');
     const query = fillQuery(where('fills', 'f', 'f.executed_at, f.intent_id'),
@@ -739,7 +739,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   function recent(limit = 50, from?: Pick<Intent, 'updatedAt' | 'createdAt' | 'id'>, match?: string): Intent[] {
-    const filters = [match && 'rowid IN (SELECT rowid FROM intents_fts(?))', from && '(updated_at, created_at, id) <= (?, ?, ?)'].filter(Boolean);
+    const filters = [match && `rowid IN (${candidates(db, 'intents', '?')})`, from && '(updated_at, created_at, id) <= (?, ?, ?)'].filter(Boolean);
     return db.prepare(`SELECT * FROM intents ${ordered(match, 'intents', 'intents_recent')} ${filters.length ? 'WHERE ' + filters.join(' AND ') : ''}
       ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?`)
       .all(...(match ? [match] : []), ...(from ? [from.updatedAt, from.createdAt, from.id] : []), limit).map(toIntent);
