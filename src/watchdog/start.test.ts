@@ -21,11 +21,23 @@ async function npmStart(t: { after(fn: () => void): void }, options: { group?: b
   let out = '';
   child.stdout.on('data', chunk => { out += chunk; });
   child.stderr.on('data', chunk => { out += chunk; });
-  const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
+  const ended = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
+  let engine = 0;
+  // A check that failed can leave either process running; neither may outlive the test.
   t.after(() => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    if (engine && running(engine)) process.kill(engine, 'SIGKILL');
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
+  // npm start's exit, failing the check when it has not come within 10 seconds of being asked for.
+  const exited = async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([ended, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`npm start is still running: ${out}`)), 10_000); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   // A start takes several seconds while other test files run beside it; the wait only bounds one that hangs.
   const deadline = Date.now() + 30_000;
   while (!/watchdog: Watching the engine/.test(out)) {
@@ -33,7 +45,7 @@ async function npmStart(t: { after(fn: () => void): void }, options: { group?: b
     if (Date.now() > deadline) assert.fail(`npm start did not report its engine ready: ${out}`);
     await new Promise(resolve => setTimeout(resolve, 50));
   }
-  const engine = Number(readFileSync(join(data, 'engine.lock.pid'), 'utf8'));
+  engine = Number(readFileSync(join(data, 'engine.lock.pid'), 'utf8'));
   return { child, data, engine, exited, output: () => out, log: () => readFileSync(join(data, 'watchdog.log'), 'utf8') };
 }
 
@@ -58,7 +70,7 @@ test('Ctrl+C stops npm start and its engine once, gracefully, and the watchdog w
   assert.notEqual(run.engine, run.child.pid);
   // Ctrl+C in a terminal signals every process of the foreground group: npm start and its engine.
   process.kill(-run.child.pid!, 'SIGINT');
-  const [code] = await run.exited;
+  const [code] = await run.exited();
   assert.equal(code, 0, run.output());
   await gone(run.engine);
   assert.equal(run.output().match(/Stopping agent-trader/g)?.length, 1, run.output());
@@ -71,7 +83,7 @@ test('Ctrl+C stops npm start and its engine once, gracefully, and the watchdog w
 test('an engine stopped on its own ends npm start with it, and is not started again', { skip: !posix && 'SIGTERM is handled on POSIX' }, async t => {
   const run = await npmStart(t);
   process.kill(run.engine, 'SIGTERM');
-  const [code] = await run.exited;
+  const [code] = await run.exited();
   assert.equal(code, 0, run.output());
   await gone(run.engine);
   assert.equal(existsSync(join(run.data, 'engine.lock.pid')), false);
@@ -81,7 +93,7 @@ test('an engine stopped on its own ends npm start with it, and is not started ag
 test('npm start ended at once leaves no engine running', async t => {
   const run = await npmStart(t);
   run.child.kill('SIGKILL');
-  await run.exited;
+  await run.exited();
   await gone(run.engine);
   assert.equal(existsSync(join(run.data, 'engine.lock.pid')), false);
 });
