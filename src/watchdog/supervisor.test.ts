@@ -386,14 +386,39 @@ test('a restart record that cannot be read is taken as three restarts this hour:
   assert.equal(h.watchdog.phase, 'watching');
 });
 
-test('a restart that cannot be kept in the record still goes ahead, and the log says a launcher opened again does not count it', async () => {
+test('a restart that cannot be saved in the watchdog\'s record is not made: the engine is left to a person\'s start, which still goes ahead', async () => {
   const h = harness(IN_SESSION, 'instant', ['keep']);
   h.watchdog.ready(h.start(), h.wall());
   h.advance(120_000);
   await h.watchdog.check();
+  assert.equal(h.engines.length, 1);
+  assert.equal(h.watchdog.phase, 'idle');
+  assert.equal(h.calls.some(call => call.kind === 'alert' || call.kind === 'halt'), false);
+  assert.deepEqual(h.calls.at(-1), { kind: 'gone', code: null });
+  assert.ok(h.calls.some(call => call.kind === 'log' && call.line === 'This restart could not be saved in the watchdog\'s record (ENOSPC: no space left on device), so the engine is not started again: npm start or the desktop app opened again would not count it. Only a person\'s start starts it now.'));
+  h.advance(600_000);
+  await h.watchdog.check();
+  assert.equal(h.engines.length, 1);
+  h.watchdog.ready(h.start(), h.wall());
   assert.equal(h.engines.length, 2);
   assert.equal(h.watchdog.phase, 'watching');
-  assert.ok(h.calls.some(call => call.kind === 'log' && call.line === 'This restart could not be kept in the watchdog\'s record (ENOSPC: no space left on device), so a watch begun after npm start or the desktop app is opened again does not count it.'));
+});
+
+test('a restart is saved in the watchdog\'s record before its engine starts, so one whose engine cannot be started still counts, there and in this watch', async () => {
+  const kept: KeptRestarts = { times: [] };
+  const h = harness(IN_SESSION, 'instant', ['launch'], kept);
+  h.watchdog.ready(h.start(), h.wall());
+  h.advance(120_000);
+  await h.watchdog.check();
+  assert.equal(h.engines.length, 1);
+  assert.deepEqual(kept.times, [IN_SESSION + 120_000]);
+  h.watchdog.ready(h.start(), h.wall());
+  h.advance(120_000);
+  await h.watchdog.check();
+  assert.deepEqual(h.calls.filter(call => call.kind === 'alert'), [
+    { kind: 'alert', restart: 1, halted: false },
+    { kind: 'alert', restart: 2, halted: false },
+  ]);
 });
 
 test('an engine whose force-stop ends after the last session closes is not started until a session opens that day, which is none', async () => {

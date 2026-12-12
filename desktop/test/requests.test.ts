@@ -62,6 +62,8 @@ function setup(haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-"))
   let quits = 0;
   const requests = createRequests({
     fork: (halt) => {
+      // The engine makes its data folder as it starts.
+      mkdirSync(path.dirname(haltOwedPath), { recursive: true });
       const child = new StandIn(halt);
       forks.push(child);
       return child;
@@ -207,7 +209,7 @@ test("closing the app stops the watchdog: a frozen engine is force-stopped after
 // A folder's permissions hold back the writes and reads of a user other than root, on POSIX only.
 const permissionsHold = process.platform !== "win32" && process.getuid?.() !== 0;
 
-test("a HALT that cannot be saved is answered at once, while the frozen engine has not answered, saying closing the app first loses it; it is still kept for the engine started in its place", { skip: !permissionsHold && "folder permissions hold back only a POSIX user other than root" }, async (t) => {
+test("a HALT that cannot be saved is answered at once, while the frozen engine has not answered, saying closing the app first loses it; it is still kept for the engine Try again starts in its place", { skip: !permissionsHold && "folder permissions hold back only a POSIX user other than root" }, async (t) => {
   const data = path.join(mkdtempSync(path.join(appHomes, "app-")), "data");
   mkdirSync(data);
   chmodSync(data, 0o500);
@@ -223,9 +225,11 @@ test("a HALT that cannot be saved is answered at once, while the frozen engine h
   assert.equal(answers[0].ok, false);
   assert.match(answers[0].message!, /^HALT is sent to the engine\. HALT is kept: if this engine ends before it has it on, the next one starts with it on\. It could not be saved for the next time agent-trader opens \(EACCES[^)]*\), so it is lost if agent-trader closes first\. The panel shows HALT on once the engine has it\.$/);
   assert.deepEqual(s.forks[0].asked, ["trader.state", "trader.halt"]);
+  // The watchdog force-stops the frozen engine and, unable to save that restart in the read-only folder, starts none.
   s.advance(120_000);
   await s.requests.check();
   await s.settle();
+  assert.equal((await s.requests.request("trader.restart", {})).ok, true);
   assert.deepEqual(s.forks.map((fork) => fork.halt), [false, true]);
 });
 
@@ -302,8 +306,6 @@ test("Restart engine starts a new watch for the day, in which the hour's restart
 
 test("the app opened again on its data folder counts the watchdog's restarts of the past hour: after two, its first restart is the third, with HALT on", async () => {
   const s = setup();
-  // The engine makes its data folder as it starts.
-  mkdirSync(path.dirname(s.haltOwedPath), { recursive: true });
   await s.requests.request("trader.state", {});
   s.forks[0].ready();
   for (let restart = 0; restart < 2; restart++) {
