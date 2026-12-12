@@ -123,8 +123,9 @@ export function plannerTimeUpdateOffered(plannerConfigPath: string): boolean {
 
 // update rewrites usTime and timeZone and nothing else; keep writes nothing to planner.json. Either answer
 // is kept, so the offer is not made again. Answers which files changed and the schedule planner.json now
-// holds; an update applies when the engine next starts.
-export function answerPlannerTimeUpdate(plannerConfigPath: string, answer: PlannerTimeAnswer): { changed: string[]; schedule: ScheduleConfig } {
+// holds; an update applies when the engine next starts. answerError says why a saved update's answer could
+// not be kept.
+export function answerPlannerTimeUpdate(plannerConfigPath: string, answer: PlannerTimeAnswer): { changed: string[]; schedule: ScheduleConfig; answerError: string | null } {
   if (answer !== 'update' && answer !== 'keep') throw new RangeError(`The planning time offer takes update or keep, not ${String(answer)}`);
   const answerPath = plannerTimeAnswerPath(plannerConfigPath);
   // The read that is matched against the old schedule is the one an update rewrites, so an edit saved after
@@ -142,9 +143,16 @@ export function answerPlannerTimeUpdate(plannerConfigPath: string, answer: Plann
     replaceFile(plannerConfigPath, `${JSON.stringify(next, null, 2)}\n`);
     changed.push(plannerConfigPath);
   }
-  // Written after planner.json: an update whose answer failed to save is not offered again anyway, since the
-  // schedule no longer matches.
-  mkdirSync(dirname(answerPath), { recursive: true });
-  writeFileSync(answerPath, `${JSON.stringify({ answer, at: new Date().toISOString() })}\n`);
-  return { changed, schedule };
+  // Written after planner.json. An update whose answer cannot be kept is still saved, and is answered as
+  // saved with the error, so the person is still asked to restart the engine onto it; it is not offered
+  // again anyway, since the schedule no longer matches. A keep whose answer cannot be kept changed nothing
+  // and fails, so the offer stands.
+  try {
+    mkdirSync(dirname(answerPath), { recursive: true });
+    writeFileSync(answerPath, `${JSON.stringify({ answer, at: new Date().toISOString() })}\n`);
+  } catch (error) {
+    if (answer === 'keep') throw error;
+    return { changed, schedule, answerError: error instanceof Error ? error.message : String(error) };
+  }
+  return { changed, schedule, answerError: null };
 }

@@ -49,7 +49,7 @@ type Requests = {
   "trader.routes.save": [{ mode: string; roles: Record<string, { provider: string; model: string; effort: string }> }, Routes]
   "trader.chart": [{ symbol: string }, ChartData]
   "trader.planner.time": [undefined, { offered: boolean }]
-  "trader.planner.time.answer": [{ answer: "update" | "keep" }, { offered: boolean; changed: string[]; usTime: string }]
+  "trader.planner.time.answer": [{ answer: "update" | "keep" }, { offered: boolean; changed: string[]; usTime: string; answerError: string | null }]
   "trader.schedule": [undefined, ScheduleFile]
   "trader.schedule.check": [DecisionSchedule, ScheduleReview]
   "trader.schedule.save": [DecisionSchedule, ScheduleFile]

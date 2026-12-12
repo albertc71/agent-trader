@@ -1,7 +1,7 @@
 // The desktop app's Models screen, as the captain chose for it: planner mode and each role's provider,
 // model and effort may be changed, checked by npm start's own loaders before anything is written.
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -68,7 +68,7 @@ const OLD = { ukTime: '07:30', usTime: '14:00', timeZone: 'Europe/London', windo
 test('a copy holding the old 14:00 London schedule is offered once, and updating it gives the shipped file', t => {
   const { plannerConfigPath, shipped } = installedCopy(t, OLD);
   assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true);
-  assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'update'), { changed: [plannerConfigPath], schedule: shipped.schedule });
+  assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'update'), { changed: [plannerConfigPath], schedule: shipped.schedule, answerError: null });
   // Only the schedule differed from today's shipped file, so the updated copy is that file.
   assert.deepEqual(JSON.parse(readFileSync(plannerConfigPath, 'utf8')), shipped);
   assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
@@ -78,7 +78,7 @@ test('a copy holding the old 14:00 London schedule is offered once, and updating
 test('keeping the old schedule leaves planner.json byte for byte and is not offered again', t => {
   const { plannerConfigPath } = installedCopy(t, OLD);
   const before = readFileSync(plannerConfigPath, 'utf8');
-  assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'keep'), { changed: [], schedule: OLD });
+  assert.deepEqual(answerPlannerTimeUpdate(plannerConfigPath, 'keep'), { changed: [], schedule: OLD, answerError: null });
   assert.equal(readFileSync(plannerConfigPath, 'utf8'), before);
   assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
   assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'update'), /nothing changed/);
@@ -106,6 +106,24 @@ test('a schedule edited by hand after the offer was shown is kept when Update is
   assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
 });
 
+// Intent: an Update the person chose stands once planner.json is saved, even when its answer cannot be
+// kept beside it, as on a full disk, so the app still asks for the restart that applies it; a Keep whose
+// answer cannot be kept changed nothing, so the offer still stands. A link at the answer's place into a
+// missing folder makes that one write fail; Windows needs Developer Mode to make such a link.
+test('an update whose answer cannot be kept is still saved and answered with the error, and a keep that cannot be kept stays offered', { skip: process.platform === 'win32' && 'a file link needs Developer Mode on Windows' }, t => {
+  const { plannerConfigPath, shipped } = installedCopy(t, OLD);
+  symlinkSync(join(dirname(plannerConfigPath), 'missing', 'answer.json'), plannerTimeAnswerPath(plannerConfigPath));
+  const before = readFileSync(plannerConfigPath, 'utf8');
+  assert.throws(() => answerPlannerTimeUpdate(plannerConfigPath, 'keep'), /ENOENT/);
+  assert.equal(readFileSync(plannerConfigPath, 'utf8'), before);
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), true);
+  const { answerError, ...saved } = answerPlannerTimeUpdate(plannerConfigPath, 'update');
+  assert.deepEqual(saved, { changed: [plannerConfigPath], schedule: shipped.schedule });
+  assert.match(answerError ?? '', /ENOENT/);
+  assert.deepEqual(JSON.parse(readFileSync(plannerConfigPath, 'utf8')), shipped);
+  assert.equal(plannerTimeUpdateOffered(plannerConfigPath), false);
+});
+
 // The installed app's layout: planner.json in <home>/config and each engine's data folder beside it, as
 // desktop/src/main.ts passes them. A licensed-feed purge refuses while its data folder holds a file it does
 // not know, so the answer must not be kept there. Each answer belongs to one planner config: planner.conf
@@ -126,7 +144,7 @@ test('each answer is kept beside its own planner config: one beside it with the 
 
   answerPlannerTimeUpdate(installed, 'keep');
   assert.equal(plannerTimeUpdateOffered(sameStem), true);
-  assert.deepEqual(answerPlannerTimeUpdate(sameStem, 'update'), { changed: [sameStem], schedule: shipped.schedule });
+  assert.deepEqual(answerPlannerTimeUpdate(sameStem, 'update'), { changed: [sameStem], schedule: shipped.schedule, answerError: null });
   for (const environment of ['demo', 'real'] as const) {
     const registry = openFeedCopyRegistry(join(home, ENVIRONMENT_DEFAULTS[environment].dataDir));
     registry.purge();

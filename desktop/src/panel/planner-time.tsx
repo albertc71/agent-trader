@@ -34,7 +34,11 @@ export function usePlannerTimeOffer(): React.ReactNode {
     try {
       const saved = await request("trader.planner.time.answer", { answer: choice })
       setStage(choice === "update" ? { saved: saved.usTime } : null)
-      set({ busy: null, notice: choice === "update" ? `Saved ${saved.changed.join(" and ")}. Restart the engine to use it.` : "The US plan keeps 14:00 London time. This is not asked again." })
+      set({
+        busy: null,
+        notice: choice === "update" ? `Saved ${saved.changed.join(" and ")}. Restart the engine to use it.` : "The US plan keeps 14:00 London time. This is not asked again.",
+        error: saved.answerError ? `The answer could not be kept beside planner.json: ${saved.answerError}` : null,
+      })
     } catch (error) {
       // planner.json is read again: an answer refused because it no longer holds the old time, as after a hand
       // edit, withdraws the offer, and one refused while it still does leaves the offer to answer again. A read

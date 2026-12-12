@@ -194,6 +194,7 @@ const handlers: Record<string, (input: unknown) => unknown> = {
       offered: plannerTimeUpdateOffered(paths.plannerConfigPath),
       changed: saved.changed.map((file) => path.basename(file)),
       usTime: planningTime(saved.schedule, "US"),
+      answerError: saved.answerError,
     };
   },
   // The schedule file as saved, which may differ from the running engine's until a restart, with its
