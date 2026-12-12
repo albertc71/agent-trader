@@ -141,7 +141,7 @@ export function listReads(scratch: string, tradingDays: number) {
       total += ms;
       readsMs[name] = Math.round(ms * 100) / 100;
     }
-    return { tradingDays, samples, totalMs: Math.round(total * 100) / 100, readsMs };
+    return { tradingDays, samples, onePassMs: Math.round(total * 100) / 100, readsMs };
   } finally {
     for (const store of stores) store.close();
   }
