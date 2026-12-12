@@ -178,6 +178,10 @@ else {
     window?.focus();
   });
   app.whenReady().then(() => {
+    // Chromium fetches a dictionary even for a blank window. Only the disposable Linux test profile opts out.
+    if (process.platform === "linux" && process.env.PLATFORM_PROBE && app.commandLine.hasSwitch("user-data-dir")) {
+      session.defaultSession.setSpellCheckerLanguages([]);
+    }
     // The panel needs only its own files; nothing else loads, so the page stays offline.
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));

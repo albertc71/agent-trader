@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 
 // Observe the whole process tree, independently of whether an npm script catches a denial.
-// Keep only incomplete listener calls until their results arrive. Only fixed reason codes leave the supervisor.
+// Keep only incomplete socket calls until their results arrive. Only fixed reason codes leave the supervisor.
 export async function audit(stream, port) {
   let started = false, witnessed = false, violation;
   const endpoints = new Set();
@@ -9,17 +9,21 @@ export async function audit(stream, port) {
   const pending = new Map();
   for await (let line of createInterface({ input: stream })) {
     // strace interleaves threads even when they use identical descriptor numbers.
-    const split = line.match(/^(?:\[pid\s+(\d+)\]\s+)?(?:(bind|getsockname)\(.*<unfinished \.\.\.>$|<\.\.\. (bind|getsockname) resumed>)/);
+    const split = line.match(/^(?:\[pid\s+(\d+)\]\s+)?(?:(bind|getsockname|connect|sendto|sendmsg|sendmmsg)\(.*<unfinished \.\.\.>$|<\.\.\. (bind|getsockname|connect|sendto|sendmsg|sendmmsg) resumed>)/);
     if (split) {
       const [, tid, begin, end] = split;
       const key = `${tid}:${begin ?? end}`;
       if (begin) {
-        pending.set(key, line.slice(0, -'<unfinished ...>'.length));
-        continue;
+        // A denied connect may never resume; audit the destination as soon as it is visible.
+        if (begin === 'bind' || begin === 'getsockname' || !/sin6?_port=/.test(line)) {
+          pending.set(key, line.slice(0, -'<unfinished ...>'.length));
+          continue;
+        }
+      } else {
+        if (!pending.has(key)) continue;
+        line = pending.get(key) + line.slice(split[0].length);
+        pending.delete(key);
       }
-      if (!pending.has(key)) continue;
-      line = pending.get(key) + line.slice(split[0].length);
-      pending.delete(key);
     }
     const command = line.match(/execve(?:at)?\((?:[A-Z_0-9-]+, )?"([^"\n]*)"/u)?.[1];
     if (command === '/usr/bin/node' && line.includes('"scripts/platform/worker.mjs"') && / = 0$/.test(line)) started = true;
@@ -27,7 +31,7 @@ export async function audit(stream, port) {
       violation = 'forbidden-program';
     }
     if (/\b(?:keyctl|add_key|request_key)\(/.test(line)) violation = 'credential-attempt';
-    const call = line.match(/^(?:\[pid\s+(\d+)\]\s+)?(bind|getsockname|connect|sendto|sendmsg|sendmmsg)\((\d+),/);
+    const call = line.match(/^(?:\[pid\s+(\d+)\]\s+)?(bind|getsockname|connect|sendto|sendmsg|sendmmsg)\((\d+)\s*,/);
     if (!call) continue;
     const [, pid, operation, fd] = call;
     const socket = `${pid}:${fd}`;

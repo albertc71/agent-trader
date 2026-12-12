@@ -93,12 +93,12 @@ test('only the outside denial probe and test-bound destinations pass the audit',
     call('bind', 0).replace(') = 0', ' <unfinished ...>'),
     call('bind', 35200).replace('pid     6', 'pid     7').replace(') = 0', ' <unfinished ...>'),
     '[pid     6] <... bind resumed>) = 0',
-    '[pid     6] getsockname(35,  <unfinished ...>',
+    '[pid     6] getsockname(35 <unfinished ...>',
     '[pid     7] <... bind resumed>) = -1 EADDRINUSE',
     '[pid     7] bind(35, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("127.0.0.1")}, 16) = 0',
-    '[pid     7] getsockname(35,  <unfinished ...>',
-    call('getsockname', 34577).replace('getsockname(35, ', '<... getsockname resumed>'),
-    '[pid     7] <... getsockname resumed>0x0, [128]) = -1 EFAULT',
+    '[pid     7] getsockname(35 <unfinished ...>',
+    call('getsockname', 34577).replace('getsockname(35, ', '<... getsockname resumed>, '),
+    '[pid     7] <... getsockname resumed>, 0x0, [128]) = -1 EFAULT',
   ];
   assert.equal(await check(...probe, ...split, call('connect', 34577)), null);
   assert.equal(await check(...probe, ...split, call('connect', 35200)), 'forbidden-network');
