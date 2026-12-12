@@ -1,13 +1,13 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import type { SearchResults } from "../src/panel/model.ts";
+import { privateDisplay } from "../test/private-display.ts";
 import { desktop, freePort, recordedRun, scratchApp } from "../test/recorded-run.ts";
 import { listReads, median, searchQueries } from "./speed-list-reads.ts";
 
@@ -148,7 +148,10 @@ function within<T>(what: string, task: Promise<T>, ms = 60_000) {
   return Promise.race([task, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "seeded" | "cold" | "unindexed" = "empty") {
+async function launch(
+  root: string, interrupted: AbortSignal, env: NodeJS.ProcessEnv | undefined,
+  mode: "empty" | "seeded" | "cold" | "unindexed" = "empty",
+) {
   const { app } = scratchApp(root, base);
   const panelUrl = pathToFileURL(fs.realpathSync(path.join(app, "dist", "panel", "panel.html"))).href;
   const run = recordedRun(root);
@@ -162,7 +165,7 @@ async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "s
     ...run.args,
   ];
   const start = performance.now();
-  const child = spawn(exe, args, { cwd: app, stdio: "ignore" });
+  const child = spawn(exe, args, { cwd: app, stdio: "ignore", env });
   const closed = new Promise<void>((resolve) => child.once("close", resolve));
   const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
   const exitError = () => new Error(`Desktop app exited with ${child.signalCode ?? child.exitCode}`);
@@ -224,7 +227,7 @@ async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "s
 
 type Launch = Awaited<ReturnType<typeof launch>>;
 
-async function measure() {
+async function measure(env?: NodeJS.ProcessEnv) {
   // Keep store creation on the same disk as the app's data. The system temp folder can be in memory.
   const scratch = fs.mkdtempSync(path.join(desktop, ".speed-"));
   const controller = new AbortController();
@@ -234,33 +237,27 @@ async function measure() {
     process.exitCode = name === "SIGINT" ? 130 : 143;
     controller.abort();
   };
-  const stop = () => interrupt("SIGTERM");
-  const message = (value: unknown) => { if (value === "stop") stop(); };
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
-  process.on("message", message);
-  process.on("disconnect", stop);
-  process.channel?.unref();
-  if (process.connected === false) stop();
   try {
     const runs: Launch[] = [];
     for (let i = 0; i < 5; i++) {
       if (signal.aborted) return;
-      runs.push(await launch(path.join(scratch, `run-${i}`), signal));
+      runs.push(await launch(path.join(scratch, `run-${i}`), signal, env));
     }
     const histories = [];
     for (const days of [1, 250, 1250]) {
       if (signal.aborted) return;
       histories.push(await listReads(scratch, days));
-      await delay(0); // Let signals and stop messages queued during synchronous seeding through.
+      await delay(0); // Let signals queued during synchronous seeding through.
     }
     if (signal.aborted) return;
-    const unindexed = base ? undefined : await launch(path.join(scratch, "unindexed"), signal, "unindexed");
+    const unindexed = base ? undefined : await launch(path.join(scratch, "unindexed"), signal, env, "unindexed");
     const history = path.join(scratch, "history-1250", "data");
     function freshLaunch(mode: "seeded" | "cold", i: number) {
       const root = path.join(scratch, `${mode}-${i}`);
       fs.cpSync(history, path.join(root, "data"), { recursive: true });
-      return launch(root, signal, mode);
+      return launch(root, signal, env, mode);
     }
     const seeded = [], cold = [];
     for (let i = 0; i < runs.length; i++) {
@@ -319,100 +316,14 @@ async function measure() {
     await fs.promises.rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);
-    process.off("message", message);
-    process.off("disconnect", stop);
   }
 }
 
-type Xvfb = { pid: number; start: string };
-
-function xvfbStart(pid: number, parent?: number) {
-  let stat: string;
-  try { stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { return; }
-  const end = stat.lastIndexOf(")");
-  if (stat.slice(0, end + 1) !== `${pid} (Xvfb)`) return;
-  // After the command name, stat starts at field 3 (state). Start time is field 22.
-  const fields = stat.slice(end + 1).trim().split(/\s+/);
-  if (fields[0] === "Z" || (parent !== undefined && fields[1] !== String(parent))) return;
-  return fields[19];
-}
-
-async function trackXvfb(wrapper: ChildProcess): Promise<Xvfb | undefined> {
-  const parent = wrapper.pid;
-  while (parent !== undefined && wrapper.exitCode === null && wrapper.signalCode === null) {
-    let children: string;
-    try { children = fs.readFileSync(`/proc/${parent}/task/${parent}/children`, "utf8"); } catch { return; }
-    for (const id of children.match(/\d+/g) ?? []) {
-      const pid = Number(id);
-      const start = xvfbStart(pid, parent);
-      if (start) return { pid, start };
-    }
-    await delay(50);
-  }
-}
-
-async function stopXvfb({ pid, start }: Xvfb) {
-  const running = () => xvfbStart(pid) === start;
-  try {
-    if (!running()) return;
-    process.kill(pid, "SIGTERM");
-    for (let i = 0; i < 20 && running(); i++) await delay(50);
-    if (running()) process.kill(pid, "SIGKILL");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
-}
-
-if (linux && process.argv[2] !== "--under-xvfb") {
-  // xvfb-run can leave its authority file on interruption. Keep Chromium's socket paths short.
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-xvfb-"));
-  const restore = process.env.TMPDIR === undefined ? ["-u", "TMPDIR"] : [`TMPDIR=${process.env.TMPDIR}`];
-  const env: NodeJS.ProcessEnv = { ...process.env, XDG_SESSION_TYPE: "x11", TMPDIR: tmp };
-  delete env.ELECTRON_OZONE_PLATFORM_HINT;
-  delete env.OZONE_PLATFORM;
-  delete env.WAYLAND_DISPLAY;
-  let interrupted: number | undefined;
-  let report: unknown;
-  let closed: Promise<void> | undefined;
-  let tracking: Promise<Xvfb | undefined> | undefined;
-  try {
-    const child = spawn("xvfb-run", [
-      "-a", "-s", "-screen 0 1280x900x24", "env", ...restore, process.execPath, import.meta.filename, "--under-xvfb",
-    ], { env, stdio: ["inherit", "inherit", "inherit", "ipc"] });
-    tracking = trackXvfb(child);
-    child.once("message", (value) => { report = value; });
-    if (child.pid !== undefined) closed = new Promise<void>((resolve) => child.once("close", resolve));
-    const interrupt = (signal: NodeJS.Signals) => {
-      interrupted ??= signal === "SIGINT" ? 130 : 143;
-      if (child.connected) child.send("stop", () => {});
-    };
-    process.on("SIGINT", interrupt);
-    process.on("SIGTERM", interrupt);
-    // A stranded Xvfb holds the IPC channel open, so cleanup must start at the shell's exit.
-    await once(child, "exit");
-    process.exitCode = child.exitCode ?? 1;
-  } catch (error) {
-    throw new Error("Could not start xvfb-run, required for desktop speed measurements on Linux", { cause: error });
-  } finally {
-    try {
-      const xvfb = await tracking;
-      if (xvfb) await stopXvfb(xvfb);
-      if (closed) await within("xvfb-run to close", closed);
-    } finally {
-      await fs.promises.rm(tmp, { recursive: true, force: true });
-    }
-  }
-  if (interrupted) process.exitCode = interrupted;
-  else if (process.exitCode === 0) {
-    if (!report) throw new Error("The desktop speed command returned no report");
-    console.log(JSON.stringify(report));
-  }
-} else {
-  const report = await measure();
-  if (report && !process.exitCode) {
-    if (linux) await new Promise<void>((resolve, reject) => {
-      process.send!(report, (error) => error ? reject(error) : resolve());
-    });
-    else console.log(JSON.stringify(report));
-  }
+// On Linux the windows open on an X display of the command's own; see test/private-display.ts.
+const display = linux ? await privateDisplay() : undefined;
+try {
+  const report = await measure(display?.env);
+  if (report && !process.exitCode) console.log(JSON.stringify(report));
+} finally {
+  await display?.stop();
 }
