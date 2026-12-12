@@ -1,6 +1,6 @@
 // Intent: the approved plan's engine watchdog in the desktop app - the app's engine is started again when
 // its heartbeat is missing for 2 minutes, with a notification, and only after a person started it that
-// day: the window's first request or Restart engine while no engine runs. The panel's own polling starts nothing, and closing the
+// day: the app's first request or Restart engine while no engine runs. The panel's own polling starts nothing, and closing the
 // app stops the watchdog. HALT, the panel's one-click stop, is never lost to a restart or to closing the
 // app before an engine confirmed it, and a saved HALT that cannot be written, read or removed is never
 // silently dropped: its answer says so at once, the engine waits and every answer says why, or Resume is
@@ -91,7 +91,7 @@ function setup(haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-"))
   return { requests, forks, alerts, killed, halts, logs, haltOwedPath, quits: () => quits, advance: (ms: number) => { now += ms; }, settle };
 }
 
-test("the panel's first request starts the engine; a frozen engine is force-stopped and started again after 2 minutes", async () => {
+test("the app's first request starts the engine; a frozen engine is force-stopped and started again after 2 minutes", async () => {
   const s = setup();
   const first = await s.requests.request("trader.state", {});
   assert.equal(first.ok && (first.value as { pid: number }).pid, s.forks[0].pid);

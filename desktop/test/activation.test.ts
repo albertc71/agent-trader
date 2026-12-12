@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createActivation } from "../src/panel/activation.ts";
 
-// The approved plan starts trading only when the window asks. Review of this branch requires one activation per engine.
+// The approved plan starts the opening engine's trading only when the window asks. Review of this branch requires one activation per engine.
 test("the window shares each engine's start and retries a failed start", async () => {
   const idle = { engine: { startedAt: "2026-12-07T14:45:00Z" }, status: { running: false, lastTickAt: null as string | null }, account: { cashCents: null as number | null } };
   const running = { ...idle, status: { running: true, lastTickAt: null } };

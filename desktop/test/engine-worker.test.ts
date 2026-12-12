@@ -9,9 +9,9 @@ import type { TraderState } from "../src/panel/model.ts";
 import type { Answer } from "../src/requests.ts";
 import { recordedRun } from "./recorded-run.ts";
 
-// The approved plan keeps HALT pressed before the engine is up and makes trading wait for the window.
-// The loop never runs before the window asks it to start, and once HALT has been sent before that,
-// no order intent is written.
+// The approved plan keeps HALT pressed before the engine is up and makes the opening engine's trading wait
+// for the window. With --await-panel the loop never runs before the window asks it to start, and once HALT
+// has been sent before that, no order intent is written.
 const names = ["trader.prewarm", "trader.state", "trader.halt"];
 const sequences = [[], ...names.map(a => [a]), ...names.flatMap(a => names.map(b => [a, b]))];
 const cases = sequences.flatMap(sequence => [true, false].map(queued => ({ sequence, queued })));

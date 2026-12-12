@@ -37,7 +37,7 @@ const KILL_WAIT_MS = 10_000;
 // stores that holds a HALT no engine has confirmed yet.
 export function createRequests(options: { fork: (halt: boolean, awaitPanel: boolean) => EngineProcess; quit: () => void; watchdog: WatchdogSetup; haltOwedPath: string }) {
   let quitting = false;
-  // Opening the window is a person's start: the panel's first request starts the engine.
+  // Opening the app is a person's start: its first request, which main sends as it opens, starts the engine.
   let opened = false;
   // Only the first engine waits for the panel: the window that shows HALT may not be painted yet. A later
   // one must trade unasked, since a hidden window stops the polls that would start it.
