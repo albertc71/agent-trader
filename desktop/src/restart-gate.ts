@@ -8,8 +8,8 @@ export function restartGateFiles(dataDir: string) {
   return { hold: path.join(dataDir, "restart-hold"), closing: path.join(dataDir, "restart-hold.closing") };
 }
 
-// A hold its test never lets go of, as when the test is stopped midway, ends here, so the restart or quit
-// still finishes. Longer than every wait the desktop journey makes while it holds the restart.
+// A hold its test never lets go of, as when the test is stopped midway, ends here, so the restart still
+// finishes. Longer than every wait the desktop journey makes while it holds the restart.
 const RESTART_GATE_LIMIT_MS = 300_000;
 
 export async function waitAtRestartGate(dataDir: string): Promise<void> {
