@@ -1,6 +1,7 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { fork, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,14 +13,41 @@ const child = fileURLToPath(new URL('./paper-engine-race-child.ts', import.meta.
 
 type Outcome = { kind: string; results: { name: string; ok: boolean; error?: string }[] };
 
+// Each contender has its own process throughout a test. Only the imports survive a round:
+// every round races fresh handles in a new directory.
+const children: ChildProcess[] = [];
+afterEach(async () => {
+  await Promise.all(children.splice(0).map(async worker => {
+    if (worker.connected) {
+      const exited = once(worker, 'exit');
+      worker.disconnect();
+      await exited;
+    }
+    assert.equal(worker.exitCode, 0, worker.stderr?.read()?.toString());
+  }));
+});
+
 function race(dir: string, kinds: string[]): Promise<Outcome[]> {
-  const startAt = Date.now() + 800;
-  return Promise.all(kinds.map(kind => new Promise<Outcome>((resolve, reject) => {
-    const process = spawn('node', [child, kind, dir, String(startAt)], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '';
-    process.stdout.on('data', chunk => { out += chunk; });
-    process.stderr.on('data', chunk => { err += chunk; });
-    process.on('close', code => code === 0 ? resolve(JSON.parse(out) as Outcome) : reject(new Error(`child ${kind} exited ${code}: ${err}`)));
+  let ready = 0;
+  return Promise.all(kinds.map((kind, index) => new Promise<Outcome>((resolve, reject) => {
+    const worker = children[index] ??= fork(child, [], { silent: true });
+    const exited = (code: number | null) => reject(new Error(`child ${kind} exited ${code}: ${worker.stderr?.read() ?? ''}`));
+    worker.once('exit', exited);
+    worker.once('error', reject);
+    worker.once('message', message => {
+      if (message !== 'ready') return reject(new Error(`unexpected start signal from ${kind}`));
+      worker.once('message', (result: Outcome) => {
+        worker.off('exit', exited);
+        worker.off('error', reject);
+        resolve(result);
+      });
+      // All appenders must already have their ledger open when the first append starts.
+      if (++ready === kinds.length) {
+        const startAt = Date.now() + 5;
+        for (const contender of children) contender.send({ type: 'go', startAt });
+      }
+    });
+    worker.send({ kind, dir });
   })));
 }
 

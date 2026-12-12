@@ -132,9 +132,9 @@ const DAY_MS = 24 * HOUR_MS;
 // A fast reader of the wall-clock minute in a zone. A zone's offset changes at most once in a UTC day,
 // so a day whose first and last minutes share an offset is read by arithmetic; a day where it changes
 // is read minute by minute through Intl.
-export function localizer(zone: string): (ms: number) => LocalMinute {
+function zoneClock(zone: string) {
   const days = new Map<number, number | null>();
-  return (ms: number) => {
+  function offsetAt(ms: number) {
     const day = Math.floor(ms / DAY_MS);
     let offset = days.get(day);
     if (offset === undefined) {
@@ -142,10 +142,19 @@ export function localizer(zone: string): (ms: number) => LocalMinute {
       offset = first === offsetMinutes(day * DAY_MS + DAY_MS - MINUTE_MS, zone) ? first : null;
       days.set(day, offset);
     }
+    return offset;
+  }
+  function read(ms: number) {
+    const offset = offsetAt(ms);
     if (offset === null) return localMinute(ms, zone);
     const wall = new Date(Math.floor(ms / MINUTE_MS) * MINUTE_MS + offset * MINUTE_MS);
     return { year: wall.getUTCFullYear(), month: wall.getUTCMonth() + 1, day: wall.getUTCDate(), weekday: wall.getUTCDay(), hour: wall.getUTCHours(), minute: wall.getUTCMinutes() };
-  };
+  }
+  return { read, offsetAt };
+}
+
+export function localizer(zone: string): (ms: number) => LocalMinute {
+  return zoneClock(zone).read;
 }
 
 // Every moment from `from` up to, not including, `to` at which the cron fires in the zone, each on a
@@ -174,19 +183,20 @@ export function fireTimes(cron: Cron, zone: string, from: number, to: number, li
   return out;
 }
 
-const localizers = new Map<string, (ms: number) => LocalMinute>();
-// One localizer per zone, so a scan back over a day reads the zone's offset by arithmetic, not through Intl.
-function cachedLocalizer(zone: string): (ms: number) => LocalMinute {
-  let read = localizers.get(zone);
-  if (!read) { read = localizer(zone); localizers.set(zone, read); }
-  return read;
-}
+const clocks = new Map<string, ReturnType<typeof zoneClock>>();
 
 // The latest fire at or before `at`, looking back no further than `lookbackMs`; null when none.
 export function lastFireAtOrBefore(cron: Cron, zone: string, at: number, lookbackMs: number): number | null {
-  const local = cachedLocalizer(zone);
+  let clock = clocks.get(zone);
+  if (!clock) { clock = zoneClock(zone); clocks.set(zone, clock); }
   for (let ms = Math.floor(at / MINUTE_MS) * MINUTE_MS; ms >= at - lookbackMs; ms -= MINUTE_MS) {
-    if (matches(cron, local(ms))) return ms;
+    const local = clock.read(ms);
+    if (matches(cron, local)) return ms;
+    // An unlisted hour cannot contain a fire. The offset is known to be constant only
+    // within this UTC day, and on clock-change days every minute still needs checking.
+    if (!cron.hours.has(local.hour) && clock.offsetAt(ms) !== null) {
+      ms = Math.max(ms - local.minute * MINUTE_MS, Math.floor(ms / DAY_MS) * DAY_MS);
+    }
   }
   return null;
 }

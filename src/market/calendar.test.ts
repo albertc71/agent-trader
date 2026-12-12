@@ -40,18 +40,26 @@ function everyMinute(market: Market, exchange: {
   const wrong: string[] = [];
   let minutes = 0;
   let open = 0;
-  for (let at = from; at < to; at += 60_000) {
+  // The typed offset changes and both local midnights fall on UTC hour boundaries.
+  // Only the minute varies within each hour, including the hour repeated in autumn.
+  const suffixes = Array.from({ length: 60 }, (_, m) => `${String(m).padStart(2, '0')}:00.000Z`);
+  for (let at = from; at < to; at += 3_600_000) {
     const offset = exchange.winterOffsetHours + (summer.some(([start, end]) => at >= start && at < end) ? 1 : 0);
     const local = new Date(at + offset * 3_600_000);
     const date = local.toISOString().slice(0, 10);
-    const minute = local.getUTCHours() * 60 + local.getUTCMinutes();
+    const first = local.getUTCHours() * 60;
     const weekday = local.getUTCDay();
     const close = earlyCloses.has(date) ? exchange.earlyClose : exchange.close;
-    const expected = weekday >= 1 && weekday <= 5 && !holidays.has(date) && minute >= exchange.open && minute < close;
-    const iso = new Date(at).toISOString();
-    if (inRegularHours(market, iso) !== expected) wrong.push(`${iso} (${date} ${hhmm(minute)} ${exchange.city}) expected ${expected ? 'open' : 'closed'}`);
-    minutes++;
-    if (expected) open++;
+    const tradingDay = weekday >= 1 && weekday <= 5 && !holidays.has(date);
+    const hour = new Date(at).toISOString().slice(0, 14);
+    for (let m = 0; m < 60; m++) {
+      const minute = first + m;
+      const expected = tradingDay && minute >= exchange.open && minute < close;
+      const iso = hour + suffixes[m];
+      if (inRegularHours(market, iso) !== expected) wrong.push(`${iso} (${date} ${hhmm(minute)} ${exchange.city}) expected ${expected ? 'open' : 'closed'}`);
+      minutes++;
+      if (expected) open++;
+    }
   }
   return { holidays: holidays.size, earlyCloses: earlyCloses.size, wrong, minutes, open };
 }

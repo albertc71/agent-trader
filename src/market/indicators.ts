@@ -73,16 +73,35 @@ const day = (value: string) => new Date(value).toISOString().slice(0, 10);
 const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
 const sum = (candles: readonly Candle[]) => candles.reduce((total, candle) => total + candle.volume!, 0);
 
-const formatters = new Map<string, Intl.DateTimeFormat>();
-// The local date and minute of the day of a moment in an exchange's time zone.
-export function localTime(time: Date | string, zone: string): { date: string; minute: number } {
-  let format = formatters.get(zone);
-  if (!format) {
-    format = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-    formatters.set(zone, format);
-  }
-  const parts = Object.fromEntries(format.formatToParts(typeof time === 'string' ? new Date(time) : time).map(part => [part.type, part.value]));
+const HOUR_MS = 3_600_000;
+interface LocalTime { date: string; minute: number }
+const clocks = new Map<string, { format: Intl.DateTimeFormat; hours: Map<number, LocalTime> }>();
+
+function readClock(format: Intl.DateTimeFormat, ms: number): LocalTime {
+  const parts = Object.fromEntries(format.formatToParts(ms).map(part => [part.type, part.value]));
   return { date: `${parts.year}-${parts.month}-${parts.day}`, minute: Number(parts.hour) * 60 + Number(parts.minute) };
+}
+
+export function localTime(time: Date | string, zone: string): LocalTime {
+  let clock = clocks.get(zone);
+  if (!clock) {
+    const format = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    clock = { format, hours: new Map() };
+    clocks.set(zone, clock);
+  }
+  const ms = typeof time === 'string' ? Date.parse(time) : time.getTime();
+  // Since 1970 New York and London have whole-minute offsets that change only on whole UTC
+  // hours. Local midnight also falls on a UTC hour, so the local date holds for the entire hour.
+  if (ms < 0 || (zone !== REGULAR_SESSION.US.zone && zone !== REGULAR_SESSION.UK.zone)) return readClock(clock.format, ms);
+  const hour = Math.floor(ms / HOUR_MS) * HOUR_MS;
+  let start = clock.hours.get(hour);
+  if (!start) {
+    start = readClock(clock.format, hour);
+    // Keep over a decade of history without growing indefinitely in a running poller.
+    if (clock.hours.size >= 100_000) clock.hours.clear();
+    clock.hours.set(hour, start);
+  }
+  return { date: start.date, minute: start.minute + Math.floor((ms - hour) / 60_000) };
 }
 
 function lastMean(values: readonly (number | null)[], count: number): number | null {

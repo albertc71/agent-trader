@@ -16,6 +16,7 @@ export interface LondonClock {
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 export function londonClock(at: Date, timeZone = 'Europe/London'): LondonClock {
+  // Use localTime so planning and market reads share one Intl.DateTimeFormat per zone.
   const { date, minute } = localTime(at, timeZone);
   return { day: date, weekday: weekdays[new Date(date).getUTCDay()], minutesSinceMidnight: minute };
 }
@@ -64,6 +65,7 @@ function windowStarts(timeZone: string, startMinute: number, ms: number, daily =
   return starts;
 }
 
+// When a clock change repeats a window, catch up from its latest start at or before `at`.
 function lastWindowStart(at: Date, timeZone: string, startMinute: number): number | null {
   const ms = at.getTime();
   return windowStarts(timeZone, startMinute, ms).findLast(start => start <= ms && start >= ms - START_LOOKBACK_MS) ?? null;

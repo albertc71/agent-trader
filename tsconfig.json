@@ -4,6 +4,8 @@
     "module": "nodenext",
     "moduleResolution": "nodenext",
     "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": "node_modules/.cache/agent-trader.tsbuildinfo",
     "strict": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
