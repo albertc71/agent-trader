@@ -156,7 +156,7 @@ test('an engine that crash-loops is restarted three times, HALT on before the th
   assert.deepEqual(s.starts().map(start => start.halt), [false, false, false, true]);
   assert.equal(s.notices.length, 3);
   assert.match(s.notices[2].body, /HALT is now on/);
-  assert.match(readFileSync(join(s.data, 'HALT'), 'utf8'), /restarted this engine 3 times within an hour/);
+  assert.match(readFileSync(join(s.data, 'HALT'), 'utf8'), /saved 3 restarts of this engine within an hour/);
   // The engine started with HALT on crashes too; the watchdog lets npm start end with its code.
   engine.send({ do: 'crash' });
   assert.equal(await s.goneCode, 1);
@@ -191,7 +191,7 @@ test('npm start run again on the same data folder counts the restarts of the pas
   assert.deepEqual(again.starts().map(start => start.halt), [false, false, false, false, true]);
   assert.equal(again.notices.length, 1);
   assert.match(again.notices[0].body, /Restart 3 of 3 within an hour: HALT is now on/);
-  assert.match(readFileSync(join(again.data, 'HALT'), 'utf8'), /restarted this engine 3 times within an hour/);
+  assert.match(readFileSync(join(again.data, 'HALT'), 'utf8'), /saved 3 restarts of this engine within an hour/);
 });
 
 test('a person\'s stop lets the engine stop in its own time, and nothing starts after it', async t => {

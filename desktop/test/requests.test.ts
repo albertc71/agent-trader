@@ -229,6 +229,9 @@ test("a HALT that cannot be saved is answered at once, while the frozen engine h
   s.advance(120_000);
   await s.requests.check();
   await s.settle();
+  assert.deepEqual(s.killed, [s.forks[0].pid]);
+  assert.equal(s.forks.length, 1);
+  assert.deepEqual(s.alerts, []);
   assert.equal((await s.requests.request("trader.restart", {})).ok, true);
   assert.deepEqual(s.forks.map((fork) => fork.halt), [false, true]);
 });

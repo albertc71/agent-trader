@@ -40,8 +40,11 @@ function harness(base: number, killMode: KillMode, throwing: HostFailure[] = [],
   const engines: StandIn[] = [];
   const calls: Call[] = [];
   const held: { engine: StandIn; resolve: () => void; reject: (error: Error) => void }[] = [];
+  // The restart record as each launch found it, the launches that throw included.
+  const keptAtLaunch: number[][] = [];
   const watchdog = createWatchdog<StandIn>({
     launch() {
+      keptAtLaunch.push([...kept.times]);
       if (!byPerson && throwing.includes('launch')) throw new Error('spawn EAGAIN');
       const engine: StandIn = {
         id: nextId++,
@@ -90,6 +93,7 @@ function harness(base: number, killMode: KillMode, throwing: HostFailure[] = [],
     calls,
     engines,
     held,
+    keptAtLaunch,
     get mono() { return mono; },
     wall: () => base + mono,
     advance(ms: number) { mono += ms; },
@@ -411,7 +415,7 @@ test('a restart is saved in the watchdog\'s record before its engine starts, so 
   h.advance(120_000);
   await h.watchdog.check();
   assert.equal(h.engines.length, 1);
-  assert.deepEqual(kept.times, [IN_SESSION + 120_000]);
+  assert.deepEqual(h.keptAtLaunch, [[], [IN_SESSION + 120_000]]);
   h.watchdog.ready(h.start(), h.wall());
   h.advance(120_000);
   await h.watchdog.check();
