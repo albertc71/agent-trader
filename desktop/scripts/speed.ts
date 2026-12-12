@@ -47,19 +47,28 @@ async function panelTimings() {
   if (!input) throw new Error("Missing palette search input");
   // Use the native setter so React sees a changed value on each input event.
   const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-  const keystrokes: Record<string, number> = {};
-  let query = "";
-  for (const letter of "overview") {
-    query += letter;
-    // These matches follow the screen names and subtitles in desktop/src/panel/shell.tsx.
-    const expected = query === "o" ? ["overview", "plans", "orders", "models", "risk", "activity"] : ["overview"];
-    const event = new Event("input", { bubbles: true });
-    keystrokes[query] = await time(() => {
-      setValue.call(input, query);
-      input.dispatchEvent(event);
-    }, () => screenIds.every((id) => listed(id) === expected.includes(id)));
-  }
-  return { screenSwitchMs, open, keystrokes };
+  const typeOverview = async (paced: boolean) => {
+    const keystrokes: Record<string, number> = {};
+    let query = "";
+    for (const letter of "overview") {
+      if (paced) await pause();
+      query += letter;
+      // These matches follow the screen names and subtitles in desktop/src/panel/shell.tsx.
+      const expected = query === "o" ? ["overview", "plans", "orders", "models", "risk", "activity"] : ["overview"];
+      const event = new Event("input", { bubbles: true });
+      keystrokes[query] = await time(() => {
+        setValue.call(input, query);
+        input.dispatchEvent(event);
+      }, () => screenIds.every((id) => listed(id) === expected.includes(id)));
+    }
+    return keystrokes;
+  };
+  const keystrokes = await typeOverview(false);
+  setValue.call(input, "");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  while (!screenIds.every(listed)) await frame();
+  const pacedKeystrokes = await typeOverview(true);
+  return { screenSwitchMs, open, keystrokes, pacedKeystrokes };
 }
 
 // Playwright's default timeout does not cover page.evaluate or page.close.
@@ -185,6 +194,8 @@ async function measure() {
         open: pick((run) => run.open),
         keystrokes: byName((run) => run.keystrokes),
         slowestKeystroke: pick((run) => Math.max(...Object.values(run.keystrokes))),
+        pacedKeystrokes: byName((run) => run.pacedKeystrokes),
+        slowestPacedKeystroke: pick((run) => Math.max(...Object.values(run.pacedKeystrokes))),
       },
       listReads: histories,
     };
