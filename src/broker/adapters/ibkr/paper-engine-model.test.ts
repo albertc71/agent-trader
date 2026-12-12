@@ -10,9 +10,7 @@ import { makeDeploymentBindingRecord, verifyDeploymentBinding } from '../../../m
 import type { FeedDataset } from '../../../market/clearance.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
 
-// Rule: IBKR's contract ids, asks and executions never reach a model request; planning in the licensed-feed
-// mode takes only feed snapshots and refuses any other source, whichever model route it would use.
-test('Approved offline paper plan: IBKR-sourced snapshots never reach a model in switched planning', async () => {
+function feedFixture() {
   const binding = verifyDeploymentBinding(makeDeploymentBindingRecord('anthropic-api', 'personal', 'generated-key', 'Generated account proof'), 'generated-key');
   const datasets: FeedDataset[] = ['five-minute-bars', 'daily-bars', 'latest-price', 'company-news'];
   const feed = openTiingoStore(':memory:');
@@ -38,6 +36,13 @@ test('Approved offline paper plan: IBKR-sourced snapshots never reach a model in
   feed.putNews('ACME', [], at);
   const snapshot = buildFeedSnapshot(feed, 'ACME', now, new Date(at));
   assert.equal(snapshot.ready, true);
+  return { binding, datasets, feed, at, now, snapshot };
+}
+
+// Rule: IBKR's contract ids, asks and executions never reach a model request; planning in the licensed-feed
+// mode takes only feed snapshots and refuses any other source, whichever model route it would use.
+test('Approved offline paper plan: IBKR-sourced snapshots never reach a model in switched planning', async () => {
+  const { binding, datasets, feed, now, snapshot } = feedFixture();
   const ib = createGatewayStandIn({ contracts: [{ conId: 265598, symbol: 'ACME', currency: 'USD', exchange: 'SMART' }] });
   const quote = await ib.gateway.quote(265598);
   let sends = 0, cases = 0;
@@ -56,5 +61,19 @@ test('Approved offline paper plan: IBKR-sourced snapshots never reach a model in
     }
   } finally { feed.close(); }
   assert.equal(cases, 36);
+  assert.equal(sends, 0);
+});
+
+// The guard above must not be a blanket refusal: the same planning run with only feed snapshots passes it and
+// goes on to the model route, where this offline run has no model and stops.
+test('Approved offline paper plan: switched planning with feed snapshots only passes the source guard (it stops at the model route, not the feed check)', async () => {
+  const { binding, datasets, feed, now, snapshot } = feedFixture();
+  let sends = 0;
+  try {
+    const config = { ...loadPlannerConfig(), mode: 'claude-api' as const, fallbackToJev: false, jevFallbackCanPermitBuys: false };
+    await assert.rejects(runSessionPlan({ config, market: 'us', trigger: 'scheduled', snapshots: [],
+      licensedFeed: { binding, generation: 'generated-generation', datasets, snapshots: [snapshot] }, now: () => now,
+      sendApi: async () => { sends++; throw new Error('model route reached'); } }), error => { assert.doesNotMatch(String((error as Error).message), /complete, current US feed snapshots/); assert.match(String((error as Error).message), /no fallback was used/); return true; });
+  } finally { feed.close(); }
   assert.equal(sends, 0);
 });

@@ -43,7 +43,7 @@ export function createPaperGatewayClient(Api: new (options: { host: string; port
   if (!Number.isSafeInteger(options.clientId) || options.clientId < 0) throw new NotSentError('IBKR client id is not valid');
   const api = new Api({ host: options.host, port: options.port, clientId: options.clientId });
   // The SDK object stays inside the gateway: callers get no handle that could send an order or connect.
-  return Object.freeze({ gateway: createStoqeyGateway(api, { account: options.account, timeoutMs: options.timeoutMs }) });
+  return Object.freeze({ gateway: createStoqeyGateway(api, { account: options.account, clientId: options.clientId, timeoutMs: options.timeoutMs }) });
 }
 
 const STATUSES: readonly string[] = ['PendingSubmit', 'PendingCancel', 'PreSubmitted', 'Submitted', 'ApiCancelled', 'Cancelled', 'Filled', 'Inactive'];
@@ -66,7 +66,7 @@ export function planPlacement(mine: string, orders: readonly IbOrder[], reserved
 
 // account pins every request to the one paper account the engine expects. Placement and cancellation refuse
 // here whatever the engine above does: this wrapper has no path that sends either.
-export function createStoqeyGateway(api: IbApiLike, options: { account: string; timeoutMs?: number; reserved?: Set<number> }): IbGateway & { handshake(): void } {
+export function createStoqeyGateway(api: IbApiLike, options: { account: string; clientId: number; timeoutMs?: number; reserved?: Set<number> }): IbGateway & { handshake(): void } {
   if (!isPaperAccountId(options.account)) throw new NotSentError('Expected account is not a paper account id');
   const timeoutMs = options.timeoutMs ?? 10_000;
   // Request ids live far above any order id, so one error id cannot belong to both.
@@ -79,7 +79,12 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   // An order is a (client, order number) pair; the number alone is reused across clients.
   const keyOf = (clientId: number | undefined, orderId: number) => `${clientId}:${orderId}`;
   let statuses = new Map<string, IbOrderStatus>();
-  const identities = new Map<string, Pick<IbOrderStatus, 'conId' | 'account' | 'action'>>();
+  // What each open order's own report named, with the permanent id the status row has to agree with.
+  const identities = new Map<string, Pick<IbOrderStatus, 'conId' | 'account' | 'action' | 'permId'>>();
+  // Set when one order was reported two different ways inside a read; that read then fails.
+  let contradictory = false;
+  // Order ids a what-if used: their replies are not orders of the account and never enter a snapshot.
+  const whatIfIds = new Set<number>();
   const reports = new Map<string, { commission: number | null; currency: string | null }>();
   const waiting = new Set<Waiter>();
   const disconnectListeners: (() => void)[] = [];
@@ -94,13 +99,18 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   // Only a disconnect resets the transport; an account change aborts waiting reads but leaves their kinds
   // refused, since their old streams may still answer.
   listen('managedAccounts', (list: string) => { accounts = list; epoch += 1; reserved.clear(); abortAll('IBKR account list changed during the request'); for (const item of accountListeners) item(list); });
-  listen('disconnected', () => { nextValid = null; accounts = ''; epoch += 1; poisoned.clear(); reserved.clear(); reports.clear(); statuses = new Map(); identities.clear(); abortAll('IBKR connection ended during the request'); for (const item of disconnectListeners) item(); });
+  listen('disconnected', () => { nextValid = null; accounts = ''; epoch += 1; poisoned.clear(); reserved.clear(); whatIfIds.clear(); reports.clear(); statuses = new Map(); identities.clear(); contradictory = false; abortAll('IBKR connection ended during the request'); for (const item of disconnectListeners) item(); });
   // The pinned decoder gives orderStatus its client id as the ninth argument.
   listen('orderStatus', (orderId: number, status: string, filled: number, remaining: number, avgFillPrice: number, permId: number, _parentId: number, _lastFill: number, clientId: number) => {
     if (STATUSES.includes(status) && Number.isSafeInteger(clientId)) statuses.set(keyOf(clientId, orderId), { orderId, clientId, permId, status: status as IbOrderStatusName, filled, remaining, avgFillPrice });
   });
-  listen('openOrder', (orderId: number, contract: { conId?: number }, order: { clientId?: number; account?: string; action?: string }) => {
-    identities.set(keyOf(order?.clientId, orderId), { conId: contract?.conId, account: order?.account, action: order?.action === 'BUY' || order?.action === 'SELL' ? order.action : undefined });
+  listen('openOrder', (orderId: number, contract: { conId?: number }, order: { clientId?: number; account?: string; action?: string; permId?: number }) => {
+    if (whatIfIds.has(orderId) && order?.clientId === options.clientId) return;
+    const key = keyOf(order?.clientId, orderId);
+    const next = { conId: contract?.conId, account: order?.account, action: order?.action === 'BUY' ? 'BUY' as const : order?.action === 'SELL' ? 'SELL' as const : undefined, permId: Number(order?.permId) };
+    const earlier = identities.get(key);
+    if (earlier && JSON.stringify(earlier) !== JSON.stringify(next)) contradictory = true;
+    identities.set(key, next);
   });
   listen('commissionReport', (report: { execId?: string; commission?: number; currency?: string }) => {
     if (!report.execId) return;
@@ -173,7 +183,20 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     lmtPrice: order.lmtPrice, auxPrice: order.auxPrice, tif: order.tif, transmit: order.transmit, account: order.account, orderRef: order.orderRef, whatIf: order.whatIf ?? false,
   });
   const apiContract = (contract: IbContract) => ({ conId: contract.conId, symbol: contract.symbol, currency: contract.currency, exchange: 'SMART', secType: 'STK' });
-  const statusList = (): IbOrderStatus[] => [...statuses.entries()].map(([key, status]) => ({ ...status, ...identities.get(key) }));
+  // The snapshot is anchored on the open-order rows this read brought back: each needs the status row of
+  // its own client and order, and the two have to agree on the permanent id. A status row with no open-order
+  // row is an asynchronous update, not part of the snapshot, so it is left out; an incomplete or
+  // contradictory order fails the read instead of passing for an empty answer.
+  const statusList = (mine: string): IbOrderStatus[] => {
+    if (contradictory) throw new Error('IBKR reported one open order two different ways');
+    return [...identities.entries()].map(([key, identity]) => {
+      const status = statuses.get(key);
+      if (!status) throw new Error('IBKR open order came with no status');
+      if (identity.account !== mine || !Number.isSafeInteger(identity.conId) || identity.action === undefined) throw new Error('IBKR open order does not name this paper account and a contract');
+      if (status.permId !== identity.permId) throw new Error('IBKR open order and its status name different permanent ids');
+      return { ...status, ...identity };
+    });
+  };
   // Order ids come from one sequence for every request that names an order, what-if included.
   const takeOrderId = (): number => {
     if (nextValid === null) throw new NotSentError('IBKR order id is not known on this connection');
@@ -213,13 +236,13 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
       });
     },
     async openOrderStatuses() {
-      account();
+      const mine = account();
       return serial('open', async () => {
         // reqAllOpenOrders re-lists every working order, so rows kept from earlier answers are dropped first and only
         // what this read brought back is reported.
-        statuses = new Map(); identities.clear();
+        statuses = new Map(); identities.clear(); contradictory = false;
         await gather<never>(() => api.reqAllOpenOrders(), event => event === 'openOrderEnd');
-        return statusList();
+        return statusList(mine);
       });
     },
     async completedOrders() {
@@ -247,7 +270,11 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
         if (event === 'execDetails' && args[0] === id) {
           const e = args[2] as { execId: string; orderId: number; permId: number; clientId: number; acctNumber: string; side: string; shares: number; price: number; time: string };
           const contract = args[1] as { conId: number };
-          if (e.acctNumber === mine) sink.push({ execId: e.execId, orderId: e.orderId, permId: e.permId, clientId: e.clientId, conId: contract.conId, account: e.acctNumber, side: e.side === 'BOT' ? 'BOT' : 'SLD', shares: e.shares, price: e.price, at: isoExecutionTime(e.time) ?? e.time, commission: null, commissionCurrency: null });
+          if (e.acctNumber === mine) {
+            if (e.side !== 'BOT' && e.side !== 'SLD') throw new Error('IBKR execution names no known side');
+            if (!Number.isFinite(e.shares) || !(e.shares > 0) || !Number.isFinite(e.price) || !(e.price > 0)) throw new Error('IBKR execution has no usable size or price');
+            sink.push({ execId: e.execId, orderId: e.orderId, permId: e.permId, clientId: e.clientId, conId: contract.conId, account: e.acctNumber, side: e.side, shares: e.shares, price: e.price, at: isoExecutionTime(e.time) ?? e.time, commission: null, commissionCurrency: null });
+          }
         }
         return event === 'execDetailsEnd' && args[0] === id;
       }, [], [id]);
@@ -297,8 +324,10 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
       const id = takeOrderId();
       let answer: IbWhatIf = { commission: null, commissionCurrency: null };
       const spare = [id, id + 1, id + 2];
+      whatIfIds.add(id);
       try { await gather<never>(() => api.placeOrder(id, apiContract(contract), toApiOrder({ ...order, orderId: id, whatIf: true, transmit: false })), (event, args) => {
-        if (event === 'openOrder' && args[0] === id) {
+        // The reply is this client's own: another client's same-number callback names another client id.
+        if (event === 'openOrder' && args[0] === id && (args[2] as { clientId?: number; account?: string })?.clientId === options.clientId && (args[2] as { account?: string })?.account === mine) {
           const state = args[3] as { commission?: number; commissionCurrency?: string };
           answer = { commission: Number.isFinite(state.commission) && state.commission! < 1e300 ? state.commission! : null, commissionCurrency: state.commissionCurrency ?? null };
           return true;
@@ -307,7 +336,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
       }, [], [id]); } finally { for (const item of spare) reserved.delete(item); }
       return answer;
     },
-    async cancel(orderId) {
+    async cancel(_orderId, _clientId) {
       account();
       throw new NotSentError('IBKR orders are off at the SDK boundary');
     },

@@ -83,7 +83,8 @@ export interface IbGateway {
   // Sends the orders in one placement; the last must carry transmit true.
   place(contract: IbContract, orders: readonly IbOrder[]): Promise<void>;
   whatIf(contract: IbContract, order: IbOrder): Promise<IbWhatIf>;
-  cancel(orderId: number): Promise<void>;
+  // Gateway cancels only an order the named API client placed, so the client travels with the number.
+  cancel(orderId: number, clientId: number): Promise<void>;
   onDisconnect(listener: () => void): void;
   onManagedAccounts(listener: (accountsList: string) => void): void;
 }

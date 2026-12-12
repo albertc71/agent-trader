@@ -19,7 +19,9 @@ const api = captured as object;
 const eventNames = Object.values(sdk.EventName) as string[];
 const records = api as unknown as Record<string, unknown> & { emit(event: string, ...args: unknown[]): boolean };
 const answers: Record<string, unknown> = {};
-// Every callback below is produced by the pinned decoder from wire-shaped tokens, never emitted by hand. The
+// The callbacks for managed accounts, order ids, order status, open orders, completed orders, account summary and
+// errors below are produced by the pinned decoder from wire-shaped tokens. Positions, the end of an execution
+// list and the other answers further down are emitted by hand in the documented shape, not decoded. The
 // open-order and completed-order messages are all-zero tokens with the fields the adapter reads set at the
 // positions the decoder's own read order gives them, so a change in what the pinned decoder reports for a
 // field shows up here. Which of them a real Gateway sends, and when, is still unverified.

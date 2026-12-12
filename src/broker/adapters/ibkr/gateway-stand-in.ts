@@ -18,8 +18,6 @@ export function createGatewayStandIn(script: {
   positions?: Awaited<ReturnType<IbGateway['positions']>>;
   // Marks by contract id, as a market-data snapshot would give them; a contract with none answers empty.
   quotes?: Record<number, IbQuote>;
-  // The client id of the stand-in's own connection: Gateway cancels only orders this client placed.
-  clientId?: number;
   whatIf?: IbWhatIf;
   nextId?: number;
   placeFails?: Error;
@@ -53,9 +51,9 @@ export function createGatewayStandIn(script: {
     },
     async whatIf() { return note('whatIf', script.whatIf ?? { commission: null, commissionCurrency: null }); },
     // A cancel moves the order to Cancelled the way Gateway reports it, unless the check scripted otherwise.
-    async cancel(orderId) {
+    async cancel(orderId, clientId) {
       cancelled.push(orderId);
-      const status = state.statuses.find(item => item.orderId === orderId && item.clientId === (script.clientId ?? 3));
+      const status = state.statuses.find(item => item.orderId === orderId && item.clientId === clientId);
       if (status && status.status !== 'Filled') status.status = 'Cancelled';
       note('cancel', undefined);
     },

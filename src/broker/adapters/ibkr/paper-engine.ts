@@ -11,8 +11,8 @@ import { createSpendCap } from '../../../risk/spend.ts';
 import { openRiskStore } from '../../../risk/store.ts';
 import type { IbContract, IbGateway, IbOrder, IbOrderStatus } from './gateway.ts';
 import { isGatewayStandIn } from './gateway-stand-in.ts';
-import { bindOwnOrders, reconcileOwn, statusOf, validatedExecutions } from './own-orders.ts';
-import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER } from './paper-broker.ts';
+import { bindOwnOrders, explainsAll, reconcileOwn, validatedExecutions } from './own-orders.ts';
+import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
 import { createPaperSession } from './paper-session.ts';
 import { isFreshIbkrAsk } from './quote-freshness.ts';
 import type { IbkrAsk } from './quote-freshness.ts';
@@ -112,55 +112,63 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       // The write goes only through this broker view: it re-checks the buy's own connection token just before
       // the broker starts its request, so a reconnect since the reads above cannot slip through.
       const pinned = { ...broker, open: (...args: Parameters<typeof broker.open>) => { session.assertCurrent(token); return broker.open(...args); } } as typeof broker;
-      const step = async <T>(work: Promise<T>): Promise<T> => { session.assertCurrent(token); const value = await work; session.assertCurrent(token); return value; };
-      const [eligibility] = await step(broker.eligibility([proposal.symbol]));
-      const contract = await step(gateway.contractBySymbol(proposal.symbol));
-      const summary = await step(gateway.accountSummary(['NetLiquidation']));
-      const portfolio = await step(broker.portfolio());
-      const positions = await step(gateway.positions());
-      const working = await step(gateway.openOrderStatuses());
+      // Each step is a thunk: it starts only while the buy's connection stands, and its result is used only if it still does.
+      const step = async <T>(work: () => Promise<T>): Promise<T> => { session.assertCurrent(token); const value = await work(); session.assertCurrent(token); return value; };
+      const [eligibility] = await step(() => broker.eligibility([proposal.symbol]));
+      const contract = await step(() => gateway.contractBySymbol(proposal.symbol));
+      // Cash, holds, lots, the venue's positions, working orders and equity come from one reading.
+      const account = await step(() => broker.reading());
       if (!eligibility || eligibility.instrument !== proposal.instrument || !contract || contract.currency !== 'USD') return refuse('IBKR does not list this stock in dollars');
       // The quote belongs to the contract Gateway resolved for this symbol, which is the proposal's instrument.
       if (context.conId !== contract.conId || ibkrContractId(proposal.instrument) !== contract.conId) return refuse('IBKR quote is not for this stock');
-      // Cash holds and exposure are complete only when every working order and every position is this journal's own.
-      // An order is the journal's own only by the full identity of one of its intents, never a bare number.
-      const ownMatches = (item: IbOrderStatus) => ledger.intents().some(intent => statusOf(ledger, [item], intent) !== undefined);
-      if (working.some(item => !ownMatches(item))) return refuse('IBKR has working orders this journal did not send');
-      const ownLots = new Map(portfolio.positions.map(item => [item.instrument, item.units]));
-      const here = positions.filter(item => item.account === options.account && item.pos !== 0);
+      // The ask and bid are the ones Gateway gives for that contract now; the caller's labels must be the same figures.
+      const quote = await step(() => gateway.quote(contract.conId));
+      if (quote.conId !== contract.conId || quote.marketDataType !== 1 || quote.ask === null || quote.bid === null || !(quote.ask > 0) || !(quote.bid > 0) || quote.sourceTimeMs === null ||
+          quote.ask !== context.ask.ask || quote.bid !== context.bid || quote.sourceTimeMs !== context.ask.sourceTimeMs ||
+          !askGate({ marketDataType: quote.marketDataType, tickType: quote.tickType ?? -1, ask: quote.ask, sourceTimeMs: quote.sourceTimeMs }, now().getTime())) return refuse('IBKR ask is not the verified quote Gateway gave');
+      // Cash holds and exposure are complete only when every working order and every position is this journal's own,
+      // and no row of either contradicts another: a row is the journal's own by its full identity, never a bare number.
+      if (!explainsAll(ledger, account.working)) return refuse('IBKR has working orders this journal did not send');
+      const ownLots = new Map(account.positions.map(item => [item.instrument, item.units]));
+      const here = account.venuePositions;
       if (here.some(item => !ownLots.has(ibkrKeyOf(item.conId)))) return refuse('IBKR holds a position this journal did not open');
       // The journal's units and the venue's must agree for every lot, or the exposure is not known.
       // Lots of one contract add up against the venue's one position for it.
-      if (portfolio.positions.some(item => item.instrument === null || item.units === null)) return refuse('IBKR position units are not readable');
+      if (account.positions.some(item => item.instrument === null || item.units === null)) return refuse('IBKR position units are not readable');
       const lotUnits = new Map<string, number>();
-      for (const item of portfolio.positions) lotUnits.set(item.instrument!, (lotUnits.get(item.instrument!) ?? 0) + item.units!);
-      if (here.some(row => lotUnits.get(ibkrKeyOf(row.conId)) !== row.pos)) return refuse('IBKR position units differ from this journal');
+      for (const item of account.positions) lotUnits.set(item.instrument!, (lotUnits.get(item.instrument!) ?? 0) + item.units!);
+      if (here.some(row => lotUnits.get(ibkrKeyOf(row.conId)) !== row.pos) || [...lotUnits].some(([instrument, units]) => here.find(row => ibkrKeyOf(row.conId) === instrument)?.pos !== units)) return refuse('IBKR position units differ from this journal');
       if (!eligibility.canOpen || eligibility.minimumCents === null || !Number.isSafeInteger(eligibility.minimumCents) || eligibility.minimumCents < 0 ||
           eligibility.maxUnits === null || !Number.isSafeInteger(eligibility.maxUnits) || eligibility.maxUnits < 1 || eligibility.maxUnits > MAX_UNITS_PER_ORDER) return refuse('IBKR eligibility is not usable');
-      const net = summary.filter(row => row.tag === 'NetLiquidation' && row.currency === 'USD');
-      const equity = net.length === 1 ? Number(net[0].value) : NaN;
-      if (!Number.isFinite(equity) || equity <= 0) return refuse('IBKR account equity is not readable in dollars');
+      const equity = account.equityDollars;
+      if (equity === null || !(equity > 0)) return refuse('IBKR account equity is not readable in dollars');
       const held = [];
       // Held lots are valued at a live mark, as Demo values them, never at what they cost.
-      for (const position of portfolio.positions) {
+      for (const position of account.positions) {
         const row = here.find(item => ibkrKeyOf(item.conId) === position.instrument)!;
-        const mark = await step(gateway.quote(row.conId));
+        const mark = await step(() => gateway.quote(row.conId));
         const price = mark.ask !== null && mark.ask > 0 ? mark.ask : mark.bid;
         // The mark has to be for this contract, finite, live and verified fresh by the same gate as the buy's ask.
         if (mark.conId !== row.conId || mark.marketDataType !== 1 || price === null || !Number.isFinite(price) || !(price > 0) ||
             mark.sourceTimeMs === null || !askGate({ marketDataType: mark.marketDataType, tickType: mark.tickType ?? -1, ask: price, sourceTimeMs: mark.sourceTimeMs }, now().getTime())) return refuse('IBKR has no live mark for a held position');
         held.push({ positionId: position.positionId, instrument: position.instrument, symbol: String(position.instrument), valueCents: Math.round(Math.abs(position.units! * price) * 100) });
       }
+      // The caps judge the order that goes out: its limit is rounded down to a tick first, which keeps the dollar
+      // ceilings but can cross the lower price band, and the gates then decide on that rounded limit.
+      const increments = await step(() => gateway.priceIncrements(contract.conId));
+      const limitRate = roundToTick(proposal.limitRate, increments, 'down');
       const input = {
-        account: { at: now().toISOString(), equityCents: Math.floor(equity * 100), cashCents: portfolio.cashCents, heldOrders: portfolio.heldOrders, positions: held },
+        account: { at: now().toISOString(), equityCents: Math.floor(equity * 100), cashCents: account.cashCents, heldOrders: account.heldOrders, positions: held },
         plan: context.plan,
         stock: {
           ...context.signals, symbol: proposal.symbol, instrument: proposal.instrument, usdPerQuoteUnit: 1,
-          quote: { instrument: proposal.instrument, ask: context.ask.ask, bid: context.bid, at: new Date(context.ask.sourceTimeMs).toISOString() },
+          quote: { instrument: proposal.instrument, ask: quote.ask, bid: quote.bid, at: new Date(quote.sourceTimeMs).toISOString() },
           eligibility: { instrument: proposal.instrument, minimumCents: eligibility.minimumCents, maxUnits: eligibility.maxUnits, fractionalUnits: false },
         },
       };
-      return { admitted: true as const, ...(await risk.placeBuy(journal, pinned, proposal, input)) };
+      // At dispatch the approved order's limit must already be a tick; a different one was not what the gates judged.
+      const onTick = async (order: { limitRate: number }) => order.limitRate === roundToTick(order.limitRate, increments, 'down') ? null : 'IBKR order limit is not on a tick';
+      return { admitted: true as const, ...(await risk.placeBuy(journal, pinned, { ...proposal, limitRate }, input, onTick)) };
     }
 
     // Trusts the executions of this engine's own orders that Gateway reports, so lots and sales read them.
@@ -190,7 +198,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     }])) as typeof broker;
     async function settle(pinnedToken?: number): Promise<number> {
       const token = pinnedToken ?? session.begin();
-      const left = (await journal.reconcile(pinTo(token))).length;
+      const left = (await journal.reconcile(pinTo(token), () => session.assertCurrent(token))).length;
       session.assertCurrent(token);
       return left;
     }

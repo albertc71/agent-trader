@@ -1410,3 +1410,28 @@ test(`Formal verification (bounded, every order of ${SPLIT_DEPTH} events over ${
   await walk([]);
   assert.equal(run, SPLIT_STEPS.length ** SPLIT_DEPTH);
 });
+
+// Intent: a caller that pins a reconcile round to one connection (the IBKR paper engine) stops it as soon as the connection changes, and Demo/eToro callers, which pass no guard, are unchanged.
+test('a reconcile round with a failing guard writes nothing, including when its lookup threw, and an unguarded round still records the lookup failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'journal-guard-'));
+  try {
+    const journal = openJournal(join(dir, 'orders.sqlite'));
+    const sent = await journal.submitOpen({ open: async () => ({ orderId: 41 }) }, AAPL);
+    const lookups = (fail: boolean): Lookups => ({
+      lookupOpen: async () => { if (fail) throw new Error('Gateway went away'); return { state: 'pending' } as never; },
+      lookupClose: async () => ({ state: 'unknown' }) as never,
+      portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }),
+      closedPositions: async () => [],
+    });
+    const stale = () => { throw new Error('connection changed'); };
+    for (const fail of [false, true]) {
+      const before = journal.get(sent.id)!;
+      await assert.rejects(journal.reconcile(lookups(fail), stale), /connection changed/);
+      const after = journal.get(sent.id)!;
+      assert.deepEqual([after.detail, after.lookups, after.state], [before.detail, before.lookups, before.state], fail ? 'a stale failure path is not logged as a lookup failure' : 'a stale success path writes nothing');
+    }
+    await journal.reconcile(lookups(true));
+    assert.match(journal.get(sent.id)!.detail ?? '', /Lookup failed: Gateway went away/);
+    journal.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

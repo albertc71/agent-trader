@@ -157,10 +157,11 @@ test('Approved offline paper plan: Gateway order states map to terminal, partial
   assert.deepEqual(await ask(), { state: 'rejected', executed: false });
   await set([status({ status: 'Filled' })], [exec({ shares: 3 })]);
   assert.deepEqual(await ask(), { state: 'unknown' });
+  // Gateway lists only this account's executions; another account's row in the answer fails the read.
   await set([status({ status: 'Filled' })], [exec({ account: 'DU7654321' })]);
-  assert.deepEqual(await ask(), { state: 'unknown' });
+  await assert.rejects(ask, /account mismatch/);
   await set([status({ status: 'Filled' })], [exec({ side: 'SLD' })]);
-  assert.deepEqual(await ask(), { state: 'unknown' });
+  await assert.rejects(ask, /Invalid recorded execution/);
   await set([status({ status: 'Filled', clientId: 9 })], [exec({})]);
   assert.deepEqual(await ask(), { state: 'unknown' });
   // An execution whose commission is not reported yet is not trusted, so the lookup waits instead of answering.
@@ -401,8 +402,8 @@ test('Approved offline paper plan: an own execution that is not trusted yet bloc
 });
 
 // A lot of 4 shares bought as order 100 with stop 101 and target 102 still working, trusted by the journal.
-async function heldLot() {
-  const t = build();
+async function heldLot(script: Parameters<typeof createGatewayStandIn>[0] = {}) {
+  const t = build(script);
   t.managedAccounts(ACCOUNT);
   await t.broker.open(order, 'a');
   t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
@@ -423,11 +424,21 @@ test('Approved offline paper plan: a status is this engine\'s order only when cl
     assert.deepEqual(await ask(), { state: 'unknown' }, name);
     await assert.rejects(() => t.broker.cancel(100, 'x'), NotSentError, name);
   }
-  // Another client reusing the same order number never stands in for ours.
-  t.state.statuses[0] = status({ clientId: 9, status: 'Cancelled', filled: 0 });
+  // Another client reusing the same order number, with its own permanent id, is a harmless sibling.
+  t.state.statuses[0] = status({ clientId: 9, permId: 7300, status: 'Cancelled', filled: 0 });
   t.state.statuses.push(status({}));
   assert.equal((await ask()).state, 'filled');
-  // An open order of another client with our number does not hide our completed one.
+  // The same permanent id under another client is an identity conflict, not a sibling: the order is unknown.
+  t.state.statuses[0] = status({ clientId: 9, status: 'Cancelled', filled: 0 });
+  assert.deepEqual(await ask(), { state: 'unknown' });
+  await assert.rejects(() => t.broker.cancel(100, 'x'), NotSentError);
+  // One order number of ours reported with two permanent ids is a conflict as well.
+  t.state.statuses = [status({}), status({ permId: 7555 })];
+  assert.deepEqual(await ask(), { state: 'unknown' });
+  // A fill above the units the intent was saved for is a conflict.
+  t.state.statuses = [status({ filled: 5, remaining: -1 })];
+  assert.deepEqual(await ask(), { state: 'unknown' });
+  // An open order of another client with our number and its own permanent id does not hide our completed one.
   t.state.statuses = [status({ clientId: 9, permId: 7300, status: 'Submitted', filled: 0, remaining: 4 })];
   t.state.completed = [completedRow({})];
   assert.equal((await ask()).state, 'filled');
@@ -539,11 +550,11 @@ test('Approved offline paper plan: a sale refuses a lot whose saved protection i
   assert.deepEqual(held.state.statuses.filter(item => item.clientId === 3 && [101, 102].includes(item.orderId)).map(item => item.status), ['Cancelled', 'Cancelled']);
 });
 
-test('Approved offline paper plan: an open row of another client with the same permanent id does not hide this engine\'s completed row', async () => {
+test('Approved offline paper plan: an open row of another client under this engine\'s permanent id is a conflict and hides nothing: the order is unknown, whichever source it came from', async () => {
   const t = await heldLot();
   t.state.statuses = [status({ clientId: 9, status: 'Submitted', filled: 0, remaining: 4 })];
   t.state.completed = [completedRow({})];
-  assert.equal((await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument })).state, 'filled');
+  assert.deepEqual(await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), { state: 'unknown' });
 });
 
 test('Approved offline paper plan: one execution id reported with different content is refused as a whole, and an exact repeat counts once', async () => {
@@ -556,4 +567,61 @@ test('Approved offline paper plan: one execution id reported with different cont
     assert.throws(() => t.reconcile(), /different content/);
     await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /different content/);
   }
+});
+
+const CASH = { summary: [{ tag: 'TotalCashValue', value: '10000', currency: 'USD' }] };
+
+// Review finding terminal-and-fill-recovery: lookup, settlement and history are one durable result.
+test('Approved offline paper plan: a buy that left Gateway\'s execution window and a split exit are still one lot with its fills and dollar result', async () => {
+  const t = await heldLot(CASH);
+  // The buy's execution ages out of Gateway's answer; the trusted copy keeps the lot and its fill.
+  t.state.executions = [];
+  assert.deepEqual((await t.broker.portfolio()).positions.map(item => item.units), [4]);
+  const open = await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument });
+  assert.deepEqual(open, { state: 'filled', orderId: 100, positionId: 100, fill: { price: 238.5, units: 4, at: '2026-12-09T15:00:01.000Z', conversionRate: 1, feesUsd: 1.4 } });
+  // The target sells 1 and the stop sells 3, each reported on its own execution.
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Filled', filled: 3, remaining: 1 }), status({ orderId: 102, permId: 7102, status: 'Filled', filled: 1, remaining: 3 })];
+  t.state.executions = [exec({}), exec({ orderId: 101, permId: 7101, execId: '0000e0d5.65a12501.01.01', side: 'SLD', shares: 3, price: 233.74, at: '2026-12-10T15:30:00Z' }), exec({ orderId: 102, permId: 7102, execId: '0000e0d5.65a12502.01.01', side: 'SLD', shares: 1, price: 248, at: '2026-12-10T15:31:00Z' })];
+  t.reconcile();
+  t.state.executions = [];
+  const closed = await t.broker.closedPositions('2026-12-10');
+  assert.equal(closed.length, 1, 'valued from the trusted executions although Gateway lists none now');
+  assert.equal(closed[0].units, 4);
+  assert.ok(Math.abs(closed[0].closeRate - (3 * 233.74 + 248) / 4) < 1e-9);
+  assert.ok(Math.abs(closed[0].netProfitUsd - ((3 * 233.74 + 248) - 4 * 238.5 - 1.4 * 3)) < 1e-9);
+  assert.deepEqual((await t.broker.portfolio()).positions, []);
+});
+
+// Review finding execution-replay-siblings: one comparison for the append and the read, price, time and commission included.
+test('Approved offline paper plan: a trusted execution read again with another price, time or commission is refused on every read path, a pending fee is not, and an unknown side is not a sale', async () => {
+  for (const patch of [{ price: 239 }, { at: '2026-12-09T15:00:02Z' }, { commission: 9 }, { commissionCurrency: 'EUR' }]) {
+    const t = await heldLot(CASH);
+    t.state.executions = [exec(patch)];
+    await assert.rejects(() => t.broker.portfolio(), /economics differ|different content/, JSON.stringify(patch));
+    await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /economics differ|different content/, JSON.stringify(patch));
+    assert.throws(() => t.reconcile(), /different content/, JSON.stringify(patch));
+  }
+  const t = await heldLot(CASH);
+  t.state.executions = [exec({ commission: null, commissionCurrency: null })];
+  assert.equal((await t.broker.lookupOpen({ orderId: 100, instrument: order.instrument })).state, 'filled', 'the fee is pending again after a reconnect; nothing was corrected');
+  assert.equal(t.reconcile(), 0);
+  t.state.executions = [exec({ price: Number.NaN })];
+  await assert.rejects(() => t.broker.portfolio(), /Invalid recorded execution/);
+  t.state.executions = [exec({ side: 'SHORT' as unknown as 'BOT' })];
+  await assert.rejects(() => t.broker.portfolio(), /Invalid recorded execution/);
+});
+
+// Review finding close-once-after-protection: known quantities are checked before the first cancel.
+test('Approved offline paper plan: a protective fill Gateway reports but has not listed stops the close before anything is cancelled', async () => {
+  const t = await heldLot(CASH);
+  t.state.statuses = [status({}), status({ orderId: 101, permId: 7101, status: 'Submitted', filled: 1, remaining: 3 }), status({ orderId: 102, permId: 7102, status: 'Submitted', filled: 0, remaining: 4 })];
+  await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), /not in the trusted executions/);
+  assert.deepEqual(t.cancelled, []);
+  assert.deepEqual(t.ledger.intents().filter(item => item.role === 'sale'), []);
+});
+
+test('Approved offline paper plan: a cancel names the client it is for, so the stand-in cancels that client\'s order and never a same-number sibling', async () => {
+  const standIn = createGatewayStandIn({ statuses: [status({ orderId: 101, clientId: 5, status: 'Submitted', filled: 0 }), status({ orderId: 101, clientId: 3, permId: 7300, status: 'Submitted', filled: 0 })] });
+  await standIn.gateway.cancel(101, 5);
+  assert.deepEqual(standIn.state.statuses.map(item => [item.clientId, item.status]), [[5, 'Cancelled'], [3, 'Submitted']]);
 });

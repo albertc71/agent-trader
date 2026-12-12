@@ -39,13 +39,35 @@ export function statusMatches(status: IbOrderStatus, intent: OwnIntent, boundPer
   return boundPermId === undefined || status.permId === boundPermId;
 }
 
-// The one status of an own order: found by the full identity, never by the bare order number.
-// Two matching rows that disagree (an open and a completed report of one order) leave it unknown.
-export function statusOf(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent): IbOrderStatus | undefined {
+// The rows that bear on one own order: every row with its client and order number, and every row carrying
+// the permanent id the journal bound to it. A same-number row of another client with another permanent id
+// bears on nothing here; a row that claims this order's identity but disagrees on any field is a conflict.
+function relatedRows(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent) {
   const bound = ledger.bindings().find(item => item.clientId === intent.clientId && item.orderId === intent.orderId);
-  const found = statuses.filter(item => statusMatches(item, intent, bound?.permId));
-  if (found.some(item => item.status !== found[0].status || item.filled !== found[0].filled)) return undefined;
-  return found[0];
+  const related = statuses.filter(item => (!item.completed && item.orderId === intent.orderId && item.clientId === intent.clientId) || (bound !== undefined && item.permId === bound.permId));
+  return { bound, related };
+}
+
+// The one status of an own order: found by the full identity, never by the bare order number. Every row
+// that claims the order has to agree on identity, permanent id, status and fill, and no fill may exceed the
+// units the intent was saved for; otherwise the order is unknown, whichever source the rows came from.
+export function statusOf(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent): IbOrderStatus | undefined {
+  const { bound, related } = relatedRows(ledger, statuses, intent);
+  if (related.some(item => !statusMatches(item, intent, bound?.permId))) return undefined;
+  if (related.some(item => item.status !== related[0].status || item.filled !== related[0].filled || item.permId !== related[0].permId)) return undefined;
+  if (related.some(item => !Number.isFinite(item.filled) || item.filled < 0 || item.filled > intent.units)) return undefined;
+  return related[0];
+}
+
+// Whether every row is explained by one own intent and no intent sees a conflict: the verdict an admission
+// needs before it trusts a snapshot of working orders as complete.
+export function explainsAll(ledger: LotLedger, statuses: readonly IbOrderStatus[]): boolean {
+  const intents = ledger.intents();
+  for (const intent of intents) {
+    const { related } = relatedRows(ledger, statuses, intent);
+    if (related.length > 0 && statusOf(ledger, statuses, intent) === undefined) return false;
+  }
+  return statuses.every(row => intents.some(intent => statusOf(ledger, statuses, intent) !== undefined && relatedRows(ledger, statuses, intent).related.includes(row)));
 }
 
 // Every row of Gateway's answer for one execution id has to be identical in every field, price, time and

@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { claimOpenStore } from '../../../environment.ts';
-import { projectRecordedLots } from './execution-reconciliation.ts';
+import { executionIdentity, projectRecordedLots, sameEconomics } from './execution-reconciliation.ts';
 import type { RecordedExecution, RecordedOrderBinding } from './execution-reconciliation.ts';
 import type { LotLedger } from './own-orders.ts';
 
@@ -98,8 +98,11 @@ export function openRecordedJournal(path: string) {
       // earlier one, trusted or not, must be identical to it.
       const firstSeen = new Map<string, RecordedExecution>();
       for (const item of seen) {
-        const earlier = known.get(item.execId) ?? firstSeen.get(item.execId);
-        if (earlier && !same(earlier, item)) throw new Error('IBKR execution id was reported with different content');
+        const trustedBefore = known.get(item.execId);
+        // A stored execution read again with its commission not reported yet is a pending fee, not a correction.
+        if (trustedBefore && !(executionIdentity(trustedBefore) === executionIdentity(item) && sameEconomics(trustedBefore, item))) throw new Error('IBKR execution id was reported with different content');
+        const earlier = trustedBefore ?? firstSeen.get(item.execId);
+        if (!trustedBefore && earlier && !same(earlier, item)) throw new Error('IBKR execution id was reported with different content');
         firstSeen.set(item.execId, earlier ?? item);
       }
       const fresh: RecordedExecution[] = [];

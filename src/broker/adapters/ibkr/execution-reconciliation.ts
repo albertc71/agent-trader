@@ -32,6 +32,17 @@ export interface RecordedLot {
   remaining: number;
 }
 
+export const executionIdentity = (execution: RecordedExecution): string => JSON.stringify([execution.account, execution.clientId, execution.orderId, execution.permId, execution.contractId, execution.side, execution.shares]);
+
+// The same execution read again has to carry the same price and time, and the same commission once one was
+// reported. A read with no commission yet is a fee still pending, not a correction; a different commission,
+// or any non-finite figure, is refused.
+export function sameEconomics(trusted: RecordedExecution, seen: RecordedExecution): boolean {
+  if (trusted.price !== seen.price || trusted.at !== seen.at) return false;
+  if (seen.commission === null || seen.commission === undefined) return true;
+  return Number.isFinite(seen.commission) && trusted.commission === seen.commission && trusted.commissionCurrency === seen.commissionCurrency;
+}
+
 function orderKey(clientId: number, orderId: number): string {
   if (!Number.isSafeInteger(clientId) || clientId < 0 || !Number.isSafeInteger(orderId) || orderId < 0) throw new Error('Invalid recorded order identity');
   return `${clientId}:${orderId}`;
@@ -54,8 +65,9 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
     orders.set(key, binding);
     permanentOrders.add(binding.permId);
   }
-  const signatureOf = (execution: RecordedExecution) => JSON.stringify([execution.account, execution.clientId, execution.orderId, execution.permId, execution.contractId, execution.side, execution.shares]);
+  const signatureOf = executionIdentity;
   const trusted = new Map<string, string>();
+  const trustedRows = new Map<string, RecordedExecution>();
   const trustedFamilies = new Map<string, string>();
   for (const execution of trustedExecutions) {
     const signature = signatureOf(execution);
@@ -63,6 +75,7 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
     if (!family || (trusted.has(execution.execId) && trusted.get(execution.execId) !== signature) ||
         (trustedFamilies.has(family[1]) && trustedFamilies.get(family[1]) !== execution.execId)) throw new Error('Conflicting trusted execution');
     trusted.set(execution.execId, signature);
+    trustedRows.set(execution.execId, execution);
     trustedFamilies.set(family[1], execution.execId);
   }
   const seen = new Map<string, string>();
@@ -75,6 +88,8 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
     if (!family || !Number.isSafeInteger(execution.permId) || execution.permId <= 0 || !Number.isSafeInteger(execution.contractId) || execution.contractId <= 0 ||
         (execution.side !== 'BOT' && execution.side !== 'SLD') ||
         !Number.isSafeInteger(execution.shares) || execution.shares <= 0 ||
+        (execution.price !== undefined && !(Number.isFinite(execution.price) && execution.price > 0)) ||
+        (execution.commission !== undefined && execution.commission !== null && !Number.isFinite(execution.commission)) ||
         (binding && (execution.permId !== binding.permId || execution.contractId !== binding.contractId || execution.side !== binding.side))) throw new Error('Invalid recorded execution');
     const signature = signatureOf(execution);
     const previous = seen.get(execution.execId);
@@ -90,6 +105,7 @@ export function projectRecordedLots(account: string, bindings: readonly Recorded
       continue;
     }
     if (trusted.get(execution.execId) !== signature) throw new Error('Recorded execution lacks trusted baseline');
+    if (!sameEconomics(trustedRows.get(execution.execId)!, execution)) throw new Error('Recorded execution economics differ from the trusted baseline');
     const lot = lots.get(binding.lotId)!;
     if (binding.side === 'BOT') lot.bought += execution.shares;
     else lot.sold += execution.shares;

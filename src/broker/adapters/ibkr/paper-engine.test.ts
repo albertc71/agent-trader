@@ -165,13 +165,15 @@ test('Approved offline paper plan: a trusted execution Gateway later reports dif
 
 const ready = (t: { after(fn: () => void): void }, script: Parameters<typeof createGatewayStandIn>[0] = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-buy-'));
-  const standIn = createGatewayStandIn({ contracts: [AAPL, { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' }], ...script });
+  const standIn = createGatewayStandIn({ contracts: [AAPL, { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' }], quotes: { 265598: AAPL_QUOTE }, ...script });
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   standIn.managedAccounts(ACCOUNT);
   return { dir, engine, ...standIn };
 };
 const verifiedAsk = { marketDataType: 1, tickType: 2, ask: 238.53, sourceTimeMs: NOW.getTime() - 1000 };
+// The quote the stand-in answers for AAPL: a buy's ask and bid have to be these figures, not the caller's own.
+const AAPL_QUOTE = { conId: 265598, ask: 238.53, bid: 238.41, marketDataType: 1, tickType: 2, sourceTimeMs: NOW.getTime() - 1000 };
 const SUMMARY = [{ tag: 'TotalCashValue', value: '90000.00', currency: 'USD' }, { tag: 'NetLiquidation', value: '100000.00', currency: 'USD' }];
 
 test('Approved offline paper plan: a buy reads the account, eligibility and instrument itself, so the caller cannot widen a cap', async t => {
@@ -275,7 +277,7 @@ test('Approved offline paper plan: a real connection\'s place and cancel are ref
   const fenced = fenceWrites(real);
   const order = { orderId: 1, action: 'BUY' as const, orderType: 'LMT' as const, totalQuantity: 1, lmtPrice: 1, tif: 'IOC' as const, transmit: true, account: ACCOUNT, orderRef: 'r' };
   await assert.rejects(() => fenced.place(AAPL, [order]), /orders are off/);
-  await assert.rejects(() => fenced.cancel(1), /orders are off/);
+  await assert.rejects(() => fenced.cancel(1, 3), /orders are off/);
   await assert.rejects(() => fenced.whatIf(AAPL, order), /orders are off/);
   await fenced.whatIf(AAPL, { ...order, whatIf: true, transmit: false });
   assert.deepEqual(standIn.calls, ['whatIf']);
@@ -343,7 +345,7 @@ test('Approved offline paper plan: through the runnable buy, each cap refuses al
 test('Approved offline paper plan: a runtime tick settles an order in the shared journal from what the stand-in Gateway reports', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-settle-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY });
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE } });
   const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
   t.after(() => runtime.stop());
   standIn.managedAccounts(ACCOUNT);
@@ -367,7 +369,8 @@ test('Approved offline paper plan: a held lot is valued at a live mark and its u
   for (const [name, quote, positionUnits] of [['live mark', mark, 4], ['no mark', undefined, 4], ['delayed mark', { ...mark, marketDataType: 3 }, 4], ['mark without source time', { ...mark, sourceTimeMs: null }, 4], ['mark for another contract', { ...mark, conId: 1 }, 4], ['units differ', mark, 7]] as const) {
     const { engine, placed, state } = ready(t, { summary: SUMMARY, quotes: quote ? { 265598: quote } : {}, positions: [{ account: ACCOUNT, conId: 265598, pos: positionUnits, avgCost: 238.5 }] });
     const { proposal, input } = ibkrInputs(238.53, 10_000_000);
-    const context = { conId: 265598, ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock };
+    // The held lot and the buy are one contract, so the buy's own quote is the mark; the caller's figures are the same.
+    const context = { conId: 265598, ask: { ...verifiedAsk, ask: 240 }, bid: 239.9, plan: input.plan, signals: input.stock };
     engine.standIn!.lots.addIntents([{ clientId: 3, orderId: 100, role: 'open', lotId: 'lot-100', account: ACCOUNT, contractId: 265598, side: 'BOT', units: 4 }]);
     state.statuses = [{ orderId: 100, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY }];
     state.executions = [{ execId: '0000e0d5.65a12345.01.01', orderId: 100, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 4, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' }];
@@ -405,7 +408,7 @@ test('Approved offline paper plan: a reconnect during the journal round leaves t
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-reconnect-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let reads = 0, armed = false, pendingStatus: ReturnType<typeof runtime.status> | null = null;
-  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, afterCall: call => { if (armed && call === 'openOrderStatuses' && ++reads === 2) { standIn.disconnect(); pendingStatus = runtime.status(); standIn.managedAccounts(ACCOUNT); } } });
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE }, afterCall: call => { if (armed && call === 'openOrderStatuses' && ++reads === 2) { standIn.disconnect(); pendingStatus = runtime.status(); standIn.managedAccounts(ACCOUNT); } } });
   const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
   t.after(() => runtime.stop());
   standIn.managedAccounts(ACCOUNT);
@@ -424,4 +427,127 @@ test('Approved offline paper plan: a reconnect during the journal round leaves t
   armed = false;
   await runtime.tick();
   assert.equal(runtime.engine.standIn!.journal.unresolved().length, 0, 'the next round on the new connection settles it');
+});
+
+// Each cap below is tested through the runnable buy with the others far from binding, so a refusal can only come from the one under test.
+const MSFT = { conId: 272093, symbol: 'MSFT', currency: 'USD', exchange: 'SMART' };
+const MSFT_QUOTE = { conId: 272093, ask: 400, bid: 399.9, marketDataType: 1, tickType: 2, sourceTimeMs: NOW.getTime() - 1000 };
+const BUY_CONTEXT = () => { const { input } = ibkrInputs(); return { conId: 265598, ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock }; };
+
+// Holds `lots` journal-owned MSFT lots of `units` each, trusted and matching Gateway's positions, marked at 400.
+async function holdMsft(engine: ReturnType<typeof ready>['engine'], state: ReturnType<typeof ready>['state'], lots: number, units: number) {
+  const statuses: IbOrderStatus[] = [], executions: IbExecution[] = [];
+  engine.standIn!.lots.addIntents(Array.from({ length: lots }, (_, i) => ({ clientId: 3, orderId: 5000 + i, role: 'open' as const, lotId: `lot-${5000 + i}`, account: ACCOUNT, contractId: 272093, side: 'BOT' as const, units })));
+  for (let i = 0; i < lots; i++) {
+    statuses.push({ orderId: 5000 + i, permId: 75000 + i, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 400, ...BUY_IDENTITY, conId: 272093 });
+    executions.push({ execId: `0000e0d5.65a12345.${String(i + 1).padStart(2, '0')}.01`, orderId: 5000 + i, permId: 75000 + i, clientId: 3, conId: 272093, account: ACCOUNT, side: 'BOT', shares: units, price: 400, at: '2026-12-04T15:00:01Z', commission: 1, commissionCurrency: 'USD' });
+  }
+  state.statuses = statuses;
+  state.executions = executions;
+  await engine.reconcile();
+}
+const msftScript = (units: number) => ({ summary: SUMMARY, contracts: [AAPL, MSFT], quotes: { 265598: AAPL_QUOTE, 272093: MSFT_QUOTE }, positions: [{ account: ACCOUNT, conId: 272093, pos: units, avgCost: 400 }] });
+
+test('Approved offline paper plan: gross exposure refuses a buy alone when held lots at the mark leave less than one share of room, and admits it with a little more room', async t => {
+  const { proposal } = ibkrInputs();
+  // 50% of $100,000 is $50,000; 124 MSFT at 400 hold $49,600, leaving $400, enough for one share at 238.53; 125 hold $50,000, leaving none.
+  const outcomes: Record<string, string> = {};
+  for (const [name, units] of [['room for one share', 124], ['no room', 125]] as const) {
+    const { engine, state, placed } = ready(t, msftScript(units));
+    await holdMsft(engine, state, 1, units);
+    const outcome = await engine.buy(proposal, BUY_CONTEXT());
+    assert.ok(outcome.admitted && 'verdict' in outcome, name);
+    outcomes[name] = outcome.verdict.approved ? `sent ${placed.length}` : JSON.stringify(outcome.verdict);
+  }
+  assert.match(outcomes['room for one share'], /^sent 1$/);
+  assert.match(outcomes['no room'], /Gross exposure/);
+});
+
+test('Approved offline paper plan: the position count refuses a buy alone at eight held lots and admits it at seven', async t => {
+  const { proposal } = ibkrInputs();
+  const outcomes: Record<string, string> = {};
+  for (const [name, lots] of [['seven held', 7], ['eight held', 8]] as const) {
+    const { engine, state, placed } = ready(t, msftScript(lots));
+    await holdMsft(engine, state, lots, 1);
+    const outcome = await engine.buy(proposal, BUY_CONTEXT());
+    assert.ok(outcome.admitted && 'verdict' in outcome, name);
+    outcomes[name] = outcome.verdict.approved ? `sent ${placed.length}` : JSON.stringify(outcome.verdict);
+  }
+  assert.equal(outcomes['seven held'], 'sent 1');
+  assert.match(outcomes['eight held'], /8 positions open, the most is 8/);
+});
+
+test('Approved offline paper plan: the daily order count refuses a buy alone at twenty approvals today and admits it at nineteen', async t => {
+  const { proposal } = ibkrInputs();
+  const outcomes: Record<string, string> = {};
+  for (const [name, approvals] of [['nineteen today', 19], ['twenty today', 20]] as const) {
+    const { engine, placed } = ready(t, { summary: SUMMARY });
+    for (let i = 0; i < approvals; i++) engine.standIn!.riskStore.logEvent(NOW, { kind: 'approve', gate: 8, gateName: 'orders', limit: 'buy', symbol: 'OLD' + i, beforeCents: 0, afterCents: 0, detail: null });
+    const outcome = await engine.buy(proposal, BUY_CONTEXT());
+    assert.ok(outcome.admitted && 'verdict' in outcome, name);
+    outcomes[name] = outcome.verdict.approved ? `sent ${placed.length}` : JSON.stringify(outcome.verdict);
+  }
+  assert.equal(outcomes['nineteen today'], 'sent 1');
+  assert.match(outcomes['twenty today'], /20 orders approved today/);
+});
+
+// The limit band is checked on the order that is sent: a limit inside the band before the tick rounds it down can fall outside after.
+test('Approved offline paper plan: the limit band is checked on the tick-rounded limit, so a limit 10% under the ask that rounds below the band is refused', async t => {
+  const { proposal } = ibkrInputs();
+  const outcomes: Record<string, string> = {};
+  // Ask 100 with a 0.7 tick: 99.5 rounds down to 99.4 (inside the 10% band); 90.0 rounds down to 89.6 (outside it) though 90.0 itself is on the band's edge.
+  const quote = { ...AAPL_QUOTE, ask: 100, bid: 99.9 };
+  for (const [name, limitRate] of [['rounds inside the band', 99.5], ['rounds outside the band', 90]] as const) {
+    const { engine, placed } = ready(t, { summary: SUMMARY, quotes: { 265598: quote }, increments: [{ lowEdge: 0, increment: 0.7 }] });
+    const context = { ...BUY_CONTEXT(), ask: { ...verifiedAsk, ask: 100 }, bid: 99.9 };
+    const outcome = await engine.buy({ ...proposal, limitRate }, context);
+    assert.ok(outcome.admitted && 'verdict' in outcome, name);
+    outcomes[name] = outcome.verdict.approved ? `sent ${placed.length} at ${placed[0].orders[0].lmtPrice}` : JSON.stringify(outcome.verdict);
+  }
+  assert.match(outcomes['rounds inside the band'], /^sent 1 at 99\.4/);
+  assert.match(outcomes['rounds outside the band'], /outside 10% of the ask/);
+});
+
+// Intent: finding "caps-use-trusted-inputs" - a working row that shares an own order's permId under another client is a conflict, so no buy goes out on a reading that could not tell the two orders apart.
+test('Approved offline paper plan: a buy is refused when a working row of another client shares the permId of one of this journal\'s own orders', async t => {
+  const { proposal } = ibkrInputs();
+  const outcomes: Record<string, boolean> = {};
+  for (const [name, sibling] of [['no sibling', null], ['sibling under another client', { orderId: 9, permId: 75000, status: 'Submitted' as const, filled: 0, remaining: 5, avgFillPrice: 0, clientId: 9, conId: 272093, account: ACCOUNT, action: 'BUY' as const }]] as const) {
+    const { engine, state, placed } = ready(t, msftScript(1));
+    await holdMsft(engine, state, 1, 1);
+    if (sibling) state.statuses = [...state.statuses, sibling];
+    const outcome = await engine.buy(proposal, BUY_CONTEXT()).catch((error: Error) => ({ admitted: false as const, reason: error.message }));
+    outcomes[name] = outcome.admitted && 'verdict' in outcome && outcome.verdict.approved;
+    assert.equal(placed.length, outcomes[name] ? 1 : 0, name);
+  }
+  assert.deepEqual(outcomes, { 'no sibling': true, 'sibling under another client': false });
+});
+
+// Bounded event order: a reconnect lands after each of the first eight Gateway calls of one settling tick. Whichever call it follows, the stale round writes nothing past the reconnect and the next tick settles the one intent exactly once. It does not cover interleavings of two buys.
+test('Approved offline paper plan: a reconnect after any one of the first eight calls of a settling tick never leaves the intent half-written, and the next tick settles it', async t => {
+  const results: string[] = [];
+  for (let k = 1; k <= 8; k++) {
+    const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-order-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    let count = 0, armed = false;
+    const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE }, afterCall: () => { if (armed && ++count === k) { standIn.disconnect(); standIn.managedAccounts(ACCOUNT); } } });
+    const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
+    t.after(() => runtime.stop());
+    standIn.managedAccounts(ACCOUNT);
+    const { proposal } = ibkrInputs();
+    assert.equal((await runtime.engine.buy(proposal, BUY_CONTEXT())).admitted, true);
+    const parent = standIn.placed[0].orders[0];
+    standIn.state.statuses = [{ orderId: parent.orderId, permId: 7100, status: 'Filled', filled: parent.totalQuantity, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY }];
+    standIn.state.executions = [{ execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7100, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: parent.totalQuantity, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' }];
+    armed = true;
+    await runtime.tick();
+    armed = false;
+    const mid = runtime.engine.standIn!.journal.unresolved().map(intent => intent.state);
+    assert.ok(mid.length === 0 || mid.length === 1, `after a reconnect following call ${k} the intent is whole or untouched`);
+    await runtime.tick();
+    assert.equal(runtime.engine.standIn!.journal.unresolved().length, 0, `call ${k}: the next tick settles it`);
+    assert.equal(standIn.placed.length, 1, `call ${k}: nothing was sent twice`);
+    results.push(`${k}:${mid.length}`);
+  }
+  assert.equal(results.length, 8);
 });
