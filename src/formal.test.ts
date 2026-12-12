@@ -9,9 +9,9 @@ import { cacheStatements } from './sqlite.ts';
 const STEPS = ['write', 'rollback', 'add column'] as const;
 const DEPTH = 4;
 
-// A kept statement must read exactly what a fresh one for its full SQL text would, even
-// across a cache clear at 256 entries or after either connection writes, rolls back or
-// adds a column, and must never block the other connection's checkpoint.
+// Wildcard and explicit-column reads must match fresh statements for the full SQL text,
+// even across a 256-entry cache clear or when all() precedes get() after either connection
+// writes, rolls back or adds a column, and must never block the other connection's checkpoint.
 test(`Formal verification (bounded, every sequence of ${DEPTH} writes, rollbacks or column additions on either connection): kept and fresh reads agree and checkpoints are never busy`, t => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-sqlite-'));
   const path = join(dir, 'store.sqlite');
@@ -41,7 +41,8 @@ test(`Formal verification (bounded, every sequence of ${DEPTH} writes, rollbacks
     assert.equal(statement.get()!.value, value);
   }
 
-  const sql = 'SELECT * FROM items WHERE id >= ? ORDER BY id';
+  const wildcard = 'SELECT * FROM items WHERE id >= ? ORDER BY id';
+  const explicit = 'SELECT id, value, (SELECT COUNT(*) FROM items) AS total FROM items WHERE id >= ? ORDER BY id';
 
   function checkpoint() {
     // A rollback can leave an empty WAL. Give the checkpoint work even then, before
@@ -54,12 +55,19 @@ test(`Formal verification (bounded, every sequence of ${DEPTH} writes, rollbacks
   let compared = 0;
   function check(sequence: typeof steps) {
     plain.exec('DROP TABLE IF EXISTS items; CREATE TABLE items (id INTEGER PRIMARY KEY, value); INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)');
-    const read = kept.prepare(sql);
+    const heldWildcard = kept.prepare(wildcard);
+    const heldExplicit = kept.prepare(explicit);
     function compare() {
-      assert.equal(kept.prepare(sql), read);
-      assert.deepEqual(read.get(1), plain.prepare(sql).get(1));
+      // Both connections must notice external schema changes before preparing SELECT *.
+      // Calling get() on the wildcard first would hide a stale column count in all().
+      assert.equal(kept.prepare(explicit), heldExplicit);
+      assert.deepEqual(heldExplicit.all(2), plain.prepare(explicit).all(2));
       checkpoint();
-      assert.deepEqual(read.all(2), plain.prepare(sql).all(2));
+      assert.deepEqual(kept.prepare(wildcard).all(2), plain.prepare(wildcard).all(2));
+      checkpoint();
+      assert.deepEqual(heldWildcard.get(1), plain.prepare(wildcard).get(1));
+      checkpoint();
+      assert.deepEqual(heldExplicit.get(1), plain.prepare(explicit).get(1));
       checkpoint();
     }
     compare();
