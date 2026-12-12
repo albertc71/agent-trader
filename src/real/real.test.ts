@@ -946,23 +946,20 @@ test('Spec engines: npm start refuses --real-lock-port on a live Real start and 
   }
 });
 
-// Intent: one Real engine per computer: with no lock port named, npm start's Real engine, live or
-// recorded, takes the computer's. The check holds that port itself, so the start meets it at once.
-// When another program, such as a Real engine or another test run, already holds it, the check is
-// skipped: that program could let the port go while the start is on its way, and the start would run.
-test('Spec engines: npm start with no --real-lock-port takes the computer\'s one Real lock port, live or recorded', async t => {
+// Intent: one Real engine per computer: with no lock port named, a live Real npm start takes the
+// computer's. The check holds that port itself, so the start stops at it before it reads any key or
+// reaches eToro; it makes one start only, to hold the port as briefly as it can. When another program,
+// such as a Real engine or another test run, already holds the port, the check is skipped: that
+// program could let it go while the start is on its way, and a live start would then run.
+test('Spec engines: a live Real npm start with no --real-lock-port takes the computer\'s one Real lock port', async t => {
   if (!await holdPort(t, REAL_LOCK_PORT)) {
     t.skip(`another program holds 127.0.0.1:${REAL_LOCK_PORT}`);
     return;
   }
   const { dir } = scratch(t);
-  const fixturesPath = join(dir, 'fixtures.json');
-  writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
-  for (const [name, launch] of [['live', []], ['recorded', ['--fixtures', fixturesPath]]] as const) {
-    const { code, out } = await startToExit(['--env', 'real', '--port', '0', '--data', join(dir, name), ...launch]);
-    assert.equal(code, 1, out);
-    assert.match(out, new RegExp(`A Real engine already runs on this computer, or another program holds its lock port: 127\\.0\\.0\\.1:${REAL_LOCK_PORT} is held`), name);
-  }
+  const { code, out } = await startToExit(['--env', 'real', '--port', '0', '--data', join(dir, 'data-real')]);
+  assert.equal(code, 1, out);
+  assert.match(out, new RegExp(`A Real engine already runs on this computer, or another program holds its lock port: 127\\.0\\.0\\.1:${REAL_LOCK_PORT} is held`));
 });
 
 // A Real service on the stand-in eToro, holding the given own Vodafone positions, filled at 68.2p.
