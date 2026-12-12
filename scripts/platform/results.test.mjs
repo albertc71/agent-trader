@@ -53,3 +53,27 @@ test('the boundary check refuses a missing or reachable outside listener', async
   await assert.rejects(requireDenied(undefined), assert.AssertionError);
   await assert.rejects(requireDenied(server.address().port), assert.AssertionError);
 });
+
+// A worker may exit early, or print arbitrary text. Only complete Linux evidence may leave the supervisor.
+test('source evidence requires each stage and a clean exit and strips unknown fields', async () => {
+  const { evidence } = await import('./evidence.mjs');
+  const { packages, windowsOnly, journeys } = await import('./results.mjs');
+  const complete = {
+    stage: 'complete', boundary: 'outside denied, private loopback available', node: process.version, npm: '11.21.3',
+    guards: { passed: 3, skipped: 0, exceptions: [] }, rootInstall: true, desktopInstall: true, rootCheck: true,
+    root: { passed: 905, skipped: 7, exceptions: windowsOnly }, desktopCheck: true, electron: '45.6.1',
+    dashboard: 'recorded AAPL 0.0487 at 205.02, clean shutdown and lock reuse', paper: 'confirmed stand-in',
+    dependencies: { passed: 9, skipped: 0, exceptions: [] }, source: { passed: 11, skipped: 2, exceptions: packages, journeys }, cleanup: true,
+  };
+  const read = (fields, code = 0) => evidence(JSON.stringify(fields), code, 'source');
+  assert.deepEqual(read({ ...complete, privateText: 'not public' }), complete);
+  for (const name of Object.keys(complete)) {
+    const partial = { ...complete };
+    delete partial[name];
+    assert.equal(read(partial).result, 'failed', name);
+  }
+  assert.equal(read(complete, 1).result, 'failed');
+  assert.equal(read({ ...complete, failure: 'execution' }).result, 'failed');
+  assert.equal(read({ ...complete, source: { ...complete.source, exceptions: ['private', 'text'] } }).result, 'failed');
+  assert.equal(evidence('', null, 'source').reason, 'worker-exit');
+});

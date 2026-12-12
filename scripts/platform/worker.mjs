@@ -28,10 +28,12 @@ async function run(stage, args, suite, env = {}) {
     throw new Error(stage);
   }
   if (suite) status[stage] = results(output, suite);
+  else status[stage] = true;
   return output.trim();
 }
 
 async function installed(exe, sha) {
+  status.stage = 'candidate';
   assert(path.isAbsolute(exe) && /^[a-f0-9]{64}$/.test(sha));
   assert(!/setup|installer/i.test(path.basename(exe)));
   status.executable = await digest(exe, sha);
@@ -55,6 +57,18 @@ async function main() {
   await run('guards', ['run', 'test:platform'], 'guards');
   await run('rootInstall', ['ci']);
   await run('desktopInstall', ['--prefix', 'desktop', 'ci']);
+  // Redirect calls at the native binding's JS boundary in the two disposable installs. Even a
+  // swallowed vault error leaves an attempt signal outside the calling process.
+  for (const prefix of ['', 'desktop']) {
+    const entry = path.join(prefix, 'node_modules/@napi-rs/keyring/index.js');
+    fs.appendFileSync(entry, `
+      function denied() {
+        require('node:fs').writeFileSync('/scratch/credential-attempt', 'denied');
+        throw new Error('offline credential access refused');
+      }
+      module.exports = { ...module.exports, Entry: denied, AsyncEntry: denied, findCredentials: denied, findCredentialsAsync: denied };
+    `);
+  }
   await run('rootCheck', ['run', 'check']);
   await run('root', ['test'], 'root');
   status.stage = 'dashboard';
@@ -99,6 +113,7 @@ try {
   assert.equal(execFileSync('git', ['status', '--porcelain'], { encoding: 'utf8' }), '');
   for (const store of ['data', 'data-real']) assert(!fs.existsSync(store));
   assert(workers().every(id => before.includes(id)));
+  status.cleanup = true;
   status.stage = 'complete';
 } catch (error) {
   status.failure = error instanceof assert.AssertionError ? 'assertion' : 'execution';

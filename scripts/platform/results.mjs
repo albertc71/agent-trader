@@ -20,13 +20,13 @@ export function cycle(state) {
   assert.equal(state.orders.unresolved.length, 0);
 }
 
-const journeys = [
+export const journeys = [
   'desktop window drives every screen and control through its own engine',
   'HALT pressed while a restart waits for a tick leaves the restarted engine halted',
   'closing the window during a restart stops the restarted engine before the app exits',
 ];
-const packages = ["the packaged app carries Packdeck's fuses", 'the installed app keeps its own config and data folder in its user data folder'];
-const windowsOnly = [
+export const packages = ["the packaged app carries Packdeck's fuses", 'the installed app keeps its own config and data folder in its user data folder'];
+export const windowsOnly = [
   'Spec codex-cli on Windows: the npm shim is found on PATH and its JavaScript entry runs on node',
   'Real read probe: an inherited Windows ACL granting other users access stops before HTTPS',
   'Real read probe: Windows keeps the ACL-checked result file locked during the read',
@@ -61,6 +61,5 @@ export function results(tap, suite, windows = process.platform === 'win32') {
     for (const name of journeys) assert(rows.includes(name), 'required desktop journey absent');
     for (const name of packages) assert((suite === 'installed' ? rows : omitted).includes(name), 'package assertion absent');
   }
-  return { passed, skipped, platformExceptions: omitted.filter(name => !packages.includes(name)).length,
-    packageUnavailable: omitted.filter(name => packages.includes(name)).length };
+  return { passed, skipped, exceptions: omitted, ...(desktop && { journeys: suite === 'installed' ? [...journeys, ...packages] : journeys }) };
 }

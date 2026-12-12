@@ -29,7 +29,10 @@ jobs:
           broad=false
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             broad=true
-            if [[ -z $(git rev-list -1 --since='26 hours ago' HEAD) ]]; then changed=false; fi
+            # A delayed schedule must not miss a change. Unknown history costs a run, not coverage.
+            previous=$(curl -fsS --max-time 20 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/platform.yml/runs?event=schedule&status=success&per_page=1" |
+              jq -er '.workflow_runs[0].head_sha // empty') || previous=''
+            if [[ "$previous" == "$GITHUB_SHA" ]]; then changed=false; fi
           elif ! git diff --quiet "$BASE" HEAD -- package.json package-lock.json desktop scripts/platform .github/workflows; then
             broad=true
           fi
@@ -53,6 +56,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       TARGET: ubuntu-26.04
       SCOPE: ${{ matrix.scope }}
       HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
@@ -60,6 +64,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: ${{ matrix.node }}
@@ -107,7 +112,27 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          node scripts/platform/check.mjs "$SCOPE" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Read the trusted base, never import the proposal on the connected runner. Only the
+          # initial introduction has no base launcher, so verify those exact blobs against pins.
+          bootstrap=$(mktemp -d "$RUNNER_TEMP/launcher.XXXXXXXX")
+          git cat-file -e "$BASE^{commit}"
+          trusted=$BASE
+          if ! git cat-file -e "$BASE:scripts/platform/check.mjs" 2>/dev/null; then trusted=HEAD; fi
+          for module in audit check evidence linux results snapshot; do
+            git cat-file blob "$trusted:scripts/platform/$module.mjs" > "$bootstrap/$module.mjs"
+          done
+          if [[ $trusted == HEAD ]]; then
+          (cd "$bootstrap" && sha256sum -c - <<'CHECKSUMS'
+          458ecc9225b6c4e28baca2ba75f61a3e1a136590f702b177556e836c6049a2b1  audit.mjs
+          98e5628bcc55b43c9f711f6fc0b8896c496aec10f7c75050f7248a0baca719f8  check.mjs
+          95dc7f780014b485d2a013f10215a2ba7ee533579558d820ab9f1fdb0b1572ff  evidence.mjs
+          e9bb474e9d543ad77b810f5be129d8239d330b9aa86da7ca5f0d3264eb7205e4  linux.mjs
+          91dd6fb9e7a826c97e60ef3fb91e2f3ef94746107d8dda731f615cea57b055c4  results.mjs
+          d1967e632781a119788c338d9cac811217cdabd9c39410ba9746900155463dd3  snapshot.mjs
+          CHECKSUMS
+          )
+          fi
+          node "$bootstrap/check.mjs" "$SCOPE" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Record missing coverage
         if: failure() || cancelled()
         shell: bash

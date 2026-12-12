@@ -1,3 +1,5 @@
+import { audit } from './audit.mjs';
+import { evidence } from './evidence.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -31,14 +33,18 @@ function caches(work, scratch) {
   fs.copyFileSync(path.join(process.env.PLATFORM_ELECTRON || path.join(os.homedir(), '.cache/electron'), dir, archive), path.join(scratch, 'electron', dir, archive));
 }
 
-export async function linux(work, scratch, scope, candidate) {
+export async function linux(work, scratch, scope, candidate, signal) {
   assert(process.getuid() !== 0);
+  const trace = process.env.PLATFORM_STRACE || '/usr/bin/strace';
+  for (const file of [trace, '/usr/bin/bwrap', '/usr/bin/xvfb-run', '/usr/bin/Xvfb', '/usr/bin/xauth']) {
+    if (!fs.existsSync(file)) return { result: 'blocked', stage: 'isolation', reason: 'missing-sandbox-tool' };
+  }
   caches(work, scratch);
   const node = path.dirname(path.dirname(process.execPath));
   const npm = path.join(node, 'lib/node_modules/npm');
   assert(fs.existsSync(path.join(npm, 'bin/npm-cli.js')));
   const args = ['--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv',
-    '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/dev/shm', '--tmpfs', '/tmp', '--dir', '/run', '--dir', '/var/lib/xkb', '--dir', '/tmp/.X11-unix',
+    '--ro-bind', trace, '/usr/bin/strace', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/dev/shm', '--tmpfs', '/tmp', '--dir', '/run', '--dir', '/var/lib/xkb', '--dir', '/tmp/.X11-unix',
     '--bind', work, '/work', '--bind', scratch, '/scratch', '--chdir', '/work',
     '--ro-bind', process.execPath, '/usr/bin/node', '--ro-bind', npm, '/npm', '--symlink', '/npm/bin/npm-cli.js', '/usr/bin/npm',
     '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64'];
@@ -81,14 +87,25 @@ export async function linux(work, scratch, scope, candidate) {
       ...(candidate && { PLATFORM_EXE: `/candidate/${path.basename(candidate.exe)}`, PLATFORM_SHA: candidate.sha }),
     };
     for (const [key, value] of Object.entries(env)) args.push('--setenv', key, value);
-    args.push('/usr/bin/xvfb-run', '-a', '-s', '-screen 0 1600x1000x24 -nolisten tcp', 'node', 'scripts/platform/worker.mjs');
-    const child = spawn('/usr/bin/bwrap', args, { env: {}, stdio: ['ignore', 'pipe', 'pipe'], timeout: 35 * 60_000 });
+    args.push('/usr/bin/xvfb-run', '-a', '-s', '-screen 0 1600x1000x24 -nolisten tcp',
+      'strace', '-f', '-qq', '--seccomp-bpf', '-s', '256',
+      '-e', 'trace=connect,sendto,sendmsg,sendmmsg,execve,execveat,keyctl,add_key,request_key',
+      'node', 'scripts/platform/worker.mjs');
+    signal.throwIfAborted();
+    const child = spawn('/usr/bin/bwrap', args, { env: {}, stdio: ['ignore', 'pipe', 'pipe'], timeout: 35 * 60_000, killSignal: 'SIGKILL' });
+    const stop = () => child.kill('SIGKILL');
+    signal.addEventListener('abort', stop, { once: true });
     let text = '';
-    child.stdout.on('data', data => { text += data; });
-    child.stderr.resume();
+    child.stdout.on('data', data => { if (text.length <= 16384) text += data; });
+    const audited = audit(child.stderr, server.address().port);
     const [code] = await once(child, 'close');
-    const report = JSON.parse(text);
-    assert(code === 0 || report.failure);
+    signal.removeEventListener('abort', stop);
+    signal.throwIfAborted();
+    const violation = await audited;
+    if (fs.existsSync(path.join(scratch, 'credential-attempt'))) return { result: 'failed', stage: 'audit', reason: 'credential-attempt' };
+    if (violation && violation !== 'audit-unavailable') return { result: 'failed', stage: 'audit', reason: violation };
+    const report = evidence(text, code, scope, candidate);
+    if (violation && !report.result) return { result: 'failed', stage: 'audit', reason: violation };
     return report;
   } finally { server.close(); }
 }

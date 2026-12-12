@@ -9,6 +9,8 @@ import { linux } from './linux.mjs';
 
 const summary = { result: 'blocked', stage: 'preflight', platform: process.platform, arch: process.arch, kernel: os.release() };
 const git = (...args) => execFileSync('git', args, { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
+const controller = new AbortController();
+for (const name of ['SIGINT', 'SIGTERM']) process.on(name, () => controller.abort());
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'platform-'));
 try {
   assert.equal(process.platform, 'linux', 'native isolation unavailable');
@@ -29,13 +31,14 @@ try {
   const { AGENT_TRADER_DESKTOP_EXE: exe, PLATFORM_SHA: sha } = process.env;
   if (exe !== undefined || sha !== undefined) {
     assert(scope === 'full' && path.isAbsolute(exe) && /^[0-9a-f]{64}$/.test(sha));
+    summary.stage = 'candidate';
     await digest(exe, sha);
     candidate = { exe, sha };
   }
   summary.stage = 'isolation';
   summary.installedCoverage = candidate ? 'pending' : 'not requested; no Linux package built';
   summary.display = 'private Xvfb';
-  const report = await linux(work, scratch, scope, candidate);
+  const report = await linux(work, scratch, scope, candidate, controller.signal);
   Object.assign(summary, report);
   assert.equal(report.stage, 'complete');
   if (candidate) {
@@ -46,8 +49,18 @@ try {
 } catch {
   process.exitCode = 1;
   if (process.platform !== 'linux') summary.reason = 'blocked: no verified unprivileged native isolation';
-  if (!['preflight', 'isolation'].includes(summary.stage)) summary.result = 'failed';
+  if (!summary.reason) {
+    summary.reason = summary.stage === 'candidate' ? 'candidate-hash-or-file' :
+      summary.stage === 'preflight' ? 'unsupported-or-dirty-checkout' : 'missing-cache-or-launcher';
+    if (!['preflight', 'isolation'].includes(summary.stage)) summary.result = 'failed';
+  }
 } finally {
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+  catch { summary.result = 'failed'; summary.reason = 'cleanup-failed'; process.exitCode = 1; }
+  if (controller.signal.aborted) {
+    summary.result = 'failed';
+    summary.reason = 'interrupted';
+    process.exitCode = 1;
+  }
   console.log(JSON.stringify(summary));
 }
