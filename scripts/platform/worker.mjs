@@ -83,6 +83,7 @@ async function main() {
   status.paper = 'confirmed stand-in';
   if (process.env.PLATFORM_SCOPE === 'cli') return;
   await run('desktopCheck', ['--prefix', 'desktop', 'run', 'check']);
+  await run('requests', ['--prefix', 'desktop', 'test'], 'requests');
   await run('dependencies', ['--prefix', 'desktop', 'run', 'test:dependencies'], 'dependencies');
   const version = JSON.parse(fs.readFileSync('desktop/node_modules/electron/package.json')).version;
   assert(/^\d+\.\d+\.\d+$/.test(version));

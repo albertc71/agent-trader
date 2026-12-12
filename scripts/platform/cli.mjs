@@ -51,7 +51,8 @@ export async function recorded(npm) {
     const timer = setTimeout(() => child.kill(), 15_000);
     try { assert.deepEqual(await closed, [0, null]); } finally { clearTimeout(timer); }
   }
-  assert(output.includes('Stopping agent-trader (SIGINT)'));
+  // The foreground watchdog receives SIGINT and relays one shutdown over IPC.
+  assert.deepEqual(output.match(/Stopping agent-trader \([^)]+\)/g), ['Stopping agent-trader (launcher)']);
   assert(!fs.existsSync(path.join(run.data, 'engine.lock.pid')));
   acquireEngineLock(run.data).release();
 }

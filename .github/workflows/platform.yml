@@ -165,9 +165,9 @@ jobs:
           (cd "$bootstrap" && sha256sum -c - <<'CHECKSUMS'
           9d454a7a077783eadfb680be0783dedfa76db44580b2898f83b815f58c2292e8  audit.mjs
           55a291eeac0b683e0c0f3e565999209ba0b65f212e0d83cb7f0843d888322668  check.mjs
-          558d1a71422c43d2dc0058f1107accd9beee35f478ab5b9b05a4ed95d4e93ace  evidence.mjs
+          a136414c18c8f91b73ae5ba704f2574d6c2c77160952f4e751dd164db53564ac  evidence.mjs
           b9b62b34fe8d4d0956df87364296ec8ff314a53d41b64cee14b225cef3693370  linux.mjs
-          4bfe8896e23f29a8db68feb672b077387621cc404967d5fcd4a7197f9aa548cc  results.mjs
+          8ba1af1317a65c598c32b7780319e35adcbe28fd6079e4ff992b805b75adf8e1  results.mjs
           d1967e632781a119788c338d9cac811217cdabd9c39410ba9746900155463dd3  snapshot.mjs
           CHECKSUMS
           )

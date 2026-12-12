@@ -63,7 +63,7 @@ test('source evidence requires each stage and a clean exit and strips unknown fi
     guards: { passed: 3, skipped: 0, exceptions: [] }, rootInstall: true, desktopInstall: true, rootCheck: true,
     root: { passed: 905, skipped: 7, exceptions: windowsOnly }, desktopCheck: true, electron: '45.6.1',
     dashboard: 'recorded AAPL 0.0487 at 205.02, clean shutdown and lock reuse', paper: 'confirmed stand-in',
-    dependencies: { passed: 9, skipped: 0, exceptions: [] }, source: { passed: 11, skipped: 2, exceptions: packages, journeys }, cleanup: true,
+    requests: { passed: 13, skipped: 0, exceptions: [] }, dependencies: { passed: 9, skipped: 0, exceptions: [] }, source: { passed: 12, skipped: 2, exceptions: packages, journeys }, cleanup: true,
   };
   const read = (fields, code = 0) => evidence(JSON.stringify(fields), code, 'source');
   assert.deepEqual(read({ ...complete, privateText: 'not public' }), complete);

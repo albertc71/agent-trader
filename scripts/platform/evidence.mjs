@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { failureDetails, windowsOnly, packages, journeys } from './results.mjs';
 
 const stages = ['isolation', 'npm', 'guards', 'rootInstall', 'desktopInstall', 'rootCheck', 'root', 'dashboard', 'paper',
-  'desktopCheck', 'dependencies', 'source', 'candidate', 'installed', 'cleanup'];
+  'desktopCheck', 'requests', 'dependencies', 'source', 'candidate', 'installed', 'cleanup'];
 
 function counts(value, suite) {
   const { passed, skipped, exceptions } = value;
@@ -50,7 +50,7 @@ export function evidence(text, code, scope, candidate) {
       assert(typeof raw.electron === 'string' && /^\d+\.\d+\.\d+$/.test(raw.electron));
       report.desktopCheck = true;
       report.electron = raw.electron;
-      for (const suite of ['dependencies', 'source']) report[suite] = counts(raw[suite], suite);
+      for (const suite of ['requests', 'dependencies', 'source']) report[suite] = counts(raw[suite], suite);
     }
     if (candidate) {
       assert.equal(raw.executable, candidate.sha);

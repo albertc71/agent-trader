@@ -75,6 +75,7 @@ const desktopIds = new Map([
   ["a saved update whose answer cannot be kept still asks for the restart that applies it", 'restart-save'],
   ["the window loads only its own panel and only the panel reaches the engine", 'panel'],
   ["an empty or bare order cap stops the engine from starting", 'order-cap'],
+  ["a crashed engine is started again by Restart engine, not by the panel's polling", 'engine-restart'],
   [journeys[1], 'halt'],
   [journeys[2], 'close'],
   [packages[0], 'fuses'],
