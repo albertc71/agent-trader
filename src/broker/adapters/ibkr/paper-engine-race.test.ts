@@ -27,28 +27,73 @@ afterEach(async () => {
   }));
 });
 
-function race(dir: string, kinds: string[]): Promise<Outcome[]> {
-  let ready = 0;
-  return Promise.all(kinds.map((kind, index) => new Promise<Outcome>((resolve, reject) => {
-    const worker = children[index] ??= fork(child, [], { silent: true });
-    const exited = (code: number | null) => reject(new Error(`child ${kind} exited ${code}: ${worker.stderr?.read() ?? ''}`));
-    worker.once('exit', exited);
-    worker.once('error', reject);
-    worker.once('message', message => {
-      if (message !== 'ready') return reject(new Error(`unexpected start signal from ${kind}`));
-      worker.once('message', (result: Outcome) => {
-        worker.off('exit', exited);
-        worker.off('error', reject);
-        resolve(result);
-      });
-      // All appenders must already have their ledger open when the first append starts.
-      if (++ready === kinds.length) {
-        const startAt = Date.now() + 5;
-        for (const contender of children) contender.send({ type: 'go', startAt });
+const ROUND_TIMEOUT_MS = 30_000;
+
+async function race(dir: string, kinds: string[]): Promise<Outcome[]> {
+  const labels = kinds.map((kind, index) => `${kind} (worker ${index + 1})`);
+  const detach: (() => void)[] = [];
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await new Promise<Outcome[]>((resolve, reject) => {
+      const results: Outcome[] = [];
+      let phase = 'ready';
+      let pending = new Set(labels);
+      timer = setTimeout(() => {
+        reject(new Error(`Race timed out after ${ROUND_TIMEOUT_MS} ms waiting for ${phase} from ${[...pending].join(', ')}`));
+      }, ROUND_TIMEOUT_MS);
+
+      for (const [index, kind] of kinds.entries()) {
+        const label = labels[index];
+        const failed = (error: unknown) => reject(new Error(`${label}: ${error instanceof Error ? error.message : error}`, { cause: error }));
+        let worker: ChildProcess;
+        try { worker = children[index] ??= fork(child, [], { silent: true }); }
+        catch (error) { return failed(error); }
+        const exited = (code: number | null, signal: NodeJS.Signals | null) => {
+          const detail = worker.stderr?.read()?.toString().trim();
+          reject(new Error(`${label} exited with ${signal ?? code} while waiting for ${phase}${detail ? ': ' + detail : ''}`));
+        };
+        const receive = (message: 'ready' | Outcome) => {
+          if (!pending.delete(label)) return reject(new Error(`Duplicate ${phase} from ${label}`));
+          if (phase === 'ready') {
+            if (message !== 'ready') return reject(new Error(`Unexpected start signal from ${label}`));
+            if (pending.size) return;
+            // All appenders must already have their ledger open when the first append starts.
+            phase = 'result';
+            pending = new Set(labels);
+            const startAt = Date.now() + 5;
+            for (const contender of children) contender.send({ type: 'go', startAt });
+          } else {
+            if (!message || message === 'ready' || message.kind !== kind || !Array.isArray(message.results)) {
+              return reject(new Error(`Unexpected result from ${label}`));
+            }
+            results[index] = message;
+            if (!pending.size) resolve(results);
+          }
+        };
+        worker.on('exit', exited);
+        worker.on('error', failed);
+        worker.on('message', receive);
+        detach.push(() => {
+          worker.off('exit', exited);
+          worker.off('error', failed);
+          worker.off('message', receive);
+        });
+        worker.send({ kind, dir });
       }
     });
-    worker.send({ kind, dir });
-  })));
+  } catch (error) {
+    // The caller removes the directory in finally. Even a child still waiting for go can hold its ledger open.
+    await Promise.all(children.splice(0).map(worker => {
+      if (!worker.pid || worker.exitCode !== null || worker.signalCode !== null) return;
+      const exited = new Promise<void>(resolve => worker.once('exit', () => resolve()));
+      worker.kill('SIGKILL');
+      return exited;
+    }));
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    for (const remove of detach) remove();
+  }
 }
 
 // Rule: when an IBKR engine and a Demo-style opener start on the same new store at the same moment, exactly
