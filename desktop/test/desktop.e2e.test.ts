@@ -21,6 +21,7 @@ import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
+import { startupDiagnostic } from "./startup-diagnostic.ts";
 import { desktop, freePort, recordedRun, repo, scratchApp } from "./recorded-run.ts";
 
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
@@ -48,7 +49,9 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   const port = await freePort();
   // Its own Electron profile keeps the app's single-instance lock away from an agent-trader already open,
   // and keeps an installed app's own config and data folder in the scratch folder.
-  const child = spawn(exe, [...app, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: "ignore" });
+  const diagnostic = process.platform === "linux" && process.env.PLATFORM_PROBE ? startupDiagnostic() : undefined;
+  const child = spawn(exe, [...app, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: ["ignore", "ignore", diagnostic ? "pipe" : "ignore"] });
+  if (diagnostic) child.stderr!.on("data", diagnostic.observe);
   const spawned = once(child, "spawn");
   const closed = new Promise<void>((resolve) => child.once("close", resolve));
   const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
@@ -90,16 +93,23 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw new AggregateError(errors, "Desktop shutdown and cleanup failed");
   });
-  await spawned;
+  if (diagnostic) await spawned.catch(() => { throw diagnostic.failure(null, null); });
+  else await spawned;
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
-    if (!running()) throw new Error(`Desktop app exited with ${child.exitCode} (signal: ${child.signalCode})`);
+    if (!running()) {
+      if (!diagnostic) throw new Error(`Desktop app exited with ${child.exitCode} (signal: ${child.signalCode})`);
+      // The exit event may precede the last stderr read.
+      await waitFor("Electron startup output to close", 10_000, closed).catch(() => { throw diagnostic.failure(null, null); });
+      throw diagnostic.failure(child.exitCode, child.signalCode);
+    }
     if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
-    if (tries === 300) throw new Error("Desktop app did not open its debugging port");
+    if (tries === 300) throw diagnostic?.failure(null, null) ?? new Error("Desktop app did not open its debugging port");
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   browser = await chromium.connectOverCDP(endpoint);
   const context = browser.contexts()[0];
+  if (diagnostic) child.stderr!.off("data", diagnostic.observe).resume();
   // The debugger can answer before the window has created or loaded its page.
   page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
