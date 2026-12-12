@@ -5,6 +5,7 @@ import { strict as assert } from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -58,6 +59,13 @@ function running(pid: number): boolean {
   }
 }
 
+async function until(done: () => boolean, failure: () => string): Promise<void> {
+  for (let wait = 0; !done(); wait++) {
+    if (wait === 200) assert.fail(failure());
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
 async function gone(pid: number): Promise<void> {
   for (let wait = 0; running(pid); wait++) {
     if (wait === 200) assert.fail(`process ${pid} is still running`);
@@ -80,21 +88,30 @@ test('Ctrl+C stops npm start and its engine once, gracefully, and the watchdog w
   assert.match(run.log(), /Stopped on purpose; the watchdog stops\.\n/);
 });
 
-test('the launcher\'s stop reaching the engine before the same Ctrl+C does stops it once, gracefully', { skip: !posix && 'Ctrl+C reaches a process group on POSIX' }, async t => {
+test('a Ctrl+C reaching the engine while the launcher\'s stop of it is under way does not force it', { skip: !posix && 'Ctrl+C reaches a process group on POSIX' }, async t => {
   const run = await npmStart(t);
-  // Held still, the engine takes the launcher's stop first once it runs again: Node handles a signal
-  // after the channel's message that was waiting with it.
-  process.kill(run.engine, 'SIGSTOP');
+  const url = /dashboard listening on (http:\/\/127\.0\.0\.1:(\d+))/.exec(run.output());
+  assert.ok(url, run.output());
+  const token = /const CSRF_TOKEN = "([0-9a-f]+)"/.exec(await (await fetch(url[1])).text())?.[1];
+  assert.ok(token);
+  // A dashboard request whose body has not come yet keeps the engine's stop from finishing, as a
+  // person's request in flight does, so the Ctrl+C that follows the launcher's stop finds it under way.
+  const request = connect(Number(url[2]), '127.0.0.1');
+  t.after(() => request.destroy());
+  let answer = '';
+  request.on('data', chunk => { answer += chunk; });
+  request.write(`POST /api/kill-switch HTTP/1.1\r\nHost: 127.0.0.1:${url[2]}\r\nX-CSRF-Token: ${token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n`);
+  await until(() => answer.startsWith('HTTP/1.1 100 Continue'), () => `the dashboard did not take the request: ${answer}`);
   process.kill(run.child.pid!, 'SIGINT');
-  for (let wait = 0; !/watchdog: Stopped on purpose/.test(run.output()); wait++) {
-    if (wait === 200) assert.fail(`npm start did not stop: ${run.output()}`);
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
+  await until(() => /Stopping agent-trader \(launcher\)/.test(run.output()), () => `the launcher did not stop the engine: ${run.output()}`);
   process.kill(run.engine, 'SIGINT');
-  process.kill(run.engine, 'SIGCONT');
+  // The body goes after the Ctrl+C, so the engine reads it no earlier than the signal, and its stop
+  // cannot finish before the request's connection closes, a later step of that same turn.
+  request.end('{}');
   const [code] = await run.exited();
   assert.equal(code, 0, run.output());
   await gone(run.engine);
+  assert.match(answer, /HTTP\/1\.1 400/);
   assert.equal(run.output().match(/Stopping agent-trader/g)?.length, 1, run.output());
   assert.doesNotMatch(run.output(), /Force exiting/);
   assert.equal(existsSync(join(run.data, 'engine.lock.pid')), false);
