@@ -5,7 +5,7 @@ import { isGatewayStandIn } from './gateway-stand-in.ts';
 import { IBKR, IBKR_CAPABILITIES, IBKR_COSTS, ibkrContractId, ibkrKey } from './venue.ts';
 import { projectRecordedLots } from './execution-reconciliation.ts';
 import type { RecordedExecution } from './execution-reconciliation.ts';
-import { bindOwnOrders, checkAgainstTrusted, isoExecutionTime, ownIntent, reconcileOwn, statusOf, TERMINAL, validatedExecutions } from './own-orders.ts';
+import { bindOwnOrders, checkAgainstTrusted, prepareBindings, isoExecutionTime, ownIntent, reconcileOwn, statusOf, TERMINAL, validatedExecutions } from './own-orders.ts';
 import type { LotLedger } from './own-orders.ts';
 import type { OwnIntent } from './recorded-stores.ts';
 import type { PaperSession } from './paper-session.ts';
@@ -134,9 +134,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   // it is reconciled.
   async function lotsNow(r: Request, statuses: IbOrderStatus[]) {
     const executions: IbExecution[] = await r.g.executions();
-    // Order rows and executions are judged together before any binding is kept.
-    bindOwnOrders(r.ledger, statuses, executions);
+    // This read appends nothing, so what it refuses is refused before a binding is kept: an own execution that is
+    // not trusted yet would otherwise leave its first permanent id behind to block a corrected answer.
+    const pending = prepareBindings(r.ledger, statuses, executions);
     checkAgainstTrusted(session.account, executions, r.ledger);
+    for (const binding of pending) r.ledger.bind(binding);
     const trusted = ledger.trustedExecutions();
     return { executions, trusted, lots: projectRecordedLots(session.account, ledger.bindings(), trusted, trusted) };
   }

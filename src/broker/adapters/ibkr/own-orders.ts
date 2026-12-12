@@ -110,6 +110,12 @@ export function ownIntent(ledger: LotLedger, clientId: number, orderId: number):
 // reported with it, when given, add up to no more than each intent was saved for and carry the identity the
 // bindings (the ones kept and the ones about to be written) give their orders.
 export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatus[], executions?: readonly IbExecution[]): void {
+  for (const binding of prepareBindings(ledger, statuses, executions)) ledger.bind(binding);
+}
+
+// The bindings an answer would add, once the whole answer has been judged; nothing is written. A read that appends no
+// executions judges its other conditions too before it binds, so a refused read leaves nothing behind.
+export function prepareBindings(ledger: LotLedger, statuses: readonly IbOrderStatus[], executions?: readonly IbExecution[]): RecordedOrderBinding[] {
   const reported = executions ? validatedExecutions(executions).map(toRecorded) : [];
   if (executions) checkSizes(ledger, reported);
   const intents = ledger.intents();
@@ -142,7 +148,7 @@ export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatu
     const storable = storableOwn(reported, new Set(prospective.map(item => `${item.clientId}:${item.orderId}`))).filter(item => !known.has(item.execId));
     projectRecordedLots(account, prospective, [...reported, ...trusted.filter(item => !present.has(item.execId))], [...trusted, ...storable]);
   }
-  for (const binding of pending) ledger.bind(binding);
+  return pending;
 }
 
 // Gateway's executions must agree with the trusted set before a lot is read from it: every bound or own

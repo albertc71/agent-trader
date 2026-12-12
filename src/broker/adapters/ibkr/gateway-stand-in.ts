@@ -37,7 +37,7 @@ export function createGatewayStandIn(script: {
   const note = <T>(call: string, value: T): T => { calls.push(call); queueMicrotask(() => script.afterCall?.(call)); return value; };
   // Every row that names an order, open or completed: by its client and number, or by its permanent id. A row that
   // names it carries the whole identity the caller checked, or it is a conflict; the first row does not stand for the rest.
-  const namedRows = (order: { clientId?: number; orderId: number; permId: number }) => [...state.statuses, ...state.completed].filter(item => (!item.completed && item.clientId === order.clientId && item.orderId === order.orderId) || item.permId === order.permId);
+  const namedRows = (order: { clientId?: number; orderId: number; permId: number }) => [...state.statuses, ...state.completed].filter(item => (!item.completed && item.clientId === order.clientId && item.orderId === order.orderId) || (order.permId > 0 && item.permId === order.permId));
   const isTheOrder = (row: IbOrderStatus, order: { clientId?: number; orderId: number; permId: number; conId: number; account: string; action: IbSide }) =>
     row.permId === order.permId && row.conId === order.conId && row.account === order.account && row.action === order.action && (row.completed || (row.clientId === order.clientId && row.orderId === order.orderId));
   const gateway: IbGateway = {
@@ -94,7 +94,8 @@ export function createGatewayStandIn(script: {
         }
       }
       cancelled.push(orderId);
-      if (status && status.status !== 'Filled') status.status = 'Cancelled';
+      // Copies of one corroborated order are one order, so the cancellation reaches every copy.
+      for (const row of state.statuses) if (row.orderId === orderId && row.clientId === clientId && row.status !== 'Filled') row.status = 'Cancelled';
       note('cancel', undefined);
     },
     onDisconnect(listener) { onDisconnect = listener; },

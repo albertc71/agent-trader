@@ -736,7 +736,7 @@ test('Approved offline paper plan: a reconnect between the last read and the bin
   t.managedAccounts(ACCOUNT);
   await t.broker.open(order, 'a');
   t.state.statuses = [status({})];
-  t.state.executions = [exec({})];
+  t.state.executions = [];
   armed = true;
   await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /changed/);
   assert.deepEqual(t.ledger.bindings(), [], 'nothing was bound from the old connection');
@@ -880,6 +880,38 @@ test('Approved offline paper plan: a cancel is refused when any row for the numb
   control.state.executions = control.state.executions.map(item => ({ ...item, commission: null, commissionCurrency: null }));
   await control.broker.close(100, order.instrument, 'c');
   assert.equal(control.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 1, 'a fee not reported again is no change');
+});
+
+// a read that appends nothing refuses an unreconciled own execution before it binds, so a corrected answer is not blocked by the first one.
+test('Approved offline paper plan: a refused lookup of a fee-complete unreconciled execution leaves no permanent id behind, and a corrected answer binds', async () => {
+  for (const read of [
+    (t: ReturnType<typeof build>) => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }),
+    (t: ReturnType<typeof build>) => t.broker.portfolio(),
+  ]) {
+    const t = build(CASH);
+    t.managedAccounts(ACCOUNT);
+    await t.broker.open(order, 'a');
+    t.state.statuses = [status({})];
+    t.state.executions = [exec({})];
+    await assert.rejects(() => read(t), /not reconciled yet/);
+    assert.deepEqual(t.ledger.bindings(), [], 'the refused read bound nothing');
+    t.state.statuses = [status({ permId: 7200 })];
+    t.state.executions = [exec({ permId: 7200 })];
+    assert.equal(t.reconcile(), 1);
+    assert.deepEqual(t.ledger.bindings().map(item => item.permId), [7200], 'the corrected id is the one bound');
+  }
+});
+
+// copies of one corroborated order are one order: a cancel reaches them all, and an unassigned permanent id (zero) relates nothing.
+test('Approved offline paper plan: a repeated working child row is cancelled as one order, and a zero permanent id does not alias unrelated rows', async () => {
+  const t = await heldLot();
+  t.state.statuses = [...t.state.statuses, { ...t.state.statuses.find(item => item.orderId === 101)! }];
+  await t.broker.close(100, order.instrument, 'c');
+  assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 1, 'the close went through');
+  assert.deepEqual(t.state.statuses.filter(item => item.orderId === 101).map(item => item.status), ['Cancelled', 'Cancelled']);
+  const zero = createGatewayStandIn({ statuses: [status({ orderId: 101, permId: 0, status: 'Submitted', filled: 0, remaining: 4 }), status({ orderId: 500, clientId: 4, permId: 0, status: 'Submitted', filled: 0, remaining: 4 })] });
+  await zero.gateway.cancel(101, 3, { permId: 0, conId: 265598, account: ACCOUNT, action: 'SELL' });
+  assert.deepEqual(zero.state.statuses.map(item => [item.orderId, item.status]), [[101, 'Cancelled'], [500, 'Submitted']]);
 });
 
 // a whole answer that the replay refuses leaves no binding and no trusted fill behind.
