@@ -42,8 +42,10 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 // 9: a US daily bar dated a weekend or an NYSE holiday is left out: it is not today's session in
 //    progress, the prior day or a day of the 20- and 50-day averages and the ATR, and the 300 daily
 //    bars a US snapshot reads are 300 sessions.
-export const SNAPSHOT_RULES = 9;
-// The daily bars a snapshot reads; for a US stock, the NYSE sessions.
+// 10: a London daily bar dated a weekend or an LSE holiday is left out the same way, and the calendar
+//    knows the closures since 2022 that no recurring rule gives, such as NYSE's on 9 Jan 2025.
+export const SNAPSHOT_RULES = 10;
+// The daily bars a snapshot reads: the sessions of the stock's exchange.
 const DAILY_HISTORY = 300;
 
 export interface TaggedItem {
@@ -82,15 +84,15 @@ export function replayOutcome(store: MarketStore, stock: WatchedStock, saved: Sa
   return isDeepStrictEqual(JSON.parse(JSON.stringify(replaySnapshot(store, stock, saved))), saved.data) ? 'same' : 'differs';
 }
 
-// The newest DAILY_HISTORY daily bars read by at. eToro can serve a US daily bar dated a day NYSE did
-// not open, a weekend or an NYSE holiday (its Demo daily bars read on 5 Dec 2026 held an AAPL bar dated
-// Thanksgiving, 26 Nov 2026). A US history leaves such a bar out, so it is not taken as today's session
-// in progress, the prior day or a day of the averages and the ATR, and reads an older session in its
-// place. A short page means the history has run out; each page reads only bars older than the last.
+// The newest DAILY_HISTORY daily bars read by at that are dated sessions of the stock's exchange. eToro can
+// serve a daily bar dated a day the exchange did not open, a weekend or a holiday (its Demo daily bars read
+// on 5 Dec 2026 held an AAPL bar dated Thanksgiving, 26 Nov 2026). The history leaves such a bar out, so it
+// is not taken as today's session in progress, the prior day or a day of the averages and the ATR, and
+// reads an older session in its place. The lab's market export keeps the same days. A short page means the
+// history has run out; each page reads only bars older than the last.
 function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedStock['market'], at: string): StoredCandle[] {
   let page = store.candles(instrumentId, 'OneDay', at, DAILY_HISTORY);
-  if (market !== 'US') return page;
-  const opened = (bar: StoredCandle) => tradingHours('US', bar.fromDate.slice(0, 10)) !== null;
+  const opened = (bar: StoredCandle) => tradingHours(market, bar.fromDate.slice(0, 10)) !== null;
   let asked = DAILY_HISTORY;
   let sessions = page.filter(opened);
   while (sessions.length < DAILY_HISTORY && page.length === asked) {

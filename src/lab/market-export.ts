@@ -2,25 +2,44 @@
 // replay the bars the trading loop saw. The watchlist holds today's stocks only and the venue's
 // history is short (eToro returns 1,000 bars), so such a dataset is never survivorship-free: its
 // universe marks no stock delisted, and its manifest says so.
+//
+// eToro serves daily bars dated days the exchange did not open: its Demo daily bars read on 5 Dec 2026
+// held an AAPL bar dated Thanksgiving, 26 Nov 2026. A bar dated a weekend or a holiday of the stock's own
+// exchange (NYSE for a US stock, LSE for a London one) is left out, so a backtest never decides on it or
+// fills at its open. The market snapshot leaves out the same days by the same calendar, so a day counts as
+// a session in both or in neither; the snapshot reads only its newest 300 sessions, the lab the whole export.
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { CALENDAR_FROM, tradingHours } from '../market/calendar.ts';
 import type { MarketStore } from '../market/store.ts';
 import type { WatchedStock } from '../watchlist.ts';
 
 export function exportMarket(store: MarketStore, stocks: readonly WatchedStock[], at: Date, folder: string): { symbol: string; bars: number }[] {
   const today = at.toISOString().slice(0, 10);
-  mkdirSync(join(folder, 'bars'), { recursive: true });
-  const universe = ['symbol,market,first_date,last_date,delisted'];
-  const written: { symbol: string; bars: number }[] = [];
-  for (const stock of stocks) {
+  const read = stocks.flatMap(stock => {
     const id = store.instrumentId(stock.symbol, at.toISOString());
-    if (id === null) continue;
+    if (id === null) return [];
     // A bar dated today is the session in progress; only finished sessions are exported.
-    const bars = store.candles(id, 'OneDay', at.toISOString(), 100_000)
+    const finished = store.candles(id, 'OneDay', at.toISOString(), 100_000)
       .map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }))
       .filter(bar => bar.date < today)
       .sort((a, b) => a.date.localeCompare(b.date));
+    return [{ stock, finished }];
+  });
+  // Before CALENDAR_FROM the calendar does not know which days each exchange opened, so an older bar could
+  // be a closed day taken for a session. If the finished bars read above for a watched stock include one, the
+  // export stops before anything is written; rows of the store it does not read are not checked.
+  for (const { stock, finished } of read) {
+    if (finished.length > 0 && finished[0].date < CALENDAR_FROM) {
+      throw new Error(`${stock.symbol} has a daily bar dated ${finished[0].date}, before ${CALENDAR_FROM}, the first day the exchange calendar knows which days the exchange opened; nothing was exported`);
+    }
+  }
+  mkdirSync(join(folder, 'bars'), { recursive: true });
+  const universe = ['symbol,market,first_date,last_date,delisted'];
+  const written: { symbol: string; bars: number }[] = [];
+  for (const { stock, finished } of read) {
+    const bars = finished.filter(bar => tradingHours(stock.market, bar.date) !== null);
     if (bars.length === 0) continue;
     const lines = ['date,open,high,low,close,volume', ...bars.map(bar => `${bar.date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume ?? 0}`)];
     writeFileSync(join(folder, 'bars', `${stock.symbol}.csv`), `${lines.join('\n')}\n`);

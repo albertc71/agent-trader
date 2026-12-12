@@ -10,8 +10,9 @@ export const REGULAR_SESSION: Readonly<Record<Market, { zone: string; open: numb
 // Each exchange's holidays and early closes, worked out from its own rules, since eToro's tradable flag
 // cannot be relied on to close a stock on those days: on 7 Dec 2026 its search still called US stocks
 // tradable after New York's close, and what it answers on a London holiday or half day has not been seen.
-// calendar.test.ts checks both exchanges against their published lists for 2026 to 2028. Closures
-// announced at short notice, such as a national day of mourning or an extra bank holiday, are not known.
+// calendar.test.ts checks both exchanges against their published lists for 2026 to 2028, and
+// src/lab/market-export.test.ts checks the days each exchange opened from 2022. Closures announced at short
+// notice, such as a national day of mourning or an extra bank holiday, are known only once listed below.
 //
 // New York: the holidays and their observed days are NYSE Rule 7.2's, as NYSE has applied it since
 // Juneteenth became an exchange holiday in 2022, and NYSE closes at 1:00 p.m. on the day before
@@ -118,6 +119,21 @@ function lseYear(year: number) {
   return { holidays, earlyCloses: [lastWeekdayUpTo(dayOf(year, 12, 24)), lastWeekdayUpTo(dayOf(year, 12, 31))] };
 }
 
+// Closures and openings since CALENDAR_FROM that no recurring rule above gives. The poller's first daily
+// read of a stock reaches back to late 2022: eToro returns at most 1,000 daily bars, about four years of
+// sessions, and this project first read them in December 2026; a store written another way can hold older
+// bars. Earlier years are not covered (Juneteenth, for one, became an NYSE holiday only in 2022), and the
+// lab's market export stops, writing nothing, when a watched stock's finished bar it reads is dated in them.
+// New York: NYSE shut on Thursday 9 Jan 2025, the national day of mourning for President Carter.
+// London: in 2022 the spring bank holiday moved from Monday 30 May to Thursday 2 June, Friday 3 June was the
+// Platinum Jubilee bank holiday and Monday 19 Sep the bank holiday for Queen Elizabeth II's state funeral;
+// Monday 8 May 2023 was the bank holiday for the coronation of King Charles III.
+export const CALENDAR_FROM = '2022-01-01';
+const EXCEPTIONS: Readonly<Record<Market, { closed: readonly string[]; opened: readonly string[] }>> = {
+  US: { closed: ['2025-01-09'], opened: [] },
+  UK: { closed: ['2022-06-02', '2022-06-03', '2022-09-19', '2023-05-08'], opened: ['2022-05-30'] },
+};
+
 const EARLY_CLOSE: Readonly<Record<Market, number>> = { US: NYSE_EARLY_CLOSE, UK: LSE_EARLY_CLOSE };
 const RULES: Readonly<Record<Market, (year: number) => { holidays: number[]; earlyCloses: number[] }>> = { US: nyseYear, UK: lseYear };
 const years = new Map<string, { holidays: Set<string>; earlyCloses: Set<string> }>();
@@ -127,7 +143,8 @@ function closures(market: Market, year: number) {
   let known = years.get(key);
   if (known) return known;
   const { holidays, earlyCloses } = RULES[market](year);
-  known = { holidays: new Set(holidays.map(dateOf)), earlyCloses: new Set(earlyCloses.map(dateOf)) };
+  const { closed, opened } = EXCEPTIONS[market];
+  known = { holidays: new Set([...holidays.map(dateOf).filter(date => !opened.includes(date)), ...closed]), earlyCloses: new Set(earlyCloses.map(dateOf)) };
   years.set(key, known);
   return known;
 }
