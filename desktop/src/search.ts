@@ -138,8 +138,9 @@ function search(h: History, { query, kind, after, limit }: SearchQuery, reading:
   const positions = words.length && !(kind === "positions" && after && cursor < 0)
     ? held.slice(cursor + 1).filter(p => matches([stockName(p.symbol), p.instrument, p.positionId])) : [];
   // Changes whenever rows a later page continues from may have moved.
-  const revision = [...(["orders", "fills", "risk", "events"] as const).map(list => h.revision(list)),
-    h.plans(1)[0]?.seq, ...held.map(p => p.positionId)].join(":");
+  // Stock names count too: a row that gains its name can start to match above where More continues.
+  const revision = JSON.stringify([...(["orders", "fills", "risk", "events"] as const).map(list => h.revision(list)),
+    h.plans(1)[0]?.seq, [...lookup], held.map(p => [p.positionId, p.instrument, p.symbol])]);
   return {
     reading, revision, positions: { rows: positions.slice(0, count("positions")), more: positions.length > count("positions") },
     orders: find("orders"), fills: find("fills"), plans: find("plans"), risk: find("risk"), events: find("events"),

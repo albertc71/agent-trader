@@ -12,6 +12,7 @@ import { openMarketStore } from "../../src/market/store.ts";
 import { openJournal, type FillRow, type IntentKind, type IntentState } from "../../src/orders/journal.ts";
 import { loadPlannerConfig } from "../../src/planner/config.ts";
 import { openPlannerStore } from "../../src/planner/store.ts";
+import { cacheStatements } from "../../src/sqlite.ts";
 import { loadRiskConfig } from "../../src/risk/config.ts";
 import { openRiskStore } from "../../src/risk/store.ts";
 import { random } from "../../src/risk/test-inputs.ts";
@@ -365,11 +366,11 @@ test("Indexing finishes while the engine thread is busy", t => {
 });
 
 // First start — changes before the log exists cannot be recovered from its first revision.
-test("Orders loaded at revision -1 need a full re-read after installation, but reopening uses the saved log immediately", async t => {
+test("Orders loaded before the change log exists need a full re-read after installation, but reopening uses the saved log immediately", async t => {
   const data = generated(t, 0x529, 80);
   const { service } = recordedService(data);
   const first = service.getState();
-  assert.equal(first.revisions.orders, -1);
+  assert.ok(first.revisions.orders < 0);
   const older = data.search.read({ list: "orders", limit: 40, after: listCursor(first.orders.recentIntents.at(-1)!) });
   assert.equal(older.rows.length, 40);
   data.db.prepare("UPDATE intents SET detail=NULL WHERE id=?").run(older.rows.find(o => o.state === "unknown")!.id);
@@ -438,32 +439,102 @@ test("An index installation error leaves journal writes and list reads available
 });
 
 // Review — index-failure-blocks-trading-writes. A broken index may end search, never a trading write.
-test("A broken history index refuses no order, audit or approval write, before or after a send, or on reopening", async t => {
-  const { search, stores, db, file } = generated(t, 0x523, 0);
-  await search.ready();
-  for (const [name, tables] of [["orders", ["intents", "fills", "venue_closes"]], ["risk", ["risk_events"]],
-    ["loop", ["loop_events"]], ["planner", ["session_plans"]]] as const) {
-    const broken = new DatabaseSync(file(name));
-    for (const table of tables) broken.exec(`DROP TABLE ${table}_fts`);
-    broken.close();
+const bookkeeping = {
+  "indexed words": { orders: ["intents_fts", "fills_fts", "venue_closes_fts"], risk: ["risk_events_fts"], loop: ["loop_events_fts"], planner: ["session_plans_fts"] },
+  "notes of changed rows": { orders: ["history_dirty"], risk: ["history_dirty"], loop: ["history_dirty"], planner: ["history_dirty"] },
+  "change logs": { orders: ["orders_changes", "fills_changes"], risk: ["risk_changes"], loop: ["events_changes"], planner: [] },
+};
+for (const [lost, stored] of Object.entries(bookkeeping)) {
+  async function installed(t: TestContext) {
+    const data = generated(t, 0x523, 0);
+    await data.search.ready();
+    data.db.prepare("INSERT INTO intents (id,kind,subject,payload,state,lookups,created_at,updated_at) VALUES ('left','open','instrument:etoro:1002','{}','saved',0,?,?)")
+      .run("2026-12-07T13:00:00Z", "2026-12-07T13:00:00Z");
+    const spoil = () => {
+      for (const [name, tables] of Object.entries(stored)) {
+        const broken = new DatabaseSync(data.file(name));
+        for (const table of tables) broken.exec(`DROP TABLE ${table}`);
+        broken.close();
+      }
+    };
+    return { ...data, spoil };
   }
-  let sends = 0;
-  const submitted = await stores.journal.submitOpen({ open: async () => { sends++; return { orderId: 13900001 }; } },
-    { symbol: "AAPL", instrument: "etoro:1001", units: 2, limitRate: 200, stopLossRate: 196, takeProfitRate: 208 });
-  assert.equal(submitted.state, "accepted");
-  assert.equal(sends, 1);
-  stores.journal.recordAttribution(submitted.id, { strategyId: "breakout" });
-  const approval = stores.riskStore.logEvent(new Date("2026-12-07T14:00:00Z"), { symbol: "AAPL", kind: "approve", gate: 9,
-    gateName: "churn brakes", limit: "buy", beforeCents: 40000, afterCents: 40000, detail: null });
-  stores.riskStore.releaseApproval(approval);
-  stores.loopStore.logEvent("2026-12-07T14:00:00Z", "order", "AAPL", "HALT turned on");
-  db.prepare("INSERT INTO intents (id,kind,subject,payload,state,lookups,created_at,updated_at) VALUES ('left','open','instrument:etoro:1002','{}','saved',0,?,?)")
-    .run("2026-12-07T13:00:00Z", "2026-12-07T13:00:00Z");
-  const reopened = openJournal(file("orders"));
-  try { assert.equal(reopened.get("left")!.state, "unknown"); } finally { reopened.close(); }
-  await assert.rejects(search.ready(), /History indexing failed/);
-  assert.throws(() => search.read({ query: "aapl" }), /History indexing failed/);
-  assert.equal(search.read({ list: "orders", limit: 1 }).rows.length, 1);
+
+  test(`With its ${lost} lost after a send, the order, audit, approval and plan writes, HALT and the dashboard state still work`, async t => {
+    const data = await installed(t);
+    const { search, stores, spoil } = data;
+    const { plan } = generated(t, 0x531, 1).rows.plans[0];
+    const { service } = recordedService(data);
+    let sends = 0;
+    const submitted = await stores.journal.submitOpen({ open: async () => { sends++; spoil(); return { orderId: 13900001 }; } },
+      { symbol: "AAPL", instrument: "etoro:1001", units: 2, limitRate: 200, stopLossRate: 196, takeProfitRate: 208 });
+    assert.equal(submitted.state, "accepted");
+    assert.equal(sends, 1);
+    stores.journal.recordAttribution(submitted.id, { strategyId: "breakout" });
+    const approval = stores.riskStore.logEvent(new Date("2026-12-07T14:00:00Z"), { symbol: "AAPL", kind: "approve", gate: 9,
+      gateName: "churn brakes", limit: "buy", beforeCents: 40000, afterCents: 40000, detail: null });
+    stores.riskStore.releaseApproval(approval);
+    stores.plannerStore.savePlan(plan);
+    service.setKillSwitch(true, "desktop");
+    const state = service.getState();
+    assert.equal(state.killSwitch.on, true);
+    assert.equal(state.loopEvents[0].summary, "Kill switch turned ON");
+    assert.equal(state.orders.recentIntents.find(o => o.id === submitted.id)!.orderId, 13900001);
+    await assert.rejects(search.ready(), /History indexing failed/);
+    assert.throws(() => search.read({ query: "aapl" }), /History indexing failed/);
+  });
+
+  test(`With its ${lost} lost, the journal still reopens and settles a saved intent`, async t => {
+    const { file, spoil } = await installed(t);
+    spoil();
+    const reopened = openJournal(file("orders"));
+    try { assert.equal(reopened.get("left")!.state, "unknown"); } finally { reopened.close(); }
+  });
+}
+
+// Review — index-failure-blocks-trading-writes. Only a write the search triggers refuse removes them.
+test("A write refused for its own reason keeps the search triggers", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  cacheStatements(db);
+  db.exec(`CREATE TABLE intents(id TEXT PRIMARY KEY); CREATE TABLE history_dirty(name, id);
+    CREATE TRIGGER intents_history_INSERT AFTER INSERT ON intents BEGIN INSERT INTO history_dirty VALUES('intents',new.rowid); END`);
+  const insert = db.prepare("INSERT INTO intents VALUES (?)");
+  insert.run("one");
+  assert.throws(() => insert.run("one"), /UNIQUE constraint failed/);
+  insert.run("two");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM history_dirty").get()!.n, 2);
+});
+
+// Review — index-backfill-shares-halt-queue. An idle pass must not queue for the lock trading writes take.
+test("An up-to-date index takes no write lock", async t => {
+  const { search, stores, file } = generated(t, 0x532, 4);
+  await search.ready();
+  const writer = new DatabaseSync(file("loop"));
+  t.after(() => writer.close());
+  writer.exec("BEGIN IMMEDIATE");
+  assert.equal(stores.loopStore.index.step(), false);
+});
+
+// Captain's review decision — "Retry affected reads before showing complete results".
+test("More starts over when a row gains its stock name between its reads, so no match is skipped", async t => {
+  const { search, rows, instruments, intent, change } = generated(t, 0x533, 0);
+  rows.positions = [];
+  instruments.set("etoro:1001", "AAPL");
+  for (let i = 1; i <= 9; i++) {
+    const instrument = i === 9 ? "etoro:1004" : "etoro:1001";
+    const at = `2026-12-04T15:0${i}:00.000Z`;
+    intent.run(`open-${i}`, "open", `instrument:${instrument}:${i}`, JSON.stringify({ instrument }), "filled", 13900000 + i, i, null, at, at);
+    change.run(`open-${i}`, at, "filled", null);
+  }
+  await search.ready();
+  let reads = 0;
+  const answer = await readResults("aapl", { orders: 8 }, async input => {
+    const result = search.read(input);
+    if (++reads === 1) instruments.set("etoro:1004", "AAPL");
+    return result;
+  });
+  assert.deepEqual(answer.orders.rows.map(o => o.id), [9, 8, 7, 6, 5, 4, 3, 2].map(i => `open-${i}`));
 });
 
 // Review — fts-prefilter-drops-normalized-words. The index and the typed words lose the same accents.
@@ -523,6 +594,35 @@ test("Show older repeats no row when a fill lands between the poll and the refre
   const stored = data.search.read({ list: "fills", limit: count }).rows.map(fillId);
   assert.deepEqual(refreshed.rows.map(fillId), stored);
   assert.deepEqual(again.rows.map(fillId), stored);
+});
+
+// Review — older-refresh-replays-future-revision, before there is a change log to name a position.
+test("Show older misses no fill that lands between the poll and the next page before indexing starts", async t => {
+  const data = generated(t, 0x534, 200);
+  const { service } = recordedService(data);
+  const target = globalThis as { window?: unknown };
+  target.window = { traderRequest: async (_name: string, input: unknown) => data.search.read(input) };
+  t.after(() => { delete target.window; });
+  type Fills = Loaded<"fills">;
+  const load = async (page: Fills | undefined, state: ReturnType<typeof service.getState>, count: number): Promise<Fills> => ({
+    ...await readList("fills", count, undefined, state.orders.fills, page, state.revisions.fills, "", () => false),
+    engine: null, polled: state.revisions.fills, names: "", limit: count,
+  });
+  const late = (n: number) => {
+    data.intent.run(`late-${n}`, "close", "position:3384520391", JSON.stringify({ symbol: "AAPL", instrument: "etoro:1001" }),
+      "closed", 1, 3384520391, null, "2027-01-01T00:00:00.000Z", "2027-01-01T00:00:00.000Z");
+    data.own.run(`late-${n}`, "close", 1, 3384520391, "etoro:1001", `2027-01-0${n}T15:00:00.000Z`, "2027-01-05T00:00:00.000Z");
+  };
+  const stored = () => data.search.read({ list: "fills", limit: 80 }).rows.map(fillId);
+  const state = service.getState();
+  late(1);
+  const page = await load(undefined, state, 80);
+  assert.deepEqual(page.rows.map(fillId), stored());
+  late(2);
+  const next = service.getState();
+  // The panel re-reads when the polled position differs from the one its rows were loaded for.
+  assert.notEqual(next.revisions.fills, page.polled);
+  assert.deepEqual((await load(page, next, 80)).rows.map(fillId), stored());
 });
 
 // User request — "long lists get Show older through the same request"

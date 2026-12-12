@@ -90,18 +90,20 @@ function install(db: DatabaseSync, table: Table) {
 }
 
 export function historyIndex(db: DatabaseSync, ...tables: Table[]) {
-  let installed = false;
   db.function('fold', { deterministic: true }, text => foldText(String(text)));
   function hasIndex() {
-    return installed ||= !!db.prepare("SELECT 1 FROM sqlite_master WHERE name='history_progress'").get();
+    return !!db.prepare("SELECT 1 FROM sqlite_master WHERE name='history_progress'").get();
   }
   function ready() {
     return hasIndex() && !db.prepare('SELECT 1 FROM history_progress WHERE through IS NOT NULL').get();
   }
+  const dirty = () => !!db.prepare('SELECT 1 FROM history_dirty LIMIT 1').get();
   // One bounded piece of work in its own transaction: install, a backfill batch, or changed rows.
   // True while work remains. A failure rolls back and leaves the trading tables as they are.
   function step() {
     if (db.isTransaction) return true;
+    // Looking first keeps the write lock, which trading writes need too, for passes that have work.
+    if (ready() && !dirty()) return false;
     try {
       db.exec('BEGIN IMMEDIATE');
       if (!hasIndex()) {
@@ -110,12 +112,9 @@ export function historyIndex(db: DatabaseSync, ...tables: Table[]) {
         for (const table of tables) install(db, table);
       } else if (!backfill()) refresh();
       db.exec('COMMIT');
-      installed = true;
-      return !ready() || !!db.prepare('SELECT 1 FROM history_dirty LIMIT 1').get();
+      return !ready() || dirty();
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK');
-      // The rollback can take back the installation this object has already seen.
-      installed = false;
       if ((error as { errcode?: number }).errcode === 5) return true;
       throw error;
     }
@@ -141,15 +140,24 @@ export function historyIndex(db: DatabaseSync, ...tables: Table[]) {
     db.prepare(put(table, `t.rowid ${listed}`)).run(ids);
     db.prepare(`DELETE FROM history_dirty WHERE name=? AND id ${listed}`).run(table, ids);
   }
+  // Where there is no change log to read, the position is below zero and moves with every write, so
+  // rows read on either side of a write are never taken to be of one state.
+  const untracked = () => -1 - Number(db.prepare('SELECT total_changes() + data_version AS n FROM pragma_data_version').get()!.n);
   function revision(list: LongList) {
-    return hasIndex() ? Number(db.prepare(`SELECT max(seq) AS seq FROM ${list}_changes`).get()!.seq) : -1;
+    try {
+      if (hasIndex()) return Number(db.prepare(`SELECT max(seq) AS seq FROM ${list}_changes`).get()!.seq);
+    } catch { /* A damaged change log costs the panel its partial re-reads, never its state or HALT's answer. */ }
+    return untracked();
   }
+  // null when the changes since a position cannot be told, so the whole list is read again.
   function changes(list: LongList, since: number) {
-    if (!hasIndex()) return null;
-    const rows = db.prepare(`SELECT * FROM ${list}_changes WHERE seq>? ORDER BY seq`).all(since);
-    if (rows.length && rows[0].seq !== since + 1) return null;
-    const key = (value: unknown) => JSON.parse(String(value)) as string[] | number | null;
-    return rows.map(row => ({ before: key(row.before), after: key(row.after) }));
+    try {
+      if (!hasIndex()) return null;
+      const rows = db.prepare(`SELECT * FROM ${list}_changes WHERE seq>? ORDER BY seq`).all(since);
+      if (rows.length && rows[0].seq !== since + 1) return null;
+      const key = (value: unknown) => JSON.parse(String(value)) as string[] | number | null;
+      return rows.map(row => ({ before: key(row.before), after: key(row.after) }));
+    } catch { return null; }
   }
   function read<T>(query: () => T) {
     if (db.isTransaction) return query();

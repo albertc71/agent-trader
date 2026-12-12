@@ -243,7 +243,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // Payloads stay as they were saved; intentInstrument reads both spellings.
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.exec(`UPDATE intents SET subject = 'instrument:${LEGACY_VENUE}:' || substr(subject, 12) WHERE ${LEGACY_OPEN_SUBJECT}`);
+    db.prepare(`UPDATE intents SET subject = 'instrument:${LEGACY_VENUE}:' || substr(subject, 12) WHERE ${LEGACY_OPEN_SUBJECT}`).run();
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
 
