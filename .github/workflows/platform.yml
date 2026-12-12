@@ -108,6 +108,46 @@ jobs:
           execFileSync('curl',['--fail','--silent','--location','--proto','=https','--output',path.join(dir,file),`${url}/${file}`]);
           fs.appendFileSync(process.env.GITHUB_ENV,`PLATFORM_CACHE=${cache}\nPLATFORM_ELECTRON=${electron}\n`);
           JS
+      - name: Allow the test Electron path to create its Chromium sandbox
+        if: matrix.scope == 'source' || matrix.scope == 'full'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e /etc/apparmor.d/agent-trader-test-electron
+          sysctl -n kernel.apparmor_restrict_unprivileged_userns | grep -qx 1
+          electron=/work/desktop/node_modules/electron/dist/electron   # the path inside the launcher's sandbox
+          sudo tee /etc/apparmor.d/agent-trader-test-electron >/dev/null <<PROFILE
+          abi <abi/5.0>,
+          include <tunables/global>
+
+          # No attachment: only the two rules below can move a process into this profile.
+          profile agent_trader_test_electron flags=(attach_disconnected,mediate_deleted) {
+            allow file rwlkm /{**,},
+            allow network,
+            allow unix,
+            allow ptrace,
+            allow signal,
+            allow mqueue,
+            allow io_uring,
+            allow userns,
+            allow dbus,
+            # What Chromium's namespace sandbox needs inside the user namespace it creates.
+            allow capability sys_admin,
+            allow capability sys_chroot,
+            # Its own re-executions (zygote, renderers) keep this profile; anything else it starts
+            # goes back under unpriv_bwrap.
+            allow ix $electron,
+            allow pix /** -> &unpriv_bwrap,
+          }
+          PROFILE
+          # bwrap stacks its children with unpriv_bwrap; for this one exact path it stacks this profile
+          # instead. bwrap stays in the stack, as no-new-privs requires.
+          echo "allow pix $electron -> &bwrap//&agent_trader_test_electron," | sudo tee -a /etc/apparmor.d/local/bwrap-userns-restrict >/dev/null
+          echo "allow px $electron -> agent_trader_test_electron," | sudo tee -a /etc/apparmor.d/local/unpriv_bwrap >/dev/null
+          sudo apparmor_parser -r -T -W /etc/apparmor.d/agent-trader-test-electron
+          sudo apparmor_parser -r -T -W /etc/apparmor.d/bwrap-userns-restrict
+          sudo aa-status | grep -x '   agent_trader_test_electron' >/dev/null
+          sysctl -n kernel.apparmor_restrict_unprivileged_userns | grep -qx 1
       - name: Require isolated Linux checks
         shell: bash
         run: |
