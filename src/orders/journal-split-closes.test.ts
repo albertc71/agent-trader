@@ -1,11 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { openJournal } from './journal.ts';
 import type { Lookups } from './journal.ts';
 import { parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { RECORDED_CLOSE_ORDER_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
-import { tempDir, HELD, historyRow, placeBuy, closesOf } from './test-journal.ts';
+import { journalCases, HELD, historyRow, placeBuy, closesOf } from './test-journal.ts';
 
 // Rule, from the captain's choice on the split-close review: on Real, when the bot sold part of a
 // position and eToro sold the rest, the rest is recorded once from eToro's history and no unit is
@@ -17,7 +15,7 @@ type SplitStep = 'own-row-listed' | 'rest-closes' | 'rest-listed' | 'round' | 'r
 const SPLIT_STEPS: SplitStep[] = ['own-row-listed', 'rest-closes', 'rest-listed', 'round', 'restart'];
 const SPLIT_DEPTH = 4;
 
-async function runSplitSequence(path: string, sequence: SplitStep[]) {
+async function runSplitSequence(cases: ReturnType<typeof journalCases>, sequence: SplitStep[]) {
   const label = sequence.join(' > ');
   const half = (row: Record<string, unknown>, netProfit: number) => ({ ...row, units: 0.125, netProfit, investment: 29.56, initialInvestment: 29.56 });
   // 0.125 x (235.69 - 236.44) = -US$0.09375, the bot's own close; 0.125 x (231.73 - 236.44) = -US$0.58875 at the stop.
@@ -38,8 +36,7 @@ async function runSplitSequence(path: string, sequence: SplitStep[]) {
     portfolio: async () => ({ cashCents: 10_001_762, heldOrders: [], positions: restClosed ? [] : [{ ...HELD, units: 0.125 }] }),
     closedPositions: async () => parseTradeHistory(history).trades,
   };
-  let journal = openJournal(path, undefined, { recoverOwnBook: true });
-  const journals = [journal];
+  let journal = cases.start();
   await placeBuy(journal);
   await journal.reconcile(lookups);
   await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
@@ -48,7 +45,7 @@ async function runSplitSequence(path: string, sequence: SplitStep[]) {
     if (event === 'own-row-listed') history = [...history, ownRow];
     else if (event === 'rest-closes') restClosed = true;
     else if (event === 'rest-listed') { if (restClosed && !history.includes(restRow)) history = [...history, restRow]; }
-    else if (event === 'restart') { journal = openJournal(path, undefined, { recoverOwnBook: true }); journals.push(journal); }
+    else if (event === 'restart') { journal = cases.restart(); }
     else {
       await journal.reconcile(lookups);
       if (restClosed && !history.includes(restRow)) goneUnrecorded = true;
@@ -78,14 +75,13 @@ async function runSplitSequence(path: string, sequence: SplitStep[]) {
     assert.equal(journal.realizedPnlCents(), -68, label);
     assert.deepEqual(journal.awaitingCloseRecord(), [], label);
   } else assert.deepEqual(fromHistory, [], label);
-  for (const item of journals) item.close();
 }
 
 test(`Formal verification (bounded, every order of ${SPLIT_DEPTH} events over ${SPLIT_STEPS.length} on Real, then the history listing and a round): after the bot's partial close, eToro's close of the rest is recorded once and no unit is counted twice`, { timeout: 900_000 }, async t => {
-  const dir = tempDir(t);
+  const cases = journalCases(t, { recoverOwnBook: true });
   let run = 0;
   const walk = async (prefix: SplitStep[]): Promise<void> => {
-    if (prefix.length === SPLIT_DEPTH) { await runSplitSequence(join(dir, `split-${run++}.sqlite`), prefix); return; }
+    if (prefix.length === SPLIT_DEPTH) { run++; await runSplitSequence(cases, prefix); return; }
     for (const event of SPLIT_STEPS) await walk([...prefix, event]);
   };
   await walk([]);

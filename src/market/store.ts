@@ -442,11 +442,14 @@ export function openMarketStore(path: string) {
       const upTo = before === undefined ? asOf : new Date(Math.min(Date.parse(asOf), Date.parse(before) - 1)).toISOString();
       // The key order gives the newest bar dates first, starting at upTo because a bar read by asOf
       // began by then, so the work stays within `limit` bars however much history lies after it.
+      // A single visible version wins regardless of when it was requested. Only revisions need ranking.
       const rows = db.prepare(`SELECT c.from_date, c.fetched_at, COALESCE(c.asked_at, c.fetched_at) AS asked_at, c.open, c.high, c.low, c.close, c.volume
-        FROM (SELECT DISTINCT from_date FROM candles WHERE instrument_id = ? AND interval = ? AND from_date <= ? AND fetched_at <= ? AND ord <= ? ORDER BY from_date DESC LIMIT ?) d
+        FROM (SELECT from_date, CASE WHEN COUNT(*) = 1 THEN MAX(ord) END AS only_ord FROM candles
+          WHERE instrument_id = ? AND interval = ? AND from_date <= ? AND fetched_at <= ? AND ord <= ?
+          GROUP BY from_date ORDER BY from_date DESC LIMIT ?) d
         JOIN candles c ON c.instrument_id = ? AND c.interval = ? AND c.from_date = d.from_date
-          AND c.ord = (SELECT ord FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ? AND ord <= ?
-            ORDER BY COALESCE(asked_at, fetched_at) >= strftime('%Y-%m-%dT%H:%M:%fZ', from_date, ?) DESC, ord DESC LIMIT 1)
+          AND c.ord = COALESCE(d.only_ord, (SELECT ord FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ? AND ord <= ?
+            ORDER BY COALESCE(asked_at, fetched_at) >= strftime('%Y-%m-%dT%H:%M:%fZ', from_date, ?) DESC, ord DESC LIMIT 1))
         ORDER BY c.from_date DESC`).all(instrumentId, interval, upTo, asOf, through, limit, instrumentId, interval, instrumentId, interval, asOf, through, `+${INTERVAL_MS[interval] / 1000} seconds`) as Record<string, any>[];
       return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume, fetchedAt: row.fetched_at, askedAt: row.asked_at }));
     },

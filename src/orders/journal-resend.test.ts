@@ -5,7 +5,7 @@ import { openJournal } from './journal.ts';
 import type { Lookups } from './journal.ts';
 import type { InstrumentKey, OpenOrder } from '../broker/adapter.ts';
 import { BrokerStatusError, BrokerUnconfirmedError } from '../broker/errors.ts';
-import { AAPL, tempDir } from './test-journal.ts';
+import { AAPL, journalCases, tempDir } from './test-journal.ts';
 
 // Rule: each saved intent reaches eToro at most once, and while an intent for a stock or position is
 // unresolved no new order for it is sent, whatever the order of submits, eToro answers, lookups and
@@ -21,7 +21,7 @@ const KINDS = ['open', 'close'] as const;
 type Kind = typeof KINDS[number];
 const POSITION = 3384520391;
 
-async function runSequence(path: string, kind: Kind, sequence: Step[]) {
+async function runSequence(cases: ReturnType<typeof journalCases>, kind: Kind, sequence: Step[]) {
   const label = `${kind}: ${sequence.join(' > ')}`;
   const sentIds: string[] = [];
   let lookupAnswer: Step = 'lookup:pending';
@@ -48,8 +48,7 @@ async function runSequence(path: string, kind: Kind, sequence: Step[]) {
   // and whether a lookup by order number can still settle it. The subject is busy while any is open.
   const model: { settleable: boolean; open: boolean }[] = [];
   const busy = () => model.some(intent => intent.open);
-  let journal = openJournal(path);
-  const journals = [journal];
+  let journal = cases.start();
   for (const step of sequence) {
     if (step.startsWith('submit:')) {
       const allowed = !busy();
@@ -69,16 +68,14 @@ async function runSequence(path: string, kind: Kind, sequence: Step[]) {
       if (outcome === 'crash') {
         void submit().catch(() => undefined);
         await new Promise(resolve => setImmediate(resolve));
-        journal = openJournal(path);
-        journals.push(journal);
+        journal = cases.restart();
       } else {
         await submit().catch(() => undefined);
       }
       assert.equal(sentIds.length - before, allowed ? 1 : 0, `send allowed=${allowed} in ${label}`);
       if (allowed && outcome !== 'refused') model.push({ settleable: outcome === 'accepted', open: true });
     } else if (step === 'restart') {
-      journal = openJournal(path);
-      journals.push(journal);
+      journal = cases.restart();
     } else {
       lookupAnswer = step;
       await journal.reconcile(lookups);
@@ -92,14 +89,13 @@ async function runSequence(path: string, kind: Kind, sequence: Step[]) {
     }
     assert.equal(new Set(sentIds).size, sentIds.length, `an intent was sent twice in ${label}`);
   }
-  for (const item of journals) item.close();
 }
 
 test(`Formal verification (bounded, every sequence of ${DEPTH} steps over ${STEPS.length} events, for opens and closes): an unresolved intent is never sent again`, { timeout: 600_000 }, async t => {
-  const dir = tempDir(t);
+  const cases = journalCases(t);
   let run = 0;
   const walk = async (kind: Kind, prefix: Step[]): Promise<void> => {
-    if (prefix.length === DEPTH) { await runSequence(join(dir, `run-${run++}.sqlite`), kind, prefix); return; }
+    if (prefix.length === DEPTH) { run++; await runSequence(cases, kind, prefix); return; }
     for (const step of STEPS) await walk(kind, [...prefix, step]);
   };
   for (const kind of KINDS) await walk(kind, []);

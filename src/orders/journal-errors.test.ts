@@ -7,13 +7,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
-import { openJournal } from './journal.ts';
 import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import { BrokerStatusError } from '../broker/errors.ts';
 import { scriptedRequest } from '../broker/test-request.ts';
 import type { Sent } from '../broker/test-request.ts';
-import { AAPL, keys } from './test-journal.ts';
+import { AAPL, journalCases, keys } from './test-journal.ts';
 
 const LETTERS_64 = 'Unauthorized'.repeat(6).slice(0, 64);
 const ERROR_BODIES: { name: string; code: string | null; body: (sent: Sent) => string; marks: (sent: Sent) => string[] }[] = [
@@ -32,7 +31,8 @@ const ERROR_BODIES: { name: string; code: string | null; body: (sent: Sent) => s
     body: () => '<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n' },
 ];
 
-test(`Formal verification (bounded, every status from 300 to 599 with each of ${ERROR_BODIES.length} error bodies): an eToro error answer reaches the journal as its status and a letters-only error code alone`, async () => {
+test(`Formal verification (bounded, every status from 300 to 599 with each of ${ERROR_BODIES.length} error bodies): an eToro error answer reaches the journal as its status and a letters-only error code alone`, async t => {
+  const cases = journalCases(t);
   for (let status = 300; status <= 599; status++) {
     for (const shape of ERROR_BODIES) {
       const label = `HTTP ${status}, ${shape.name}`;
@@ -42,14 +42,13 @@ test(`Formal verification (bounded, every status from 300 to 599 with each of ${
       const broker = createEtoroBroker({ send: createTransport({ request }), vault: keys });
       let handed: unknown;
       const watched = { open: (...args: Parameters<typeof broker.open>) => broker.open(...args).catch(error => { handed = error; throw error; }) };
-      const journal = openJournal(':memory:');
+      const journal = cases.start();
       const intent = await journal.submitOpen(watched, AAPL);
       assert.ok(handed instanceof BrokerStatusError && handed.status === status, label);
       const held = inspect(handed, { depth: null, maxStringLength: null });
       for (const mark of marks) assert.ok(!held.includes(mark), `${label}: the error holds ${mark}`);
       assert.equal(intent.detail, expected, label);
       assert.deepEqual(journal.events(intent.id).map(event => event.detail), [null, expected], label);
-      journal.close();
     }
   }
 });

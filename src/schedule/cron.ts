@@ -140,6 +140,7 @@ function zoneClock(zone: string) {
     if (offset === undefined) {
       const first = offsetMinutes(day * DAY_MS, zone);
       offset = first === offsetMinutes(day * DAY_MS + DAY_MS - MINUTE_MS, zone) ? first : null;
+      if (days.size >= 4096) days.clear();
       days.set(day, offset);
     }
     return offset;
@@ -157,12 +158,20 @@ export function localizer(zone: string): (ms: number) => LocalMinute {
   return zoneClock(zone).read;
 }
 
+// Overlapping schedule windows share UTC day offsets, never the fires of a particular cron.
+const clocks = new Map<string, ReturnType<typeof zoneClock>>();
+function clockFor(zone: string) {
+  let clock = clocks.get(zone);
+  if (!clock) { clock = zoneClock(zone); clocks.set(zone, clock); }
+  return clock;
+}
+
 // Every moment from `from` up to, not including, `to` at which the cron fires in the zone, each on a
 // whole minute. A wall-clock time the zone skips when its clocks go forward does not fire, and one it
 // repeats when they go back fires each time it is shown.
 export function fireTimes(cron: Cron, zone: string, from: number, to: number, limit = Infinity): number[] {
   const out: number[] = [];
-  const local = localizer(zone);
+  const local = clockFor(zone).read;
   const minutes = [...cron.minutes].sort((a, b) => a - b);
   let ms = Math.ceil(from / MINUTE_MS) * MINUTE_MS;
   while (ms < to && out.length < limit) {
@@ -183,12 +192,9 @@ export function fireTimes(cron: Cron, zone: string, from: number, to: number, li
   return out;
 }
 
-const clocks = new Map<string, ReturnType<typeof zoneClock>>();
-
 // The latest fire at or before `at`, looking back no further than `lookbackMs`; null when none.
 export function lastFireAtOrBefore(cron: Cron, zone: string, at: number, lookbackMs: number): number | null {
-  let clock = clocks.get(zone);
-  if (!clock) { clock = zoneClock(zone); clocks.set(zone, clock); }
+  const clock = clockFor(zone);
   for (let ms = Math.floor(at / MINUTE_MS) * MINUTE_MS; ms >= at - lookbackMs; ms -= MINUTE_MS) {
     const local = clock.read(ms);
     if (matches(cron, local)) return ms;

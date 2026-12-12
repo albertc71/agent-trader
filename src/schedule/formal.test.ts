@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { random } from '../risk/test-inputs.ts';
-import { lastFireAtOrBefore, localMinute, matches, parseCron, type Cron } from './cron.ts';
+import { fireTimes, lastFireAtOrBefore, localMinute, matches, parseCron, type Cron } from './cron.ts';
 
 const SEED = 20261212;
 const CASES = 1500;
@@ -17,6 +17,26 @@ const CHANGES = [
   // hour would pass possible fires on the previous UTC day.
   ['Africa/Lagos', '1908-07-01T00:00Z'],
 ];
+
+// Overlapping windows may share offsets, but each must still see every matching
+// minute of its own zone, including both occurrences of a repeated wall time.
+test('Formal verification (bounded, five zones and two overlapping windows around each of nine clock changes): cron fires agree with a minute scan', () => {
+  let compared = 0;
+  for (const [, change] of CHANGES) for (const zone of ZONES) {
+    for (const [shift, rule] of ['0,30 * * * *', '7,37 0-12 * * *'].entries()) {
+      const cron = parseCron(rule);
+      const from = Date.parse(change) + (shift - 2) * 60 * MINUTE;
+      const to = from + 3 * 60 * MINUTE;
+      const expected = [];
+      for (let ms = from; ms < to; ms += MINUTE) {
+        if (matches(cron, localMinute(ms, zone))) expected.push(ms);
+      }
+      assert.deepEqual(fireTimes(cron, zone, from, to), expected, `${zone} ${change} ${rule}`);
+      compared++;
+    }
+  }
+  assert.equal(compared, 90);
+});
 
 // Only a whole minute inside the inclusive lookback can fire. Read every candidate through
 // Intl so the oracle shares neither the offset cache nor the hour skips with the search.

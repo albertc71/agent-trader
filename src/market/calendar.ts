@@ -149,10 +149,19 @@ function closures(market: Market, year: number) {
   return known;
 }
 
+// The weekday of a local date is shared by both exchanges. Holidays and early closes are not.
+let lastDay: { date: string; weekend: boolean } | undefined;
+function isWeekend(date: string) {
+  if (lastDay && lastDay.date === date) return lastDay.weekend;
+  const weekend = atWeekend(Date.parse(`${date}T00:00:00Z`));
+  lastDay = { date, weekend };
+  return weekend;
+}
+
 // A market's hours on a local date (YYYY-MM-DD in the exchange's own time zone), in minutes after local
 // midnight, opening minute included and closing minute excluded; null when the exchange does not open.
 export function tradingHours(market: Market, date: string): { open: number; close: number } | null {
-  if (atWeekend(Date.parse(`${date}T00:00:00Z`))) return null;
+  if (isWeekend(date)) return null;
   const { open, close } = REGULAR_SESSION[market];
   const year = closures(market, Number(date.slice(0, 4)));
   if (year.holidays.has(date)) return null;

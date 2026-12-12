@@ -14,6 +14,7 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { createPoller, currentCall } from './poller.ts';
 import type { MarketBroker } from './poller.ts';
 import { openMarketStore } from './store.ts';
+import { resetMarketStore } from './test-store.ts';
 import { buildSnapshot, replaySnapshot, SNAPSHOT_RULES } from './snapshot.ts';
 import { noteOrderState, noteSearchFlag, sessionState } from './sessions.ts';
 import { manualClock, scriptedRequest } from '../broker/test-request.ts';
@@ -719,42 +720,45 @@ test('Formal replay: snapshots rebuild the same whatever any writer stores in th
   const all = orders(EVENTS);
   assert.equal(all.length, 720);
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-orders-'));
+  const file = join(dir, 'market.sqlite');
+  const store = openMarketStore(file);
+  const other = openMarketStore(file);
   try {
-    for (const [index, order] of all.entries()) {
-      const file = join(dir, `market-${index}.sqlite`);
-      const store = openMarketStore(file);
-      const other = openMarketStore(file);
-      try {
-        const clock = manualClock(Date.parse('2026-12-04T16:59:00Z'));
-        let call = 0;
-        const broker: MarketBroker = {
-          search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: (call++ % 2) === 0, currentRate: null }],
-          rates: async ids => ids.map(id => ({ ...RATES[id as 1001 | 7078], lastExecution: 239 + (call++) / 100, date: new Date(clock.now()).toISOString() })),
-          candles: async (id, interval) => reply(interval === 'OneDay' ? DAILY[id] : [{ fromDate: '2026-12-04T16:55:00Z', open: 239.4, high: 239.6 + (call++) / 100, low: 239.1, close: 239.5, volume: 374000 + call }]),
-        };
-        const poller = createPoller({ broker, store, stocks: STOCKS, finnhub: null, edgar: null, clock });
-        const second = createPoller({ broker, store: other, stocks: STOCKS, finnhub: null, edgar: null, clock });
-        await poller.runDue();
-        clock.advance(60_000);
-        const now = () => new Date(clock.now()).toISOString();
-        for (const event of order) {
-          if (event === 'sessions') await poller.refreshSessions();
-          else if (event === 'rates') await second.pollRates(true);
-          else if (event === 'fiveMinute') await poller.pollCandles('FiveMinutes', false);
-          else if (event === 'news') other.putNews({ source: 'finnhub', externalId: String(call++), headline: `Apple story ${call}`, summary: null, url: null, publisher: 'Reuters', publishedAt: '2026-12-04T16:50:00.000Z' }, 'AAPL', now());
-          else if (event === 'orderStatus') noteOrderState(other, 1001, { state: 'pending', waitingForMarket: true }, now());
-          else poller.takeSnapshots();
+    for (const order of all) {
+      resetMarketStore(store);
+      const clock = manualClock(Date.parse('2026-12-04T16:59:00Z'));
+      let call = 0;
+      const broker: MarketBroker = {
+        search: async symbol => [{ instrumentId: IDS[symbol], symbol, displayName: symbol, exchangeId: null, isCurrentlyTradable: (call++ % 2) === 0, currentRate: null }],
+        rates: async ids => ids.map(id => ({ ...RATES[id as 1001 | 7078], lastExecution: 239 + (call++) / 100, date: new Date(clock.now()).toISOString() })),
+        candles: async (id, interval) => reply(interval === 'OneDay' ? DAILY[id] : [{ fromDate: '2026-12-04T16:55:00Z', open: 239.4, high: 239.6 + (call++) / 100, low: 239.1, close: 239.5, volume: 374000 + call }]),
+      };
+      const poller = createPoller({ broker, store, stocks: STOCKS, finnhub: null, edgar: null, clock });
+      const second = createPoller({ broker, store: other, stocks: STOCKS, finnhub: null, edgar: null, clock });
+      await poller.runDue();
+      clock.advance(60_000);
+      const now = () => new Date(clock.now()).toISOString();
+      for (const event of order) {
+        if (event === 'sessions') await poller.refreshSessions();
+        else if (event === 'rates') await second.pollRates(true);
+        else if (event === 'fiveMinute') await poller.pollCandles('FiveMinutes', false);
+        else if (event === 'news') other.putNews({ source: 'finnhub', externalId: String(call++), headline: `Apple story ${call}`, summary: null, url: null, publisher: 'Reuters', publishedAt: '2026-12-04T16:50:00.000Z' }, 'AAPL', now());
+        else if (event === 'orderStatus') noteOrderState(other, 1001, { state: 'pending', waitingForMarket: true }, now());
+        else poller.takeSnapshots();
+      }
+      poller.takeSnapshots();
+      for (const stock of STOCKS) {
+        for (const snapshot of store.snapshots(stock.symbol)) {
+          const rebuilt = JSON.parse(JSON.stringify(replaySnapshot(store, stock, snapshot)));
+          assert.ok(isDeepStrictEqual(rebuilt, snapshot.data), `${order.join(' ')}: ${stock.symbol} at ${snapshot.at}`);
         }
-        poller.takeSnapshots();
-        for (const stock of STOCKS) {
-          for (const snapshot of store.snapshots(stock.symbol)) {
-            const rebuilt = JSON.parse(JSON.stringify(replaySnapshot(store, stock, snapshot)));
-            assert.ok(isDeepStrictEqual(rebuilt, snapshot.data), `${order.join(' ')}: ${stock.symbol} at ${snapshot.at}`);
-          }
-        }
-      } finally { store.close(); other.close(); }
+      }
     }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    store.close();
+    other.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // Intent: every trading-loop tick that falls 30 s after the round that last read quotes reads them

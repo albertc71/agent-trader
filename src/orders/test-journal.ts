@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Journal, Lookups } from './journal.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { openJournal, type Journal, type Lookups } from './journal.ts';
 import { parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { documentedHistoryTrade } from '../broker/adapters/etoro/documented-history.ts';
 import { RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
@@ -14,6 +15,50 @@ export function tempDir(t: { after(fn: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-journal-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+// Cases run serially. Only the starting journal is reusable: a restart must run
+// recovery on a new connection while the earlier connections are still open.
+export function journalCases(t: { after(fn: () => void): void }, { now, recoverOwnBook }: { now?: () => Date; recoverOwnBook?: boolean } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-journal-'));
+  const path = join(dir, 'orders.sqlite');
+  const open = () => openJournal(path, now, { recoverOwnBook });
+  const first = open();
+  const reset = new DatabaseSync(path);
+  const restarts: Journal[] = [];
+  const tables = ['intents', 'intent_events', 'operator_actions', 'fills', 'venue_closes', 'attributions'];
+  const clear = tables.toReversed().map(table => `DELETE FROM ${table};`).join(' ');
+  let seed = '';
+  function closeRestarts() {
+    for (const journal of restarts) journal.close();
+    restarts.length = 0;
+  }
+  t.after(() => {
+    closeRestarts();
+    first.close();
+    reset.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    async seedBuy() {
+      await placeBuy(first);
+      await first.reconcile(venue().lookups);
+      for (const table of tables) {
+        reset.exec(`CREATE TEMP TABLE seed_${table} AS SELECT * FROM ${table}`);
+        seed += `INSERT INTO ${table} SELECT * FROM seed_${table};`;
+      }
+    },
+    start() {
+      closeRestarts();
+      reset.exec(`BEGIN; ${clear} DELETE FROM sqlite_sequence; ${seed} COMMIT;`);
+      return first;
+    },
+    restart() {
+      const journal = open();
+      restarts.push(journal);
+      return journal;
+    },
+  };
 }
 
 const VENUE_BUY: OpenOrder = { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 };

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import type { OpenOrder } from '../broker/adapter.ts';
 import { etoroKey } from '../broker/adapters/etoro/venue.ts';
-import { openJournal } from '../orders/journal.ts';
+import { journalCases } from '../orders/test-journal.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { createRiskEngine } from '../risk/engine.ts';
 import type { CheckInputs, Proposal } from '../risk/engine.ts';
@@ -29,13 +29,14 @@ function realEngine(t: { after(fn: () => void): void }, clock: { now: Date }) {
   const store = keep(openRiskStore(join(dir, 'risk.sqlite')));
   const engine = createRiskEngine({ config: risk, store, haltFile: join(dir, 'HALT'), now: () => clock.now,
     real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: { uk: 50, us: 0 } } });
-  return { engine, risk, real, dir, keep };
+  return { engine, risk, real };
 }
 
 test(`Formal verification (property, seed ${SEED}, 600 runs of up to 6 buys sent through placeBuy, each sent buy left unsettled in the journal and unlisted by the account): no Real order passes the caps or the cash`, { timeout: 300_000 }, async t => {
   const next = random(SEED);
   const clock = { now: new Date('2026-12-04T15:00:00Z') };
-  const { engine, real, risk, dir, keep } = realEngine(t, clock);
+  const { engine, real, risk } = realEngine(t, clock);
+  const cases = journalCases(t, { now: () => clock.now });
   // The committed config is the one under test; its caps are the goal's numbers.
   assert.deepEqual([real.maxOrderCents, real.maxOpenCents, risk.maxPositions], [5000, 25000, 3]);
   let orderSeq = 13_902_598;
@@ -43,7 +44,7 @@ test(`Formal verification (property, seed ${SEED}, 600 runs of up to 6 buys sent
   let approved = 0, ukApproved = 0, afterUnsettled = 0, atOrderCap = 0, atOpenCap = 0, atCount = 0, atCash = 0;
   for (let run = 0; run < 600; run++) {
     const now = new Date(Date.parse('2026-12-04T15:00:00Z') + run * 86_400_000);
-    const journal = keep(openJournal(join(dir, `orders-${run}.sqlite`), () => clock.now));
+    const journal = cases.start();
     const input: CheckInputs = inputs();
     input.plan!.date = now.toISOString().slice(0, 10);
     input.account.at = new Date(now.getTime() - 20_000).toISOString();

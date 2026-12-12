@@ -4,9 +4,6 @@
 // saved, so the UK plan too is looked up and written under the London date it serves.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { runSessionPlan } from './agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from './config.ts';
 import type { PlannerConfig } from './config.ts';
@@ -23,13 +20,11 @@ import { withUsWindow, withUkWindow, LONDON_SUMMER, NEW_YORK_SUMMER, inSummer, D
   atLondon, atNewYork, atOffset, usCatchUpEnd } from './test-scheduler.ts';
 
 async function withStore(fn: (store: ReturnType<typeof openPlannerStore>) => void | Promise<void>) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agt-scheduler-test-'));
-  const store = openPlannerStore(path.join(dir, 'planner.sqlite'));
+  const store = openPlannerStore(':memory:');
   try {
     await fn(store);
   } finally {
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
