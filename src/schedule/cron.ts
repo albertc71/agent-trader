@@ -134,6 +134,8 @@ const DAY_MS = 24 * HOUR_MS;
 // is read minute by minute through Intl.
 function zoneClock(zone: string) {
   const days = new Map<number, number | null>();
+  // The first minute of a clock-change day that shows the day's last offset.
+  const changes = new Map<number, number>();
   function offsetAt(ms: number) {
     const day = Math.floor(ms / DAY_MS);
     let offset = days.get(day);
@@ -151,7 +153,31 @@ function zoneClock(zone: string) {
     const wall = new Date(Math.floor(ms / MINUTE_MS) * MINUTE_MS + offset * MINUTE_MS);
     return { year: wall.getUTCFullYear(), month: wall.getUTCMonth() + 1, day: wall.getUTCDate(), weekday: wall.getUTCDay(), hour: wall.getUTCHours(), minute: wall.getUTCMinutes() };
   }
-  return { read, offsetAt };
+  // The end of the span of constant offset holding `ms`: the clock change later that UTC day, if
+  // any, else the next UTC day, whose offset may differ from this one's from its first minute.
+  function offsetHoldsUntil(ms: number): number {
+    const day = Math.floor(ms / DAY_MS);
+    const next = (day + 1) * DAY_MS;
+    if (offsetAt(ms) !== null) return next;
+    let change = changes.get(day);
+    if (change === undefined) {
+      // A binary search over the day's minutes: the day's first minute shows the earlier offset
+      // and its last the later one, with the one change between them.
+      const later = offsetMinutes(next - MINUTE_MS, zone);
+      let before = day * DAY_MS;
+      let after = next - MINUTE_MS;
+      while (after - before > MINUTE_MS) {
+        const middle = before + Math.floor((after - before) / MINUTE_MS / 2) * MINUTE_MS;
+        if (offsetMinutes(middle, zone) === later) after = middle;
+        else before = middle;
+      }
+      change = after;
+      if (changes.size >= 4096) changes.clear();
+      changes.set(day, change);
+    }
+    return ms < change ? change : next;
+  }
+  return { read, offsetAt, offsetHoldsUntil };
 }
 
 export function localizer(zone: string): (ms: number) => LocalMinute {
@@ -171,23 +197,28 @@ function clockFor(zone: string) {
 // repeats when they go back fires each time it is shown.
 export function fireTimes(cron: Cron, zone: string, from: number, to: number, limit = Infinity): number[] {
   const out: number[] = [];
-  const local = clockFor(zone).read;
+  const clock = clockFor(zone);
   const minutes = [...cron.minutes].sort((a, b) => a - b);
   let ms = Math.ceil(from / MINUTE_MS) * MINUTE_MS;
+  // The end of the span of constant offset that held at the last skip. Every later moment before it
+  // lies in the same span, so the clock is asked again only once the scan passes it.
+  let holdsUntil = -Infinity;
   while (ms < to && out.length < limit) {
-    const at = local(ms);
+    const at = clock.read(ms);
     if (matches(cron, at)) { out.push(ms); ms += MINUTE_MS; continue; }
     // Skips to the next wall-clock minute that could match: the next hour when this hour is not listed,
-    // else the next listed minute. When the zone's clocks go back inside a skip, the landing shows an
-    // earlier wall time than aimed for, so nothing is passed over; when they go forward, the wall
-    // times passed over do not exist that day.
+    // else the next listed minute. The wall clock keeps pace only while the zone's offset holds, so a
+    // skip stops where the offset may change and reads the wall clock again there. Pacific/Chatham
+    // changes inside an hour, at 02:45 and 03:45: a skip across the change would pass wall times
+    // shown just after it.
     let step = 1;
     if (!cron.hours.has(at.hour)) step = 60 - at.minute;
     else {
       const next = minutes.find(m => m > at.minute);
       step = next === undefined ? 60 - at.minute : next - at.minute;
     }
-    ms += step * MINUTE_MS;
+    if (ms >= holdsUntil) holdsUntil = clock.offsetHoldsUntil(ms);
+    ms = Math.min(ms + step * MINUTE_MS, holdsUntil);
   }
   return out;
 }

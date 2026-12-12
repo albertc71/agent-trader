@@ -20,8 +20,6 @@ const CHANGES = [
 
 // This check covers UTC day offsets shared between overlapping windows. Each window must
 // still see every matching minute, including both occurrences of a repeated wall time.
-// Outside these windows the forward scan has a separate limit in Pacific/Chatham, where
-// a step across a clock change can skip a fire such as 03:50 local time on 26 September 2027.
 test('Formal verification (bounded, five zones, two overlapping windows per date, eight clock changes and one control date): cron fires agree with a minute scan', () => {
   let compared = 0;
   for (const [, change] of CHANGES) for (const zone of ZONES) {
@@ -38,6 +36,38 @@ test('Formal verification (bounded, five zones, two overlapping windows per date
     }
   }
   assert.equal(compared, 90);
+});
+
+// At UTC midnight on 1 July 1919 Moscow clocks went back from 04:31 to 04:00, inside a local hour.
+// A skip from the day before must stop at midnight to reach the minutes shown a second time.
+const MIDNIGHT_CHANGE = ['Europe/Moscow', '1919-07-01T00:00Z'];
+
+// A one-time daily cron reaches both kinds of skip at every alignment to the change: the hour skip
+// in every other hour, and the minute skip in its own hour before and after its minute. The
+// expected fires are the minutes whose Intl reading shows that hour and minute, so a wall time
+// shown twice is expected twice and one never shown is not expected.
+test('Formal verification (bounded, ten clock changes each in its own zone, every hour and minute of each local hour shown from three hours before the change to three hours after): a daily cron fires at exactly the minutes showing its time', () => {
+  let compared = 0;
+  for (const [zone, change] of [...CHANGES, MIDNIGHT_CHANGE]) {
+    const from = Date.parse(change) - 3 * 60 * MINUTE;
+    const to = Date.parse(change) + 3 * 60 * MINUTE;
+    const shown = new Map<number, number[]>();
+    for (let ms = from; ms < to; ms += MINUTE) {
+      const local = localMinute(ms, zone);
+      const key = local.hour * 60 + local.minute;
+      shown.set(key, [...shown.get(key) ?? [], ms]);
+    }
+    for (const hour of new Set([...shown.keys()].map(key => Math.floor(key / 60)))) {
+      for (let minute = 0; minute < 60; minute++) {
+        const actual = fireTimes(parseCron(`${minute} ${hour} * * *`), zone, from, to);
+        const expected = shown.get(hour * 60 + minute) ?? [];
+        if (actual.join() !== expected.join()) assert.deepEqual(actual, expected, `${minute} ${hour} * * * in ${zone} around ${change}`);
+        compared++;
+      }
+    }
+  }
+  // The ten windows show 62 local hours between them, each with its 60 minutes.
+  assert.equal(compared, 3720);
 });
 
 // Only a whole minute inside the inclusive lookback can fire. Read every candidate through
