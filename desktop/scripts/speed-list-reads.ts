@@ -190,20 +190,37 @@ export async function listReads(scratch: string, tradingDays: number) {
     const search = createSearch(history);
     stores.unshift(search);
     const start = performance.now();
-    search.read({ query: "" });
-    await search.ready();
+    let last = start, longest = 0;
+    function sample() {
+      const now = performance.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+    }
+    function turn() {
+      sample();
+      timer = setImmediate(turn);
+    }
+    let timer = setImmediate(turn);
+    try {
+      await search.read({ query: "" });
+      await search.ready();
+      sample();
+    } finally { clearImmediate(timer); }
     const indexBuildMs = Math.round(performance.now() - start);
+    const longestStallMs = Math.round(longest * 100) / 100;
     const searchMs: Record<string, number> = {};
     for (const query of searchQueries) {
-      const ms = median(Array.from({ length: samples }, () => {
+      const times: number[] = [];
+      for (let i = 0; i < samples; i++) {
         const before = performance.now();
-        search.read({ query });
-        return performance.now() - before;
-      }));
-      searchMs[query] = Math.round(ms * 100) / 100;
+        const answer = await search.read({ query });
+        times.push(performance.now() - before);
+        if (answer.reading) throw new Error("History search is still building");
+      }
+      searchMs[query] = Math.round(median(times) * 100) / 100;
     }
     return { tradingDays, samples, onePassMs: Math.round(total * 100) / 100, readsMs,
-      indexBuildMs, searchMs, slowestSearchMs: Math.max(...Object.values(searchMs)) };
+      indexBuildMs, longestStallMs, searchMs, slowestSearchMs: Math.max(...Object.values(searchMs)) };
   } finally {
     for (const store of stores) store.close();
   }

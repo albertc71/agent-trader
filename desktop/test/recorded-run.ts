@@ -157,7 +157,7 @@ export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
       intent.run(id, `instrument:${instrument}`, JSON.stringify({ symbol, instrument, units: 2, limitRate: price,
         stopLossRate: price * 0.98, takeProfitRate: price * 1.04 }), 13900000 + i, position, at, end);
       event.run(id, end);
-      fill.run(id, 13900000 + i, position, instrument, price, at, at);
+      if (i !== 60) fill.run(id, 13900000 + i, position, instrument, price, at, at);
       close.run(position, id, instrument, price * 1.04, end, price * 0.08, price * 8, end);
       loop.logEvent(at, "order", symbol, "Order filled", i === 0 ? "Opening auction" : null);
       risk.logEvent(date, { kind: "approve", symbol, gate: 9, gateName: "churn brakes", limit: "buy",
@@ -175,6 +175,13 @@ export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
     loop.close();
     jev.close();
   }
+  return function recordLateFill() {
+    const writer = new DatabaseSync(file);
+    try {
+      writer.prepare(`INSERT INTO fills (intent_id,kind,order_id,position_id,instrument,price,units,conversion_rate,fees_usd,executed_at,recorded_at)
+        SELECT id,kind,order_id,position_id,'etoro:1001',200,2,1,0,created_at,? FROM intents WHERE id='buy-60'`).run(fixtures.now);
+    } finally { writer.close(); }
+  };
 }
 
 export async function freePort(): Promise<number> {
@@ -188,12 +195,12 @@ export async function freePort(): Promise<number> {
 // The built app run from a copy in a scratch folder, so the repository it would otherwise take as its
 // home, and the config files there it falls back to, stay out of reach; it loads its packages from
 // the desktop folder's own through a junction.
-export function scratchApp(root: string): { app: string; home: string } {
+export function scratchApp(root: string, source = desktop): { app: string; home: string } {
   const home = path.join(root, "app");
   const app = path.join(home, "desktop");
   fs.mkdirSync(app, { recursive: true });
-  fs.cpSync(path.join(desktop, "dist"), path.join(app, "dist"), { recursive: true });
-  fs.copyFileSync(path.join(desktop, "package.json"), path.join(app, "package.json"));
+  fs.cpSync(path.join(source, "dist"), path.join(app, "dist"), { recursive: true });
+  fs.copyFileSync(path.join(source, "package.json"), path.join(app, "package.json"));
   fs.symlinkSync(path.join(desktop, "node_modules"), path.join(app, "node_modules"), "junction");
   return { app, home };
 }

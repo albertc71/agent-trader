@@ -51,7 +51,8 @@ export function HistoryTable<K extends LongList>(props: HistoryProps<K>) {
 
 function ListTable<K extends LongList>({ list, t, rows, target, last, back, active = true, ...table }: HistoryProps<K>) {
   const [requested, setRequested] = React.useState({ limit: target ? 40 : 0 })
-  const source = requested.limit ? JSON.stringify([rows, t.older[list]]) : ""
+  const revisions: Partial<Record<LongList, string>> = t.revisions
+  const source = requested.limit ? JSON.stringify([rows, t.older[list], revisions[list]]) : ""
   const [loaded, setPage] = React.useState<{ rows: Row<K>[]; more: boolean; engine: string | null; source: string; limit: number }>()
   const page = loaded?.engine === t.engine.startedAt ? loaded : undefined
   const [error, setError] = React.useState(false)

@@ -1,8 +1,11 @@
-import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import { setImmediate } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
+import type { Batch, Hits } from "./search-worker.ts";
 import type { FillRow, Intent } from "../../src/orders/journal.ts";
 import type { History } from "../../src/loop/service.ts";
-import type { HistoryRows, List, ListQuery, Page, SearchKind, SearchQuery, SearchResults } from "./panel/model.ts";
-import { activitySummary, entries, events, exits, fillKey, gateName, orderKinds, orderStates, planText, riskKinds, searchWords, stockName, stockText } from "./panel/words.ts";
+import type { List, ListQuery, Page, SearchKind, SearchQuery, SearchResults } from "./panel/model.ts";
+import { fillKey, searchWords, stockName } from "./panel/words.ts";
 
 const kinds: SearchKind[] = ["positions", "plans", "orders", "fills", "risk", "events"];
 const lists: List[] = ["orders", "fills", "risk", "events", "news", "charts", "plans"];
@@ -65,300 +68,197 @@ function page(history: History, { list, from, after, limit }: ListQuery) {
   return { rows, more };
 }
 
-type Row<K extends SearchKind> = HistoryRows[K][number];
-
-function orderText(i: Row<"orders">) {
-  return [stockName(i.symbol), i.kind, orderKinds[i.kind], i.state, orderStates[i.state], i.subject, i.orderId, i.positionId, i.detail].join(" ");
-}
-
-function fillText(f: Row<"fills">) {
-  return [stockName(f.symbol), f.kind, orderKinds[f.kind], f.instrument, f.orderId, f.positionId,
-    f.entryCondition, entries[f.entryCondition as keyof typeof entries], f.exitReason, exits[f.exitReason as keyof typeof exits], f.strategyId].join(" ");
-}
-
-function eventText(e: Row<"events">) {
-  return [e.symbol, e.kind, events[e.kind], e.summary, activitySummary(e), e.detail].join(" ");
-}
-
-function riskText(e: Row<"risk">) {
-  return [e.symbol, e.kind, riskKinds[e.kind], e.gate, e.gateName, gateName(e.gateName), e.limit, e.detail].join(" ");
-}
-
-function table(db: DatabaseSync, name: SearchKind) {
-  db.exec(`CREATE VIRTUAL TABLE ${name} USING fts5(words, content='', contentless_delete=1, detail=none, prefix='1 2 3 4 5 6 7 8')`);
-  const put = db.prepare(`INSERT OR REPLACE INTO ${name}(rowid, words) VALUES (?, ?)`);
-  const remove = db.prepare(`DELETE FROM ${name} WHERE rowid = ?`);
-  const find = db.prepare(`SELECT rowid FROM ${name}(?) WHERE rowid < ? ORDER BY rowid DESC LIMIT ?`);
-  return {
-    put: (id: number, words: string) => put.run(id, words),
-    remove: (id: number) => remove.run(id),
-    find: (match: string, count: number, before = Number.MAX_SAFE_INTEGER) => find.all(match, before, count).map(r => Number(r.rowid)),
-  };
-}
-
-// Journal timestamps tie, and a late fill or changed order can belong anywhere in the list.
-// Leave space between neighbouring rowids so an insertion rarely moves another row.
-function journalIndex<T>(db: DatabaseSync, name: "orders" | "fills", key: (row: T) => string, sort: (row: T) => string, text: (row: T) => string) {
-  const index = table(db, name);
-  type Entry = { key: string; sort: string; id: number; words: string };
-  const sorted: Entry[] = [];
-  const byKey = new Map<string, Entry>();
-  const keys = new Map<number, string>();
-  const gap = 1_000_000;
-
-  function remove(entry: Entry) {
-    index.remove(entry.id);
-    keys.delete(entry.id);
-  }
-  function save(entry: Entry, id: number) {
-    entry.id = id;
-    keys.set(id, entry.key);
-    index.put(id, entry.words);
-  }
-  function put(row: T) {
-    const entry = { key: key(row), sort: sort(row), id: 0, words: text(row) };
-    const previous = byKey.get(entry.key);
-    if (previous?.sort === entry.sort) {
-      if (previous.words !== entry.words) {
-        previous.words = entry.words;
-        index.put(previous.id, entry.words);
-      }
-      return;
-    }
-    if (previous) {
-      remove(previous);
-      sorted.splice(sorted.indexOf(previous), 1);
-    }
-    let lo = 0, hi = sorted.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (sorted[mid].sort > entry.sort) lo = mid + 1;
-      else hi = mid;
-    }
-    const upper = sorted[lo - 1]?.id;
-    const lower = sorted[lo]?.id;
-    const id = upper === undefined ? (lower ?? 0) + gap : lower === undefined ? upper - gap : Math.floor((upper + lower) / 2);
-    if (id === lower) {
-      let end = lo;
-      while (sorted[end + 1]?.id === sorted[end].id - 1) end++;
-      for (let i = end; i >= lo; i--) {
-        remove(sorted[i]);
-        save(sorted[i], sorted[i].id - 1);
-      }
-    }
-    sorted.splice(lo, 0, entry);
-    byKey.set(entry.key, entry);
-    save(entry, id);
-  }
-  return {
-    put, has: (key: string) => byKey.has(key),
-    find(match: string, count: number, after?: string | number) {
-      const before = after === undefined ? undefined : byKey.get(String(after))?.id;
-      if (after !== undefined && before === undefined) return [];
-      return index.find(match, count, before).map(id => keys.get(id)!);
-    },
-  };
-}
-
 function buildIndex(h: History) {
-  const db = new DatabaseSync(":memory:");
-  const orders = journalIndex(db, "orders", i => i.id, i => [i.updatedAt, i.createdAt, i.id].join("\0"), orderText);
-  const fills = journalIndex(db, "fills", fillKey, f => [f.executedAt, fillKey(f)].join("\0"), fillText);
-  const positions = table(db, "positions");
-  let held: HistoryRows["positions"] = [];
-  let cursor = h.cursors();
-  const pending: (() => boolean)[] = [];
-  let timer: NodeJS.Immediate | undefined;
-  let failure: unknown;
-  let finish: () => void;
-  let ready = Promise.resolve();
-
-  function step() {
-    try {
-      const read = pending.shift()!;
-      db.exec("BEGIN");
-      if (read()) pending.push(read);
-      db.exec("COMMIT");
-      timer = pending.length ? setImmediate(step) : undefined;
-      if (!timer) finish();
-    } catch (error) {
-      failure = error;
-      finish();
-    }
+  const url = new URL(import.meta.url.endsWith(".ts") ? "./search-worker.ts" : "./search-worker.mjs", import.meta.url);
+  // The worker's Node loader cannot rely on Electron's archive-aware filesystem.
+  const worker = new Worker(url.pathname.includes(".asar/") ? new URL("data:text/javascript;base64," + readFileSync(url, "base64")) : url);
+  const waiting: { resolve: (reply: Hits | void) => void; reject: (error: Error) => void }[] = [];
+  let failure: Error | undefined;
+  function stop(error: Error) {
+    if (failure) return;
+    failure = error;
+    for (const request of waiting.splice(0)) request.reject(error);
+    void worker.terminate();
+  }
+  worker.on("error", error => stop(new Error(`History search worker failed: ${error.message}`)));
+  worker.on("exit", code => stop(new Error(`History search worker stopped (exit ${code}).`)));
+  worker.on("message", hits => waiting.shift()?.resolve(hits));
+  function send(message: Batch): Promise<void>;
+  function send(message: SearchQuery): Promise<Hits>;
+  function send(message: Batch | SearchQuery) {
+    return new Promise<Hits | void>((resolve, reject) => {
+      if (failure) throw failure;
+      worker.postMessage(message);
+      waiting.push({ resolve, reject });
+    });
   }
 
-  function sequence<T extends { seq: number }>(kind: "events" | "risk" | "plans", read: (limit: number, from?: number, after?: number) => T[], text: (row: T) => string) {
-    const index = table(db, kind);
-    let newest: number | undefined;
+  const newest = { plans: 0, risk: 0, events: 0 };
+  function* sequence(kind: keyof typeof newest): Generator<Batch> {
+    const after = newest[kind];
     let from: number | undefined;
-    function add(rows: T[]) {
-      for (let i = rows.length - 1; i >= 0; i--) index.put(rows[i].seq, text(rows[i]));
+    for (;;) {
+      const rows = h[kind](batch, from, after);
+      if (!rows.length) return;
+      if (from === undefined) newest[kind] = rows[0].seq;
+      yield { kind, rows } as Batch;
+      if (rows.length < batch) return;
+      from = rows.at(-1)!.seq - 1;
     }
-    return {
-      reload(seq: number) { add(read(1, seq, seq - 1)); },
-      older() {
-        const rows = read(batch, from);
-        newest ??= rows[0]?.seq ?? 0;
-        add(rows);
-        from = (rows.at(-1)?.seq ?? 1) - 1;
-        return rows.length === batch;
-      },
-      refresh() {
-        if (newest === undefined) return;
-        const after = newest;
-        const rows = read(batch, undefined, after);
-        if (!rows.length) return;
-        add(rows);
-        newest = rows[0].seq;
-        if (rows.length === batch) {
-          let before = rows.at(-1)!.seq;
-          pending.push(() => {
-            const older = read(batch, before - 1, after);
-            add(older);
-            before = older.at(-1)?.seq ?? 0;
-            return older.length === batch;
-          });
-        }
-      },
-      find: (match: string, count: number, after?: string | number) => index.find(match, count, after === undefined ? undefined : Number(after)).map(seq => read(1, seq, seq - 1)[0]),
-    };
   }
-  const events = sequence("events", h.events, eventText);
-  const risk = sequence("risk", h.risk, riskText);
-  const plans = sequence("plans", h.plans, ({ plan }) => [planText(plan), ...Object.values(plan.stocks).map(stockText)].join(" "));
 
   // Only rows without a saved symbol depend on later instrument, position or journal names.
   const inferredOrders = new Set<string>();
   const inferredFills = new Set<string>();
-  let names = "";
-  function indexOrders(rows: Intent[]) {
+  const venues = new Set<number>();
+  function orders(rows: Intent[]): Batch {
     for (const row of rows) {
       const symbol = (row.payload as { symbol?: string } | null)?.symbol;
       if (typeof symbol !== "string" || stockName(symbol) !== symbol) inferredOrders.add(row.id);
     }
-    h.named(rows, []).recentIntents.forEach(orders.put);
+    return { kind: "orders", rows: h.named(rows, []).recentIntents };
   }
-  function indexFills(rows: FillRow[]) {
-    for (const row of rows) if (stockName(row.symbol) !== row.symbol) inferredFills.add(fillKey(row));
-    h.named([], rows).fills.forEach(fills.put);
+  function fills(rows: FillRow[]): Batch {
+    for (const row of rows) {
+      if (!row.intentId) venues.add(row.positionId);
+      if (stockName(row.symbol) !== row.symbol) inferredFills.add(fillKey(row));
+    }
+    return { kind: "fills", rows: h.named([], rows).fills };
   }
-  function journalPages<T>(read: (limit: number, from?: T) => T[], add: (rows: T[]) => void) {
+  const reloadOrders = (ids: string[]) => orders(ids.map(id => h.order(id)!));
+  const reloadFills = (ids: string[]) => fills(ids.map(id => h.fill(id)).filter(row => row !== null));
+  function* journal<T>(read: (limit: number, from?: T) => T[], add: (rows: T[]) => Batch) {
     let from: T | undefined;
-    return () => {
+    do {
       const rows = read(batch + 1, from);
       from = rows[batch];
-      add(rows.slice(0, batch));
-      return !!from;
-    };
+      if (rows.length) yield add(rows.slice(0, batch));
+    } while (from);
   }
-  pending.push(journalPages<Intent>(h.rawOrders, indexOrders), journalPages<FillRow>(h.rawFills, indexFills), plans.older, risk.older, events.older);
-
-  function changes(read: History["changedOrders"], after: number, through: number, add: (ids: string[]) => void) {
-    function chunk() {
+  function* changes(read: History["changedOrders"], after: number, through: number, add: (ids: string[]) => Batch) {
+    while (through > after) {
       const rows = read(after, through, batch);
-      if (!rows.length) return false;
-      add([...new Set(rows.map(row => row.id))]);
+      if (!rows.length) return;
+      yield add([...new Set(rows.map(row => row.id))]);
       through = rows.at(-1)!.seq - 1;
-      return rows.length === batch && through > after;
     }
-    if (through > after && (pending.length || chunk())) pending.push(chunk);
   }
-
-  function drain<T>(keys: Set<T>, add: (ids: T[]) => void) {
-    const iterator = keys.values();
-    let left = keys.size;
-    function chunk() {
-      const ids: T[] = [];
-      while (left && ids.length < batch) {
-        ids.push(iterator.next().value!);
-        left--;
+  function* drain<T>(keys: Set<T>, add: (ids: T[]) => Batch) {
+    let ids: T[] = [];
+    for (const key of keys) {
+      ids.push(key);
+      if (ids.length === batch) {
+        yield add(ids);
+        ids = [];
       }
-      add(ids);
-      return left > 0;
     }
-    if (left && (pending.length || chunk())) pending.push(chunk);
+    if (ids.length) yield add(ids);
+  }
+  function* otherVenues() {
+    let after = 0;
+    for (;;) {
+      const ids = h.venueKeys(after, batch);
+      if (!ids.length) return;
+      yield reloadFills(ids.filter(id => !venues.has(id)).map(id => `venue:${id}`));
+      if (ids.length < batch) return;
+      after = ids.at(-1)!;
+    }
   }
 
-  const reloadOrders = (ids: string[]) => indexOrders(ids.map(id => h.order(id)!));
-  const reloadFills = (ids: string[]) => indexFills(ids.map(id => h.fill(id)!));
+  let cursor: ReturnType<History["cursors"]> | undefined;
+  let names: number;
+  let reading: Promise<void> | undefined;
   function refresh() {
     const next = h.cursors();
-    changes(h.changedOrders, cursor.orders, next.orders, reloadOrders);
-    changes(h.addedFills, cursor.fills, next.fills, reloadFills);
-    drain(h.changedAttributions(), ids => reloadFills(ids.filter(fills.has)));
-    drain(h.releasedApprovals(), ids => ids.forEach(risk.reload));
-    const venues = h.addedVenues();
-    drain(venues, reloadFills);
-    if (next.venue - cursor.venue !== venues.size) {
-      let after = 0;
-      function chunk() {
-        const ids = h.venueKeys(after, batch);
-        after = ids.at(-1) ?? after;
-        reloadFills(ids.map(id => `venue:${id}`).filter(key => !fills.has(key)));
-        return ids.length === batch;
+    const source = h.stockRevision();
+    const work: Generator<Batch>[] = [sequence("plans"), sequence("risk"), sequence("events")];
+    const cold = !cursor;
+    if (cursor) {
+      work.unshift(changes(h.changedOrders, cursor.orders, next.orders, reloadOrders),
+        changes(h.addedFills, cursor.fills, next.fills, reloadFills));
+      if (next.external !== cursor.external) work.push(otherVenues());
+      if (names !== source || next.savedNames !== cursor.savedNames || next.external !== cursor.external || next.fills !== cursor.fills) {
+        work.push(drain(inferredOrders, reloadOrders), drain(inferredFills, reloadFills));
       }
-      if (pending.length || chunk()) pending.push(chunk);
+    } else {
+      work.unshift(journal<Intent>(h.rawOrders, orders), journal<FillRow>(h.rawFills, fills));
     }
-    const current = h.positions();
-    const source = JSON.stringify([current.map(p => [p.positionId, p.instrument, p.symbol]), [...h.instruments()]]);
-    if (names !== source || next.orders !== cursor.orders || next.fills !== cursor.fills) {
-      drain(inferredOrders, reloadOrders);
-      drain(inferredFills, reloadFills);
-    }
-    if (current !== held || names !== source) {
-      held.forEach((_, i) => positions.remove(i + 1));
-      held = current;
-      held.forEach((p, i) => positions.put(held.length - i, [stockName(p.symbol), p.instrument, p.positionId].join(" ")));
-    }
-    names = source;
+    work.push(drain(h.changedAttributions(), reloadFills), drain(h.addedVenues(), reloadFills),
+      drain(h.releasedApprovals(), ids => ({ kind: "risk", rows: ids.flatMap(seq => h.risk(1, seq, seq - 1)) })));
     cursor = next;
-    events.refresh();
-    risk.refresh();
-    plans.refresh();
-    if (pending.length && !timer) {
-      ready = new Promise<void>(resolve => { finish = resolve; });
-      timer = setImmediate(step);
+    names = source;
+
+    // Small changes precede this query. The first full batch lets the palette show partial results.
+    let respond: () => void;
+    const first = new Promise<void>(resolve => { respond = resolve; });
+    async function pump() {
+      if (cold) {
+        respond();
+        await setImmediate();
+      }
+      while (work.length) {
+        if (failure) throw failure;
+        const read = work.shift()!;
+        const item = read.next();
+        if (item.done) continue;
+        work.push(read);
+        const ack = send(item.value);
+        if (item.value.rows.length === batch) respond();
+        await ack;
+        await setImmediate();
+      }
     }
+    reading = pump().catch(stop).finally(() => { reading = undefined; respond(); });
+    return first;
   }
 
-  function search({ query, kind, limit, after }: SearchQuery): SearchResults {
+  async function search(request: SearchQuery): Promise<SearchResults> {
     if (failure) throw failure;
-    refresh();
-    const match = searchWords(query).map(word => `"${word}"*`).join(" AND ");
-    function group<T>(name: SearchKind, find: (match: string, count: number, cursor?: string | number) => T[]) {
+    if (!reading) await refresh();
+    if (failure) throw failure;
+    const { query, kind, limit, after } = request;
+    const words = searchWords(query);
+    const partial = !!reading;
+    const hits = words.length ? await send({ ...request, query: words.map(word => `"${word}"*`).join(" AND ") })
+      : { orders: [], fills: [], risk: [], events: [], plans: [] };
+    if (failure) throw failure;
+    const held = h.positions();
+    const cursor = kind === "positions" && after !== undefined ? held.findIndex(p => p.positionId === after) : -1;
+    const positions = !words.length || (kind === "positions" && after !== undefined && cursor < 0) ? [] : held.slice(cursor + 1).filter(p => {
+      const fields = searchWords([stockName(p.symbol), p.instrument, p.positionId].join(" "));
+      return words.every(word => fields.some(w => w.startsWith(word)));
+    });
+    function group<T>(name: SearchKind, rows: T[]) {
       const n = name === kind ? limit ?? 5 : !kind && limit ? Math.min(limit, 5) : 5;
-      const rows = match ? find(match, n + 1, name === kind ? after : undefined) : [];
-      const more = rows.length > n;
-      if (more) rows.pop();
-      return { rows, more };
+      return { rows: rows.slice(0, n), more: rows.length > n };
     }
     return {
-      reading: pending.length > 0,
-      positions: group("positions", (m, n, cursor) => {
-        const at = cursor === undefined ? -1 : held.findIndex(p => p.positionId === cursor);
-        if (cursor !== undefined && at < 0) return [];
-        return positions.find(m, n, held.length - at).map(id => held[held.length - id]);
-      }),
-      plans: group("plans", plans.find),
-      orders: group("orders", (m, n, cursor) => h.ordersById(orders.find(m, n, cursor))),
-      fills: group("fills", (m, n, cursor) => h.fillsById(fills.find(m, n, cursor))),
-      risk: group("risk", risk.find),
-      events: group("events", events.find),
+      reading: partial,
+      positions: group("positions", positions),
+      orders: group("orders", hits.orders.length ? h.ordersById(hits.orders) : []),
+      fills: group("fills", hits.fills.length ? h.fillsById(hits.fills) : []),
+      plans: group("plans", hits.plans.flatMap(seq => h.plans(1, seq, seq - 1))),
+      risk: group("risk", hits.risk.flatMap(seq => h.risk(1, seq, seq - 1))),
+      events: group("events", hits.events.flatMap(seq => h.events(1, seq, seq - 1))),
     };
   }
-  return { search, get ready() { return ready; }, close() { clearImmediate(timer); finish?.(); db.close(); } };
+  return {
+    search,
+    async ready() { await reading; if (failure) throw failure; },
+    close() { stop(new Error("History search closed.")); },
+  };
 }
 
 export function createSearch(history: History) {
   let index: ReturnType<typeof buildIndex> | undefined;
-  function read(input: SearchQuery): SearchResults;
+  function read(input: SearchQuery): Promise<SearchResults>;
   function read<K extends List>(input: ListQuery<K>): Page<K>;
-  function read(input: unknown): SearchResults | Page<List>;
+  function read(input: unknown): Promise<SearchResults> | Page<List>;
   function read(input: unknown) {
     const request = checked(input);
     if ("list" in request) return page(history, request);
     index ??= buildIndex(history);
     return index.search(request);
   }
-  return { read, ready: () => index?.ready, close: () => index?.close() };
+  return { read, ready: () => index?.ready(), close: () => index?.close() };
 }

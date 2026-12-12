@@ -194,10 +194,10 @@ function matches(query: string, value: string) {
 test("R1 A search returns, for each kind, the newest stored rows that contain every typed word, none missing and none extra, including rows saved or changed since the last search.", async t => {
   for (let seed = 0x5eed; seed < 0x5ef3; seed++) {
     const { search, rows, update } = generated(t, seed, 235 + seed % 30);
-    assert.equal(search.read({ query: "" }).reading, true);
+    assert.equal((await search.read({ query: "" })).reading, true);
     await search.ready();
-    function compare<K extends SearchKind>(kind: K, query: string) {
-      const result = search.read({ query, kind, limit: 17 });
+    async function compare<K extends SearchKind>(kind: K, query: string) {
+      const result = await search.read({ query, kind, limit: 17 });
       assert.equal(result.reading, false);
       for (const k of kinds) {
         const limit = k === kind ? 17 : 5;
@@ -209,8 +209,8 @@ test("R1 A search returns, for each kind, the newest stored rows that contain ev
       "106 change", "partly fill", "terminal-partial", "closed", "lookup time", "not answered", "operator-resolved", "released manually",
       "stop loss", "venue-stop", "momentum", "reduced", "barc size", "HALT switch", "position lim", "overweight", "rising earn",
       "strong", "previous day", "quick checks", "order sync", "Jev_chart", "chart check", '"aapl" OR buy*', "!!!"];
-    for (const query of queries) compare("orders", query);
-    function pages(kind: SearchKind, query: string, limit: number, between?: () => void) {
+    for (const query of queries) await compare("orders", query);
+    async function pages(kind: SearchKind, query: string, limit: number, between?: () => void) {
       const key = (row: HistoryRows[SearchKind][number]) => "seq" in row ? row.seq : "intentId" in row ? fillId(row)
         : "id" in row ? row.id : row.positionId;
       const seen = new Set<string | number>();
@@ -218,7 +218,7 @@ test("R1 A search returns, for each kind, the newest stored rows that contain ev
       for (;;) {
         const scan = rows[kind].filter(row => matches(query, text[kind](row as never)));
         const start = after === undefined ? 0 : scan.findIndex(row => key(row) === after) + 1;
-        const group = search.read({ query, kind, limit, after })[kind];
+        const group = (await search.read({ query, kind, limit, after }))[kind];
         assert.deepEqual(group, { rows: scan.slice(start, start + limit), more: scan.length > start + limit });
         for (const row of group.rows) {
           assert.ok(!seen.has(key(row)));
@@ -230,17 +230,17 @@ test("R1 A search returns, for each kind, the newest stored rows that contain ev
       }
       return seen.size;
     }
-    pages("positions", "etoro", 1);
-    pages("plans", "strong", 8);
-    pages("risk", "reduced", 21);
-    pages("fills", "etoro", 12);
-    assert.ok(pages("events", "chart", 31) > 100);
+    await pages("positions", "etoro", 1);
+    await pages("plans", "strong", 8);
+    await pages("risk", "reduced", 21);
+    await pages("fills", "etoro", 12);
+    assert.ok(await pages("events", "chart", 31) > 100);
     const moved = rows.orders.find(o => o.state === "unknown")!.id;
-    assert.ok(pages("orders", "buy", 37, update) > 100);
+    assert.ok(await pages("orders", "buy", 37, update) > 100);
     const current = rows.orders.filter(o => matches("buy", text.orders(o)));
     assert.equal(current[0].id, moved);
-    assert.deepEqual(search.read({ query: "buy", kind: "orders", after: moved }).orders.rows, current.slice(1, 6));
-    for (const query of queries) compare("fills", query);
+    assert.deepEqual((await search.read({ query: "buy", kind: "orders", after: moved })).orders.rows, current.slice(1, 6));
+    for (const query of queries) await compare("fills", query);
   }
 });
 
@@ -256,20 +256,20 @@ test("A plan hit names the matching stock or the plan itself for a market-wide m
   stores.plannerStore.savePlan({ ...base, market: "uk", noTradeReasons: ["BARC.L awaits earnings"], stocks: {
     "BARC.L": { ...stock, symbol: "BARC.L", rating: "Hold", entryCondition: "none", positionSharePct: 0 },
   }, ratings: { "BARC.L": "Hold" } });
-  search.read({ query: "" });
+  await search.read({ query: "" });
   await search.ready();
-  function hit(query: string, seq = 2) {
-    return searchResults(search.read({ query }), query).find(r => r.target.kind === "plans" && r.target.key === seq)!;
+  async function hit(query: string, seq = 2) {
+    return searchResults(await search.read({ query }), query).find(r => r.target.kind === "plans" && r.target.key === seq)!;
   }
-  assert.equal(hit("aapl").target.symbol, "AAPL");
-  assert.match(hit("retail AAPL").title, /AAPL/);
-  assert.equal(hit("barc.l", 3).target.symbol, "BARC.L");
-  assert.match(hit("barc.l", 3).title, /BARC\.L/);
-  assert.equal(hit("barc", 3).target.symbol, undefined);
-  assert.equal(hit("earnings surprise").target.symbol, "MSFT");
-  assert.match(hit("RETAIL earn surp").title, /MSFT/);
-  assert.equal(hit("retail demand").target.symbol, undefined);
-  assert.doesNotMatch(hit("retail demand").title, /AAPL|MSFT/);
+  assert.equal((await hit("aapl")).target.symbol, "AAPL");
+  assert.match((await hit("retail AAPL")).title, /AAPL/);
+  assert.equal((await hit("barc.l", 3)).target.symbol, "BARC.L");
+  assert.match((await hit("barc.l", 3)).title, /BARC\.L/);
+  assert.equal((await hit("barc", 3)).target.symbol, undefined);
+  assert.equal((await hit("earnings surprise")).target.symbol, "MSFT");
+  assert.match((await hit("RETAIL earn surp")).title, /MSFT/);
+  assert.equal((await hit("retail demand")).target.symbol, undefined);
+  assert.doesNotMatch((await hit("retail demand")).title, /AAPL|MSFT/);
 });
 
 // Review — stale-stock-index. Missing names can arrive from the account, instrument lookup or journal.
@@ -285,23 +285,23 @@ test("Orders and fills become searchable by their newly known stock and stop mat
     change.run(id, at, "filled", null);
     own.run(id, "open", 13900000 + i, 3384520390 + i, instrument, at, at);
   }
-  search.read({ query: "" });
+  await search.read({ query: "" });
   await search.ready();
-  function check(query: string, expected: string[]) {
-    const answer = search.read({ query });
+  async function check(query: string, expected: string[]) {
+    const answer = await search.read({ query });
     assert.deepEqual(answer.orders.rows.filter(o => o.kind === "open").map(o => o.id), expected);
     assert.deepEqual(answer.fills.rows.map(f => f.intentId), expected);
   }
-  check("unknown stock", ["open-3", "open-2", "open-1"]);
+  await check("unknown stock", ["open-3", "open-2", "open-1"]);
   rows.positions = [position(3384520391, "AAPL", "etoro:1001")];
-  check("aapl", ["open-1"]);
+  await check("aapl", ["open-1"]);
   instruments.set("etoro:1002", "MSFT");
-  check("msft", ["open-2"]);
+  await check("msft", ["open-2"]);
   intent.run("stops", "edit", "position-stops:3384520393", JSON.stringify({ positionId: 3384520393, symbol: "BARC.L", stopLossRate: 198 }),
     "done", null, null, null, at, at);
   change.run("stops", at, "done", null);
-  check("barc.l", ["open-3"]);
-  check("unknown stock", []);
+  await check("barc.l", ["open-3"]);
+  await check("unknown stock", []);
 });
 
 // Review — unbounded-index-catchup. A backlog must leave turns for HALT.
@@ -312,20 +312,32 @@ test("Search yields while catching up a backlog and includes its oldest orders, 
     stores.riskStore.logEvent(at, { symbol: "AAPL", kind: "approve", gate: 9, gateName: "churn brakes",
       limit: "buy", beforeCents: 1500, afterCents: 1500, detail: null });
   }
-  search.read({ query: "" });
+  await search.read({ query: "" });
   await search.ready();
   for (let seq = 245; seq >= 41; seq--) stores.riskStore.releaseApproval(seq);
-  assert.equal(search.read({ query: "not sent" }).reading, true);
+  assert.equal((await search.read({ query: "not sent" })).reading, true);
   await search.ready();
-  assert.deepEqual(search.read({ query: "not sent", kind: "risk", after: 42 }).risk.rows.map(r => r.seq), [41]);
+  assert.deepEqual((await search.read({ query: "not sent", kind: "risk", after: 42 })).risk.rows.map(r => r.seq), [41]);
   add(810);
-  assert.equal(search.read({ query: "13900051" }).reading, true);
+  assert.equal((await search.read({ query: "13900051" })).reading, true);
   await search.ready();
-  const result = search.read({ query: "13900051" });
+  const result = await search.read({ query: "13900051" });
   assert.equal(result.reading, false);
   assert.deepEqual(result.orders.rows.map(o => o.id), ["intent-52"]);
   assert.deepEqual(result.fills.rows.map(f => f.intentId), ["intent-52"]);
-  assert.deepEqual(search.read({ query: "stop loss", kind: "fills", limit: 100 }).fills.rows, rows.fills.filter(f => !f.intentId));
+  assert.deepEqual((await search.read({ query: "stop loss", kind: "fills", limit: 100 })).fills.rows, rows.fills.filter(f => !f.intentId));
+});
+
+// Review — scope-outgrown-plan moved the index to a worker; closing must release every caller waiting on it.
+test("Closing search rejects pending requests and the unfinished index build", async t => {
+  const { search } = generated(t, 0x522, 240);
+  await search.read({ query: "" });
+  const first = search.read({ query: "buy" });
+  const second = search.read({ query: "aapl" });
+  const ready = search.ready()!;
+  search.close();
+  await Promise.all([first, second, ready].map(promise => assert.rejects(promise, /search closed/i)));
+  await assert.rejects(search.read({ query: "aapl" }), /search closed/i);
 });
 
 // User request — "long lists get Show older through the same request"
@@ -396,6 +408,65 @@ function recordedService(data: ReturnType<typeof generated>, licensed = false) {
   return { service, calls };
 }
 
+// Owner decision — expanded lists must notice changes below an unchanged first page.
+test("Older fills, attributions, venue closes, approval releases and stock names refresh their lists independently", async t => {
+  const data = generated(t, 0x531, 0);
+  const { stores, intent, change, own } = data;
+  for (let i = 0; i < 60; i++) {
+    const at = new Date(Date.UTC(2026, 10, 2, 15, i));
+    const id = `buy-${i}`;
+    const instrument = i === 0 ? "etoro:1004" : "etoro:1001";
+    const symbol = i === 0 ? undefined : "AAPL";
+    intent.run(id, "open", "instrument:" + instrument, JSON.stringify({ symbol, instrument, units: 2, limitRate: 200 }),
+      "filled-closed", 13900000 + i, 3384520300 + i, null, at.toISOString(), at.toISOString());
+    change.run(id, at.toISOString(), "filled-closed", null);
+    if (i !== 0) own.run(id, "open", 13900000 + i, 3384520300 + i, instrument, at.toISOString(), at.toISOString());
+    stores.riskStore.logEvent(at, { symbol: symbol ?? "NVDA", kind: "approve", gate: 9, gateName: "churn brakes",
+      limit: "buy", beforeCents: 40000, afterCents: 40000, detail: null });
+  }
+  const { service } = recordedService(data);
+  const first = service.getState();
+  const revisions = () => {
+    const state = service.getState();
+    assert.deepEqual(state.orders, first.orders);
+    return state.revisions;
+  };
+  own.run("buy-0", "open", 13900000, 3384520300, "etoro:1004", "2026-11-02T15:00:00.000Z", "2026-12-07T14:00:00.000Z");
+  const filled = revisions();
+  assert.notEqual(filled.fills, first.revisions.fills);
+  stores.journal.recordAttribution("buy-0", { strategyId: "breakout", entryCondition: "breakout_above_prior_high" });
+  const attributed = revisions();
+  assert.notEqual(attributed.fills, filled.fills);
+  assert.equal(attributed.orders, filled.orders);
+  stores.journal.recordAttribution("buy-0", { strategyId: "breakout" });
+  assert.deepEqual(revisions(), attributed);
+
+  const { broker } = recordedParts({ now: "2026-12-07T15:00:00Z", tradeHistory: [{
+    positionId: 3384520300, instrumentId: 1004, units: 2, isBuy: true, leverage: 1, closeRate: 196,
+    stopLossRate: 196, netProfit: -8, fees: 0, closeTimestamp: "2026-11-02T15:00:30.000Z",
+  }] }, () => stores.plannerStore, "demo");
+  await stores.journal.reconcile(broker);
+  const closed = revisions();
+  assert.notEqual(closed.fills, attributed.fills);
+  assert.equal(closed.orders, attributed.orders);
+  assert.equal(closed.risk, first.revisions.risk);
+  stores.riskStore.releaseApproval(1);
+  const released = revisions();
+  assert.notEqual(released.risk, closed.risk);
+  assert.equal(released.fills, closed.fills);
+  assert.equal(released.orders, closed.orders);
+  stores.riskStore.releaseApproval(1);
+  stores.riskStore.recordSpend(new Date("2026-12-07T14:00:00Z"), 350, "jev");
+  stores.loopStore.logEvent("2026-12-07T14:00:00Z", "order", "AAPL", "Order filled");
+  assert.deepEqual(revisions(), released);
+  stores.marketStore.putInstrument("NVDA", 1004, "NVIDIA", "2026-12-07T14:01:00Z");
+  const named = revisions();
+  assert.notEqual(named.orders, released.orders);
+  assert.notEqual(named.fills, released.fills);
+  assert.equal(named.risk, released.risk);
+  assert.equal(service.history.fillsById(["buy-0"])[0].symbol, "NVDA");
+});
+
 // User request — "search reads stored data only and sends nothing outside"
 test("R3 Searching and paging change no stored row and make no broker, news or AI call.", async t => {
   for (const count of [0, 45, 410]) {
@@ -410,9 +481,9 @@ test("R3 Searching and paging change no stored row and make no broker, news or A
       } finally { db.close(); }
     });
     const before = snapshot();
-    search.read({ query: "" });
+    await search.read({ query: "" });
     await search.ready();
-    for (const query of ["aapl", "buy", "13900008", "screen", "earnings"]) search.read({ query });
+    for (const query of ["aapl", "buy", "13900008", "screen", "earnings"]) await search.read({ query });
     for (const list of ["orders", "fills", "events", "risk", "news", "charts"] as const) search.read({ list, limit: 80 });
     search.read({ list: "plans", limit: 1, from: 1 });
     search.close();
@@ -426,10 +497,10 @@ test("Licensed history hides saved plans, news and chart checks and honours the 
   const data = generated(t, 0x5544, 60);
   const { service, calls } = recordedService(data, true);
   const search = createSearch(service.history);
-  search.read({ query: "" });
+  await search.read({ query: "" });
   await search.ready();
-  assert.deepEqual(search.read({ query: "earnings" }).plans, { rows: [], more: false });
-  assert.equal(search.read({ query: "buy" }).orders.rows.length, 5);
+  assert.deepEqual((await search.read({ query: "earnings" })).plans, { rows: [], more: false });
+  assert.equal((await search.read({ query: "buy" })).orders.rows.length, 5);
   for (const list of ["news", "charts", "plans"] as const) {
     assert.deepEqual(search.read({ list, limit: 1, from: 2 }), { rows: [], more: false });
   }
@@ -444,9 +515,9 @@ test("Licensed history hides saved plans, news and chart checks and honours the 
   const jevStore = openJevStore(data.file("jev"), "next-generation");
   const next = createSearch(storedHistory({ ...data.stores, plannerStore, jevStore }, () => [], () => new Map()));
   try {
-    next.read({ query: "" });
+    await next.read({ query: "" });
     await next.ready();
-    assert.equal(next.read({ query: "earnings" }).plans.rows.length, 0);
+    assert.equal((await next.read({ query: "earnings" })).plans.rows.length, 0);
     for (const list of ["news", "charts", "plans"] as const) {
       assert.deepEqual(next.read({ list, limit: 1, from: 2 }), { rows: [], more: false });
     }

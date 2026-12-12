@@ -12,9 +12,10 @@ import { desktop, freePort, recordedRun, scratchApp } from "../test/recorded-run
 import { listReads, median, searchQueries } from "./speed-list-reads.ts";
 
 const linux = process.platform === "linux";
+const base = process.env.AGENT_TRADER_SPEED_BASE;
 
 // Keep the debugger round trip out of the click and input times.
-async function panelTimings() {
+async function panelTimings({ base, seeded }: { base: boolean; seeded: boolean }) {
   // Keep the lab's 150 ms pause. Idle callbacks align clicks with frames and hide differences between screens.
   const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 150));
   const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -74,12 +75,22 @@ async function panelTimings() {
   while (!screenIds.every(listed)) await frame();
   const searchKeystrokes: Record<string, number> = {};
   for (const query of ["a", "aa", "aap", "aapl"]) {
+    const answered = () => base
+      ? query === "a" ? screenIds.every(listed) : document.querySelector('[role="listbox"]')?.textContent?.trim() === "No matching commands or screens."
+      : document.querySelector(`[data-settled-query="${query}"]`);
     await pause();
     const start = performance.now();
     setValue.call(input, query);
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    do { await frame(); } while (!document.querySelector(`[data-settled-query="${query}"]`));
+    do { await frame(); } while (!answered());
     searchKeystrokes[query] = performance.now() - start;
+    if (seeded && !base && query.length >= 2) {
+      for (const kind of ["orders", "fills", "plans", "risk", "events"]) {
+        if (!document.querySelector(`[data-command^="${kind}:"]`)?.textContent?.includes("AAPL")) {
+          throw new Error(`Missing seeded ${kind} result for ${query}`);
+        }
+      }
+    }
   }
   return { screenSwitchMs, open, keystrokes, pacedKeystrokes, searchKeystrokes };
 }
@@ -130,7 +141,7 @@ function within<T>(what: string, task: Promise<T>, ms = 60_000) {
 }
 
 async function launch(root: string, interrupted: AbortSignal, seeded = false) {
-  const { app } = scratchApp(root);
+  const { app } = scratchApp(root, base);
   const panelUrl = pathToFileURL(fs.realpathSync(path.join(app, "dist", "panel", "panel.html"))).href;
   const run = recordedRun(root);
   const exe = createRequire(import.meta.url)("electron") as string;
@@ -180,8 +191,8 @@ async function launch(root: string, interrupted: AbortSignal, seeded = false) {
     // Switch screens on the first tick's results, even if the initial state arrived sooner.
     await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { polling: 10 });
     // Opening Ctrl+K would warm the index before the first timed request.
-    const search = seeded ? await within("seeded history search", page.evaluate(seededTimings, searchQueries)) : undefined;
-    const panel = await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings));
+    const search = seeded && !base ? await within("seeded history search", page.evaluate(seededTimings, searchQueries)) : undefined;
+    const panel = await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings, { base: !!base, seeded }));
     if (page.url() !== panelUrl) throw new Error("Refusing to close a page outside this launch's scratch app");
     await within("the window to close", page.close());
     await within("the desktop app to exit", closed, process.platform === "win32" ? 240_000 : 120_000);

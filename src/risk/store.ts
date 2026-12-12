@@ -147,6 +147,9 @@ export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
   // A release edits an older row without a new sequence. Only a running history index
   // needs the changed keys, and no copy belongs in the ledger.
   let released: Set<number> | undefined;
+  let releases = 0;
+  const version = db.prepare('PRAGMA data_version');
+  const eventsRevision = () => `${version.get()!.data_version}:${releases}`;
   function releasedApprovals() {
     const ids = released ?? new Set<number>();
     released = new Set();
@@ -157,11 +160,15 @@ export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
   // toward the churn brakes: its row stays in the journal, renamed so it no longer counts. A forced or
   // flatten close holds no day's slot, but is renamed the same way for the brakes.
   function releaseApproval(seq: number) {
-    transaction(() => {
-      db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close', 'forced close', 'flatten close')").run(seq);
+    const changed = transaction(() => {
+      const result = db.prepare("UPDATE risk_events SET limit_name = limit_name || ' not sent' WHERE seq = ? AND kind = 'approve' AND limit_name IN ('buy', 'close', 'forced close', 'flatten close')").run(seq);
       db.prepare('DELETE FROM buy_reservations WHERE approval = ?').run(seq);
+      return result.changes;
     });
-    released?.add(seq);
+    if (changed) {
+      releases++;
+      released?.add(seq);
+    }
   }
 
   // A buy approved to be sent holds its stock and cost here from the moment of approval until the
@@ -295,7 +302,7 @@ export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
     });
   }
 
-  return { get, set, clear, transaction, preview, logEvent, events, releasedApprovals, ordersApprovedOn, approvedOrders, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, clear, transaction, preview, logEvent, events, eventsRevision, releasedApprovals, ordersApprovedOn, approvedOrders, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 

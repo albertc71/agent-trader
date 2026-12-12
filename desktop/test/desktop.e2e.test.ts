@@ -562,7 +562,7 @@ test("desktop window drives every screen and control through its own engine", { 
 test("Ctrl+K opens each matching stock row, Back preserves filters and Show older reaches the end of each list", { timeout: 120_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-history-"));
   const run = recordedRun(root);
-  seedOlderHistory(run);
+  const recordLateFill = seedOlderHistory(run);
   const { page } = await launch(t, root, run.args);
   await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
 
@@ -668,6 +668,19 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   await page.keyboard.press("Enter");
   assert.match(await marked("orders", "Fills"), /AAPL/);
   await back("Fills");
+  const fills = page.getByRole("table", { name: "Fills" }).locator("tbody tr");
+  await page.getByTestId("fills").getByRole("button", { name: "Show older" }).click();
+  await fills.nth(79).waitFor();
+  const before = await fills.allInnerTexts();
+  const late = fills.filter({ hasText: /27 Feb.*15:00:00[\s\S]*Buy[\s\S]*AAPL/ });
+  assert.equal(await late.count(), 0);
+  recordLateFill();
+  await late.waitFor();
+  const after = await fills.allInnerTexts();
+  assert.equal(after.length, 80);
+  assert.deepEqual(after.slice(0, 40), before.slice(0, 40));
+  const added = await late.innerText();
+  assert.deepEqual(after.filter(row => row !== added), before.slice(0, 79));
   await oldest("fills", 180, /3 Jan.*15:00:00[\s\S]*Buy[\s\S]*AAPL/);
   await open("13900000");
   await page.keyboard.press("Enter");

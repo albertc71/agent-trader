@@ -173,6 +173,7 @@ export interface DashboardState {
   limits: RiskConfig;
   schedule: { config: DecisionSchedule } & Pick<ScheduleReview, 'reading' | 'nextRuns' | 'warnings'>;
   older: Record<'orders' | 'fills' | 'risk' | 'events' | 'news' | 'charts', boolean>;
+  revisions: Record<'orders' | 'fills' | 'risk', string>;
   loopEvents: ReturnType<LoopStore['events']>;
   lastLoopError: ReturnType<LoopStore['lastError']>;
   // Present on a Real engine only.
@@ -194,10 +195,20 @@ export function storedHistory(
   positions: () => DashboardPosition[], instruments: () => Map<InstrumentKey, string>,
 ) {
   const licensed = feedPolicy?.source === 'tiingo';
-  const named = (orders: Intent[], fills: FillRow[], unresolved: Intent[] = []) =>
-    nameOrders(orders, unresolved, fills, positions(), instruments(), journal);
+  const named = (orders: Intent[], fills: FillRow[], unresolved: Intent[] = [], lookup = instruments()) =>
+    nameOrders(orders, unresolved, fills, positions(), lookup, journal);
+  let names = '';
+  let revision = 0;
+  function stockRevision(lookup = instruments()) {
+    const current = JSON.stringify([positions().map(p => [p.positionId, p.instrument, p.symbol]), [...lookup]]);
+    if (current !== names) {
+      names = current;
+      revision++;
+    }
+    return revision;
+  }
   return {
-    positions, instruments, named,
+    positions, instruments, named, stockRevision,
     rawOrders: journal.recent, rawFills: journal.fills,
     orders: (limit: number, from?: Parameters<Journal['recent']>[1]) => named(journal.recent(limit, from), []).recentIntents,
     fills: (limit: number, from?: Parameters<Journal['fills']>[1]) => named([], journal.fills(limit, from)).fills,
@@ -1727,6 +1738,9 @@ export function createTradingService(options: TradingServiceOptions) {
       return rows;
     }
     const fills = page('fills', journal.fills);
+    const lookup = history.instruments();
+    const names = history.stockRevision(lookup);
+    const cursor = journal.cursors();
     const chartScreens = page('charts', history.charts);
     const today = londonDate(now);
     const loss = riskStore.lossState();
@@ -1781,7 +1795,7 @@ export function createTradingService(options: TradingServiceOptions) {
         maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
       },
       orders: {
-        ...history.named(page('orders', journal.recent), fills, journal.unresolved()),
+        ...history.named(page('orders', journal.recent), fills, journal.unresolved(), lookup),
         riskEvents: page('risk', history.risk, 50),
       },
       spend: {
@@ -1791,6 +1805,11 @@ export function createTradingService(options: TradingServiceOptions) {
       limits: riskConfig,
       schedule: scheduleState(now),
       older,
+      revisions: {
+        orders: `${cursor.orders}:${cursor.external}:${names}`,
+        fills: `${cursor.fills}:${cursor.fillChanges}:${cursor.external}:${cursor.savedNames}:${names}`,
+        risk: riskStore.eventsRevision(),
+      },
       loopEvents: page('events', history.events),
       lastLoopError: loopStore.lastError(),
       real: realState(),
