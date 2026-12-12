@@ -1,6 +1,7 @@
-// What the engine watchdog keeps and shows on this computer: its log and the HALT file in the engine's
-// data folder, the London day and sessions it watches in, and the notification of a restart.
-import { appendFileSync, statSync, writeFileSync } from 'node:fs';
+// What the engine watchdog keeps and shows on this computer: its log, its restarts of the past hour and
+// the HALT file in the engine's data folder, the London day and sessions it watches in, and the
+// notification of a restart.
+import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { localTime } from '../market/indicators.ts';
@@ -21,11 +22,31 @@ export function inEngineSession(at: number): boolean {
 }
 
 export function watchdogFiles(dataDir: string) {
+  const restartsPath = join(dataDir, 'watchdog-restarts.json');
   return {
     logPath: join(dataDir, 'watchdog.log'),
     haltPath: join(dataDir, 'HALT'),
     // The desktop app's HALT pressed and not yet confirmed by an engine, kept across closing the app.
     haltOwedPath: join(dataDir, 'desktop-halt-owed'),
+    restartsPath,
+    // The watchdog's restarts are kept as times on the wall clock, the only clock that outlasts a
+    // process, and answered as milliseconds before now. A time after now, left by a clock set back since,
+    // counts as now, so a restart is never counted as older than it can be.
+    keptRestarts(now = Date.now()): number[] {
+      let text: string;
+      try {
+        text = readFileSync(restartsPath, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      }
+      const times: unknown = JSON.parse(text);
+      if (!Array.isArray(times) || !times.every(time => typeof time === 'string' && !Number.isNaN(Date.parse(time)))) throw new Error(`${restartsPath} does not hold a list of times`);
+      return times.map(time => Math.max(0, now - Date.parse(time)));
+    },
+    keepRestarts(ago: number[], now = Date.now()): void {
+      writeFileSync(restartsPath, `${JSON.stringify(ago.map(age => new Date(now - age).toISOString()))}\n`);
+    },
     // The engine makes its data folder; a line from before it has is not kept, so a refused start leaves no folder behind.
     log(line: string): void {
       try {

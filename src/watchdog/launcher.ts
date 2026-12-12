@@ -109,6 +109,10 @@ export function createLauncher(options: LauncherOptions) {
     halt(reason) {
       files?.halt(reason);
     },
+    keptRestarts: () => files?.keptRestarts() ?? [],
+    keepRestarts(ago) {
+      files?.keepRestarts(ago);
+    },
     gone(code) {
       options.onGone(code);
     },

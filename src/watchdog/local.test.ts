@@ -1,6 +1,6 @@
 // Intent: the approved plan's engine watchdog keeps its log in the engine's data folder and switches that
-// engine's HALT on there; it watches during the engine's sessions and only on the London day a person
-// started the engine.
+// engine's HALT on there; it keeps its restarts of the past hour there, since the limit of three an hour is
+// the engine's; it watches during the engine's sessions and only on the London day a person started the engine.
 import { strict as assert } from 'node:assert';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -44,6 +44,22 @@ test('a HALT path that is a link to nothing is refused, since the engine reads i
   const root = scratch(t);
   symlinkSync(join(root, 'moved-away'), join(root, 'HALT'));
   assert.throws(() => watchdogFiles(root).halt('three restarts within an hour'), /HALT is a link to nothing/);
+});
+
+test('the restarts kept in the data folder are read back by their age, a time after now counts as now, and a record that is not a list of times is refused', t => {
+  const root = scratch(t);
+  const files = watchdogFiles(root);
+  assert.deepEqual(files.keptRestarts(), []);
+  const now = Date.parse('2026-12-07T14:45:00.000Z');
+  files.keepRestarts([1_500_000, 120_000], now);
+  assert.equal(readFileSync(join(root, 'watchdog-restarts.json'), 'utf8'), '["2026-12-07T14:20:00.000Z","2026-12-07T14:43:00.000Z"]\n');
+  assert.deepEqual(files.keptRestarts(now + 60_000), [1_560_000, 180_000]);
+  // A clock set back by 10 minutes since the second was kept.
+  assert.deepEqual(files.keptRestarts(now - 600_000), [900_000, 0]);
+  writeFileSync(join(root, 'watchdog-restarts.json'), '["2026-12-07T14:20:00.000Z","2026-12-');
+  assert.throws(() => files.keptRestarts(now), SyntaxError);
+  writeFileSync(join(root, 'watchdog-restarts.json'), '{"restarts":2}\n');
+  assert.throws(() => files.keptRestarts(now), /watchdog-restarts\.json does not hold a list of times/);
 });
 
 test('the London day turns at London midnight, in summer time too', () => {

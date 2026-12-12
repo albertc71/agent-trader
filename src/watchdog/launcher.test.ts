@@ -1,12 +1,13 @@
 // Intent: the approved plan's engine watchdog, checked on a stand-in engine that hangs, crashes and
 // crash-loops - restarted on its own data folder and port after 2 minutes without a heartbeat, HALT on
-// before the third restart within an hour, never started again once stopped on purpose, on a day nobody
-// started it, or after a start that failed. Real child processes; only the clocks are stand-ins.
+// before the third restart within an hour, counted across npm start runs on that folder, never started
+// again once stopped on purpose, on a day nobody started it, or after a start that failed. Real child
+// processes; only the monotonic clocks are stand-ins.
 import { strict as assert } from 'node:assert';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { ChildProcess } from 'node:child_process';
@@ -16,9 +17,9 @@ const program = fileURLToPath(new URL('./stand-in.ts', import.meta.url));
 // Monday 7 December 2026, 14:45 in London, inside the London and New York sessions.
 const READY_AT = Date.parse('2026-12-07T14:45:00.000Z');
 
-function setup(t: { after(fn: () => Promise<void>): void }, tail: string[] = ['--port', '0']) {
-  const root = mkdtempSync(join(tmpdir(), 'agent-trader-launcher-'));
-  const data = join(root, 'data');
+// data: the folder of an earlier npm start, for one run again on it.
+function setup(t: { after(fn: () => Promise<void>): void }, tail: string[] = ['--port', '0'], data = join(mkdtempSync(join(tmpdir(), 'agent-trader-launcher-')), 'data')) {
+  const root = dirname(data);
   let now = 0;
   const notices: { title: string; body: string }[] = [];
   const lines: string[] = [];
@@ -162,6 +163,35 @@ test('an engine that crash-loops is restarted three times, HALT on before the th
   s.advance(600_000);
   await s.launcher.check();
   assert.equal(s.starts().length, 4);
+});
+
+test('npm start run again on the same data folder counts the restarts of the past hour: after two, its first is the third, with HALT on', async t => {
+  const first = setup(t);
+  let engine = first.launcher.start().child;
+  await first.ready(engine);
+  for (let restart = 1; restart <= 2; restart++) {
+    engine.send({ do: 'crash' });
+    await exitOf(engine);
+    first.advance(120_000);
+    await first.launcher.check();
+    engine = first.child();
+    await first.ready(engine);
+  }
+  first.launcher.signal();
+  assert.equal(await first.goneCode, 0);
+
+  const again = setup(t, ['--port', '0'], first.data);
+  engine = again.launcher.start().child;
+  await again.ready(engine);
+  engine.send({ do: 'crash' });
+  await exitOf(engine);
+  again.advance(120_000);
+  await again.launcher.check();
+  await again.ready(again.child());
+  assert.deepEqual(again.starts().map(start => start.halt), [false, false, false, false, true]);
+  assert.equal(again.notices.length, 1);
+  assert.match(again.notices[0].body, /Restart 3 of 3 within an hour: HALT is now on/);
+  assert.match(readFileSync(join(again.data, 'HALT'), 'utf8'), /restarted this engine 3 times within an hour/);
 });
 
 test('a person\'s stop lets the engine stop in its own time, and nothing starts after it', async t => {

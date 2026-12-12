@@ -98,6 +98,8 @@ const requests = createRequests({
     inSession: inEngineSession,
     log: watchdogLog,
     halt: (reason) => watchdogStore.halt(reason),
+    keptRestarts: () => watchdogStore.keptRestarts(),
+    keepRestarts: (ago) => watchdogStore.keepRestarts(ago),
     alert(label, restart, halted) {
       // Windows shows a notification only for an app id a Start menu shortcut registers. The installer
       // registers the packaged app's; run from the repository, the app has none, so its notification is

@@ -63,6 +63,8 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
     }
   }
   readSaved();
+  // Every answer while the engine waits on that read says why, until Try again finds it readable.
+  const unreadAnswer = (): Answer => ({ ok: false, message: `agent-trader cannot read ${options.haltOwedPath} (${unread}), where a HALT pressed before it last closed is saved, so the engine is not started. Try again once it can be read.` });
 
   // Why the HALT owed now could not be saved for the next time the app opens; each answer that keeps it says so.
   let unsaved: string | null = null;
@@ -173,18 +175,23 @@ export function createRequests(options: { fork: (halt: boolean) => EngineProcess
         if (unread !== null) readSaved();
         if (unread !== null && !haltOwed) {
           opened = true;
-          return Promise.resolve({ ok: false, message: `agent-trader cannot read ${options.haltOwedPath} (${unread}), where a HALT pressed before it last closed is saved, so the engine is not started. Try again once it can be read.` });
+          return Promise.resolve(unreadAnswer());
         }
         worker = watchdog.start().child;
         // A newly started engine is already the restart asked for.
         if (name === "trader.restart") asked = "trader.state";
       } else if (worker && name === "trader.restart") watchdog.restartedByPerson();
       opened = true;
-      if (!worker) return Promise.resolve({ ok: false, message: "The agent-trader engine is stopped. Try again starts it." });
+      if (!worker) return Promise.resolve(unread !== null && !haltOwed ? unreadAnswer() : { ok: false, message: "The agent-trader engine is stopped. Try again starts it." });
       const id = nextId++;
       const answer = new Promise<Answer>((resolve) => pending.set(id, resolve));
       if (name === "trader.halt") halts.add(id);
       worker.postMessage({ id, name: asked, input });
+      // A HALT that could not be saved is said at once, since a frozen engine answers only once it is
+      // gone, when the window may be closed; the engine still gets it, and the next one starts with it.
+      if (name === "trader.halt" && unsaved !== null) {
+        return Promise.resolve({ ok: false, message: `HALT is sent to the engine. ${keptFor("if this engine ends before it has it on, the next one starts with it on")} The panel shows HALT on once the engine has it.` });
+      }
       return answer;
     },
     // Killing the engine mid-order could leave an intent half recorded, so a quit asks a running engine

@@ -1,7 +1,8 @@
 // Intent: the approved plan's engine watchdog - a heartbeat checked every 30 seconds during the engine's
 // sessions; missing for 2 minutes, the engine is force-stopped and started again with a notification;
 // three restarts within an hour switch HALT on and stop the restarts; it never starts an engine nobody
-// started that London day, and stops when the engine is stopped on purpose.
+// started that London day, and stops when the engine is stopped on purpose. The three an hour are the
+// engine's, counted across npm start runs and desktop app openings on its data folder.
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createWatchdog, type EngineHandle } from './supervisor.ts';
@@ -24,12 +25,15 @@ type Call =
   | { kind: 'gone'; code: number | null }
   | { kind: 'log'; line: string };
 
-type HostFailure = 'halt' | 'alert' | 'launch';
+type HostFailure = 'halt' | 'alert' | 'launch' | 'read-kept' | 'keep';
+// The restart record in an engine's data folder, as times on the wall clock.
+interface KeptRestarts { times: number[] }
 
 // The real supervisor with stand-in engines and clocks. The engine's clock runs with the monotonic one
-// from base, as a live engine's does; the London day and sessions are the hosts' own. Each host step
-// named in throwing throws, as a full disk, a missing notifier or a refused process start does.
-function harness(base: number, killMode: KillMode, throwing: HostFailure[] = []) {
+// from base, as a live engine's and the wall clock do; the London day and sessions are the hosts' own.
+// Each host step named in throwing throws, as a full disk, a missing notifier or a refused process start
+// does. kept is the data folder's restart record, shared by a launcher opened again on that folder.
+function harness(base: number, killMode: KillMode, throwing: HostFailure[] = [], kept: KeptRestarts = { times: [] }) {
   let mono = 0;
   let nextId = 1;
   let byPerson = false;
@@ -68,6 +72,14 @@ function harness(base: number, killMode: KillMode, throwing: HostFailure[] = [])
       calls.push({ kind: 'halt', reason });
     },
     gone: code => calls.push({ kind: 'gone', code }),
+    keptRestarts: () => {
+      if (throwing.includes('read-kept')) throw new Error('EIO: i/o error, read');
+      return kept.times.map(time => base + mono - time);
+    },
+    keepRestarts: ago => {
+      if (throwing.includes('keep')) throw new Error('ENOSPC: no space left on device');
+      kept.times = ago.map(age => base + mono - age);
+    },
   });
   function exit(engine: StandIn, code: number | null) {
     engine.alive = false;
@@ -328,6 +340,60 @@ test('after three restarts within an hour, an engine a person started again that
   h.watchdog.ready(h.start(), h.wall());
   assert.equal(h.engines.length, 6);
   assert.equal(h.watchdog.phase, 'watching');
+});
+
+test('npm start or the desktop app opened again on the same data folder counts the restarts kept from the past hour: after two, its first is the third, with HALT on, and an hour on they no longer count', async () => {
+  const kept: KeptRestarts = { times: [] };
+  const first = harness(IN_SESSION, 'instant', [], kept);
+  first.watchdog.ready(first.start(), first.wall());
+  for (let gap = 0; gap < 2; gap++) {
+    first.advance(120_000);
+    await first.watchdog.check();
+    first.watchdog.ready(first.current()!, first.wall());
+  }
+  first.watchdog.stop();
+  first.exit(first.current()!, 0);
+
+  const again = harness(first.wall() + 60_000, 'instant', [], kept);
+  again.watchdog.ready(again.start(), again.wall());
+  again.exit(again.current()!, 1);
+  again.advance(120_000);
+  await again.watchdog.check();
+  assert.deepEqual(again.calls.filter(call => call.kind === 'alert'), [{ kind: 'alert', restart: 3, halted: true }]);
+  assert.equal(again.calls.filter(call => call.kind === 'halt').length, 1);
+  assert.equal(again.watchdog.phase, 'halted');
+
+  // From 15:52 London, an hour after the third restart at 14:52.
+  const later = harness(again.wall() + 3_600_000, 'instant', [], kept);
+  later.watchdog.ready(later.start(), later.wall());
+  later.advance(120_000);
+  await later.watchdog.check();
+  assert.deepEqual(later.calls.filter(call => call.kind === 'alert'), [{ kind: 'alert', restart: 1, halted: false }]);
+});
+
+test('a restart record that cannot be read is taken as three restarts this hour: the watchdog starts the engine no more that hour, and a person\'s start still goes ahead', async () => {
+  const h = harness(IN_SESSION, 'instant', ['read-kept']);
+  h.watchdog.ready(h.start(), h.wall());
+  h.exit(h.current()!, 1);
+  h.advance(120_000);
+  await h.watchdog.check();
+  assert.equal(h.engines.length, 1);
+  assert.equal(h.watchdog.phase, 'halted');
+  assert.deepEqual(h.calls.at(-1), { kind: 'gone', code: null });
+  assert.ok(h.calls.some(call => call.kind === 'log' && call.line === 'The watchdog\'s record of its restarts in the past hour cannot be read (EIO: i/o error, read), so it takes that hour to hold 3 and does not start this engine again for an hour; only a person\'s start does.'));
+  h.watchdog.ready(h.start(), h.wall());
+  assert.equal(h.engines.length, 2);
+  assert.equal(h.watchdog.phase, 'watching');
+});
+
+test('a restart that cannot be kept in the record still goes ahead, and the log says a launcher opened again does not count it', async () => {
+  const h = harness(IN_SESSION, 'instant', ['keep']);
+  h.watchdog.ready(h.start(), h.wall());
+  h.advance(120_000);
+  await h.watchdog.check();
+  assert.equal(h.engines.length, 2);
+  assert.equal(h.watchdog.phase, 'watching');
+  assert.ok(h.calls.some(call => call.kind === 'log' && call.line === 'This restart could not be kept in the watchdog\'s record (ENOSPC: no space left on device), so a watch begun after npm start or the desktop app is opened again does not count it.'));
 });
 
 test('an engine whose force-stop ends after the last session closes is not started until a session opens that day, which is none', async () => {

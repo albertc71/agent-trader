@@ -29,6 +29,11 @@ export interface WatchdogHost<E extends EngineHandle> {
   // Switches HALT on in the engine's data folder, where every engine started on that folder reads it;
   // throws when it cannot.
   halt(reason: string): void;
+  // The watchdog's own launches of this engine within the past hour, kept in its data folder so that a
+  // watch begun after npm start or the desktop app is opened again counts them, each as milliseconds
+  // before now; reading throws when the record is there but cannot be read, keeping when it cannot be written.
+  keptRestarts(): number[];
+  keepRestarts(ago: number[]): void;
   // The engine has exited and no restart will follow.
   gone(code: number | null): void;
 }
@@ -59,8 +64,11 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
   let lastAtMono = 0;
   // The watchdog's own launches within the past hour, on the monotonic clock. A person's start or
   // Restart engine adds none and clears none: the limit is the engine's, not one watch's, so after three
-  // the watchdog starts it no more that hour even when a person has started it since.
+  // the watchdog starts it no more that hour even when a person has started it since, here or in an
+  // earlier npm start or desktop app on its data folder. That record is read at the first watch, when
+  // npm start's launcher first knows the data folder; no launch comes before it.
   let restarts: number[] = [];
+  let keptRead = false;
   let waitLogged = false;
   // Whether the host has been told that this engine is gone for good; a launch clears it.
   let goneTold = false;
@@ -151,6 +159,16 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
       phase = 'watching';
       day = host.londonDay(at - (host.monotonic() - startedMono));
       host.log(`Watching the engine a person started on ${day}: it is started again when its heartbeat is missing for ${seconds(MISSING_AFTER_MS)} s during its sessions that day.`);
+      if (keptRead) return;
+      keptRead = true;
+      const now = host.monotonic();
+      try {
+        restarts = host.keptRestarts().map(ago => now - ago);
+      } catch (error) {
+        // An unknown count could already be three, so the hour is taken as full.
+        restarts = Array<number>(RESTART_LIMIT).fill(now);
+        host.log(`The watchdog's record of its restarts in the past hour cannot be read (${why(error)}), so it takes that hour to hold ${RESTART_LIMIT} and does not start this engine again for an hour; only a person's start does.`);
+      }
     },
 
     beat(from: E, at: number): void {
@@ -258,6 +276,11 @@ export function createWatchdog<E extends EngineHandle>(host: WatchdogHost<E>) {
         return;
       }
       restarts.push(launchAt);
+      try {
+        host.keepRestarts(restarts.map(t => launchAt - t));
+      } catch (error) {
+        host.log(`This restart could not be kept in the watchdog's record (${why(error)}), so a watch begun after npm start or the desktop app is opened again does not count it.`);
+      }
       phase = last ? 'halted' : 'watching';
       host.log(last
         ? `Started the engine again with HALT on: ${count} restarts within an hour, so the watchdog starts it no more.`
