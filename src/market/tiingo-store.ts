@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../sqlite.ts';
 import type { StoredCandle } from './store.ts';
 import type { TiingoBars, TiingoNews, TiingoPrice } from './tiingo.ts';
 import type { openFeedCopyRegistry } from './feed-copy-registry.ts';
@@ -18,6 +19,7 @@ export function openTiingoStore(path: ':memory:') {
 
 function openStore(path: string) {
   const db = new DatabaseSync(path);
+  cacheStatements(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS bars (
       symbol TEXT NOT NULL, interval TEXT NOT NULL, at TEXT NOT NULL,

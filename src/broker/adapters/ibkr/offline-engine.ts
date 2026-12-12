@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../../../sqlite.ts';
 import { createDisabledIbkrBroker } from './disabled-broker.ts';
 import { isFreshIbkrAsk } from './quote-freshness.ts';
 import type { IbkrAsk } from './quote-freshness.ts';
@@ -8,6 +9,7 @@ import type { RecordedReadInput } from './recorded-runtime.ts';
 export function createOfflineIbkrEngine(input: RecordedReadInput) {
   const account = createRecordedReadOnly(input).readAccount();
   const db = new DatabaseSync(':memory:');
+  cacheStatements(db);
   try {
     db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment = 'ibkr-recorded'))");
     db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run('ibkr-recorded');

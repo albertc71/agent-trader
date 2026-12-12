@@ -2,6 +2,7 @@
 // approvals of the first real orders, buys and closes alike, eToro's measured costs for each buy asked about, and when a
 // person last cleared the rejection streak. Nothing here leaves the data folder.
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../sqlite.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { InstrumentKey } from '../broker/adapter.ts';
 
@@ -90,6 +91,7 @@ const targetWhere = (target: ApprovalTarget): [string, (string | number)[]] => t
 
 export function openRealStore(path: string) {
   const db = new DatabaseSync(path);
+  cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   db.exec(SCHEMA);
   // A store made before buys named their decision gains the column; its older requests name none,

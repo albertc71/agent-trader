@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
 import type { InstrumentKey } from '../broker/adapter.ts';
 
@@ -86,6 +87,7 @@ export class UnreadableStateError extends Error {}
 
 export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
   const db = new DatabaseSync(path);
+  cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000;');
   initializeLegacyStore(db, path, SCHEMA, owner);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');

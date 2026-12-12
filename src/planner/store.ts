@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
 import { londonDate } from '../risk/store.ts';
 import { TIINGO_PRODUCTS } from '../market/clearance.ts';
@@ -37,6 +38,7 @@ export interface EscalationAdmission {
 
 export function openPlannerStore(path: string, receipts?: ReturnType<typeof openFeedPlanReceipts>, legacyGeneration?: string | null) {
   const db = new DatabaseSync(path);
+  cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000;');
   initializeLegacyStore(db, path, SCHEMA);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');

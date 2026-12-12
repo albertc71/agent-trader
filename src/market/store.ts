@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
 import { createHash } from 'node:crypto';
 import type { Candle, CandleInterval, Rate } from '../broker/adapter.ts';
@@ -287,6 +288,7 @@ const INTERVAL_MS: Record<CandleInterval, number> = {
 
 export function openMarketStore(path: string) {
   const db = new DatabaseSync(path);
+  cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   initializeLegacyStore(db, path, SCHEMA);
   db.exec('PRAGMA journal_mode = WAL;');
