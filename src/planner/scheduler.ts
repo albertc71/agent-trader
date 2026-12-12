@@ -16,7 +16,6 @@ export interface LondonClock {
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 export function londonClock(at: Date, timeZone = 'Europe/London'): LondonClock {
-  // Use localTime so planning and market reads share one Intl.DateTimeFormat per zone.
   const { date, minute } = localTime(at, timeZone);
   return { day: date, weekday: weekdays[new Date(date).getUTCDay()], minutesSinceMidnight: minute };
 }
