@@ -57,7 +57,8 @@ export function Section({ title, description, action, children, testId }: { titl
 const all: Filter = { stock: "", kind: "" }
 const prose = new Set(["Thesis", "Entry", "Headline", "Summary", "Detail", "Why", "Limit", "Gate"])
 
-function FilterSelect({ label, value, values, words, onChange }: {
+function FilterSelect({ label, allLabel, value, values, words, onChange }: {
+  allLabel: string
   label: string
   value: string
   values: (string | null)[]
@@ -67,13 +68,13 @@ function FilterSelect({ label, value, values, words, onChange }: {
   const options = new Set([...values, value].filter((v): v is string => !!v))
   return (
     <NativeSelect size="sm" aria-label={label} value={value} title={value || undefined} onChange={event => onChange(event.target.value)}>
-      <NativeSelectOption value="">{words ? "All kinds" : "All stocks"}</NativeSelectOption>
+      <NativeSelectOption value="">{allLabel}</NativeSelectOption>
       {[...options].sort().map(option => <NativeSelectOption key={option} value={option} title={option}>{words?.[option] ?? option}</NativeSelectOption>)}
     </NativeSelect>
   )
 }
 
-export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind, kinds }: {
+export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind, kinds, kindLabel = "kind" }: {
   label: string
   columns: string[]
   rows: Row[]
@@ -82,6 +83,7 @@ export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind
   stock?: (row: Row) => string | null
   kind?: (row: Row) => string
   kinds?: Record<string, string>
+  kindLabel?: "kind" | "rating"
 }) {
   const [filter, setFilter] = React.useState(all)
   const filtered = filter.stock || filter.kind
@@ -92,8 +94,8 @@ export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind
     <>
       {stock && (rows.length > 0 || filtered) ? (
         <div className="mb-2 flex flex-wrap items-center gap-2">
-          <FilterSelect label={`${label} stock`} values={rows.map(stock)} value={filter.stock} onChange={stock => setFilter({ ...filter, stock })} />
-          {kind && <FilterSelect label={`${label} kind`} values={rows.map(kind)} words={kinds} value={filter.kind} onChange={kind => setFilter({ ...filter, kind })} />}
+          <FilterSelect label={`${label} stock`} allLabel="All stocks" values={rows.map(stock)} value={filter.stock} onChange={stock => setFilter({ ...filter, stock })} />
+          {kind && <FilterSelect label={`${label} ${kindLabel}`} allLabel={`All ${kindLabel}s`} values={rows.map(kind)} words={kinds} value={filter.kind} onChange={kind => setFilter({ ...filter, kind })} />}
           {filtered && <Button size="sm" variant="outline" onClick={() => setFilter(all)}>Clear filters</Button>}
         </div>
       ) : null}

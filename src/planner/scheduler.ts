@@ -53,12 +53,12 @@ const WEEK_MS = 7 * 86_400_000;
 const windows = new Map<string, { week: number; starts: number[] }>();
 
 // Only clock times can be shared by catch-up checks and the dashboard. A plan may be saved between reads.
-function windowStarts(timeZone: string, startMinute: number, ms: number): number[] {
-  const key = `${timeZone} ${startMinute}`;
+function windowStarts(timeZone: string, startMinute: number, ms: number, daily = false): number[] {
+  const key = `${timeZone} ${startMinute} ${daily}`;
   const week = Math.floor(ms / WEEK_MS) * WEEK_MS;
   const cached = windows.get(key);
   if (cached?.week === week) return cached.starts;
-  const cron = parseCron(`${startMinute % 60} ${Math.floor(startMinute / 60)} * * 1-5`);
+  const cron = parseCron(`${startMinute % 60} ${Math.floor(startMinute / 60)} * * ${daily ? '*' : '1-5'}`);
   const starts = fireTimes(cron, timeZone, week - START_LOOKBACK_MS, week + 2 * WEEK_MS);
   windows.set(key, { week, starts });
   return starts;
@@ -95,29 +95,46 @@ export interface DueScheduledPlan {
 
 const markets = [['UK', 'uk'], ['US', 'us']] as const;
 
+type DecisionAhead = (market: 'uk' | 'us', sessionDay: string, at: Date) => boolean;
+
 export function nextScheduledPlan(
   store: Pick<PlannerStore, 'hasScheduledPlan'>,
   config: PlannerConfig,
-  after: Date,
-  usOnly = false,
-): { market: 'uk' | 'us'; at: string } {
+  now: Date,
+  { decisionAhead, feed, ready }: {
+    decisionAhead?: DecisionAhead;
+    feed?: (at: Date) => 'window' | 'catch-up' | null;
+    ready?: (market: 'uk' | 'us', catchUp: boolean, at: Date) => boolean;
+  } = {},
+): { market: 'uk' | 'us'; at: string | null } {
+  if (feed) {
+    const state = feed(now);
+    if (state && (!ready || ready('us', state === 'catch-up', now))) return { market: 'us', at: null };
+  } else {
+    const due = scheduledPlansDue(store, config, now, decisionAhead).find(p => !ready || ready(p.market, p.catchUp, now));
+    if (due) return { market: due.market, at: null };
+  }
+
   const { schedule } = config;
-  for (let from = after.getTime(); ; from += WEEK_MS) {
-    let next: { market: 'uk' | 'us'; ms: number } | undefined;
+  for (let from = now.getTime(); ; from += WEEK_MS) {
+    // A window can straddle a change of saved-plan date or, on the licensed feed, of exchange date.
+    const candidates = new Set(windowStarts('Europe/London', 0, from, true));
+    if (feed) for (const ms of windowStarts('America/New_York', 0, from, true)) candidates.add(ms);
     for (const [market, key] of markets) {
-      if (usOnly && key === 'uk') continue;
+      if (feed && key === 'uk') continue;
       const minute = parseMinutes(key === 'uk' ? schedule.ukTime : schedule.usTime);
-      for (const ms of windowStarts(zoneFor(schedule, market), minute, from)) {
-        if (ms <= from) continue;
-        if (ms > from + WEEK_MS || (next && ms >= next.ms)) break;
-        const day = londonDate(new Date(ms));
-        if (tradingHours(market, day) && !store.hasScheduledPlan(day, key)) {
-          next = { market: key, ms };
-          break;
-        }
+      for (const ms of windowStarts(zoneFor(schedule, market), minute, from, !!feed)) candidates.add(ms);
+    }
+    for (const ms of [...candidates].sort((a, b) => a - b)) {
+      if (ms <= from || ms > from + WEEK_MS) continue;
+      const at = new Date(ms);
+      if (feed) {
+        if (feed(at) === 'window') return { market: 'us', at: at.toISOString() };
+      } else {
+        const due = scheduledPlansDue(store, config, at).find(plan => !plan.catchUp);
+        if (due) return { market: due.market, at: at.toISOString() };
       }
     }
-    if (next) return { market: next.market, at: new Date(next.ms).toISOString() };
   }
 }
 
@@ -127,10 +144,10 @@ export function nextScheduledPlan(
 // window's start until the session has only the margin left. `decisionAhead` lets a cron decision
 // schedule hold a catch-up back once no decision is left to use the plan.
 export function scheduledPlansDue(
-  store: PlannerStore,
+  store: Pick<PlannerStore, 'hasScheduledPlan'>,
   config: PlannerConfig,
   at: Date,
-  decisionAhead?: (market: 'uk' | 'us', sessionDay: string, at: Date) => boolean,
+  decisionAhead?: DecisionAhead,
 ): DueScheduledPlan[] {
   const due: DueScheduledPlan[] = [];
   // Plans are saved and read under the London date, whatever zone the window is set in, so the plan
@@ -167,7 +184,7 @@ export function planEntry(
   market: 'uk' | 'us',
   sessionDay: string,
   at: Date,
-  decisionAhead?: (market: 'uk' | 'us', sessionDay: string, at: Date) => boolean,
+  decisionAhead?: DecisionAhead,
 ): PlanEntry | null {
   const upper = market === 'uk' ? 'UK' : 'US';
   if (inPlanningWindow(config.schedule, upper, at)) return { catchUp: false };
@@ -176,7 +193,7 @@ export function planEntry(
   return started !== null && (!decisionAhead || decisionAhead(market, sessionDay, at)) ? { catchUp: true, windowStart: new Date(started) } : null;
 }
 
-export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, at: Date, decisionAhead?: (market: 'uk' | 'us', sessionDay: string, at: Date) => boolean): ('uk' | 'us')[] {
+export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, at: Date, decisionAhead?: DecisionAhead): ('uk' | 'us')[] {
   return scheduledPlansDue(store, config, at, decisionAhead).map(plan => plan.market);
 }
 

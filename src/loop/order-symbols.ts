@@ -1,5 +1,5 @@
 import type { InstrumentKey } from '../broker/adapter.ts';
-import { intentInstrument, type FillRow, type Intent } from '../orders/journal.ts';
+import { intentInstrument, type FillRow, type Intent, type Journal } from '../orders/journal.ts';
 
 type Position = { positionId: number; instrument: InstrumentKey | null; symbol: string };
 
@@ -19,6 +19,7 @@ function subject(intent: Intent) {
 
 export function nameOrders(
   recent: Intent[], unresolved: Intent[], fills: FillRow[], positions: Position[], instruments: Map<InstrumentKey, string>,
+  journal: Pick<Journal, 'savedSymbol'>,
 ) {
   const byPosition = new Map<number, string>();
   const byOrder = new Map<number, string>();
@@ -28,7 +29,6 @@ export function nameOrders(
     const symbol = stock(row.symbol);
     if (symbol && row.instrument) instruments.set(row.instrument, symbol);
   }
-  // Edits name only a position, even when the position has since closed.
   for (const row of sources) {
     const symbol = stock(row.symbol) ?? (row.instrument && instruments.get(row.instrument));
     if (!symbol) continue;
@@ -39,9 +39,13 @@ export function nameOrders(
   function resolve(row: ReturnType<typeof subject>) {
     return stock(row.symbol) ?? (row.instrument && instruments.get(row.instrument))
       ?? (row.positionId !== null ? byPosition.get(row.positionId) : null)
-      ?? (row.orderId !== null ? byOrder.get(row.orderId) : null) ?? null;
+      ?? (row.orderId !== null ? byOrder.get(row.orderId) : null)
+      ?? stock(journal.savedSymbol(row.positionId, row.instrument));
   }
-  const named = (intent: Intent) => ({ ...intent, symbol: resolve(subject(intent)) });
+  function named(intent: Intent) {
+    const target = subject(intent);
+    return { ...intent, symbol: resolve(target), orderId: intent.kind === 'cancel' ? target.orderId : intent.orderId };
+  }
   return {
     recentIntents: recent.map(named),
     unresolved: unresolved.map(named),

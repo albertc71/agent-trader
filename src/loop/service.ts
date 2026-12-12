@@ -10,7 +10,7 @@ import { evaluateNewsPolicy } from '../jev/policy.ts';
 import { createPoller } from '../market/poller.ts';
 import { ageBucket, ageMinutes } from '../market/buckets.ts';
 import { inRegularHours, noteOrderState, sessionState } from '../market/sessions.ts';
-import { feedPlanningState } from '../market/feed-plan-schedule.ts';
+import { feedPlanningState, scheduledFeedState } from '../market/feed-plan-schedule.ts';
 import { isRestoredFeedPlan } from '../market/feed-plan-receipts.ts';
 import { buildSnapshot } from '../market/snapshot.ts';
 import type { Snapshot } from '../market/snapshot.ts';
@@ -217,6 +217,9 @@ export function createTradingService(options: TradingServiceOptions) {
     schedule = { mode: 'every-check' } as DecisionSchedule,
   } = options;
   const cron = scheduleCron(schedule);
+  const aheadFor = schedule.mode === 'cron' && cron
+    ? (market: 'uk' | 'us', sessionDay: string, when: Date) => decisionAhead(schedule, cron, market === 'uk' ? 'UK' : 'US', sessionDay, when)
+    : undefined;
 
   // The engine sizes limit orders that fill now or never and attaches stops to each buy; a venue
   // that cannot take them is refused before anything is read or sent.
@@ -523,6 +526,19 @@ export function createTradingService(options: TradingServiceOptions) {
     // closes on; the risk engine refuses an equity of zero or below, which would stop the tick and
     // its forced closes with it.
     return Math.max(1, real.limits.maxOpenCents + realized + open);
+  }
+
+  function readyForPlan(market: 'uk' | 'us', catchUp: boolean, at: Date) {
+    if (plannerInFlight.has(market)) return false;
+    if (catchUp) return at.getTime() - scheduledEndedMs[market] >= CATCH_UP_RETRY_MS;
+    return options.feedPolicy?.source !== 'tiingo' || at.getTime() - feedPlanAttemptMs >= CATCH_UP_RETRY_MS;
+  }
+
+  function feedDue(at: Date) {
+    const history = options.feedHistory ?? options.feedPlanning;
+    return history ? scheduledFeedState(plannerConfig, at, history.plans, options.feedPolicy?.generation,
+      stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol),
+      aheadFor && (() => aheadFor('us', londonDate(at), at))) : null;
   }
 
   // entryOf, when given, is read again on the clock the planner starts at: building its snapshots takes
@@ -1300,16 +1316,9 @@ export function createTradingService(options: TradingServiceOptions) {
         if (!feedBlocked) {
           // Admission reads the clock again: the tick's own moment was taken before broker and exit work.
           const admittedAt = nowDate();
-          const aheadFor = schedule.mode === 'cron' && cron
-            ? (market: 'uk' | 'us', sessionDay: string, when: Date) => decisionAhead(schedule, cron, market === 'uk' ? 'UK' : 'US', sessionDay, when)
-            : undefined;
           for (const due of pausedFor ? [] : scheduledPlansDue(plannerStore, plannerConfig, admittedAt, aheadFor)) {
             const { market } = due;
-            if (plannerInFlight.has(market)) continue;
-            if (due.catchUp) {
-              // A catch-up run that saves nothing (Jev fallback off) is not tried again for five minutes after it ends.
-              if (admittedAt.getTime() - scheduledEndedMs[market] < CATCH_UP_RETRY_MS) continue;
-            }
+            if (!readyForPlan(market, due.catchUp, admittedAt)) continue;
             // Preserve the admitted London date even if planning crosses midnight.
             schedulePlanForMarket(market, 'scheduled', londonDate(admittedAt), when => {
               const entry = planEntry(plannerConfig, market, londonDate(admittedAt), when, aheadFor);
@@ -1373,21 +1382,11 @@ export function createTradingService(options: TradingServiceOptions) {
         if (feedBlocked && options.feedPlanning && !plannerInFlight.has('us') && !(aiPauseReason() ?? null)) {
           const admittedAt = nowDate();
           const admittedDay = londonDate(admittedAt);
-          const scheduledFeedPlan = feedHistory && options.feedPolicy?.generation
-            ? feedHistory.plans.latestFeedPlanEntry(admittedDay, options.feedPolicy.generation, stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol), admittedAt.toISOString(), 'scheduled') : null;
-          const feedAhead = schedule.mode === 'cron' && cron ? (when: Date) => () => decisionAhead(schedule, cron, 'US', admittedDay, when) : undefined;
-          const feedState = scheduledFeedPlan ? null : feedPlanningState(plannerConfig, admittedAt, feedAhead?.(admittedAt));
-          // A plan inside its window is retried five minutes after the last start; a catch-up, five minutes
-          // after the last run ended.
-          if (feedState === 'window' && admittedAt.getTime() - feedPlanAttemptMs >= CATCH_UP_RETRY_MS) {
-            feedPlanAttemptMs = admittedAt.getTime();
+          const feedState = feedDue(admittedAt);
+          if (feedState && readyForPlan('us', feedState === 'catch-up', admittedAt)) {
+            if (feedState === 'window') feedPlanAttemptMs = admittedAt.getTime();
             schedulePlanForMarket('us', 'scheduled', admittedDay, when => {
-              const state = feedPlanningState(plannerConfig, when, feedAhead?.(when));
-              return state && { catchUp: state === 'catch-up', missed: planningTime(plannerConfig.schedule, 'US') };
-            });
-          } else if (feedState === 'catch-up' && admittedAt.getTime() - scheduledEndedMs.us >= CATCH_UP_RETRY_MS) {
-            schedulePlanForMarket('us', 'scheduled', admittedDay, when => {
-              const state = feedPlanningState(plannerConfig, when, feedAhead?.(when));
+              const state = feedPlanningState(plannerConfig, when, aheadFor && (() => aheadFor('us', admittedDay, when)));
               return state && { catchUp: state === 'catch-up', missed: planningTime(plannerConfig.schedule, 'US') };
             });
           }
@@ -1646,8 +1645,13 @@ export function createTradingService(options: TradingServiceOptions) {
     return view;
   }
 
+  function chartData() {
+    return { fills: journal.fills(40), chartScreens: options.feedPolicy?.source === 'tiingo' ? [] : jevStore.recentChartScreens(40) };
+  }
+
   function getState(): DashboardState {
     const now = nowDate();
+    const { fills, chartScreens } = chartData();
     const today = londonDate(now);
     const loss = riskStore.lossState();
     const killSwitch = riskEngine.killSwitch();
@@ -1694,7 +1698,7 @@ export function createTradingService(options: TradingServiceOptions) {
       aiPausedFor: paused,
       markets: { uk: inRegularHours('UK', at), us: inRegularHours('US', at) },
       plans: {
-        next: !paused && plans ? nextScheduledPlan(plans, plannerConfig, now, licensed) : null,
+        next: !paused && plans ? nextScheduledPlan(plans, plannerConfig, now, { decisionAhead: aheadFor, feed: licensed ? feedDue : undefined, ready: readyForPlan }) : null,
         today,
         times: { uk: planningTime(plannerConfig.schedule, 'UK'), us: planningTime(plannerConfig.schedule, 'US') },
         uk: licensed ? null : plannerStore.latestPlan(today, 'uk'),
@@ -1702,12 +1706,12 @@ export function createTradingService(options: TradingServiceOptions) {
       },
       jev: {
         newsScreens: licensed ? [] : jevStore.recentNewsScreens(40),
-        chartScreens: licensed ? [] : jevStore.recentChartScreens(40),
+        chartScreens,
         escalationsToday: plannerStore.escalationsOn(today),
         maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
       },
       orders: {
-        ...nameOrders(journal.recent(40), journal.unresolved(), journal.fills(40), positions, instruments),
+        ...nameOrders(journal.recent(40), journal.unresolved(), fills, positions, instruments, journal),
         riskEvents: riskStore.events(50),
       },
       spend: {
@@ -1732,6 +1736,7 @@ export function createTradingService(options: TradingServiceOptions) {
     setFlatten,
     noteDashboardRefusal,
     getState,
+    chartData,
     decideApproval,
     riskEngine,
   };

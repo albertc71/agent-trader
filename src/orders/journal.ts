@@ -587,15 +587,15 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return submit('open', openSubject(instrument), { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate },
       (requestId, saved) => broker.open(saved, requestId));
   };
-  const submitClose = (broker: Pick<BrokerAdapter, 'close'>, positionId: number, instrument: InstrumentKey) =>
-    submit('close', `position:${positionId}`, { positionId, instrument }, (requestId, saved) => broker.close(saved.positionId, saved.instrument, requestId));
+  const submitClose = (broker: Pick<BrokerAdapter, 'close'>, positionId: number, instrument: InstrumentKey, symbol?: string) =>
+    submit('close', `position:${positionId}`, { positionId, instrument, symbol }, (requestId, saved) => broker.close(saved.positionId, saved.instrument, requestId));
   const submitCancel = (broker: Pick<BrokerAdapter, 'cancel'>, target: { orderId: number; instrument: InstrumentKey; symbol?: string }) => {
     const { orderId, instrument, symbol } = target;
     return submit('cancel', `order:${orderId}`, { orderId, instrument, symbol },
       async (requestId, saved) => { await broker.cancel(saved.orderId, requestId); return {}; });
   };
-  const submitEdit = (broker: Pick<BrokerAdapter, 'editStops'>, positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }) =>
-    submit('edit', `position-stops:${positionId}`, { positionId, stopLossRate: stops.stopLossRate, takeProfitRate: stops.takeProfitRate },
+  const submitEdit = (broker: Pick<BrokerAdapter, 'editStops'>, positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }, symbol?: string) =>
+    submit('edit', `position-stops:${positionId}`, { positionId, symbol, stopLossRate: stops.stopLossRate, takeProfitRate: stops.takeProfitRate },
       async (requestId, saved) => { await broker.editStops(saved.positionId, { stopLossRate: saved.stopLossRate, takeProfitRate: saved.takeProfitRate }, requestId); return {}; });
 
   // Settles each unresolved intent by lookup. It never sends an order. An unknown open or close
@@ -713,6 +713,18 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return (db.prepare('SELECT * FROM intents ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?').all(limit) as Record<string, any>[]).map(toIntent);
   }
 
+  // Position-only edits can outlive the opening fill on screen. The position and subject indexes
+  // also cover orders whose original lookup supplied no execution price.
+  const symbolByFill = db.prepare(`SELECT json_extract(i.payload, '$.symbol') AS symbol
+    FROM fills f JOIN intents i ON i.id = f.intent_id WHERE f.position_id = ? AND f.kind = 'open' LIMIT 1`);
+  const symbolBySubject = db.prepare(`SELECT json_extract(payload, '$.symbol') AS symbol FROM intents
+    WHERE subject = ? AND json_extract(payload, '$.symbol') IS NOT NULL LIMIT 1`);
+  function savedSymbol(positionId: number | null, instrument: InstrumentKey | null) {
+    const saved = positionId === null ? null : symbolByFill.get(positionId)
+      ?? symbolBySubject.get(`position:${positionId}`) ?? symbolBySubject.get(`position-stops:${positionId}`);
+    return saved?.symbol ?? (instrument && symbolBySubject.get(openSubject(instrument))?.symbol);
+  }
+
   // The positions this journal's own opens filled into, each with the instrument its order named.
   // These, and nothing else in the account, are the positions an engine opened itself.
   function ownedPositions(): { intentId: string; positionId: number; instrument: InstrumentKey }[] {
@@ -804,7 +816,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return own.n + venue;
   }
 
-  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, get, recordAttribution, attributionOf, fills,
+  return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, savedSymbol, get, recordAttribution, attributionOf, fills,
     awaitingCloseRecord, tradeHistory, openedAt, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, venueOutcomesAfter, lastEventSeq, heldUnits, heldCostCents, realizedPnlCents, close: () => db.close() };
 }
 

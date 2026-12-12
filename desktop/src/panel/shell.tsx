@@ -32,7 +32,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 
-import { stopped, time, type View } from "./model"
+import { displayStatus, stopped, time, type View } from "./model"
 import { usePanel, useView } from "./panel-state"
 import { Cap, Term } from "./parts"
 import { modes, pauseReason, terms, venueName } from "./words"
@@ -87,10 +87,11 @@ function Navigation({ go }: { go: (view: View) => void }) {
 export function PanelSidebar() {
   const { trader, engineError, actions } = usePanel()
   const s = trader?.status
+  const status = trader && displayStatus(trader, engineError)
   return (
     <Sidebar role="complementary">
       <SidebarHeader>
-        <TraderBrand stopped={trader ? stopped(trader) : null} />
+        <TraderBrand status={status} />
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
@@ -103,7 +104,7 @@ export function PanelSidebar() {
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Engine</Cap>
         {trader ? (
           <>
-            <FooterRow tone={s!.running ? "ok" : "warn"} name={`${trader.engine.recorded ? "Recorded" : venueName(trader.engine.venue)} ${trader.engine.environment === "real" ? (trader.engine.realOrdersArmed ? "Real" : "Real, orders held") : "Demo"}`} value={s!.running ? `pid ${trader.engine.pid}` : "stopped"} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}${trader.engine.approvalsUrl ? `; approve the first orders at ${trader.engine.approvalsUrl}` : ""}`} />
+            <FooterRow tone={status === "Stopped" ? "warn" : "ok"} name={`${trader.engine.recorded ? "Recorded" : venueName(trader.engine.venue)} ${trader.engine.environment === "real" ? (trader.engine.realOrdersArmed ? "Real" : "Real, orders held") : "Demo"}`} value={status === "Stopped" ? "stopped" : `pid ${trader.engine.pid}`} title={`Data folder ${trader.engine.dataDir}; lock ${trader.engine.lockPath}${trader.engine.approvalsUrl ? `; approve the first orders at ${trader.engine.approvalsUrl}` : ""}`} />
             {trader.engine.approvalsUrl && trader.real && trader.real.approvals.length > 0 && <FooterRow tone="warn" name="Approvals" value={`${trader.real.approvals.length} waiting at ${trader.engine.approvalsUrl}`} />}
             <FooterRow tone="off" name={terms["Last tick"]} title="Last tick" value={time(s!.lastTickAt)} />
           </>

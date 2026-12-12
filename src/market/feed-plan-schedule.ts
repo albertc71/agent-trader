@@ -1,5 +1,7 @@
 import { tradingHours } from './calendar.ts';
 import { localTime } from './indicators.ts';
+import type { PlannerStore } from '../planner/store.ts';
+import { londonDate } from '../risk/store.ts';
 import { catchUpStart, londonClock } from '../planner/scheduler.ts';
 import { zoneFor } from '../schedule/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
@@ -23,4 +25,12 @@ export function feedPlanningState(config: PlannerConfig, now: Date, decisionAhea
 
 export function feedPlanningDue(config: PlannerConfig, now: Date, decisionAhead?: () => boolean): boolean {
   return feedPlanningState(config, now, decisionAhead) !== null;
+}
+
+export function scheduledFeedState(
+  config: PlannerConfig, now: Date, store: PlannerStore, generation: string | null | undefined,
+  symbols: readonly string[], decisionAhead?: () => boolean,
+) {
+  if (generation && store.latestFeedPlanEntry(londonDate(now), generation, symbols, now.toISOString(), 'scheduled')) return null;
+  return feedPlanningState(config, now, decisionAhead);
 }

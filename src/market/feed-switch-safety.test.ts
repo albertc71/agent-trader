@@ -58,6 +58,7 @@ test('approved licensed-feed plan: an unready switched engine blocks model calls
     runPlanner: async () => { plans++; throw new Error('unexpected planner call'); },
   });
   try {
+    assert.deepEqual(service.getState().plans.next, { market: 'us', at: null });
     loopStore.addPendingEarlyExit('2026-12-08', 'VOD.L', 9001, new Date(now).toISOString());
     await service.tick();
     assert.equal(opens, 0);
@@ -65,6 +66,10 @@ test('approved licensed-feed plan: an unready switched engine blocks model calls
     assert.equal(closes, 1);
     assert.equal(polls, 1);
     assert.deepEqual(loopStore.pendingEarlyExits(), []);
+    jevStore.recordChartScreen({ symbol: 'ACME', at: new Date(now),
+      result: { entryMatch: 0.9, invalidated: 0.05, model: 'recorded', inputTokens: 80, outputTokens: 5, costMicros: 3 } });
+    assert.equal(jevStore.recentChartScreens(40).length, 1);
+    assert.deepEqual(service.chartData().chartScreens, []);
     const dashboard = service.getState();
     assert.equal(dashboard.plans.uk, null);
     assert.deepEqual(dashboard.jev.chartScreens, []);

@@ -19,11 +19,12 @@ export const terms = {
   Lanes: "AI",
   "Planner and Jev": "AI planner and checks",
   "Order journal": "All orders",
-  "Order journal, fills and unresolved orders": "All orders, fills and waiting orders",
+  "Order journal, fills and unresolved orders": "All orders, fills and unsettled orders",
   "Five-minute chart and Jev news and chart screens": "Five-minute chart, news and chart checks",
   "Limits, loss state, kill switch and risk gates": "Limits, loss state, HALT switch and risk gates",
   "No order intents recorded yet.": "No orders recorded yet.",
-  "No unresolved orders.": "No orders waiting.",
+  Unresolved: "Not settled",
+  "No unresolved orders.": "No unsettled orders.",
   "No Jev news screens recorded yet.": "No news checks recorded yet.",
   "No Jev chart screens recorded yet.": "No chart checks recorded yet.",
   intents: "orders",
@@ -34,7 +35,6 @@ export const terms = {
 }
 
 export const venueName = (venue: string) => venue === "etoro" ? "eToro" : venue
-export const waiting = (venue: string) => `Waiting on ${venueName(venue)}`
 export function pauseReason(reason: string) {
   if (reason.startsWith("kill switch on (")) return "HALT switch on"
   return reason === "flatten on" ? "Flatten on" : reason
@@ -49,7 +49,7 @@ export const orderKinds: Record<IntentKind, string> = {
 
 export const orderStates: Record<IntentState, string> = {
   saved: "Not answered yet",
-  refused: "Not sent",
+  refused: "Refused",
   accepted: "Accepted",
   unknown: "Unknown, check the venue",
   pending: "Waiting",

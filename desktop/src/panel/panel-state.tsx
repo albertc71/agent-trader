@@ -18,6 +18,9 @@ type Ui = {
   notice: string | null
 }
 
+export type ErrorLink = { message: string; title?: string; detail?: string | null; symbol?: string | null }
+type Destination = { view: View; linkedError?: ErrorLink }
+
 type Panel = {
   trader: TraderState | null
   // Why the engine gives no state, such as another engine holding the data folder.
@@ -25,7 +28,7 @@ type Panel = {
   ui: Ui
   set: (patch: Partial<Ui> | ((ui: Ui) => Partial<Ui>)) => void
   actions: {
-    go: (view: View) => void
+    go: (view: View, linkedError?: ErrorLink) => void
     halt: () => void
     resume: (confirm: string) => Promise<boolean>
     flatten: () => Promise<boolean>
@@ -35,8 +38,9 @@ type Panel = {
   }
 }
 
-const ViewContext = React.createContext<View>("overview")
-export const useView = () => React.useContext(ViewContext)
+const ViewContext = React.createContext<Destination>({ view: "overview" })
+export const useDestination = () => React.useContext(ViewContext)
+export const useView = () => useDestination().view
 
 const PanelContext = React.createContext<Panel | null>(null)
 
@@ -49,7 +53,7 @@ export function usePanel(): Panel {
 export function PanelProvider({ children }: { children: React.ReactNode }) {
   const [trader, setTrader] = React.useState<TraderState | null>(null)
   const [engineError, setEngineError] = React.useState<string | null>(null)
-  const [view, setView] = React.useState<View>("overview")
+  const [destination, setDestination] = React.useState<Destination>({ view: "overview" })
   const [ui, setUi] = React.useState<Ui>({ paletteOpen: false, resumeOpen: false, flattenOpen: false, busy: null, error: null, notice: null })
   const set = React.useCallback((patch: Partial<Ui> | ((ui: Ui) => Partial<Ui>)) => setUi((current) => ({ ...current, ...(typeof patch === "function" ? patch(current) : patch) })), [])
 
@@ -99,8 +103,8 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   }, [apply, set])
 
   const actions = React.useMemo<Panel["actions"]>(() => ({
-    go: (view) => flushSync(() => {
-      setView(view)
+    go: (view, linkedError) => flushSync(() => {
+      setDestination({ view, linkedError })
       setUi(current => current.paletteOpen ? { ...current, paletteOpen: false } : current)
     }),
     // HALT is one click with no dialog, and it goes out even while another request runs (the engine answers
@@ -117,5 +121,5 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   }), [apply, run, set])
 
   const value = React.useMemo(() => ({ trader, engineError, ui, set, actions }), [trader, engineError, ui, set, actions])
-  return <PanelContext.Provider value={value}><ViewContext.Provider value={view}>{children}</ViewContext.Provider></PanelContext.Provider>
+  return <PanelContext.Provider value={value}><ViewContext.Provider value={destination}>{children}</ViewContext.Provider></PanelContext.Provider>
 }

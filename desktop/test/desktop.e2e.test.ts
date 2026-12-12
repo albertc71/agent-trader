@@ -207,6 +207,10 @@ async function npmStart(args: string[]): Promise<{ code: number | null; output: 
 test("desktop window drives every screen and control through its own engine", { timeout: 360_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
   const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixtures.plan.stocks.MSFT = { symbol: "MSFT", rating: "Hold", conviction: 0.6, thesis: "Keep the current position", entryCondition: "none", invalidation: "Below 390", positionSharePct: 0 };
+  fixtures.plan.ratings.MSFT = "Hold";
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
   const app = await launch(t, root, run.args);
   const { page } = app;
 
@@ -224,7 +228,9 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.match(await page.locator("[data-testid=positions]").innerText(), /3384520392/);
   assert.match(await page.locator("[data-testid=equity]").innerText(), /US\$/);
   const status = page.getByTestId("status-line");
+  const badge = page.locator('[data-slot="trader-brand"] [data-slot="badge"]');
   assert.match(await status.innerText(), /Trading/);
+  assert.equal(await badge.innerText(), "Trading");
   assert.match(await status.innerText(), /London open · New York open/);
   assert.match(await status.innerText(), /Next plan: UK, Tue 8 Dec 07:30/);
   assert.match(await status.innerText(), /No errors/);
@@ -243,12 +249,26 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(await page.getByTestId("plan-us").getByText("Confidence", { exact: true }).first().getAttribute("title"), "Conviction");
   await shot(page, "plans");
 
+  for (const market of ["UK", "US"]) {
+    const plan = page.getByTestId(`plan-${market.toLowerCase()}`);
+    const rows = plan.locator("tbody tr");
+    assert.equal(await rows.count(), 2);
+    await plan.getByLabel(`${market} session stocks rating`).selectOption("Hold");
+    assert.equal(await rows.count(), 1);
+    assert.match(await rows.innerText(), /MSFT/);
+    await plan.getByRole("button", { name: "Clear filters" }).click();
+    await plan.getByLabel(`${market} session stocks stock`).selectOption("AAPL");
+    assert.equal(await rows.count(), 1);
+    assert.match(await rows.innerText(), /AAPL/);
+    await plan.getByRole("button", { name: "Clear filters" }).click();
+  }
+
   await screen(page, "Orders");
   const journal = page.getByRole("table", { name: "All orders" });
   assert.match(await journal.innerText(), /AAPL/);
   assert.doesNotMatch(await journal.innerText(), /instrument:/);
   assert.equal(await journal.getByText("Buy", { exact: true }).getAttribute("title"), "open");
-  assert.match(await page.getByRole("tab", { name: /Waiting on eToro/ }).innerText(), /Waiting on eToro/);
+  assert.match(await page.getByRole("tab", { name: /Not settled/ }).innerText(), /Not settled/);
   await shot(page, "orders");
 
   await screen(page, "Signals");
@@ -299,6 +319,12 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(await page.locator('[data-command="tick"]').getAttribute("title"), "Run tick");
   assert.match(await page.locator('[data-command="tick"]').innerText(), /Check now/);
   assert.equal(offered.includes("resume"), false, "Resume is not offered while trading runs");
+  for (const [alias, id] of [["Run tick", "tick"], ["Jev", "view:signals"], ["journal", "view:orders"], ["kill switch", "view:risk"]]) {
+    await page.locator("#palette-search").fill(alias);
+    const item = page.locator(`[data-command="${id}"]`);
+    assert.ok(await item.isVisible(), alias);
+    assert.ok(!(await item.innerText()).toLowerCase().includes(alias.toLowerCase()));
+  }
   await page.locator("#palette-search").fill("Overview");
   await page.keyboard.press("Enter");
   await page.locator("#screen-overview").waitFor();
@@ -313,6 +339,7 @@ test("desktop window drives every screen and control through its own engine", { 
   const halted = await state(page);
   assert.equal(halted.killSwitch.on, true);
   assert.match(await status.innerText(), /HALT on/);
+  assert.equal(await badge.innerText(), "HALT on");
   assert.match(await status.innerText(), /AI planner paused/);
   assert.doesNotMatch(await status.innerText(), /Next plan/);
   await shot(page, "halt");
@@ -350,6 +377,7 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(flattened.flatten.by, "desktop");
   assert.ok(flattened.orders.recentIntents.some((intent: any) => intent.kind === "close" && intent.subject.includes("3384520392")), "Flatten sent a close for the MSFT position");
   assert.match(await status.innerText(), /Flatten on/);
+  assert.equal(await badge.innerText(), "Flatten on");
   await shot(page, "flatten");
   await screen(page, "Orders");
   assert.match(await journal.innerText(), /MSFT/);
@@ -503,7 +531,7 @@ test("desktop window drives every screen and control through its own engine", { 
       if (name === "Models") await page.locator("[data-role=manager]").waitFor();
       if (name === "Schedule") await page.getByTestId("schedule-reading").waitFor();
       if (name === "Orders") {
-        for (const tab of [/All orders/, /Fills/, /Waiting on/]) {
+        for (const tab of [/All orders/, /Fills/, /Not settled/]) {
           await page.getByRole("tab", { name: tab }).click();
           await fitsWindow(page);
         }
@@ -520,6 +548,42 @@ test("desktop window drives every screen and control through its own engine", { 
   lock.release();
 });
 
+test("Flatten shows the resting buy's stock and order number on its Cancel row", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-cancel-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  const buy = fixtures.openLookups[fixtures.firstOrderId];
+  const { page } = await launch(t, root, run.args);
+  await screen(page, "Orders");
+  const journal = page.getByRole("table", { name: "All orders" });
+  await journal.getByText(String(buy.orderId), { exact: true }).waitFor();
+
+  // Restart reconciles the buy immediately, so Flatten knows it is still resting.
+  buy.status = { id: 12, name: "PendingTriggeredRate", errorCode: 0 };
+  buy.positionExecutions = [];
+  fixtures.portfolio.heldOrders = [{ orderId: buy.orderId, cents: 1000 }];
+  fixtures.portfolio.cashCents -= 1000;
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+  await screen(page, "Models");
+  await page.click("#engine-restart");
+  await idle(page);
+  await screen(page, "Orders");
+  await journal.getByText("Waiting", { exact: true }).waitFor();
+  await page.click("#flatten");
+  await page.click("#flatten-confirm");
+  await page.locator("#flatten-dialog").waitFor({ state: "detached" });
+  await idle(page);
+
+  for (const name of ["All orders", "Not settled"]) {
+    await page.getByRole("tab", { name }).click();
+    const cancel = page.getByRole("table", { name }).getByRole("row").filter({ hasText: "Cancel order" });
+    await cancel.waitFor();
+    const cells = cancel.getByRole("cell");
+    assert.equal(await cells.nth(1).innerText(), "AAPL");
+    assert.equal(await cells.nth(3).innerText(), String(buy.orderId));
+  }
+});
+
 // A failed recorded plan leaves an error in Activity even after the check itself succeeds.
 test("the Overview error opens the recorded failure in Activity", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-error-"));
@@ -530,10 +594,18 @@ test("the Overview error opens the recorded failure in Activity", { timeout: 120
   const { page } = await launch(t, root, run.args);
   const error = page.getByTestId("status-line").getByRole("button");
   assert.match(await error.innerText(), /14:45:00.*Planner failed/);
-  await error.click();
+  await screen(page, "Activity");
   const activity = page.locator("#screen-activity");
   assert.match(await activity.innerText(), /The recorded answers hold no plan/);
   assert.ok(await activity.locator('td [title="error"][data-variant="destructive"]').count() > 0);
+  const kind = activity.getByLabel("Loop events kind");
+  await kind.selectOption("planner");
+  assert.doesNotMatch(await activity.innerText(), /The recorded answers hold no plan/);
+  await screen(page, "Overview");
+  await error.click();
+  assert.equal(await kind.inputValue(), "planner");
+  assert.match(await activity.getByRole("alert").innerText(), /Planner failed[\s\S]*The recorded answers hold no plan/);
+  assert.equal(await activity.locator('td [title="error"]').count(), 0);
 });
 
 // Intent: the captain's ask that the decision schedule is twice a day by default and the user's to change,

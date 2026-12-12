@@ -7,7 +7,7 @@ import { createRuntime } from "../../src/loop/runtime.ts";
 import { openLoopStore } from "../../src/loop/store.ts";
 import { nameOrders } from "../../src/loop/order-symbols.ts";
 import { openJournal } from "../../src/orders/journal.ts";
-import { planTime } from "../src/panel/model.ts";
+import { displayStatus, planTime } from "../src/panel/model.ts";
 import { activitySummary } from "../src/panel/words.ts";
 import { recordedRun } from "./recorded-run.ts";
 
@@ -25,7 +25,7 @@ async function recordedRuntime(t: TestContext) {
   });
   await runtime.service.tick();
   await runtime.service.flush();
-  return runtime;
+  return { ...runtime, data: run.data };
 }
 
 test("Activity rewords the recorded engine's messages and leaves other text alone", async (t) => {
@@ -57,7 +57,8 @@ test("the recorded account names orders and fills, including a close without an 
   const before = service.getState();
   assert.deepEqual(before.markets, { uk: true, us: true });
   assert.equal(before.plans.next?.market, "uk");
-  assert.equal(planTime(before.plans.next!.at), "Tue 8 Dec 07:30");
+  assert.ok(before.plans.next?.at);
+  assert.equal(planTime(before.plans.next.at), "Tue 8 Dec 07:30");
   assert.equal(before.status.lastError, null);
   assert.deepEqual(before.loopEvents.filter(event => event.kind === "error"), []);
   assert.equal(before.orders.recentIntents.find(i => i.kind === "open")?.symbol, "AAPL");
@@ -71,18 +72,78 @@ test("the recorded account names orders and fills, including a close without an 
   assert.equal(after.orders.recentIntents.find(i => i.kind === "close")?.symbol, "MSFT");
   const sold = after.orders.fills.find(f => f.kind === "close")!;
   assert.equal(sold.symbol, "MSFT");
-  const withoutPosition = nameOrders([], [], [{ ...sold, symbol: null }], [], new Map([[broker.key(1002), "MSFT"]]));
-  assert.equal(withoutPosition.fills[0].symbol, "MSFT");
+  assert.equal(service.chartData().fills.find(f => f.kind === "close")?.symbol, "MSFT");
+  assert.ok(before.jev.chartScreens.length > 0);
+  assert.deepEqual(service.chartData().chartScreens, after.jev.chartScreens);
 
   const journal = openJournal(":memory:");
   t.after(() => journal.close());
+  const withoutPosition = nameOrders([], [], [{ ...sold, symbol: null }], [], new Map([[broker.key(1002), "MSFT"]]), journal);
+  assert.equal(withoutPosition.fills[0].symbol, "MSFT");
   const position = after.account.positions[0];
   const edit = await journal.submitEdit(broker, position.positionId, { stopLossRate: 390 });
   const cancel = await journal.submitCancel(broker, { orderId: 13902598, instrument: broker.key(1001) });
   const unknown = await journal.submitEdit(broker, 42, { takeProfitRate: 100 });
-  const orders = nameOrders([edit, cancel, unknown], [cancel], [], [position], new Map([[broker.key(1001), "AAPL"]]));
+  const orders = nameOrders([edit, cancel, unknown], journal.unresolved(), [], [position], new Map([[broker.key(1001), "AAPL"]]), journal);
   assert.deepEqual(orders.recentIntents.map(i => i.symbol), ["MSFT", "AAPL", null]);
-  assert.equal(orders.unresolved[0].symbol, "AAPL");
+  assert.equal(cancel.orderId, null);
+  for (const rows of [orders.recentIntents, orders.unresolved]) {
+    const target = rows.find(row => row.kind === "cancel")!;
+    assert.equal(target.symbol, "AAPL");
+    assert.equal(target.orderId, 13902598);
+  }
+});
+
+test("orders keep their symbols after restart beyond the last 40 orders and fills", async (t) => {
+  const { service, broker, data, close } = await recordedRuntime(t);
+  await service.reconcile();
+  const buy = service.getState().orders.fills.find(fill => fill.kind === "open")!;
+  assert.equal(buy.symbol, "AAPL");
+  await close();
+  const file = path.join(data, "orders.sqlite");
+  let now = Math.max(Date.now(), Date.parse(buy.executedAt));
+  let journal = openJournal(file, () => new Date(now));
+  t.after(() => journal.close());
+  const sale = await broker.lookupClose(13904638);
+  assert.ok(sale.state === "filled" && sale.fill);
+  const fill = sale.fill;
+  for (let i = 1; i <= 41; i++) {
+    now += 1000;
+    const positionId = sale.positionId + i;
+    await journal.submitClose(broker, positionId, broker.key(1002), "MSFT");
+    await journal.reconcile({ ...broker, lookupClose: async () => ({
+      state: "filled", positionId, remainingUnits: 0, fill: { ...fill, at: new Date(now).toISOString() },
+    }) });
+  }
+  now += 1000;
+  await journal.submitClose(broker, buy.positionId, buy.instrument);
+  await journal.submitEdit(broker, buy.positionId, { stopLossRate: 195 });
+  await journal.submitClose(broker, 87, broker.key(8001), "OUTSIDE");
+  await journal.submitEdit(broker, 88, { stopLossRate: 390 }, "OTHER");
+  journal.close();
+  journal = openJournal(file);
+  const recent = journal.recent(40);
+  const fills = journal.fills(40);
+  assert.equal(fills.length, 40);
+  assert.ok(!fills.some(f => f.positionId === buy.positionId));
+  assert.ok(!recent.some(i => i.kind === "open"));
+  const orders = nameOrders(recent, journal.unresolved(), fills, [], new Map(), journal);
+  for (const rows of [orders.recentIntents, orders.unresolved]) {
+    assert.equal(rows.find(i => i.subject === `position:${buy.positionId}`)?.symbol, "AAPL");
+    assert.equal(rows.find(i => i.subject === `position-stops:${buy.positionId}`)?.symbol, "AAPL");
+    assert.equal(rows.find(i => i.subject === "position:87")?.symbol, "OUTSIDE");
+    assert.equal(rows.find(i => i.subject === "position-stops:88")?.symbol, "OTHER");
+  }
+});
+
+test("a running engine watches when both markets close and stops on a failed refresh", async (t) => {
+  const { service } = await recordedRuntime(t);
+  const state = service.getState();
+  state.status.running = true;
+  assert.equal(displayStatus(state, null), "Trading");
+  assert.equal(displayStatus(state, "Refresh failed"), "Stopped");
+  state.markets = { uk: false, us: false };
+  assert.equal(displayStatus(state, null), "Watching");
 });
 
 test("the newest error survives a restart and more than a page of later events", (t) => {

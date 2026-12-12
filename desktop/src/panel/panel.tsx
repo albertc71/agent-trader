@@ -30,7 +30,7 @@ function Panel() {
   const { ui } = usePanel()
   const narrow = useNarrow()
   return (
-    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={ui.busy !== null} className="h-svh min-h-0 overflow-hidden">
+    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={ui.busy !== null} className="h-svh min-h-0 overflow-hidden [&_tr]:transition-none [&_button]:transition-none [&_select]:transition-none [&_[data-slot=badge]]:transition-none">
       <PanelSidebar />
       <div className="relative flex h-svh w-full min-w-0 flex-1 flex-col bg-background">
         <TopBar />

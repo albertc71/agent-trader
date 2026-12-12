@@ -13,11 +13,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import type { SessionPlan } from "../../../src/planner/schema.ts"
 import { PriceChart } from "./chart"
-import { fixed, microsUsd, planTime, request, signedUsd, time, usd, type Routes, type TraderState, type View } from "./model"
-import { usePanel, useView } from "./panel-state"
+import { displayStatus, fixed, microsUsd, planTime, request, signedUsd, time, usd, type Routes, type TraderState, type View } from "./model"
+import { usePanel, useDestination, type ErrorLink } from "./panel-state"
 import { Schedule } from "./schedule"
 import { Cap, DataTable, Metric, Mono, Section, Term } from "./parts"
-import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, riskKinds, roleName, terms, triggers, venueName, waiting } from "./words"
+import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, riskKinds, roleName, terms, triggers, venueName } from "./words"
 
 function Screen({ id, active = true, children }: { id: View | "loading"; active?: boolean; children: React.ReactNode }) {
   return <div hidden={!active} id={active ? `screen-${id}` : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px] *:shrink-0">{children}</div>
@@ -28,24 +28,28 @@ const grid = "grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-3"
 function StatusLine({ t, go, engineError }: ScreenProps) {
   const { markets, plans, status, aiPausedFor } = t
   const last = t.lastLoopError
-  const error = status.lastError || (last && `${time(last.at, true)} · ${activitySummary(last)}`)
+  const error = status.lastError ? { message: status.lastError, title: status.lastError } : last && {
+    message: `${time(last.at, true)} · ${activitySummary(last)}`, title: last.summary, detail: last.detail, symbol: last.symbol,
+  }
   const running = status.running && !engineError
-  const trading = (markets.uk || markets.us) && !aiPausedFor && !t.account.dayPaused
   return (
     <div data-testid="status-line" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs [overflow-wrap:anywhere]">
-      <strong>{!running ? "Stopped" : t.killSwitch.on ? "HALT on" : t.flatten.on ? "Flatten on" : trading ? "Trading" : "Watching"}</strong>
+      <strong>{displayStatus(t, engineError)}</strong>
       <span>London {markets.uk ? "open" : "closed"} · New York {markets.us ? "open" : "closed"}</span>
       {aiPausedFor ? <span title={aiPausedFor}>AI planner paused · {pauseReason(aiPausedFor)}</span> : running && plans.next ? (
-        <span title="Scheduled plan · London time">Next plan: {plans.next.market.toUpperCase()}, {planTime(plans.next.at)}</span>
+        <span title="Scheduled plan · London time">Next plan: {plans.next.market.toUpperCase()}, {plans.next.at === null ? "due now" : planTime(plans.next.at)}</span>
       ) : null}
       {error ? (
-        <button title={status.lastError || last?.summary} className="text-left font-semibold text-destructive-foreground underline underline-offset-2" onClick={() => go("activity")}>Last error: {error}</button>
+        <button title={error.title} className="text-left font-semibold text-destructive-foreground underline underline-offset-2" onClick={() => {
+          go("activity", error)
+          document.getElementById("screen-activity")?.scrollTo(0, 0)
+        }}>Last error: {error.message}</button>
       ) : <span className="text-muted-foreground">No errors</span>}
     </div>
   )
 }
 
-type ScreenProps = { t: TraderState; go: (view: View) => void; engineError: string | null }
+type ScreenProps = { t: TraderState; go: (view: View, linkedError?: ErrorLink) => void; engineError: string | null }
 
 function Overview({ t, go, engineError }: ScreenProps) {
   const a = t.account
@@ -62,7 +66,7 @@ function Overview({ t, go, engineError }: ScreenProps) {
           value={microsUsd(t.spend.dayMicros)}
           sub={<div className="flex flex-col gap-1.5"><span>of the US${t.spend.capUsd.toFixed(2)} daily cap</span><Progress value={Math.min(100, (spendUsd / t.spend.capUsd) * 100)} aria-label="AI spend against the daily cap" /></div>}
         />
-        <Metric testId="positions-count" label="Positions" value={`${a.positions.length} / ${t.limits.maxPositions}`} sub={<><span title="Unresolved">{waiting(t.engine.venue)} {t.orders.unresolved.length}</span> · <Term name="Jev escalations" /> {t.jev.escalationsToday} / {t.jev.maxEscalationsPerDay}</>} />
+        <Metric testId="positions-count" label="Positions" value={`${a.positions.length} / ${t.limits.maxPositions}`} sub={<><Term name="Unresolved" /> {t.orders.unresolved.length} · <Term name="Jev escalations" /> {t.jev.escalationsToday} / {t.jev.maxEscalationsPerDay}</>} />
       </div>
       <Section title="Open positions" description={`On ${venueName(t.engine.venue)}${t.engine.recorded ? ", recorded answers" : ""} · as of ${time(a.at, true)}`} testId="positions">
         <DataTable
@@ -105,6 +109,9 @@ function PlanCard({ label, plan }: { label: string; plan: SessionPlan | null }) 
             label={`${label} stocks`}
             columns={["Stock", "Rating", "Conviction", "Entry", "Share", "Thesis"]}
             rows={Object.values(plan.stocks)}
+            stock={s => s.symbol}
+            kind={s => s.rating}
+            kindLabel="rating"
             empty="The plan names no stocks."
             cells={(s) => [<Mono>{s.symbol}</Mono>, s.rating, fixed(s.conviction), <span title={s.entryCondition}>{entries[s.entryCondition]}</span>, `${s.positionSharePct}%`, s.thesis]}
           />
@@ -129,7 +136,6 @@ function Plans({ t }: { t: TraderState }) {
 const orderStock = (row: { symbol: string | null }) => row.symbol ?? "Unknown stock"
 
 function Orders({ t }: { t: TraderState }) {
-  const pending = waiting(t.engine.venue)
   const intents = (rows: TraderState["orders"]["recentIntents"], label: string, empty: React.ReactNode) => (
     <DataTable
       label={label}
@@ -155,7 +161,7 @@ function Orders({ t }: { t: TraderState }) {
       <TabsList>
         <TabsTrigger value="journal" title="Order journal">{terms["Order journal"]}</TabsTrigger>
         <TabsTrigger value="fills">Fills</TabsTrigger>
-        <TabsTrigger value="unresolved" title="Unresolved">{pending} ({t.orders.unresolved.length})</TabsTrigger>
+        <TabsTrigger value="unresolved" title="Unresolved">{terms.Unresolved} ({t.orders.unresolved.length})</TabsTrigger>
       </TabsList>
       <TabsContent value="journal" keepMounted>
         <Section title={<Term name="Order journal" />} description={<>The newest 40 <Term name="intents" /></>}>
@@ -190,7 +196,7 @@ function Orders({ t }: { t: TraderState }) {
         </Section>
       </TabsContent>
       <TabsContent value="unresolved" keepMounted>
-        <Section title={<span title="Unresolved">{pending}</span>}>{intents(t.orders.unresolved, pending, <Term name="No unresolved orders." />)}</Section>
+        <Section title={<Term name="Unresolved" />}>{intents(t.orders.unresolved, terms.Unresolved, <Term name="No unresolved orders." />)}</Section>
       </TabsContent>
     </Tabs>
   )
@@ -390,12 +396,18 @@ const Page = React.memo(function Page({ id, active, ...props }: ScreenProps & { 
 
 export function Screens() {
   const { trader, engineError, actions } = usePanel()
-  const view = useView()
+  const { view, linkedError } = useDestination()
   if (!trader) return <Screen id="loading"><Skeleton className="h-24" /><Skeleton className="h-48" /></Screen>
   return (
     <>
       {(Object.keys(pages) as (keyof typeof pages)[]).map(id => (
         <Screen key={id} id={id} active={view === id}>
+          {id === "activity" && linkedError && (
+            <div role="alert" title={linkedError.title} className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground [overflow-wrap:anywhere]">
+              <strong>Last error{linkedError.symbol && ` · ${linkedError.symbol}`}</strong> · {linkedError.message}
+              {linkedError.detail && <p>{linkedError.detail}</p>}
+            </div>
+          )}
           <Page id={id} active={view === id} t={trader} go={actions.go} engineError={engineError} />
         </Screen>
       ))}

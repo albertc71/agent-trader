@@ -85,5 +85,12 @@ export function time(iso: string | null | undefined, withDate = false): string {
 
 export const fixed = (n: number | null | undefined, digits = 2) => (n == null ? "--" : n.toFixed(digits))
 
-// Trading is stopped when the kill switch is on (the button or the HALT file) or flatten is on.
+export function displayStatus(state: DashboardState, engineError: string | null) {
+  if (!state.status.running || engineError) return "Stopped"
+  if (state.killSwitch.on) return "HALT on"
+  if (state.flatten.on) return "Flatten on"
+  return (state.markets.uk || state.markets.us) && !state.aiPausedFor && !state.account.dayPaused ? "Trading" : "Watching"
+}
+
+// Closed markets and a failed refresh alone never call for Resume.
 export const stopped = (state: TraderState) => state.killSwitch.on || state.flatten.on || !state.flatten.readable

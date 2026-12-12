@@ -61,7 +61,7 @@ function CommandPaletteDialog() {
   }
 
   const q = query.trim().toLowerCase()
-  const results = q ? items.filter((item) => `${item.title} ${item.subtitle}`.toLowerCase().includes(q)) : items
+  const results = q ? items.filter((item) => `${item.title} ${item.subtitle} ${item.hint ?? ""}`.toLowerCase().includes(q)) : items
   const clampedIndex = activeIndex >= results.length ? 0 : activeIndex
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {

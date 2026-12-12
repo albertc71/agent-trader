@@ -15,9 +15,9 @@ function TraderLogo({ className, ...props }: React.ComponentProps<"svg">) {
   )
 }
 
-// The sidebar header: logo, name and whether trading runs or is stopped. In the collapsed icon rail
+// The sidebar header: logo, name and the engine status. In the collapsed icon rail
 // only the logo shows, as Packdeck's brand does.
-function TraderBrand({ stopped, className, ...props }: React.ComponentProps<"div"> & { stopped: boolean | null }) {
+function TraderBrand({ status, className, ...props }: React.ComponentProps<"div"> & { status: string | null }) {
   return (
     <div
       data-slot="trader-brand"
@@ -26,9 +26,9 @@ function TraderBrand({ stopped, className, ...props }: React.ComponentProps<"div
     >
       <TraderLogo />
       <b className="shrink-0 whitespace-nowrap text-sm font-semibold tracking-tight group-data-[collapsible=icon]:hidden">agent-trader</b>
-      {stopped === null ? null : (
-        <Badge variant={stopped ? "warning" : "success"} className="ml-auto shrink-0 group-data-[collapsible=icon]:hidden">
-          {stopped ? "Stopped" : "Trading"}
+      {status === null ? null : (
+        <Badge variant={status === "Trading" ? "success" : status === "Watching" ? "secondary" : "warning"} className="ml-auto shrink-0 group-data-[collapsible=icon]:hidden">
+          {status}
         </Badge>
       )}
     </div>
