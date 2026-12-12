@@ -1,6 +1,6 @@
 import { NotSentError, BrokerUnconfirmedError } from '../../errors.ts';
 import type { BrokerAdapter, CloseState, CostQuote, Eligibility, InstrumentKey, OpenOrder, OpenState, Portfolio, VenueCapabilities } from '../../adapter.ts';
-import type { IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPriceIncrement } from './gateway.ts';
+import type { IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPlaceExpectation, IbPriceIncrement } from './gateway.ts';
 import { isGatewayStandIn } from './gateway-stand-in.ts';
 import { IBKR, IBKR_CAPABILITIES, IBKR_COSTS, ibkrContractId, ibkrKey } from './venue.ts';
 import { projectRecordedLots } from './execution-reconciliation.ts';
@@ -247,7 +247,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     try { r.ledger.reserveSale(opened.lotId); } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open'); }
     let orderId: number;
     let sale: OwnIntent;
-    let lotOrders: { clientId: number; orderId: number }[];
+    let expectation: IbPlaceExpectation;
     try {
       // The protective orders go first so a sale and a stop cannot both sell the lot, and the sale waits
       // until Gateway has said each one ended.
@@ -286,13 +286,20 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
       sale = { clientId, orderId, role: 'sale', lotId: opened.lotId, account: session.account, contractId: conId, side: 'SLD', units: lot.remaining };
       r.ledger.markSale(opened.lotId, sale);
-      lotOrders = [opened, ...guards].map(item => ({ clientId: item.clientId, orderId: item.orderId }));
+      // The dispatch is held to what this sizing rested on: the orders as corroborated just now (protection still
+      // ended, each with the fill count checked) and the lot's validated executions, trusted ones included.
+      const members = [opened, ...guards];
+      expectation = { lot: {
+        units: lot.remaining,
+        orders: members.map(item => { const row = statusOf(ledger, statuses, item)!; return { clientId: item.clientId, orderId: item.orderId, permId: row.permId, filled: row.filled, protective: item.role !== 'open' }; }),
+        executions: after.trusted.filter(item => members.some(entry => entry.clientId === item.clientId && entry.orderId === item.orderId)).map(item => ({ execId: item.execId, clientId: item.clientId, orderId: item.orderId, side: item.side, shares: item.shares })),
+      } };
     } catch (error) { ledger.releaseSale(opened.lotId); throw error; }
     const lotUnits = sale.units;
     try {
       beforeWrite?.();
       r.check();
-      await gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], { lot: { orders: lotOrders, units: lotUnits } });
+      await gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], expectation!);
     } catch (error) {
       if (error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
       throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
@@ -332,7 +339,10 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         if (!lot) return { state: 'unknown' };
         const contract = await r.g.contract(intent.contractId);
         const fill = contract ? fillOf(own, contract) : undefined;
-        return { state: 'filled', positionId: opening.orderId, remainingUnits: lot.remaining > 0 ? 1 as const : 0 as const, ...(fill ? { fill } : {}) };
+        // Neither the journal's history nor a later lookup of a settled close repairs a missing fill, so a fill that
+        // cannot be read keeps the close unresolved and asked again.
+        if (!fill) return { state: 'unknown' };
+        return { state: 'filled', positionId: opening.orderId, remainingUnits: lot.remaining > 0 ? 1 as const : 0 as const, fill };
       }
       default: return { state: 'unknown' };
     }
@@ -343,10 +353,12 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const r = begin();
     const intent = ownIntent(ledger, clientId, orderId);
     if (!intent || intent.account !== session.account) throw new NotSentError('IBKR order is not one this engine sent');
-    if (!statusOf(ledger, await allStatuses(r), intent)) throw new NotSentError('IBKR order is not one this engine sent');
+    const row = statusOf(ledger, await allStatuses(r), intent);
+    if (!row) throw new NotSentError('IBKR order is not one this engine sent');
     beforeWrite?.();
     r.check();
-    await gateway.cancel(orderId, clientId);
+    // The cancel names the order that was checked, and the gateway refuses it if another now carries the number.
+    await gateway.cancel(orderId, clientId, { permId: row.permId, conId: intent.contractId, account: session.account, action: intent.side === 'BOT' ? 'BUY' : 'SELL' });
     return { accepted: true as const };
   }
 

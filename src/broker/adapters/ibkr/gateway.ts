@@ -26,7 +26,16 @@ export interface IbOrder {
 export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitted' | 'Submitted' | 'ApiCancelled' | 'Cancelled' | 'Filled' | 'Inactive';
 
 // Identity fields come from the order's own report (openOrder, completedOrder); orderStatus alone carries none.
-export interface IbPlaceExpectation { lot: { orders: readonly { clientId: number; orderId: number }[]; units: number } }
+// What a sale of a lot was sized from: the lot's orders as the caller corroborated them (the protective ones
+// have to still be ended, every one still carrying the fill count that was checked) and the validated
+// executions behind the units, trusted ones that Gateway no longer lists included.
+export interface IbPlaceExpectation {
+  lot: {
+    orders: readonly { clientId: number; orderId: number; permId: number; filled: number; protective: boolean }[];
+    executions: readonly { execId: string; clientId: number; orderId: number; side: 'BOT' | 'SLD'; shares: number }[];
+    units: number;
+  };
+}
 export interface IbCancelExpectation { permId: number; conId: number; account: string; action: IbSide }
 
 export interface IbOrderStatus {

@@ -56,7 +56,7 @@ function run(sequence: readonly Event[]) {
     await broker.open(order, 'a');
     base.state.statuses = [status(100, 'Filled', 4), status(101, 'Submitted', 0), status(102, 'Submitted', 0)];
     base.state.executions = [execution(100, 'BOT', 4)];
-    bindOwnOrders(ledger, base.state.statuses); reconcileOwn(ACCOUNT, base.state.executions, ledger);
+    bindOwnOrders(ledger, base.state.statuses, base.state.executions); reconcileOwn(ACCOUNT, base.state.executions, ledger);
     for (const event of sequence) {
       try {
         if (event === 'disconnect') standIn.disconnect();
@@ -73,7 +73,7 @@ function run(sequence: readonly Event[]) {
         else if (event === 'stopFill') {
           const stop = base.state.statuses.find(item => item.orderId === 101)!;
           if (stop.status === 'Submitted') { Object.assign(stop, status(101, 'Filled', 4)); base.state.executions.push(execution(101, 'SLD', 4)); }
-        } else if (event === 'reconcile') { if (session.isConfirmed()) { bindOwnOrders(ledger, base.state.statuses); reconcileOwn(ACCOUNT, base.state.executions, ledger); } }
+        } else if (event === 'reconcile') { if (session.isConfirmed()) { bindOwnOrders(ledger, base.state.statuses, base.state.executions); reconcileOwn(ACCOUNT, base.state.executions, ledger); } }
         else await broker.close(100, order.instrument, 'c');
       } catch (error) {
         // A refusal is the expected answer to an event that cannot be served; anything else is a defect.

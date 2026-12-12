@@ -209,9 +209,11 @@ function toIntent(row: Record<string, any>): Intent {
 
 // Why an intent cannot be settled by lookup, or null when a lookup can still settle it. Only these
 // may be resolved by a person.
-export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>): string | null {
+export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: 'ibkr-recorded'): string | null {
   if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) return 'unknown with no order number to look up';
-  if (intent.kind === 'close' && intent.state === 'terminal-partial') return 'close ended part-filled; eToro is not asked again';
+  if (intent.kind === 'close' && intent.state === 'terminal-partial') {
+    return owner === 'ibkr-recorded' ? 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person' : 'close ended part-filled; eToro is not asked again';
+  }
   return null;
 }
 
@@ -271,7 +273,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       const row = getRow.get(intentId) as Record<string, any> | undefined;
       if (!row) throw new Error(`No intent ${intentId}`);
       const intent = toIntent(row);
-      if (!stuckReason(intent)) {
+      if (!stuckReason(intent, options.owner)) {
         const why = UNRESOLVED.includes(intent.state) ? 'a lookup can still settle it' : 'it is already settled';
         throw new Error(`Intent ${intentId} is ${intent.state}${intent.orderId ? ` with order ${intent.orderId}` : ''}; ${why}, so it is not resolved by hand`);
       }
@@ -609,12 +611,16 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           if (result.state === 'filled' && result.positionId !== payload.positionId) {
             write(intent.id, intent.state, { detail: `Close order ${intent.orderId} reports position ${result.positionId}`, lookup: true });
           } else if (result.state === 'filled') {
+            // The IBKR adapter's close is settled by this one lookup, so its fill goes in first: a stop between the two
+            // writes leaves the close unresolved and the next round saves the same fill again, which is ignored.
+            if (options.owner === 'ibkr-recorded' && result.fill) writeFill(intent, result.positionId, result.fill);
             write(intent.id, result.remainingUnits === 0 ? 'closed' : 'partial', { positionId: result.positionId, detail: null, lookup: true });
             if (result.fill) writeFill(get(intent.id)!, result.positionId, result.fill);
           } else {
+            // A close that ended part-filled is never looked up again, so what it did fill is saved first, once, and
+            // only then is the state that stops the lookups committed.
+            if (result.state === 'terminal-partial' && result.fill && typeof payload.positionId === 'number') writeFill(intent, payload.positionId, result.fill);
             write(intent.id, result.state === 'unknown' ? intent.state : result.state, { detail: null, lookup: true });
-            // A close that ended part-filled is never looked up again, so what it did fill is saved now, once.
-            if (result.state === 'terminal-partial' && result.fill && typeof payload.positionId === 'number') writeFill(get(intent.id)!, payload.positionId, result.fill);
           }
         } else if (intent.kind === 'cancel') {
           // A cancel is settled by its order's own lookup: once that order ends, the cancel is done.

@@ -586,14 +586,14 @@ test('Approved offline paper plan: a stop that sold part of the lot and a sale o
   ];
   standIn.state.executions = [exec(parent.orderId, 7100, 'BOT', units, 238.5, '2026-12-04T15:00:01Z', '01'), exec(parent.orderId + 1, 7101, 'SLD', 1, 233.7, '2026-12-04T15:10:00Z', '02')];
   await runtime.tick();
+  // Gateway stops listing the buy before the sale is sized: the journal and the lot ledger keep what they saved, and the close still goes.
+  standIn.state.executions = standIn.state.executions.filter(item => item.side === 'SLD');
   const close = await journal.submitClose(broker, parent.orderId, proposal.instrument);
   assert.equal(close.state, 'accepted');
   const sale = standIn.placed.at(-1)!.orders[0];
   assert.equal(sale.totalQuantity, units - 1, 'the sale takes only what the stop left');
   standIn.state.statuses = [...standIn.state.statuses, { orderId: sale.orderId, permId: 7103, status: 'Filled', filled: units - 1, remaining: 0, avgFillPrice: 235, ...SELL_IDENTITY }];
   standIn.state.executions = [...standIn.state.executions, exec(sale.orderId, 7103, 'SLD', units - 1, 235, '2026-12-04T15:20:00Z', '03')];
-  // Gateway stops listing the earlier executions; the journal and the lot ledger keep what they saved.
-  standIn.state.executions = standIn.state.executions.filter(item => item.side === 'SLD');
   await runtime.tick();
   // Worked from the fills: 20 bought at 238.5 with a fee of 1; the stop sold 1 at 233.7 (fee 1, plus one twentieth of the
   // buy's fee), the app sold 19 at 235 (fee 1, plus nineteen twentieths of the buy's fee). Both sum to the lot's -74.30.
@@ -640,6 +640,21 @@ test('Approved offline paper plan: a sale cancelled after a partial fill saves t
   await runtime.tick();
   assert.deepEqual(closes(), [[5, 235, 1, -1875]], 'a later tick does not save it again');
   assert.deepEqual(journal.unresolved().map(item => item.state), ['terminal-partial']);
+});
+
+// the engine's own reconcile judges an answer against the bindings it would write before it writes any.
+test('Approved offline paper plan: the engine\'s reconcile binds nothing when an execution names another permanent id than its order row', async t => {
+  const { engine, state, placed } = ready(t, { summary: SUMMARY });
+  assert.equal((await engine.buy(ibkrInputs().proposal, BUY_CONTEXT())).admitted, true);
+  const parent = placed[0].orders[0];
+  state.statuses = [{ orderId: parent.orderId, permId: 7100, status: 'Filled', filled: parent.totalQuantity, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY }];
+  const execution: IbExecution = { execId: '0000e0d5.65a12345.01.01', orderId: parent.orderId, permId: 7999, clientId: 3, conId: 265598, account: ACCOUNT, side: 'BOT', shares: parent.totalQuantity, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1.4, commissionCurrency: 'USD' };
+  state.executions = [execution];
+  await assert.rejects(() => engine.reconcile(), /contradicts the identity/);
+  assert.deepEqual(engine.standIn!.lots.bindings(), [], 'no binding was written');
+  assert.deepEqual(engine.standIn!.lots.trustedExecutions(), []);
+  state.executions = [{ ...execution, permId: 7100 }];
+  assert.equal(await engine.reconcile(), 1);
 });
 
 // a round pinned to a connection that has ended starts no Gateway call and writes nothing to the journal or the lot ledger.

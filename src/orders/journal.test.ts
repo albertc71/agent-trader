@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { inspect } from 'node:util';
 import { claimStore } from '../environment.ts';
-import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED } from './journal.ts';
+import { openJournal, startReconciler, RECONCILE_INTERVAL_MS, UNRESOLVED, stuckReason } from './journal.ts';
 import type { Intent, Journal, Lookups } from './journal.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { documentedHistoryTrade } from '../broker/adapters/etoro/documented-history.ts';
@@ -1434,4 +1434,26 @@ test('a reconcile round with a failing guard writes nothing, including when its 
     assert.match(journal.get(sent.id)!.detail ?? '', /Lookup failed: Gateway went away/);
     journal.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Intent: an IBKR close's terminal state and its fill are never apart: the one lookup that reports a part-filled close is the only chance to save its fill, so the fill goes in first and a stop before the state leaves the close to be looked up again.
+test('an IBKR close that ended part-filled saves its fill before its state, so a stop between the two leaves it unresolved and a rerun saves it once', async t => {
+  const journal = openJournal(join(tempDir(t), 'journal.sqlite'), undefined, { owner: 'ibkr-recorded' });
+  const fill = { price: 235, units: 5, at: '2026-12-04T15:20:00.000Z', conversionRate: 1, feesUsd: 1 };
+  const lookups: Lookups = {
+    lookupOpen: async () => ({ state: 'unknown' }), lookupClose: async () => ({ state: 'terminal-partial', fill }),
+    portfolio: async () => ({ cashCents: 0, heldOrders: [], positions: [] }), closedPositions: async () => [],
+  };
+  const close = await journal.submitClose({ close: async () => ({ orderId: 77 }) }, 100, 'ibkr:265598');
+  const closeFills = () => journal.fills().filter(row => row.kind === 'close').map(row => [row.units, row.price]);
+  let writes = 0;
+  await assert.rejects(journal.reconcile(lookups, () => { writes += 1; if (writes >= 2) throw new Error('stopped before the state'); }), /stopped before the state/);
+  assert.equal(journal.get(close.id)!.state, 'accepted', 'the close is still looked up');
+  assert.deepEqual(closeFills(), [[5, 235]], 'its fill was saved first');
+  await journal.reconcile(lookups);
+  assert.equal(journal.get(close.id)!.state, 'terminal-partial');
+  assert.deepEqual(closeFills(), [[5, 235]], 'the rerun saved nothing twice');
+  assert.match(stuckReason({ kind: 'close', state: 'terminal-partial', orderId: 77 }, 'ibkr-recorded')!, /IBKR is not asked again/);
+  assert.match(stuckReason({ kind: 'close', state: 'terminal-partial', orderId: 77 })!, /eToro is not asked again/);
+  journal.close();
 });

@@ -36,7 +36,7 @@ function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protecti
   const ledger = asLotLedger(lots);
   const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger: wrap(ledger), clientId: 3, baseCurrency, protection });
   // What an engine reconcile does: bind the orders Gateway has named, then trust what it reports of them.
-  const reconcile = () => { bindOwnOrders(ledger, standIn.state.statuses); return reconcileOwn(ACCOUNT, standIn.state.executions, ledger); };
+  const reconcile = () => { bindOwnOrders(ledger, standIn.state.statuses, standIn.state.executions); return reconcileOwn(ACCOUNT, standIn.state.executions, ledger); };
   return { ...standIn, session, ledger, lots, broker, reconcile };
 }
 
@@ -161,9 +161,9 @@ test('Approved offline paper plan: Gateway order states map to terminal, partial
   assert.deepEqual(await ask(), { state: 'unknown' });
   // Gateway lists only this account's executions; another account's row in the answer fails the read.
   await set([status({ status: 'Filled' })], [exec({ account: 'DU7654321' })]);
-  await assert.rejects(ask, /account mismatch/);
+  await assert.rejects(ask, /account mismatch|contradicts the identity/);
   await set([status({ status: 'Filled' })], [exec({ side: 'SLD' })]);
-  await assert.rejects(ask, /Invalid recorded execution/);
+  await assert.rejects(ask, /Invalid recorded execution|contradicts the identity/);
   await set([status({ status: 'Filled', clientId: 9 })], [exec({})]);
   assert.deepEqual(await ask(), { state: 'unknown' });
   // An execution whose commission is not reported yet is not trusted, so the lookup waits instead of answering.
@@ -610,7 +610,7 @@ test('Approved offline paper plan: a trusted execution read again with another p
   t.state.executions = [exec({ price: Number.NaN })];
   await assert.rejects(() => t.broker.portfolio(), /Invalid recorded execution/);
   t.state.executions = [exec({ side: 'SHORT' as unknown as 'BOT' })];
-  await assert.rejects(() => t.broker.portfolio(), /Invalid recorded execution/);
+  await assert.rejects(() => t.broker.portfolio(), /Invalid recorded execution|contradicts the identity/);
 });
 
 // known quantities are checked before the first cancel.
@@ -774,4 +774,79 @@ test('Approved offline paper plan: an order whose limit is not on a tick is refu
   assert.equal(t.placed.length, 0);
   await t.broker.open({ ...order, limitRate: 89.6, stopLossRate: 80, takeProfitRate: 99 }, 'b');
   assert.equal(t.placed[0].orders[0].lmtPrice, 89.6);
+});
+
+// an execution is judged against the bindings as they would stand, before any of them is written.
+test('Approved offline paper plan: an in-size execution that names another permanent id keeps the binding out of the ledger on every read path', async () => {
+  const t = build(CASH);
+  t.managedAccounts(ACCOUNT);
+  await t.broker.open(order, 'a');
+  t.state.statuses = [status({})];
+  t.state.executions = [exec({ permId: 7999 })];
+  assert.throws(() => t.reconcile(), /contradicts the identity/);
+  await assert.rejects(() => t.broker.lookupOpen({ orderId: 100, instrument: order.instrument }), /contradicts the identity/);
+  await assert.rejects(() => t.broker.portfolio(), /contradicts the identity/);
+  assert.deepEqual(t.ledger.bindings(), [], 'no binding was written ahead of the rejection');
+  assert.deepEqual(t.ledger.trustedExecutions(), []);
+  t.state.executions = [exec({})];
+  assert.equal(t.reconcile(), 1, 'the same order with a consistent execution binds and is trusted');
+});
+
+// the lot is judged from the validated, trusted executions, so a buy Gateway no longer lists does not make a valid close look oversold.
+test('Approved offline paper plan: a close after the buy left Gateway\'s execution window still sells the whole lot', async () => {
+  const t = await heldLot();
+  t.state.executions = [];
+  await t.broker.close(100, order.instrument, 'c');
+  const sold = t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT');
+  assert.equal(sold.length, 1);
+  assert.equal(sold[0].orders[0].totalQuantity, 4);
+});
+
+// a cancel names the order that was checked, whether it is a child of a close or the order a caller cancels directly.
+test('Approved offline paper plan: a direct cancel is refused at dispatch when another order took the number after it was checked', async () => {
+  const control = await heldLot();
+  await control.broker.cancel(101, 'r');
+  assert.deepEqual(control.cancelled, [101]);
+  let armed = false;
+  let t: Awaited<ReturnType<typeof heldLot>>;
+  t = await heldLot({ afterCall: call => { if (armed && call === 'completedOrders') { armed = false; t.state.statuses = t.state.statuses.map(item => item.orderId === 101 ? { ...item, permId: 9101 } : item); } } });
+  armed = true;
+  await assert.rejects(() => t.broker.cancel(101, 'r'), error => error instanceof NotSentError && /not the one that was checked/.test(error.message));
+  assert.deepEqual(t.cancelled, [], 'the replacement was not cancelled');
+});
+
+// the dispatch check rests on the validated lot and on each order's reported state, not on raw execution rows alone.
+test('Approved offline paper plan: a protective order that works again, or reports a fill no execution shows, stops the sale at dispatch', async () => {
+  for (const [name, change, message] of [
+    ['working again', (row: IbOrderStatus) => ({ ...row, status: 'Submitted' as const }), /working again/],
+    ['fill without an execution', (row: IbOrderStatus) => ({ ...row, status: 'Cancelled' as const, filled: 1, remaining: 3 }), /another fill/],
+  ] as const) {
+    let reads = 0;
+    let t: Awaited<ReturnType<typeof heldLot>>;
+    t = await heldLot({ afterCall: call => {
+      if (call !== 'executions') return;
+      reads += 1;
+      if (reads === 4) t.state.statuses = t.state.statuses.map(item => item.orderId === 101 ? change(item) : item);
+    } });
+    reads = 0;
+    await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), error => error instanceof NotSentError && message.test(error.message), name);
+    assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 0, name);
+  }
+});
+
+// a filled sale whose fill cannot be valued is not a settled close: the journal asks again until it can.
+test('Approved offline paper plan: a filled sale whose contract cannot be read stays unknown, then settles with its fill', async () => {
+  const contracts = [AAPL, VOD];
+  const t = await heldLot({ contracts });
+  await t.broker.close(100, order.instrument, 'c');
+  const sale = t.placed.at(-1)!.orders[0];
+  t.state.statuses = [...t.state.statuses, status({ orderId: sale.orderId, permId: 7103, status: 'Filled', filled: 4, remaining: 0, action: 'SELL' })];
+  t.state.executions = [...t.state.executions, exec({ orderId: sale.orderId, permId: 7103, execId: '0000e0d5.65a12503.01.01', side: 'SLD', shares: 4, price: 235, at: '2026-12-10T15:30:00Z' })];
+  t.reconcile();
+  contracts.length = 0;
+  assert.deepEqual(await t.broker.lookupClose(sale.orderId), { state: 'unknown' });
+  contracts.push(AAPL, VOD);
+  const done = await t.broker.lookupClose(sale.orderId);
+  assert.equal(done.state, 'filled');
+  assert.deepEqual(done.state === 'filled' ? [done.remainingUnits, done.fill?.units, done.fill?.price] : null, [0, 4, 235]);
 });

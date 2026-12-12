@@ -107,20 +107,31 @@ export function ownIntent(ledger: LotLedger, clientId: number, orderId: number):
 // Gives each own order Gateway has named a permanent id its lot binding, protective orders included, so
 // a stop or target that sells shows up as a sale of the lot it protects. Nothing is kept until the whole
 // answer holds together: every order row that claims an own order agrees on identity, and the executions
-// reported with it, when given, add up to no more than each intent was saved for.
+// reported with it, when given, add up to no more than each intent was saved for and carry the identity the
+// bindings (the ones kept and the ones about to be written) give their orders.
 export function bindOwnOrders(ledger: LotLedger, statuses: readonly IbOrderStatus[], executions?: readonly IbExecution[]): void {
-  if (executions) checkSizes(ledger, validatedExecutions(executions).map(toRecorded));
+  const reported = executions ? validatedExecutions(executions).map(toRecorded) : [];
+  if (executions) checkSizes(ledger, reported);
   const intents = ledger.intents();
   for (const intent of intents) {
     if (relatedRows(ledger, statuses, intent).related.length > 0 && statusOf(ledger, statuses, intent) === undefined) throw new Error('IBKR order rows disagree about one of this app\'s orders');
   }
   const bound = new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`));
+  const pending: RecordedOrderBinding[] = [];
   for (const intent of intents) {
     if (bound.has(`${intent.clientId}:${intent.orderId}`)) continue;
     const status = statusOf(ledger, statuses, intent);
     if (!status || !(status.permId > 0)) continue;
-    ledger.bind({ account: intent.account, lotId: intent.lotId, clientId: intent.clientId, orderId: intent.orderId, permId: status.permId, contractId: intent.contractId, side: intent.side });
+    pending.push({ account: intent.account, lotId: intent.lotId, clientId: intent.clientId, orderId: intent.orderId, permId: status.permId, contractId: intent.contractId, side: intent.side });
   }
+  // The executions are judged against the bindings as they would stand, before any of them is written.
+  const prospective = [...ledger.bindings(), ...pending];
+  for (const item of reported) {
+    const binding = prospective.find(entry => entry.clientId === item.clientId && entry.orderId === item.orderId);
+    if (binding && (item.permId !== binding.permId || item.contractId !== binding.contractId || item.side !== binding.side || item.account !== binding.account)) throw new Error('IBKR execution contradicts the identity of the order it belongs to');
+    if (!binding && prospective.some(entry => entry.permId === item.permId)) throw new Error('IBKR execution claims the permanent id of another order');
+  }
+  for (const binding of pending) ledger.bind(binding);
 }
 
 // Gateway's executions must agree with the trusted set before a lot is read from it: every bound or own

@@ -48,10 +48,21 @@ export function createGatewayStandIn(script: {
     async place(contract, orders, expect) {
       if (script.placeFails) { calls.push('place'); throw script.placeFails; }
       // The lot as the gateway holds it right now: a sale sized to an older reading of it is refused here, at dispatch.
+      // The protective orders have to be ended still, and every order of the lot has to carry the fill count that was
+      // checked, so a status that moved without an execution is caught; the units come from the executions the caller
+      // validated together with the ones the gateway lists now, each execution id counted once.
       if (expect) {
-        const mine = state.executions.filter(item => expect.lot.orders.some(order => order.clientId === item.clientId && order.orderId === item.orderId));
-        const left = mine.reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
-        if (left !== expect.lot.units) { calls.push('place-refused'); throw new NotSentError('The lot changed after the sale was sized'); }
+        const stale = (why: string) => { calls.push('place-refused'); throw new NotSentError(`The lot changed after the sale was sized: ${why}`); };
+        for (const order of expect.lot.orders) {
+          const row = state.statuses.find(item => item.clientId === order.clientId && item.orderId === order.orderId) ?? state.completed.find(item => item.permId === order.permId);
+          if (!row || row.permId !== order.permId || row.filled !== order.filled) stale('an order of the lot reports another fill');
+          else if (order.protective && !['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'].includes(row.status)) stale('a protective order is working again');
+        }
+        const own = new Map<string, { side: 'BOT' | 'SLD'; shares: number }>();
+        for (const item of expect.lot.executions) own.set(item.execId, item);
+        for (const item of state.executions) if (expect.lot.orders.some(order => order.clientId === item.clientId && order.orderId === item.orderId)) own.set(item.execId, item);
+        const left = [...own.values()].reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
+        if (left !== expect.lot.units) stale('the lot holds other units');
       }
       placed.push({ contract, orders: [...orders] });
       note('place', undefined);
