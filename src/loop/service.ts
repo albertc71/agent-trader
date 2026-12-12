@@ -387,7 +387,7 @@ export function createTradingService(options: TradingServiceOptions) {
     }
   }
 
-  async function buildAccountInputs(portfolio: Portfolio, gbpUsd: number | null, freshQuotes = false): Promise<{ account: AccountInputs; valuationComplete: boolean; valuationGaps: string[] }> {
+  async function buildAccountInputs(portfolio: Portfolio, gbpUsd: number | null): Promise<{ account: AccountInputs; valuationComplete: boolean; valuationGaps: string[] }> {
     const at = nowIso();
     const heldPositions: HeldPosition[] = [];
     const dashPositions: DashboardPosition[] = [];
@@ -408,11 +408,9 @@ export function createTradingService(options: TradingServiceOptions) {
       } catch { /* handled below via valuationComplete */ }
     }
 
-    // Before the first poll, a stored quote can be from a previous run.
-    const storedRateFor = (id: number) => freshQuotes ? null : marketStore.latestRate(id, at);
     const unpricedIds = portfolio.positions
       .map(p => broker.native(p.instrument))
-      .filter((id): id is number => id !== null && storedRateFor(id) === null);
+      .filter((id): id is number => id !== null && marketStore.latestRate(id, at) === null);
     const fallbackPrices = new Map<number, number>();
     if (unpricedIds.length > 0) {
       try {
@@ -433,7 +431,7 @@ export function createTradingService(options: TradingServiceOptions) {
       const isUk = symbol.toUpperCase().endsWith('.L');
       const isUs = stock?.market === 'US' || (!isUnknownSymbol && !symbol.includes('.'));
       const unitRate = isUnknownSymbol ? null : isUk ? usdPerQuoteUnitFor({ market: 'UK' }, gbpUsd) : isUs ? 1 : null;
-      const storedRate = nativeId ? storedRateFor(nativeId) : null;
+      const storedRate = nativeId ? marketStore.latestRate(nativeId, at) : null;
       const currentPrice = storedRate
         ? observe(storedRate).price
         : (nativeId ? fallbackPrices.get(nativeId) ?? null : null);
@@ -1599,20 +1597,6 @@ export function createTradingService(options: TradingServiceOptions) {
         if (!running) return;
         await refreshMetadataIfNeeded(true);
         if (!running) return;
-
-        if (!real) {
-          try {
-            const portfolio = await broker.portfolio();
-            const gbpUsd = portfolio.positions.length ? await getGbpUsdRate() : null;
-            const { valuationComplete } = await buildAccountInputs(portfolio, gbpUsd, true);
-            if (valuationComplete) {
-              resolveAccountValued();
-              // Let the window receive the positions before the poll's synchronous writes.
-              await setImmediate();
-            }
-          } catch { /* The tick reads the portfolio again and reports any failure. */ }
-          if (!running) return;
-        }
 
         reconciler = startReconciler(journal, reconcilingBroker, reconcileIntervalMs, () => {
           lastReconcileAt = nowIso();

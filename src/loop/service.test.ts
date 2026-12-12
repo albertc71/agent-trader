@@ -4,9 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { recordedRun } from '../../desktop/test/recorded-run.ts';
 import type { BrokerAdapter } from '../broker/adapter.ts';
 import { instrumentKey, parseInstrumentKey } from '../broker/adapter.ts';
 import { ETORO_CAPABILITIES, ETORO_VENUE } from '../broker/adapters/etoro/venue.ts';
@@ -24,7 +22,6 @@ import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import { createDashboardServer } from './dashboard.ts';
-import { createRuntime } from './runtime.ts';
 import { createTradingService } from './service.ts';
 import { openLoopStore } from './store.ts';
 import { buildRecordedBars } from './test-fixtures.ts';
@@ -45,40 +42,6 @@ const SECOND_VENUE: VenueIdentity = {
     return parsed?.venue === 'paper-sim' && /^[1-9]\d*$/.test(parsed.native) ? Number(parsed.native) : null;
   },
 };
-
-// The approved 0.7 s launch goal means the first positions cannot wait for the market poll.
-test('Demo shows the first positions from fresh quotes before the first poll or equity mark', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agent-trader-start-'));
-  const run = recordedRun(dir);
-  const runtime = await createRuntime({
-    dataDir: run.data, fixturesPath: run.fixturesPath, maxOrderCents: 1000,
-    riskConfigPath: join(run.config, 'risk.json'), plannerConfigPath: join(run.config, 'planner.json'),
-    llmConfigPath: join(run.config, 'llm.json'), scheduleConfigPath: join(run.config, 'schedule.json'),
-  });
-  const { service, marketStore } = runtime;
-  const risk = new DatabaseSync(join(run.data, 'risk.sqlite'), { readOnly: true });
-  try {
-    const old = '2026-12-04T20:59:55.000Z';
-    marketStore.putRates([{ instrumentId: 1002, ask: 408, bid: 407.8, lastExecution: 408, date: old }], old);
-    const changes = marketStore.db.prepare('SELECT total_changes() AS n');
-    const before = changes.get()!.n;
-    const started = service.start();
-    await service.accountValued;
-
-    const { account, orders } = service.getState();
-    assert.equal(changes.get()!.n, before);
-    assert.deepEqual(account.positions.map(p => [p.symbol, p.units, p.currentPrice, p.valueCents]), [['MSFT', 2, 415, 83_000]]);
-    assert.equal(account.equityCents, 1_083_000);
-    assert.deepEqual(orders.recentIntents, []);
-    assert.equal(risk.prepare('SELECT COUNT(*) AS n FROM equity_readings').get()!.n, 0);
-    await started;
-    assert.ok(marketStore.counts().fetch_log > 0);
-  } finally {
-    risk.close();
-    await runtime.close();
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  }
-});
 
 test('Spec e2e: recorded eToro, news, Jev, and planner responses flow to order, reconciliation, dashboard, and safe restart', () => recordedJourney(ETORO_VENUE));
 

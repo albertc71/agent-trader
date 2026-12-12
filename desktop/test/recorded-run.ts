@@ -48,9 +48,6 @@ export function recordedRun(root: string) {
     now,
     portfolio: { cashCents: 1_000_000, heldOrders: [], positions: [{ positionId: 3384520392, instrumentId: 1002, units: 2, openRate: 410, stopLossRate: 389.5, takeProfitRate: 451, currentPrice: 415 }] },
     eligibility: { AAPL: eligible("AAPL", 1001), MSFT: eligible("MSFT", 1002) },
-    instruments: {
-      "1002": { instrumentId: 1002, symbol: "MSFT", displayName: "Microsoft Corp", exchangeId: 4, instrumentTypeId: 5, priceSource: "Nasdaq" },
-    },
     search: {
       AAPL: [{ instrumentId: 1001, symbol: "AAPL", displayName: "Apple Inc", exchangeId: 4, isCurrentlyTradable: true, currentRate: 205 }],
       MSFT: [{ instrumentId: 1002, symbol: "MSFT", displayName: "Microsoft Corp", exchangeId: 4, isCurrentlyTradable: true, currentRate: 415 }],
