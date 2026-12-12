@@ -20,6 +20,7 @@ import { openJournal } from '../orders/journal.ts';
 import { runSessionPlan } from '../planner/agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../planner/config.ts';
 import type { SessionPlan } from '../planner/schema.ts';
+import { seedScheduledPlan } from '../planner/test-plans.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
@@ -91,11 +92,13 @@ function slowSnapshots(state: { nowMs: number }) {
   let armed = false;
   const slow = {
     builtAt: 0,
+    // Runs as the clock moves to builtAt, standing for something that happens while snapshots are built.
+    onBuilt: undefined as (() => void) | undefined,
     arm: () => { armed = true; },
     install(marketStore: MarketStore) {
       const observations = marketStore.observations.bind(marketStore);
       marketStore.observations = (...args) => {
-        if (armed) { state.nowMs = slow.builtAt; armed = false; }
+        if (armed) { state.nowMs = slow.builtAt; armed = false; slow.onBuilt?.(); }
         return observations(...args);
       };
     },
@@ -240,12 +243,137 @@ test('Spec escalation: a second escalating item while the US re-plan it started 
       runPlanner: (async () => { plannerCalls++; await plannerRunning; throw new Error('released'); }) as any,
     },
   }, async ({ service, plannerStore, loopStore }) => {
+    seedScheduledPlan(plannerStore, 'uk', '2026-12-07');
     await service.tick();
     assert.equal(plannerCalls, 1);
     assert.equal(plannerStore.escalationsOn('2026-12-07'), 1);
     assert.ok(loopStore.events(20).some(e => e.summary === 'Re-plan already running; no escalation slot used'));
     releasePlanner();
     await service.flush();
+  });
+});
+
+// Intent (the Windows restart of 9 Dec 2026): the engine came back at 14:42 London, 12 minutes after
+// the US window closed, and that day had no plan. A stopped engine that starts after its planning window
+// builds each market's scheduled plan once, and names the window it missed.
+test('Spec catch-up: an engine restarted at 14:42 London on 9 Dec 2026 builds the day\'s US and UK plans once each', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T14:42:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25 }, async ({ service, plannerStore, loopStore }) => {
+    for (let check = 0; check < 4; check++) {
+      await service.tick();
+      await service.flush();
+      state.nowMs += 30_000;
+    }
+    for (const market of ['uk', 'us'] as const) {
+      assert.equal(plannerStore.plansForDay('2026-12-09').filter(plan => plan.market === market).length, 1, market);
+      assert.equal(plannerStore.latestPlan('2026-12-09', market)?.trigger, 'scheduled');
+    }
+    const caught = loopStore.events(50).filter(event => event.summary.startsWith('Catching up the US plan'));
+    assert.equal(caught.length, 1);
+    assert.match(caught[0].summary, /window starting 2026-12-09T14:00:00\.000Z was missed/);
+  });
+});
+
+// Intent: a catch-up run that saves no plan is tried again no sooner than 5 minutes later.
+test('Spec catch-up: a catch-up run that saves no plan is retried no sooner than 5 minutes later', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T14:42:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  let usRuns = 0;
+  // Each run takes 6 simulated minutes before it fails, so a cooldown counted from the start would already
+  // be over when it ends.
+  const runPlanner = (async (options: { market: 'uk' | 'us' }) => {
+    if (options.market === 'us') { usRuns++; state.nowMs += 6 * 60_000; }
+    throw new Error('planner unavailable');
+  }) as any;
+  await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25, extra: { runPlanner } }, async ({ service }) => {
+    const checkAt = async (iso: string) => { state.nowMs = Date.parse(iso); await service.tick(); await service.flush(); };
+    await checkAt('2026-12-09T14:42:00.000Z');
+    assert.equal(usRuns, 1);
+    // The run ended at 14:48:00 on its own clock; 14:52:59 is 4 minutes 59 seconds later.
+    await checkAt('2026-12-09T14:48:30.000Z');
+    await checkAt('2026-12-09T14:52:59.000Z');
+    assert.equal(usRuns, 1);
+    await checkAt('2026-12-09T14:53:00.000Z');
+    assert.equal(usRuns, 2);
+  });
+});
+
+// Intent: a plan is admitted at the moment the planner would start, not the tick's earlier moment; a check
+// that began 30 seconds before the cutoff and spent a minute on the broker starts no catch-up.
+test('Spec catch-up: a check begun before the 20:30 London cutoff that reaches planning after it starts no US catch-up', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T20:29:30.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  const broker = aaplBroker(state);
+  const slow: BrokerAdapter = { ...broker, async portfolio() { state.nowMs += 60_000; return broker.portfolio(); } };
+  let usRuns = 0;
+  const runPlanner = (async (options: { market: 'uk' | 'us' }) => { if (options.market === 'us') usRuns++; throw new Error('not reached'); }) as any;
+  await withService({ nowMs: () => state.nowMs, broker: slow, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25, extra: { runPlanner } }, async ({ service }) => {
+    await service.tick();
+    await service.flush();
+    assert.equal(usRuns, 0);
+  });
+});
+
+// Intent (the missed-plan fix, cron rule): under a cron decision schedule the engine starts a catch-up only
+// while a decision fire is still ahead of the moment it admits the plan, not of the tick's earlier moment.
+// The schedule decides at 20:00 London (15:00 New York) and a slow portfolio read moves the clock 30 seconds.
+test('Spec catch-up: under a cron decision schedule a US catch-up starts while a fire is ahead, and not once the fire is the current moment', async () => {
+  const usRunsFrom = async (startIso: string) => {
+    const state = { nowMs: Date.parse(startIso), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+    const broker = aaplBroker(state);
+    const slow: BrokerAdapter = { ...broker, async portfolio() { state.nowMs += 30_000; return broker.portfolio(); } };
+    let usRuns = 0;
+    const runPlanner = (async (options: { market: 'uk' | 'us' }) => { if (options.market === 'us') usRuns++; throw new Error('not saved'); }) as any;
+    await withService({ nowMs: () => state.nowMs, broker: slow, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+      extra: { runPlanner, schedule: { mode: 'cron', cron: '0 20 * * 1-5', timeZone: 'Europe/London' } } }, async ({ service }) => {
+      await service.tick();
+      await service.flush();
+    });
+    return usRuns;
+  };
+  // Admitted at 19:59:00, a minute before the fire.
+  assert.equal(await usRunsFrom('2026-12-09T19:58:30.000Z'), 1);
+  // Admitted at 20:00:00, the fire itself, which is no longer ahead.
+  assert.equal(await usRunsFrom('2026-12-09T19:59:30.000Z'), 0);
+});
+
+// Intent (the missed-plan fix, cron rule, read as the planner starts): a catch-up admitted a moment before
+// the schedule's last decision, whose snapshots finish at that decision, starts no plan, though the session
+// cutoff (20:30 London) is still ahead; admitted the same way with snapshots finishing 15 seconds before the
+// same 20:00 fire, it starts.
+test('Spec catch-up: under a cron decision schedule a US catch-up admitted before the last fire starts no plan when its snapshots reach that fire', async () => {
+  const usRunsFrom = async (builtAt: string) => {
+    const state = { nowMs: Date.parse('2026-12-09T19:59:30.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+    const slow = slowSnapshots(state);
+    slow.builtAt = Date.parse(builtAt);
+    let usRuns = 0;
+    const runPlanner = (async (options: { market: 'uk' | 'us' }) => { if (options.market === 'us') usRuns++; throw new Error('not saved'); }) as any;
+    let ended = 0;
+    await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state, slow.arm), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
+      extra: { runPlanner, schedule: { mode: 'cron', cron: '0 20 * * 1-5', timeZone: 'Europe/London' } } }, async ({ service, plannerStore, marketStore, loopStore }) => {
+      seedScheduledPlan(plannerStore, 'uk', '2026-12-09');
+      slow.install(marketStore);
+      await service.tick();
+      await service.flush();
+      ended = loopStore.events(50).filter(event => event.summary === 'US plan not started: past its catch-up cutoff or last decision').length;
+    });
+    return { usRuns, ended };
+  };
+  assert.deepEqual(await usRunsFrom('2026-12-09T20:00:00.000Z'), { usRuns: 0, ended: 1 });
+  assert.deepEqual(await usRunsFrom('2026-12-09T19:59:45.000Z'), { usRuns: 1, ended: 0 });
+});
+
+// Intent: a window missed while the kill switch held the AI paused is planned once the pause lifts.
+test('Spec catch-up: a US window missed during a kill switch is planned once, after it is switched off', async () => {
+  const state = { nowMs: Date.parse('2026-12-09T14:05:00.000Z'), exchangeOpen: true, closeCalls: 0, refuseNextClose: false };
+  await withService({ nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25 }, async ({ service, plannerStore }) => {
+    service.setKillSwitch(true, 'catch-up-test');
+    await service.tick();
+    state.nowMs = Date.parse('2026-12-09T15:10:00.000Z');
+    await service.tick();
+    await service.flush();
+    assert.equal(plannerStore.hasScheduledPlan('2026-12-09', 'us'), false);
+    service.setKillSwitch(false, 'catch-up-test-clear');
+    for (let check = 0; check < 3; check++) { state.nowMs += 30_000; await service.tick(); await service.flush(); }
+    assert.equal(plannerStore.plansForDay('2026-12-09').filter(plan => plan.market === 'us').length, 1);
   });
 });
 
@@ -277,9 +405,10 @@ test('Spec schedule: a US plan admitted just before London midnight on 24 Dec an
 // Intent (README: before London and New York open, AI analysts write the day's plan): the US plan starts
 // before New York opens, also on 15 March 2027, when New York is on daylight time and London is not, so the
 // 09:00 to 09:30 New York window is 13:00 to 13:30 London. A check that begins inside the window but whose
-// broker read returns after the 13:30 open starts no plan then; one whose read returns before it starts the
-// plan at that moment. Its dashboard state names the window in New York time.
-test('Spec schedule: a check whose broker read crosses the 13:30 London open on 15 Mar 2027 starts no US plan, and one that returns before it does', async () => {
+// broker read returns after the 13:30 open still starts the day's plan, as a catch-up at that moment, as does
+// one whose read returns before it. Its dashboard state names the window in New York time. The UK plan is
+// saved first, so the runs counted are the US plan's.
+test('Spec schedule: a check whose broker read crosses the 13:30 London open on 15 Mar 2027 catches the US plan up, and one that returns before it starts it in the window', async () => {
   const state = { nowMs: 0, exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
   // The moment the portfolio read returns, standing for a slow answer from the broker.
   let portfolioReturnsAt = 0;
@@ -290,59 +419,72 @@ test('Spec schedule: a check whose broker read crosses the 13:30 London open on 
     nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
     extra: { runPlanner },
   }, async ({ service, plannerStore }) => {
+    seedScheduledPlan(plannerStore, 'uk', '2027-03-15');
     state.nowMs = Date.parse('2027-03-15T13:29:45.000Z');
     portfolioReturnsAt = Date.parse('2027-03-15T13:30:05.000Z');
     await service.tick();
     await service.flush();
-    assert.equal(plannerRuns, 0);
-    assert.equal(plannerStore.latestPlan('2027-03-15', 'us'), null);
+    assert.equal(plannerRuns, 1);
+    assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, '2027-03-15T13:30:05.000Z');
     assert.deepEqual(service.getState().plans.times, { uk: '07:30 London', us: '09:00 New York' });
   });
   await withService({
     nowMs: () => state.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
     extra: { runPlanner },
   }, async ({ service, plannerStore }) => {
+    seedScheduledPlan(plannerStore, 'uk', '2027-03-15');
     state.nowMs = Date.parse('2027-03-15T13:29:30.000Z');
     portfolioReturnsAt = Date.parse('2027-03-15T13:29:50.000Z');
     await service.tick();
     await service.flush();
-    assert.equal(plannerRuns, 1);
+    assert.equal(plannerRuns, 2);
     assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, '2027-03-15T13:29:50.000Z');
   });
 });
 
-// Intent (README: before London and New York open, AI analysts write the day's plan): the window is read
-// again as the planner starts, after the plan's market snapshots are built, so on 15 March 2027 a check
-// admitted at 13:29:50 London whose snapshots take until after the 13:30 open starts no plan, and one whose
-// snapshots finish at 13:29:59 starts the plan then.
-test('Spec schedule: a US plan whose snapshots are still being built at the 13:30 London open on 15 Mar 2027 is not started, and one built before it is', async () => {
+// Intent (README: before London and New York open, AI analysts write the day's plan; the missed-plan fix:
+// a missed plan is caught up until 30 minutes before the close): the plan's span is read again as the
+// planner starts, after its market snapshots are built. On 15 March 2027 a check admitted at 13:29:50
+// London whose snapshots finish after the 13:30 open still starts the plan, as a catch-up that names the
+// missed window; one whose snapshots finish at 13:29:59 starts it in the window with no catch-up logged. A
+// check admitted at 19:29:50, a minute-scale moment before the 19:30 London cutoff (15:30 New York), whose
+// snapshots finish at 19:30:01 starts no plan, as does one admitted in the window while a kill switch is
+// switched on as the snapshots finish.
+test('Spec schedule: a US plan is read again as the planner starts: caught up past the open, refused past the catch-up cutoff or once the AI pause is on', async () => {
   const state = { nowMs: 0, exchangeOpen: false, closeCalls: 0, refuseNextClose: false };
   const slow = slowSnapshots(state);
   let plannerRuns = 0;
   const runPlanner: TradingServiceOptions['runPlanner'] = async options => { plannerRuns++; return runSessionPlan(options); };
-  for (const [builtAt, runs] of [['2027-03-15T13:30:01.000Z', 0], ['2027-03-15T13:29:59.000Z', 1]] as const) {
+  const cases = [
+    { admittedAt: '2027-03-15T13:29:50.000Z', builtAt: '2027-03-15T13:30:01.000Z', pause: false, runs: 1, catchUp: true },
+    { admittedAt: '2027-03-15T13:29:50.000Z', builtAt: '2027-03-15T13:29:59.000Z', pause: false, runs: 1, catchUp: false },
+    { admittedAt: '2027-03-15T19:29:50.000Z', builtAt: '2027-03-15T19:30:01.000Z', pause: false, runs: 0, catchUp: false },
+    { admittedAt: '2027-03-15T13:29:50.000Z', builtAt: '2027-03-15T13:29:59.000Z', pause: true, runs: 0, catchUp: false },
+  ] as const;
+  for (const { admittedAt, builtAt, pause, runs, catchUp } of cases) {
     await withService({
       nowMs: () => state.nowMs, broker: aaplBroker(state, slow.arm), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
       extra: { runPlanner },
     }, async ({ service, plannerStore, marketStore, loopStore }) => {
+      seedScheduledPlan(plannerStore, 'uk', '2027-03-15');
       slow.install(marketStore);
+      slow.onBuilt = pause ? () => service.setKillSwitch(true, 'while snapshots build') : undefined;
       plannerRuns = 0;
-      state.nowMs = Date.parse('2027-03-15T13:29:50.000Z');
+      state.nowMs = Date.parse(admittedAt);
       slow.builtAt = Date.parse(builtAt);
       await service.tick();
       await service.flush();
-      assert.equal(state.nowMs, Date.parse(builtAt), 'the snapshots were built');
-      assert.equal(plannerRuns, runs, builtAt);
-      const ended = loopStore.events(50).filter(event => event.summary === 'US planning window ended before the plan started');
-      if (runs === 0) {
-        assert.equal(plannerStore.latestPlan('2027-03-15', 'us'), null);
-        assert.deepEqual(ended.map(event => event.at), [builtAt]);
-      } else {
-        assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, builtAt);
-        assert.deepEqual(ended, []);
-      }
+      const label = `${admittedAt} built ${builtAt}${pause ? ' paused' : ''}`;
+      assert.equal(state.nowMs, Date.parse(builtAt), `${label}: the snapshots were built`);
+      assert.equal(plannerRuns, runs, label);
+      const summaries = loopStore.events(50).map(event => event.summary);
+      assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt ?? null, runs ? builtAt : null, label);
+      assert.deepEqual(summaries.filter(summary => summary.startsWith('Catching up the US plan')).length, catchUp ? 1 : 0, label);
+      assert.deepEqual(summaries.filter(summary => summary === 'US plan not started: past its catch-up cutoff or last decision').length, !pause && !runs ? 1 : 0, label);
+      assert.deepEqual(summaries.filter(summary => summary.startsWith('US plan not started: planner paused')).length, pause ? 1 : 0, label);
     });
   }
+  slow.onBuilt = undefined;
 });
 
 // Intent (README: before London and New York open, AI analysts write the day's plan): a US plan is stamped
@@ -363,6 +505,7 @@ test('Spec schedule: a US plan checked in its window at 13:29:59 on 15 Mar 2027 
     nowMs: () => state.nowMs, broker: aaplBroker(state), stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => 1.25,
     extra: { runPlanner },
   }, async ({ service, plannerStore }) => {
+    seedScheduledPlan(plannerStore, 'uk', '2027-03-15');
     await service.tick();
     await service.flush();
     assert.equal(plannerStore.latestPlan('2027-03-15', 'us')?.generatedAt, '2027-03-15T13:29:59.000Z');

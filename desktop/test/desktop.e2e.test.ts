@@ -122,10 +122,8 @@ function recordedRun(root: string) {
   fs.mkdirSync(config, { recursive: true });
   for (const file of ["risk.json", "llm.json", "schedule.json"]) fs.copyFileSync(path.join(repo, "config", file), path.join(config, file));
   // The recorded clock stands still at 14:45, after the US plan's 09:00-09:30 New York window (14:00-14:30
-  // London in December), so the scratch planner config widens that window to an hour for the first tick to
-  // write the plan.
-  const planner = JSON.parse(fs.readFileSync(path.join(repo, "config", "planner.json"), "utf8"));
-  fs.writeFileSync(path.join(config, "planner.json"), JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }, null, 2));
+  // London in December): the first tick catches the plan up.
+  fs.copyFileSync(path.join(repo, "config", "planner.json"), path.join(config, "planner.json"));
   const fixturesPath = path.join(root, "fixtures.json");
   fs.writeFileSync(fixturesPath, JSON.stringify(fixtures));
   return {

@@ -10,7 +10,7 @@ import { evaluateNewsPolicy } from '../jev/policy.ts';
 import { createPoller } from '../market/poller.ts';
 import { ageBucket, ageMinutes } from '../market/buckets.ts';
 import { inRegularHours, noteOrderState, sessionState } from '../market/sessions.ts';
-import { feedPlanningDue } from '../market/feed-plan-schedule.ts';
+import { feedPlanningState } from '../market/feed-plan-schedule.ts';
 import { isRestoredFeedPlan } from '../market/feed-plan-receipts.ts';
 import { buildSnapshot } from '../market/snapshot.ts';
 import type { Snapshot } from '../market/snapshot.ts';
@@ -35,7 +35,7 @@ import { isFeedPlan, runSessionPlan } from '../planner/agents.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
 import type { PlanTrigger, SessionPlan } from '../planner/schema.ts';
-import { admitEscalation, dueScheduledMarkets, inPlanningWindow, planningTime } from '../planner/scheduler.ts';
+import { admitEscalation, planEntry, planningTime, scheduledPlansDue } from '../planner/scheduler.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
 import { createRiskEngine } from '../risk/engine.ts';
@@ -49,7 +49,7 @@ import { hasNewsFeed, marketOfSymbol, WATCHLIST } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import type { LoopStore } from './store.ts';
 import { closedBarRead, decisionBarEnd, decisionGate, scheduleCron } from './decisions.ts';
-import { checkSchedule, DECISION_WINDOW_MS } from '../schedule/config.ts';
+import { checkSchedule, DECISION_WINDOW_MS, decisionAhead } from '../schedule/config.ts';
 import type { DecisionSchedule, ScheduleReview } from '../schedule/config.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
 import type { RealLimits } from '../real/config.ts';
@@ -299,7 +299,11 @@ export function createTradingService(options: TradingServiceOptions) {
   let reconcilePromise: Promise<Intent[]> | null = null;
   const plannerInFlight = new Map<'uk' | 'us', Promise<void>>();
   let feedActivePlan: SessionPlan | null = null;
+  // A catch-up waits this long after its market's last scheduled run finished; the licensed feed's in-window
+  // retries wait it from the last start.
+  const CATCH_UP_RETRY_MS = 300_000;
   let feedPlanAttemptMs = -Infinity;
+  const scheduledEndedMs = { uk: -Infinity, us: -Infinity };
   let feedScreenPromise: Promise<void> | null = null;
   let filingsPromise: Promise<void> | null = null;
   let lastFilingsPoll = -Infinity;
@@ -520,26 +524,40 @@ export function createTradingService(options: TradingServiceOptions) {
     return Math.max(1, real.limits.maxOpenCents + realized + open);
   }
 
-  // stillDue, when given, is the window the plan was admitted in, checked again on the clock the planner
-  // starts at: building its snapshots takes time, and a plan admitted at the window's last moment would
-  // otherwise start after the window, such as after the market opened.
-  function schedulePlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: (at: Date) => boolean) {
+  // entryOf, when given, is read again on the clock the planner starts at: building its snapshots takes
+  // time, and a plan admitted just before its catch-up cutoff or its last decision would otherwise start
+  // after it. It names whether the plan then starts in its window or as a catch-up, or not at all.
+  type EntryOf = (at: Date) => { catchUp: boolean; missed?: string } | null;
+  function schedulePlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: EntryOf) {
     if (plannerInFlight.has(market)) return;
     const p = runPlanForMarket(market, trigger, date, stillDue)
       .then(() => undefined)
-      .finally(() => { plannerInFlight.delete(market); });
+      .finally(() => {
+        plannerInFlight.delete(market);
+        if (trigger === 'scheduled') scheduledEndedMs[market] = nowDate().getTime();
+      });
     plannerInFlight.set(market, p);
   }
 
-  // The planner's clock, or null when the window has ended. Its first read, which the planner dates and
-  // stamps the plan with, is the instant the window was checked at, so a plan is never stamped after the
-  // window it was admitted in, such as after the market opened; its later reads stay live.
-  function plannerClock(market: 'uk' | 'us', stillDue?: (at: Date) => boolean): (() => Date) | null {
+  // The planner's clock, or null when the plan may no longer start. Its first read, which the planner dates
+  // and stamps the plan with, is the instant that was checked, so a plan is never stamped after the span it
+  // started in; its later reads stay live. The pause is read here too: a kill switch, flatten or halt that
+  // came on while snapshots were built stops the model call. A catch-up is logged here, as it starts, but
+  // after this returns, so a slow or failing event write neither delays the start nor rejects the run.
+  function plannerClock(market: 'uk' | 'us', stillDue?: EntryOf): (() => Date) | null {
     const start = nowDate();
-    if (stillDue && !stillDue(start)) {
-      loopStore.logEvent(start.toISOString(), 'planner', null, `${market.toUpperCase()} planning window ended before the plan started`);
+    const note = (summary: string) => { try { loopStore.logEvent(start.toISOString(), 'planner', null, summary); } catch { /* the event is a record, not a condition of the run */ } };
+    const entry = stillDue ? stillDue(start) : null;
+    if (stillDue && !entry) {
+      note(`${market.toUpperCase()} plan not started: past its catch-up cutoff or last decision`);
       return null;
     }
+    const paused = aiPauseReason();
+    if (paused) {
+      note(`${market.toUpperCase()} plan not started: planner paused (${paused})`);
+      return null;
+    }
+    if (entry?.catchUp) queueMicrotask(() => note(`Catching up the ${market.toUpperCase()} plan: its window${entry.missed ? ` starting ${entry.missed}` : ''} was missed`));
     let started = false;
     return () => {
       if (started) return nowDate();
@@ -548,7 +566,7 @@ export function createTradingService(options: TradingServiceOptions) {
     };
   }
 
-  async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: (at: Date) => boolean) {
+  async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: EntryOf) {
     const now = nowDate();
     const marketStocks = stocks.filter(s => (market === 'uk' ? s.market === 'UK' : s.market === 'US'));
     if (options.feedPolicy?.source === 'tiingo') {
@@ -1276,13 +1294,26 @@ export function createTradingService(options: TradingServiceOptions) {
         }
 
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
-        // The window is read on a fresh clock: the broker reads above can carry a check that began inside
-        // it past its end, and a plan started then would start after the market opened.
+        // The span is read on a fresh clock: the broker reads above can carry a check that began inside the
+        // window past its end. Such a plan is caught up, if the catch-up span still holds as the planner starts.
         if (!feedBlocked) {
-          const dispatchAt = nowDate();
-          for (const market of pausedFor ? [] : dueScheduledMarkets(plannerStore, plannerConfig, dispatchAt)) {
+          // Admission reads the clock again: the tick's own moment was taken before broker and exit work.
+          const admittedAt = nowDate();
+          const aheadFor = schedule.mode === 'cron' && cron
+            ? (market: 'uk' | 'us', sessionDay: string, when: Date) => decisionAhead(schedule, cron, market === 'uk' ? 'UK' : 'US', sessionDay, when)
+            : undefined;
+          for (const due of pausedFor ? [] : scheduledPlansDue(plannerStore, plannerConfig, admittedAt, aheadFor)) {
+            const { market } = due;
+            if (plannerInFlight.has(market)) continue;
+            if (due.catchUp) {
+              // A catch-up run that saves nothing (Jev fallback off) is not tried again for five minutes after it ends.
+              if (admittedAt.getTime() - scheduledEndedMs[market] < CATCH_UP_RETRY_MS) continue;
+            }
             // Preserve the admitted London date even if planning crosses midnight.
-            schedulePlanForMarket(market, 'scheduled', londonDate(dispatchAt), at => inPlanningWindow(plannerConfig.schedule, market === 'uk' ? 'UK' : 'US', at));
+            schedulePlanForMarket(market, 'scheduled', londonDate(admittedAt), when => {
+              const entry = planEntry(plannerConfig, market, londonDate(admittedAt), when, aheadFor);
+              return entry && { catchUp: entry.catchUp, missed: entry.catchUp ? entry.windowStart.toISOString() : undefined };
+            });
           }
         }
 
@@ -1336,15 +1367,28 @@ export function createTradingService(options: TradingServiceOptions) {
             if (!feedActivePlan || JSON.stringify(storedFeedPlan.plan) !== JSON.stringify(feedActivePlan)) feedActivePlan = storedFeedPlan.plan;
           } else if (!storedFeedPlan || !feedActivePlan || JSON.stringify(storedFeedPlan.plan) !== JSON.stringify(feedActivePlan)) feedActivePlan = null;
         }
-        const scheduledFeedPlan = feedBlocked && feedHistory && options.feedPolicy?.generation
-          ? feedHistory.plans.latestFeedPlanEntry(today, options.feedPolicy.generation, stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol), now.toISOString(), 'scheduled') : null;
-        if (feedBlocked && !pausedFor && options.feedPlanning && !scheduledFeedPlan && !plannerInFlight.has('us')) {
-          // A fresh clock, as for the scheduled planner above; the saved plan was looked up under today, so a
-          // check that has crossed London midnight leaves the new date to the next check.
-          const dispatchAt = nowDate();
-          if (londonDate(dispatchAt) === today && feedPlanningDue(plannerConfig, dispatchAt) && dispatchAt.getTime() - feedPlanAttemptMs >= 300_000) {
-            feedPlanAttemptMs = dispatchAt.getTime();
-            schedulePlanForMarket('us', 'scheduled', today, at => feedPlanningDue(plannerConfig, at));
+        // Awaited work since the tick began (news screens, early exits) may have moved the clock past midnight
+        // or switched a pause on, so this admission reads the clock and the pause again.
+        if (feedBlocked && options.feedPlanning && !plannerInFlight.has('us') && !(aiPauseReason() ?? null)) {
+          const admittedAt = nowDate();
+          const admittedDay = londonDate(admittedAt);
+          const scheduledFeedPlan = feedHistory && options.feedPolicy?.generation
+            ? feedHistory.plans.latestFeedPlanEntry(admittedDay, options.feedPolicy.generation, stocks.filter(stock => stock.market === 'US').map(stock => stock.symbol), admittedAt.toISOString(), 'scheduled') : null;
+          const feedAhead = schedule.mode === 'cron' && cron ? (when: Date) => () => decisionAhead(schedule, cron, 'US', admittedDay, when) : undefined;
+          const feedState = scheduledFeedPlan ? null : feedPlanningState(plannerConfig, admittedAt, feedAhead?.(admittedAt));
+          // A plan inside its window is retried five minutes after the last start; a catch-up, five minutes
+          // after the last run ended.
+          if (feedState === 'window' && admittedAt.getTime() - feedPlanAttemptMs >= CATCH_UP_RETRY_MS) {
+            feedPlanAttemptMs = admittedAt.getTime();
+            schedulePlanForMarket('us', 'scheduled', admittedDay, when => {
+              const state = feedPlanningState(plannerConfig, when, feedAhead?.(when));
+              return state && { catchUp: state === 'catch-up', missed: planningTime(plannerConfig.schedule, 'US') };
+            });
+          } else if (feedState === 'catch-up' && admittedAt.getTime() - scheduledEndedMs.us >= CATCH_UP_RETRY_MS) {
+            schedulePlanForMarket('us', 'scheduled', admittedDay, when => {
+              const state = feedPlanningState(plannerConfig, when, feedAhead?.(when));
+              return state && { catchUp: state === 'catch-up', missed: planningTime(plannerConfig.schedule, 'US') };
+            });
           }
         }
         const planEntries = feedBlocked

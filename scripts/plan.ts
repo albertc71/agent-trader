@@ -169,6 +169,8 @@ try {
       console.log(`${route.name}: ${state.state} - ${state.note}`);
     }
     console.log(`Jev escalations today (${today}): ${plannerStore.escalationsOn(today)} of ${riskConfig.maxEscalationsPerDay}`);
+    // No decision schedule is passed here: the CLI judges the window and the 30-minute catch-up span only,
+    // while the engine also holds a catch-up back when no cron decision is left in the session.
     console.log(`Due scheduled markets now: ${dueScheduledMarkets(plannerStore, config, now()).join(', ') || 'none'}`);
     try {
       const llm = loadLlmConfig(values['llm-config']);
@@ -195,7 +197,7 @@ try {
       const at = now();
       const due = dueScheduledMarkets(plannerStore, config, at);
       if (!due.includes(market)) {
-        console.error(`Scheduled ${market.toUpperCase()} run refused: outside schedule window, exchange closed all day, or already completed for ${londonDate(at)}`);
+        console.error(`Scheduled ${market.toUpperCase()} run refused: before the planning window, past the catch-up span (30 minutes before the session ends), exchange closed all day, or already completed for ${londonDate(at)}`);
         process.exitCode = 2;
         admitted = false;
       } else {

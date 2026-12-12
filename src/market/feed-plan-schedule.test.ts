@@ -15,7 +15,7 @@ import { loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { tradingHours } from './calendar.ts';
 import { makeDeploymentBindingRecord, verifyDeploymentBinding } from './deployment-binding.ts';
-import { feedPlanningDue } from './feed-plan-schedule.ts';
+import { feedPlanningDue, feedPlanningState } from './feed-plan-schedule.ts';
 import { openMarketStore } from './store.ts';
 import { openTiingoStore } from './tiingo-store.ts';
 
@@ -25,17 +25,31 @@ import { openTiingoStore } from './tiingo-store.ts';
 test('approved licensed-feed plan: scheduled US planning keeps its configured pre-open window', () => {
   const config = loadPlannerConfig();
   for (const at of ['2026-12-07T14:00:00Z', '2026-12-07T14:29:59Z', '2027-03-15T13:00:00Z', '2027-03-15T13:29:59Z']) assert.equal(feedPlanningDue(config, new Date(at)), true, at);
-  for (const at of ['2026-12-07T13:59:59Z', '2026-12-07T14:30:00Z', '2026-12-07T14:35:00Z', '2026-12-25T14:00:00Z', '2027-03-15T12:59:59Z', '2027-03-15T13:30:00Z', '2027-03-15T14:00:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), false, at);
+  for (const at of ['2026-12-07T13:59:59Z', '2026-12-25T14:00:00Z', '2027-03-15T12:59:59Z']) assert.equal(feedPlanningDue(config, new Date(at)), false, at);
 });
 
-// Intent (README: before London and New York open, AI analysts write the day's plan): the licensed-feed
-// loop starts the scheduled US plan only before New York opens. On 15 March 2027, when New York opens at
-// 13:30 London, a check at 13:29:50 London whose broker read returns at 13:30:05 starts no plan, nor does
-// one whose feed snapshots take until 13:30:01, since the window is read again as the planner starts; one
-// whose snapshots finish at 13:29:59 starts the planner then, and the planner's first read of the clock
-// gives 13:29:59 even once the clock has passed the open, while its later reads stay live. The feed data is
-// generated and the planner is a stand-in, so no feed or model account is reached.
-test('approved licensed-feed plan: a scheduled US plan whose broker read or feed snapshots reach the 13:30 London open on 15 Mar 2027 is not started, and one ready before it is', async t => {
+// Intent (the missed-plan fix): a licensed-feed plan missed in its window is due from the window's start until
+// 30 minutes before New York closes, which in December is 20:30 London (15:30 New York), or 17:30 London on
+// the 24 Dec early close; with no decision left it is not.
+test('approved licensed-feed plan: a missed scheduled US plan is due until 30 minutes before the close', () => {
+  const config = loadPlannerConfig();
+  for (const at of ['2026-12-07T14:30:00Z', '2026-12-09T14:42:00Z', '2026-12-09T20:29:00Z', '2026-12-24T17:29:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), true, at);
+  for (const at of ['2026-12-09T20:30:00Z', '2026-12-24T17:30:00Z', '2026-12-12T15:00:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), false, at);
+  assert.equal(feedPlanningDue(config, new Date('2026-12-09T14:42:00Z'), () => false), false);
+  // Inside its own window the plan is not held back by the decisions.
+  assert.equal(feedPlanningDue(config, new Date('2026-12-09T14:10:00Z'), () => false), true);
+  // New York opens at 13:30 London on 15 March 2027: the window ends then and the plan is caught up.
+  for (const at of ['2027-03-15T13:30:00Z', '2027-03-15T14:00:00Z']) assert.equal(feedPlanningDue(config, new Date(at)), true, at);
+});
+
+// Intent (README: before London and New York open, AI analysts write the day's plan; the missed-plan fix: a
+// plan missed in its window is caught up until 30 minutes before the close): on 15 March 2027, when New York
+// opens at 13:30 London, a check at 13:29:50 London whose broker read returns at 13:30:05, or whose feed
+// snapshots take until 13:30:01, still starts the day's plan as a catch-up, since the span runs on past the
+// window; one whose snapshots finish at 13:29:59 starts it in the window. In each, the planner's first read of
+// the clock gives the moment it started even once the clock has passed the open, while its later reads stay
+// live. The feed data is generated and the planner is a stand-in, so no feed or model account is reached.
+test('approved licensed-feed plan: a scheduled US plan whose broker read or feed snapshots reach the 13:30 London open on 15 Mar 2027 is caught up, and one ready before it starts in the window', async t => {
   const daily: { fromDate: string; open: number; high: number; low: number; close: number; volume: number }[] = [];
   for (let day = Date.parse('2027-03-12T00:00:00Z'); daily.length < 300; day -= 86_400_000) {
     const date = new Date(day).toISOString().slice(0, 10);
@@ -54,15 +68,19 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
   const binding = verifyDeploymentBinding(makeDeploymentBindingRecord('anthropic-api', 'personal', 'generated-key', 'Generated account proof'), 'generated-key');
 
   const PAST_OPEN = '2027-03-15T13:30:01.000Z';
+  // The last case is admitted before the 19:30 London catch-up cutoff (15:30 New York) and its snapshots end
+  // after it, so no plan starts; the one before it has the AI pause switched on as its snapshots finish.
   const cases = [
-    { readReturnsAt: null, builtAt: '2027-03-15T13:30:01.000Z', runs: 0 },
-    { readReturnsAt: null, builtAt: '2027-03-15T13:29:59.000Z', runs: 1 },
-    { readReturnsAt: '2027-03-15T13:30:05.000Z', builtAt: null, runs: 0 },
+    { startAt: '2027-03-15T13:29:50.000Z', readReturnsAt: null, builtAt: '2027-03-15T13:30:01.000Z', runs: 1, pause: false },
+    { startAt: '2027-03-15T13:29:50.000Z', readReturnsAt: null, builtAt: '2027-03-15T13:29:59.000Z', runs: 1, pause: false },
+    { startAt: '2027-03-15T13:29:50.000Z', readReturnsAt: '2027-03-15T13:30:05.000Z', builtAt: null, runs: 1, pause: false },
+    { startAt: '2027-03-15T13:29:50.000Z', readReturnsAt: null, builtAt: '2027-03-15T13:29:59.000Z', runs: 0, pause: true },
+    { startAt: '2027-03-15T19:29:50.000Z', readReturnsAt: null, builtAt: '2027-03-15T19:30:01.000Z', runs: 0, pause: false },
   ] as const;
-  for (const { readReturnsAt, builtAt, runs } of cases) {
+  for (const { startAt, readReturnsAt, builtAt, runs, pause } of cases) {
     const dir = mkdtempSync(join(tmpdir(), 'feed-plan-entry-'));
-    let nowMs = Date.parse('2027-03-15T13:29:50.000Z');
-    const readAt = '2027-03-15T13:29:45.000Z';
+    let nowMs = Date.parse(startAt);
+    const readAt = new Date(nowMs - 5_000).toISOString();
     const feed = openTiingoStore(':memory:');
     feed.putBars({ symbol: 'ACME', interval: 'daily', source: 'tiingo', askedAt: readAt, bars: daily }, readAt);
     feed.putBars({ symbol: 'ACME', interval: '5min', source: 'tiingo', askedAt: readAt, bars }, readAt);
@@ -78,7 +96,7 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
     const latestFeedPlanEntry = plannerStore.latestFeedPlanEntry;
     plannerStore.latestFeedPlanEntry = (...args) => { if (args[4] === 'scheduled') armed = true; return latestFeedPlanEntry(...args); };
     const snapshotBars = feed.snapshotBars;
-    feed.snapshotBars = (...args) => { if (armed && builtAt) { nowMs = Date.parse(builtAt); armed = false; } return snapshotBars(...args); };
+    feed.snapshotBars = (...args) => { if (armed && builtAt) { nowMs = Date.parse(builtAt); armed = false; if (pause) service.setKillSwitch(true, 'while snapshots build'); } return snapshotBars(...args); };
     let plannerRuns = 0;
     let plannerReads: string[] = [];
     const broker: BrokerAdapter = {
@@ -97,7 +115,7 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
       async rates() { return [{ instrumentId: 987654321, ask: 101.2, bid: 101, lastExecution: 101.1, date: new Date(nowMs - 5_000).toISOString() }]; },
       async candles() { return { bars: [], rejected: 0 }; },
     };
-    const service = createTradingService({ broker, riskStore, marketStore, journal, jevStore, plannerStore, loopStore,
+    const service: ReturnType<typeof createTradingService> = createTradingService({ broker, riskStore, marketStore, journal, jevStore, plannerStore, loopStore,
       riskConfig: loadRiskConfig(), plannerConfig: { ...loadPlannerConfig(), mode: 'jev-only' },
       finnhub: null, edgar: null, jevScreener: null, stocks: [{ symbol: 'ACME', market: 'US', cik: 123456 }],
       haltFile: join(dir, 'HALT'), clock: { now: () => nowMs, sleep: async () => {} }, readGbpUsdRate: async () => 1.25,
@@ -115,16 +133,28 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
     try {
       await service.tick();
       await service.flush();
-      const label = readReturnsAt ? `read returns ${readReturnsAt}` : `snapshots built ${builtAt}`;
+      const label = `${startAt}: ${readReturnsAt ? `read returns ${readReturnsAt}` : `snapshots built ${builtAt}`}${pause ? ', paused' : ''}`;
       assert.equal(plannerRuns, runs, label);
-      if (runs) assert.deepEqual(plannerReads, [builtAt, PAST_OPEN], label);
-      else assert.equal(nowMs, Date.parse(readReturnsAt ?? builtAt), label);
-      // Only a plan dispatched in the window and refused as the planner starts is logged as ended.
-      const ended = loopStore.events(50).filter(event => event.summary === 'US planning window ended before the plan started');
-      assert.deepEqual(ended.map(event => event.at), builtAt && runs === 0 ? [builtAt] : [], label);
+      assert.deepEqual(plannerReads, runs ? [builtAt ?? readReturnsAt, PAST_OPEN] : [], label);
+      const summaries = loopStore.events(50).map(event => event.summary);
+      const count = (match: (summary: string) => boolean) => summaries.filter(match).length;
+      assert.equal(count(summary => summary === 'US plan not started: past its catch-up cutoff or last decision'), runs || pause ? 0 : 1, label);
+      assert.equal(count(summary => summary.startsWith('US plan not started: planner paused')), pause ? 1 : 0, label);
+      // A catch-up is named only when the plan starts after its window: every case but the in-window one.
+      assert.equal(count(summary => summary.startsWith('Catching up the US plan')), runs && builtAt !== '2027-03-15T13:29:59.000Z' ? 1 : 0, label);
     } finally {
       await service.stop();
       for (const store of stores) store.close();
     }
   }
+});
+
+// Intent: an open window is judged by the window rule alone. At 00:10 London on Monday 7 Dec with a 00:00
+// window, London is on Monday but New York is still on Sunday, which has no session: the window is open
+// with no plan due, not a missed one.
+test('approved licensed-feed plan: a window still open while New York is on a closed day is not read as a missed plan', () => {
+  const config = loadPlannerConfig();
+  const midnight = { ...config, schedule: { ...config.schedule, usTime: '00:00', timeZone: 'Europe/London' } };
+  assert.equal(feedPlanningState(midnight, new Date('2026-12-07T00:10:00Z')), null);
+  assert.equal(feedPlanningState(midnight, new Date('2026-12-07T00:40:00Z')), 'catch-up');
 });

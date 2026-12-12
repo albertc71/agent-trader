@@ -16,6 +16,7 @@ import type { Finnhub } from '../news/finnhub.ts';
 import { openJournal } from '../orders/journal.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../planner/config.ts';
 import type { SessionPlan } from '../planner/schema.ts';
+import { seedScheduledPlan } from '../planner/test-plans.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
@@ -257,6 +258,7 @@ async function recordedJourney(identity: VenueIdentity) {
   // loop reads or sends anything.
   assert.throws(() => createTradingService({ ...serviceOptions, broker: { ...recordedBroker, capabilities: { ...recordedBroker.capabilities, orderTypes: ['market'] } } }),
     { message: `The ${identity.venue} adapter cannot serve the risk engine: The venue takes no immediate-or-cancel limit orders` });
+  seedScheduledPlan(plannerStore, 'uk', '2026-12-07');
   const service = createTradingService(serviceOptions);
 
   const dashboard = createDashboardServer(service);
@@ -293,7 +295,7 @@ async function recordedJourney(identity: VenueIdentity) {
     assert.equal(journal.recent().find(intent => intent.kind === 'open')?.subject, `instrument:${identity.venue}:1001`);
     // Intent: the Phase 0 telemetry goal - the buy carries the plan, trigger and conviction behind it.
     const buyIntent = journal.recent(5).find(intent => intent.kind === 'open')!;
-    assert.deepEqual(journal.attributionOf(buyIntent.id), { strategyId: 'plan:jev-only', planSeq: 1, entryCondition: 'breakout_above_prior_high',
+    assert.deepEqual(journal.attributionOf(buyIntent.id), { strategyId: 'plan:jev-only', planSeq: plannerStore.latestPlanEntry('2026-12-07', 'us')!.seq, entryCondition: 'breakout_above_prior_high',
       conviction: 0.8, exitReason: null, gitHead: null, riskConfigSha256: null, plannerConfigSha256: null });
 
     // Reconcile settles the accepted order to filled.

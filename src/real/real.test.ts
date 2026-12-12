@@ -434,11 +434,9 @@ test('Spec approvals: a Real engine asks before its first buy, sends nothing unt
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
   writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
-  // The recorded clock stands still at 14:45, after the US plan's 14:00-14:30 window, so the planner
-  // config widens that window to an hour for the first tick to write the plan.
-  const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
-  const plannerConfigPath = join(dir, 'planner.json');
-  writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, schedule: { ...planner.schedule, windowMinutes: 60 } }));
+  // The recorded clock stands still at 14:45, after the US plan's 14:00-14:30 window: the first tick
+  // catches the plan up.
+  const plannerConfigPath = 'config/planner.json';
   // A person may choose to decide on every check; the approval of a buy a cron fire decided has its own check below.
   const scheduleConfigPath = everyCheckSchedule(dir);
   const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await freePort(), fixturesPath, log: () => {},

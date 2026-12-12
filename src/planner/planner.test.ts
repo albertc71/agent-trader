@@ -472,10 +472,11 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
 
       // 07:30 UK on Monday 2026-12-07 (GMT = UTC)
       assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-07T07:35:00.000Z')), ['uk']);
-      // US already has a scheduled plan on 2026-12-07, so 14:05 is not due again
-      assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-07T14:05:00.000Z')), []);
-      // Next day 14:05 UTC is due for US
-      assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-08T14:05:00.000Z')), ['us']);
+      // US already has a scheduled plan on 2026-12-07, so 14:05 is not due again; the UK plan, saved on no
+      // day here, is caught up until 16:00
+      assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-07T14:05:00.000Z')), ['uk']);
+      // Next day 14:05 UTC is due for US, and for the UK plan that day's window missed
+      assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-08T14:05:00.000Z')), ['uk', 'us']);
       // Weekend is never due
       assert.deepEqual(dueScheduledMarkets(store, cfg, new Date('2026-12-06T14:05:00.000Z')), []);
 
@@ -486,7 +487,7 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
         { encoding: 'utf8' },
       );
       assert.equal(cliOut.status, 2);
-      assert.match(cliOut.stderr, /outside schedule window/);
+      assert.match(cliOut.stderr, /before the planning window/);
 
       // Jev escalation cap comes from risk config's maxEscalationsPerDay.
       const riskCfg = loadRiskConfig();

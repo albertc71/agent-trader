@@ -174,10 +174,19 @@ export function fireTimes(cron: Cron, zone: string, from: number, to: number, li
   return out;
 }
 
+const localizers = new Map<string, (ms: number) => LocalMinute>();
+// One localizer per zone, so a scan back over a day reads the zone's offset by arithmetic, not through Intl.
+function cachedLocalizer(zone: string): (ms: number) => LocalMinute {
+  let read = localizers.get(zone);
+  if (!read) { read = localizer(zone); localizers.set(zone, read); }
+  return read;
+}
+
 // The latest fire at or before `at`, looking back no further than `lookbackMs`; null when none.
 export function lastFireAtOrBefore(cron: Cron, zone: string, at: number, lookbackMs: number): number | null {
+  const local = cachedLocalizer(zone);
   for (let ms = Math.floor(at / MINUTE_MS) * MINUTE_MS; ms >= at - lookbackMs; ms -= MINUTE_MS) {
-    if (matches(cron, localMinute(ms, zone))) return ms;
+    if (matches(cron, local(ms))) return ms;
   }
   return null;
 }
