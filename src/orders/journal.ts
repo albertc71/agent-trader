@@ -451,8 +451,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     return (awaitingAll.all(...CLOSE_SETTLES_BY_LOOKUP) as Record<string, any>[]).map(toIntent);
   }
 
-  const unitsLeftAfterOwnCloses = db.prepare(`SELECT (SELECT units FROM fills WHERE kind = 'open' AND position_id = ?1 LIMIT 1) AS open,
-    (SELECT SUM(units) FROM fills WHERE kind = 'close' AND position_id = ?1) AS closed`);
+  // Two anonymous placeholders, each given the position: Node 22.18's node:sqlite refuses one positional
+  // value for a repeated ?1 (column index out of range), and an unbound second ? would read as NULL.
+  const unitsLeftAfterOwnCloses = db.prepare(`SELECT (SELECT units FROM fills WHERE kind = 'open' AND position_id = ? LIMIT 1) AS open,
+    (SELECT SUM(units) FROM fills WHERE kind = 'close' AND position_id = ?) AS closed`);
   const ownCloseTimes = db.prepare("SELECT executed_at FROM fills WHERE kind = 'close' AND position_id = ?");
   // eToro's history row for the rest is a later execution than each of the bot's own close fills; one
   // at the same time or earlier, or a time that cannot be read, may be a sale already recorded.
@@ -503,7 +505,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   function waitingBuyOf(closed: ClosedPosition): Record<string, any> | undefined {
     const row = awaitingOne.get(...CLOSE_SETTLES_BY_LOOKUP, closed.positionId) as Record<string, any> | undefined;
     if (!row || intentInstrument(toIntent(row).payload) !== closed.instrument) return undefined;
-    const left = unitsLeftAfterOwnCloses.get(closed.positionId) as { open: number | null; closed: number | null };
+    const left = unitsLeftAfterOwnCloses.get(closed.positionId, closed.positionId) as { open: number | null; closed: number | null };
     const matches = left.closed === null || (left.open !== null && Math.abs(left.open - left.closed - closed.units) <= UNITS_ROUNDOFF &&
       closedAfterOwnCloses(closed.positionId, closed.closedAt));
     return matches ? row : undefined;
