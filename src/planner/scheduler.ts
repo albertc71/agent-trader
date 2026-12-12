@@ -130,22 +130,23 @@ export function scheduledPlansDue(
   return due;
 }
 
-// Whether a plan admitted for `sessionDay` may still start at `at`: inside its window, or in the catch-up span
-// of that London date. Read as the planner starts, after the snapshots took time, a plan admitted in the
-// window's last seconds is not started once neither holds, and one started across London midnight keeps its
-// admitted date.
-export function planStillDue(
+// Where a plan admitted for `sessionDay` stands at `at`, the moment the planner starts: inside its window,
+// in the catch-up span of that London date (with the window start it missed), or neither. Read after the
+// snapshots took time, so a plan admitted in the window's last seconds is classified by the clock it
+// actually starts on, and one started across London midnight keeps its admitted date.
+export type PlanEntry = { catchUp: false } | { catchUp: true; windowStart: Date };
+export function planEntry(
   config: PlannerConfig,
   market: 'uk' | 'us',
   sessionDay: string,
   at: Date,
   decisionAhead?: (market: 'uk' | 'us', sessionDay: string, at: Date) => boolean,
-): boolean {
+): PlanEntry | null {
   const upper = market === 'uk' ? 'UK' : 'US';
-  if (inPlanningWindow(config.schedule, upper, at)) return true;
-  if (londonDate(at) !== sessionDay) return false;
+  if (inPlanningWindow(config.schedule, upper, at)) return { catchUp: false };
+  if (londonDate(at) !== sessionDay) return null;
   const started = catchUpStart(upper, zoneFor(config.schedule, upper), parseMinutes(market === 'uk' ? config.schedule.ukTime : config.schedule.usTime), at);
-  return started !== null && (!decisionAhead || decisionAhead(market, sessionDay, at));
+  return started !== null && (!decisionAhead || decisionAhead(market, sessionDay, at)) ? { catchUp: true, windowStart: new Date(started) } : null;
 }
 
 export function dueScheduledMarkets(store: PlannerStore, config: PlannerConfig, at: Date, decisionAhead?: (market: 'uk' | 'us', sessionDay: string, at: Date) => boolean): ('uk' | 'us')[] {

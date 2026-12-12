@@ -68,15 +68,19 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
   const binding = verifyDeploymentBinding(makeDeploymentBindingRecord('anthropic-api', 'personal', 'generated-key', 'Generated account proof'), 'generated-key');
 
   const PAST_OPEN = '2027-03-15T13:30:01.000Z';
+  // The last case is admitted before the 19:30 London catch-up cutoff (15:30 New York) and its snapshots end
+  // after it, so no plan starts; the one before it has the AI pause switched on as its snapshots finish.
   const cases = [
-    { readReturnsAt: null, builtAt: '2027-03-15T13:30:01.000Z', runs: 1 },
-    { readReturnsAt: null, builtAt: '2027-03-15T13:29:59.000Z', runs: 1 },
-    { readReturnsAt: '2027-03-15T13:30:05.000Z', builtAt: null, runs: 1 },
+    { startAt: '2027-03-15T13:29:50.000Z', readReturnsAt: null, builtAt: '2027-03-15T13:30:01.000Z', runs: 1, pause: false },
+    { startAt: '2027-03-15T13:29:50.000Z', readReturnsAt: null, builtAt: '2027-03-15T13:29:59.000Z', runs: 1, pause: false },
+    { startAt: '2027-03-15T13:29:50.000Z', readReturnsAt: '2027-03-15T13:30:05.000Z', builtAt: null, runs: 1, pause: false },
+    { startAt: '2027-03-15T13:29:50.000Z', readReturnsAt: null, builtAt: '2027-03-15T13:29:59.000Z', runs: 0, pause: true },
+    { startAt: '2027-03-15T19:29:50.000Z', readReturnsAt: null, builtAt: '2027-03-15T19:30:01.000Z', runs: 0, pause: false },
   ] as const;
-  for (const { readReturnsAt, builtAt, runs } of cases) {
+  for (const { startAt, readReturnsAt, builtAt, runs, pause } of cases) {
     const dir = mkdtempSync(join(tmpdir(), 'feed-plan-entry-'));
-    let nowMs = Date.parse('2027-03-15T13:29:50.000Z');
-    const readAt = '2027-03-15T13:29:45.000Z';
+    let nowMs = Date.parse(startAt);
+    const readAt = new Date(nowMs - 5_000).toISOString();
     const feed = openTiingoStore(':memory:');
     feed.putBars({ symbol: 'ACME', interval: 'daily', source: 'tiingo', askedAt: readAt, bars: daily }, readAt);
     feed.putBars({ symbol: 'ACME', interval: '5min', source: 'tiingo', askedAt: readAt, bars }, readAt);
@@ -92,7 +96,7 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
     const latestFeedPlanEntry = plannerStore.latestFeedPlanEntry;
     plannerStore.latestFeedPlanEntry = (...args) => { if (args[4] === 'scheduled') armed = true; return latestFeedPlanEntry(...args); };
     const snapshotBars = feed.snapshotBars;
-    feed.snapshotBars = (...args) => { if (armed && builtAt) { nowMs = Date.parse(builtAt); armed = false; } return snapshotBars(...args); };
+    feed.snapshotBars = (...args) => { if (armed && builtAt) { nowMs = Date.parse(builtAt); armed = false; if (pause) service.setKillSwitch(true, 'while snapshots build'); } return snapshotBars(...args); };
     let plannerRuns = 0;
     let plannerReads: string[] = [];
     const broker: BrokerAdapter = {
@@ -111,7 +115,7 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
       async rates() { return [{ instrumentId: 987654321, ask: 101.2, bid: 101, lastExecution: 101.1, date: new Date(nowMs - 5_000).toISOString() }]; },
       async candles() { return { bars: [], rejected: 0 }; },
     };
-    const service = createTradingService({ broker, riskStore, marketStore, journal, jevStore, plannerStore, loopStore,
+    const service: ReturnType<typeof createTradingService> = createTradingService({ broker, riskStore, marketStore, journal, jevStore, plannerStore, loopStore,
       riskConfig: loadRiskConfig(), plannerConfig: { ...loadPlannerConfig(), mode: 'jev-only' },
       finnhub: null, edgar: null, jevScreener: null, stocks: [{ symbol: 'ACME', market: 'US', cik: 123456 }],
       haltFile: join(dir, 'HALT'), clock: { now: () => nowMs, sleep: async () => {} }, readGbpUsdRate: async () => 1.25,
@@ -129,11 +133,15 @@ test('approved licensed-feed plan: a scheduled US plan whose broker read or feed
     try {
       await service.tick();
       await service.flush();
-      const label = readReturnsAt ? `read returns ${readReturnsAt}` : `snapshots built ${builtAt}`;
+      const label = `${startAt}: ${readReturnsAt ? `read returns ${readReturnsAt}` : `snapshots built ${builtAt}`}${pause ? ', paused' : ''}`;
       assert.equal(plannerRuns, runs, label);
-      assert.deepEqual(plannerReads, [builtAt ?? readReturnsAt, PAST_OPEN], label);
-      const ended = loopStore.events(50).filter(event => event.summary === 'US planning window ended before the plan started');
-      assert.deepEqual(ended, [], label);
+      assert.deepEqual(plannerReads, runs ? [builtAt ?? readReturnsAt, PAST_OPEN] : [], label);
+      const summaries = loopStore.events(50).map(event => event.summary);
+      const count = (match: (summary: string) => boolean) => summaries.filter(match).length;
+      assert.equal(count(summary => summary === 'US planning span ended before the plan started'), runs || pause ? 0 : 1, label);
+      assert.equal(count(summary => summary.startsWith('US plan not started: planner paused')), pause ? 1 : 0, label);
+      // A catch-up is named only when the plan starts after its window: every case but the in-window one.
+      assert.equal(count(summary => summary.startsWith('Catching up the US plan')), runs && builtAt !== '2027-03-15T13:29:59.000Z' ? 1 : 0, label);
     } finally {
       await service.stop();
       for (const store of stores) store.close();
