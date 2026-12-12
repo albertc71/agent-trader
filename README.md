@@ -360,3 +360,7 @@ npm run ops -- status
 ```
 
 Each reading checks four things over the last `windowMinutes`: every eToro market data read failed (`market-data`), at least `maxLoopErrors` loop errors (`loop-errors`), an order intent no lookup can settle (`stuck-orders`), and a file that cannot be read (`unreadable`). A check that fails `threshold` readings in a row switches on the action `config/ops.json` names for it, written as the risk engine reads it, `by: ops-monitor`. Its streaks are kept in `data/ops-state.json`. In `watch`, a reading that fails, such as one meeting a busy risk store, is printed and the watch goes on; the next reading retries the action. A known recorded IBKR-owned store is not an `unreadable` failure: `check` refuses the reading, while `watch` logs the refusal and continues. Neither advances the streaks or applies risk actions for that reading. Options: `--data <folder>`, `--config <file>`.
+
+## Offline compatibility checks
+
+See [platform checks and the eight-target result sheet](docs/platform-checks.md) before running `npm run platform`. This is a disposable recorded test, not a normal broker launch. A missing isolation boundary or desktop window blocks coverage.

@@ -1,0 +1,114 @@
+name: Offline platform checks
+on:
+  pull_request:
+  merge_group:
+  schedule:
+    - cron: '31 3 * * *'
+permissions:
+  contents: read
+jobs:
+  targets:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      changed: ${{ steps.plan.outputs.changed }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          set -eu
+          changed=true
+          broad=false
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            broad=true
+            if [[ -z $(git rev-list -1 --since='26 hours ago' HEAD) ]]; then changed=false; fi
+          elif ! git diff --quiet "$BASE" HEAD -- package.json package-lock.json desktop scripts/platform .github/workflows; then
+            broad=true
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          node - "$broad" <<'JS'
+          const broad = process.argv[2] === 'true';
+          const include = (broad ? ['24', '22.18.0', '26'] : ['24']).map(node => ({
+            node, scope: node === '24' ? broad ? 'full' : 'source' : 'cli'
+          }));
+          require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({include})}\n`);
+          JS
+      - name: Record blocked native targets without launching them
+        run: |
+          echo 'Windows Server 2025 (windows-2025), Windows 11, macOS 26 (macos-26) and macOS 27 (xcode-27): **blocked**, not passed. No verified unprivileged private desktop and loopback-only boundary.' >> "$GITHUB_STEP_SUMMARY"
+  linux:
+    needs: targets
+    if: needs.targets.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      TARGET: ubuntu-26.04
+      SCOPE: ${{ matrix.scope }}
+      HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+          package-manager-cache: false
+      - name: Verify the image before counting it
+        shell: bash
+        run: |
+          node <<'JS'
+          const {readFileSync,appendFileSync} = require('node:fs');
+          const {TARGET, HEAD_REVISION, GITHUB_SHA, GITHUB_STEP_SUMMARY, ImageOS, ImageVersion} = process.env;
+          const actual = readFileSync('/etc/os-release','utf8').match(/^PRETTY_NAME="([^"]+)"/m)[1];
+          appendFileSync(GITHUB_STEP_SUMMARY, `### ${TARGET}: ${actual} ${process.arch} (${ImageOS} ${ImageVersion})\n\nNode ${process.version} · head ${HEAD_REVISION} · tested ${GITHUB_SHA}\n\n`);
+          if (!/^Ubuntu 26\.04\b/.test(actual) || process.platform !== 'linux' || process.arch !== 'x64') process.exit(1);
+          JS
+      - name: Prepare locked caches without running package scripts
+        shell: bash
+        run: |
+          set -eu
+          node <<'JS'
+          const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+          const {execFileSync} = require('node:child_process');
+          const root = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'platform-'));
+          const cache = path.join(root,'npm'), electron = path.join(root,'electron');
+          for (const name of ['.', 'desktop']) {
+            const cwd = path.join(root, 'stage', name);
+            fs.mkdirSync(cwd, {recursive:true});
+            const lock = JSON.parse(fs.readFileSync(path.join(name, 'package-lock.json')));
+            for (const [key,p] of Object.entries(lock.packages)) {
+              if (key && !(p.inBundle && !p.resolved) && (!/^https:\/\/registry\.npmjs\.org\//.test(p.resolved) || !p.integrity)) throw Error('unapproved package source');
+            }
+            for (const file of ['package.json','package-lock.json']) fs.copyFileSync(path.join(name,file),path.join(cwd,file));
+            execFileSync('npm', ['ci','--ignore-scripts','--no-audit','--no-fund'], {cwd,stdio:'ignore',env:{...process.env,npm_config_cache:cache}});
+          }
+          const version = JSON.parse(fs.readFileSync('desktop/package-lock.json')).packages['node_modules/electron'].version;
+          if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error('invalid version');
+          const url = `https://github.com/electron/electron/releases/download/v${version}`;
+          const dir = path.join(electron,crypto.createHash('sha256').update(url).digest('hex'));
+          fs.mkdirSync(dir, {recursive:true});
+          const file = `electron-v${version}-${process.platform}-${process.arch}.zip`;
+          execFileSync('curl',['--fail','--silent','--location','--proto','=https','--output',path.join(dir,file),`${url}/${file}`]);
+          fs.appendFileSync(process.env.GITHUB_ENV,`PLATFORM_CACHE=${cache}\nPLATFORM_ELECTRON=${electron}\n`);
+          JS
+      - name: Require isolated Linux checks
+        shell: bash
+        run: |
+          set -eo pipefail
+          node scripts/platform/check.mjs "$SCOPE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Record missing coverage
+        if: failure() || cancelled()
+        shell: bash
+        run: echo 'Incomplete Linux coverage. Do not count a missing isolation boundary, assertion or window as passing.' >> "$GITHUB_STEP_SUMMARY"
