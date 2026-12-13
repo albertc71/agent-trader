@@ -161,6 +161,7 @@ export function createSearch(history: History) {
   const indexes = [...new Set(Object.values(history.indexes))];
   // Only these need an index file; a fault in another store's history leaves search running.
   const searched = [...new Set(history.searchable.map(list => history.indexes[list]))];
+  const logged = [...new Set(history.logged.map(list => history.indexes[list]))];
   let indexer: ReturnType<typeof startIndexer> | undefined;
   let closed = false, warmed = false, asked = 0;
   let failure: Error | undefined;
@@ -184,8 +185,7 @@ export function createSearch(history: History) {
     try {
       // On the engine's thread: a quick change to each store, once.
       for (const index of searched) index.install();
-      // The other stores only need their change logs, which Show older reads to keep loaded rows.
-      for (const index of indexes) if (!searched.includes(index)) {
+      for (const index of logged) {
         try { index.install(); } catch { /* Their lists are then read again in full after any change. */ }
       }
       indexer ??= startIndexer(searched.map(index => ({ file: index.file(), tables: index.tables })), answered, fail);

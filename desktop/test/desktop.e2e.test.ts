@@ -752,7 +752,7 @@ test("HALT pressed in the window while an index batch is held is saved before th
   const run = recordedRun(root);
   seedOlderHistory(run);
   for (const name of ["orders", "risk", "loop", "planner"]) fs.rmSync(path.join(run.data, `${name}.search.sqlite`));
-  const held = path.join(root, "index-held"), release = path.join(root, "index-release");
+  const held = path.join(root, "index-held"), release = path.join(root, "index-release"), expired = path.join(root, "index-hold-expired");
   const app = scratchApp(root).app;
   // The copy's index thread stops inside its first batch of risk gates, its transactions open, until released.
   const worker = path.join(app, "dist", "search-worker.mjs");
@@ -766,6 +766,7 @@ test("HALT pressed in the window while an index batch is held is saved before th
         const pause = new Int32Array(new SharedArrayBuffer(4));
         const deadline = Date.now() + 90_000;
         while (!heldExists(${JSON.stringify(release)}) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 50);
+        if (!heldExists(${JSON.stringify(release)})) heldWrite(${JSON.stringify(expired)}, "");
       }
       return heldRun.apply(this, args);
     };
@@ -775,8 +776,10 @@ test("HALT pressed in the window while an index batch is held is saved before th
     await until("an index batch to be held", Date.now() + 60_000, () => fs.existsSync(held));
     assert.equal(savedKillSwitch(run.data).on, false);
     await page.click("#halt");
-    await page.locator("#halt-banner").waitFor({ timeout: 20_000 });
+    // Only HALT's own answer sets this notice; the banner would also come from a later poll.
+    await page.locator("#notice").filter({ hasText: "HALT is on" }).waitFor({ timeout: 20_000 });
     assert.equal(savedKillSwitch(run.data).on, true);
+    assert.equal(fs.existsSync(expired), false, "the index batch was still held");
   } finally {
     fs.writeFileSync(release, "");
   }

@@ -595,25 +595,37 @@ test("A store another writer holds does not delay HALT and gets its search added
   assert.deepEqual(data.search.read({ query: "timeout" }).orders.rows.map(o => o.id), ["intent-4"]);
 });
 
-// Review — unsearchable-stores-control-search.
-for (const [source, unused] of [["legacy", ["jev"]], ["tiingo", ["jev", "planner"]]] as const) {
-  test(`With the ${source} feed, search needs an index only for the stores its groups come from`, async t => {
+// Review — unsearchable-stores-control-search and hidden-history-still-installs-unused-triggers.
+for (const [source, untouched, logs] of [["legacy", [], ["charts_changes", "news_changes"]], ["tiingo", ["jev", "planner"], []]] as const) {
+  test(`With the ${source} feed, only the stores its screens read get search tables, and only searched groups get an index`, async t => {
     const data = generated(t, 0x537, 40);
-    for (const name of unused) {
-      const db = new DatabaseSync(data.file(name));
-      db.exec("CREATE TABLE history_off(at)");
-      db.close();
-    }
     const search = createSearch(storedHistory({ ...data.stores, feedPolicy: { source, generation: null } }, () => data.rows.positions, () => new Map()));
+    const added = (name: string) => {
+      const db = new DatabaseSync(data.file(name), { readOnly: true });
+      try {
+        return db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' OR name GLOB 'history*' OR name GLOB '*_changes' ORDER BY name").all().map(row => row.name);
+      } finally { db.close(); }
+    };
     try {
       await search.ready();
       const answer = search.read({ query: "timeout" });
       assert.equal(answer.reading, false);
       assert.ok(answer.orders.rows.length > 0);
-      assert.deepEqual(unused.map(name => existsSync(indexOf(data.file(name)))), unused.map(() => false));
+      for (const name of untouched) assert.deepEqual(added(name), []);
+      assert.deepEqual(added("jev").filter(name => String(name).endsWith("_changes")), logs);
+      assert.deepEqual(["jev", ...untouched].map(name => existsSync(indexOf(data.file(name)))), ["jev", ...untouched].map(() => false));
     } finally { await search.close(); }
   });
 }
+
+test("A fault in the news and chart history leaves stock and order search running", async t => {
+  const data = generated(t, 0x53a, 40);
+  const db = new DatabaseSync(data.file("jev"));
+  db.exec("CREATE TABLE history_off(at)");
+  db.close();
+  await data.search.ready();
+  assert.ok(data.search.read({ query: "timeout" }).orders.rows.length > 0);
+});
 
 // Review — search-continuation-drops-not-ready.
 test("More does not settle a shortened list when the index goes between its reads", async t => {
@@ -639,11 +651,15 @@ test("A licensed-feed purge after search has indexed keeps the stores and still 
   await data.search.ready();
   await data.search.close();
   const registry = openFeedCopyRegistry(data.root);
+  const copy = registry.register("output/run.txt");
+  writeFileSync(copy, "a licensed copy");
   const unknown = indexOf(data.file("orders")) + ".bak";
   writeFileSync(unknown, "a backup nobody registered");
   assert.throws(() => registry.purge(), /unknown file/);
+  assert.equal(existsSync(copy), true);
   rmSync(unknown);
   registry.purge();
+  assert.equal(existsSync(copy), false);
   assert.deepEqual(["orders", "risk", "loop", "planner"].map(name => [existsSync(data.file(name)), existsSync(indexOf(data.file(name)))]),
     Array(4).fill([true, true]));
 });

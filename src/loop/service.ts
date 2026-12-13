@@ -205,6 +205,8 @@ export function storedHistory(
     // The lists the palette can match words in; News and Chart checks have no indexed words, and
     // the licensed feed's screens hide saved plans.
     searchable: ['orders', 'fills', 'risk', 'events', ...(licensed ? [] : ['plans' as const])] as const,
+    // The other lists whose Show older rows follow a change log; the licensed feed hides them.
+    logged: licensed ? [] : ['news', 'charts'] as const,
     revision: (list: keyof DashboardState['older']) => licensed && (list === 'news' || list === 'charts') ? 0 : indexes[list].revision(list),
     changes: (list: keyof DashboardState['older'], since: number) =>
       licensed && (list === 'news' || list === 'charts') ? [] : indexes[list].changes(list, since),
