@@ -31,7 +31,7 @@ import type { openFeedScreenStore } from '../market/feed-screen-store.ts';
 import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { intentInstrument, RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
-import type { Intent, Journal, Lookups } from '../orders/journal.ts';
+import type { FillRow, Intent, Journal, Lookups } from '../orders/journal.ts';
 import { isFeedPlan, runSessionPlan } from '../planner/agents.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
@@ -172,6 +172,9 @@ export interface DashboardState {
   };
   limits: RiskConfig;
   schedule: { config: DecisionSchedule } & Pick<ScheduleReview, 'reading' | 'nextRuns' | 'warnings'>;
+  older: Record<'orders' | 'fills' | 'risk' | 'events' | 'news' | 'charts', boolean>;
+  revisions: Record<keyof DashboardState['older'], number>;
+  namedInstruments: InstrumentKey[];
   loopEvents: ReturnType<LoopStore['events']>;
   lastLoopError: ReturnType<LoopStore['lastError']>;
   // Present on a Real engine only.
@@ -187,6 +190,40 @@ const UNITS_TOLERANCE = 1e-6;
 // Units the journal holds past floating-point roundoff are units held, however few, and are never
 // dropped as rounding when matching eToro's positions.
 const UNITS_ROUNDOFF = 1e-9;
+
+export function storedHistory(
+  { journal, riskStore, loopStore, plannerStore, jevStore, feedPolicy }: Pick<TradingServiceOptions, 'journal' | 'riskStore' | 'loopStore' | 'plannerStore' | 'jevStore' | 'feedPolicy'>,
+  positions: () => DashboardPosition[], instruments: () => Map<InstrumentKey, string>,
+) {
+  const licensed = feedPolicy?.source === 'tiingo';
+  const named = (orders: Intent[], fills: FillRow[], unresolved: Intent[] = [], lookup = instruments()) =>
+    nameOrders(orders, unresolved, fills, positions(), lookup, journal);
+  const indexes = { orders: journal.index, fills: journal.index, risk: riskStore.index, events: loopStore.index,
+    news: jevStore.index, charts: jevStore.index, plans: plannerStore.index };
+  return {
+    indexes, positions, instruments, named,
+    // The lists the palette can match words in; News and Chart checks have no indexed words, and
+    // the licensed feed's screens hide saved plans.
+    searchable: ['orders', 'fills', 'risk', 'events', ...(licensed ? [] : ['plans' as const])] as const,
+    // The other lists whose Show older rows follow a change log; the licensed feed hides them.
+    logged: licensed ? [] : ['news', 'charts'] as const,
+    revision: (list: keyof DashboardState['older']) => licensed && (list === 'news' || list === 'charts') ? 0 : indexes[list].revision(list),
+    changes: (list: keyof DashboardState['older'], since: number) =>
+      licensed && (list === 'news' || list === 'charts') ? [] : indexes[list].changes(list, since),
+    orders: (limit: number, from?: Parameters<Journal['recent']>[1], match?: string, lookup = instruments()) =>
+      named(journal.recent(limit, from, match), [], [], new Map(lookup)).recentIntents,
+    fills: (limit: number, from?: Parameters<Journal['fills']>[1], match?: string, lookup = instruments()) =>
+      named([], journal.fills(limit, from, match), [], new Map(lookup)).fills,
+    order: journal.get, fill: journal.fill,
+    events: loopStore.events,
+    risk: riskStore.events,
+    plans: (...args: Parameters<PlannerStore['planEntries']>) => licensed ? [] : plannerStore.planEntries(...args),
+    news: (limit: number, from?: number) => licensed ? [] : jevStore.recentNewsScreens(limit, from),
+    charts: (limit: number, from?: number) => licensed ? [] : jevStore.recentChartScreens(limit, from),
+  };
+}
+
+export type History = ReturnType<typeof storedHistory>;
 
 export function createTradingService(options: TradingServiceOptions) {
   const {
@@ -1675,13 +1712,36 @@ export function createTradingService(options: TradingServiceOptions) {
     return view;
   }
 
+  const history = storedHistory(options, () => lastAccount?.positions ?? [], () => {
+    const instruments = new Map<InstrumentKey, string>();
+    for (const [id, symbol] of symbolByInstrumentId) instruments.set(broker.key(id), symbol);
+    for (const stock of stocks) {
+      const id = marketStore.instrumentId(stock.symbol);
+      if (id !== null) instruments.set(broker.key(id), stock.symbol);
+    }
+    return instruments;
+  });
+
   function chartData() {
-    return { fills: journal.fills(40), chartScreens: options.feedPolicy?.source === 'tiingo' ? [] : jevStore.recentChartScreens(40) };
+    return { fills: journal.fills(40), chartScreens: history.charts(40) };
   }
 
   function getState(): DashboardState {
     const now = nowDate();
-    const { fills, chartScreens } = chartData();
+    const older = {} as DashboardState['older'];
+    function page<T>(list: keyof DashboardState['older'], read: (limit: number) => T[], limit = 40) {
+      const rows = read(limit + 1);
+      older[list] = rows.length > limit;
+      if (older[list]) rows.pop();
+      return rows;
+    }
+    const lookup = history.instruments();
+    const revisions = {} as DashboardState['revisions'];
+    for (const list of Object.keys(history.indexes) as (keyof typeof history.indexes)[]) {
+      if (list !== 'plans') revisions[list] = history.revision(list);
+    }
+    const fills = page('fills', journal.fills);
+    const chartScreens = page('charts', history.charts);
     const today = londonDate(now);
     const loss = riskStore.lossState();
     const killSwitch = riskEngine.killSwitch();
@@ -1690,12 +1750,6 @@ export function createTradingService(options: TradingServiceOptions) {
     const plans = licensed ? options.feedPlanning?.plans : plannerStore;
     const paused = aiPauseReason({ killSwitch, flatten }) ?? (!plans ? 'licensed feed planning is not ready' : null);
     const positions = lastAccount?.positions ?? [];
-    const instruments = new Map<InstrumentKey, string>();
-    for (const [id, symbol] of symbolByInstrumentId) instruments.set(broker.key(id), symbol);
-    for (const stock of stocks) {
-      const id = marketStore.instrumentId(stock.symbol);
-      if (id !== null) instruments.set(broker.key(id), stock.symbol);
-    }
     const at = now.toISOString();
     const dayStartCents = loss.day === today ? loss.dayStartCents : null;
     const equityCents = lastAccount?.equityCents ?? loss.lastCents;
@@ -1735,14 +1789,14 @@ export function createTradingService(options: TradingServiceOptions) {
         us: licensed ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
       },
       jev: {
-        newsScreens: licensed ? [] : jevStore.recentNewsScreens(40),
+        newsScreens: page('news', history.news),
         chartScreens,
         escalationsToday: plannerStore.escalationsOn(today),
         maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
       },
       orders: {
-        ...nameOrders(journal.recent(40), journal.unresolved(), fills, positions, instruments, journal),
-        riskEvents: riskStore.events(50),
+        ...history.named(page('orders', journal.recent), fills, journal.unresolved(), lookup),
+        riskEvents: page('risk', history.risk, 50),
       },
       spend: {
         dayMicros: riskStore.spentOn(today),
@@ -1750,7 +1804,9 @@ export function createTradingService(options: TradingServiceOptions) {
       },
       limits: riskConfig,
       schedule: scheduleState(now),
-      loopEvents: loopStore.events(40),
+      older,
+      revisions, namedInstruments: [...lookup.keys()],
+      loopEvents: page('events', history.events),
       lastLoopError: loopStore.lastError(),
       real: realState(),
     };
@@ -1767,6 +1823,7 @@ export function createTradingService(options: TradingServiceOptions) {
     setFlatten,
     noteDashboardRefusal,
     getState,
+    history,
     chartData,
     decideApproval,
     riskEngine,

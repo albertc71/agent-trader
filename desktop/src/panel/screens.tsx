@@ -1,5 +1,4 @@
-// The screens. Every value comes from the engine's getState answer, the chart request, the route
-// settings or the schedule file; nothing here is sample data.
+// The screens show the engine's state and stored history, chart, route settings and schedule.
 import * as React from "react"
 
 import { RotateCcwIcon, SaveIcon } from "@/components/icons"
@@ -13,11 +12,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import type { SessionPlan } from "../../../src/planner/schema.ts"
 import { PriceChart } from "./chart"
+import { HistoryTable } from "./history"
 import { displayStatus, engineStatus, fixed, microsUsd, planTime, request, signedUsd, time, usd, type Routes, type TraderState, type View } from "./model"
-import { usePanel, useDestination, type ErrorLink } from "./panel-state"
+import { usePanel, useDestination, type ErrorLink, type Target } from "./panel-state"
 import { Schedule } from "./schedule"
 import { Cap, DataTable, Metric, Mono, Section, Term } from "./parts"
-import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, planProgress, riskKinds, roleName, terms, triggers, venueName } from "./words"
+import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, planProgress, riskKinds, roleName, stockName, terms, triggers, venueName } from "./words"
 
 function Screen({ id, active = true, children }: { id: View | "loading"; active?: boolean; children: React.ReactNode }) {
   return <div hidden={!active} id={active ? `screen-${id}` : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px] *:shrink-0">{children}</div>
@@ -50,9 +50,9 @@ function StatusLine({ t, go, engineError }: ScreenProps) {
   )
 }
 
-type ScreenProps = { t: TraderState; go: (view: View, linkedError?: ErrorLink) => void; engineError: string | null }
+type ScreenProps = { t: TraderState; target?: Target; go: (view: View, linkedError?: ErrorLink) => void; engineError: string | null }
 
-function Overview({ t, go, engineError }: ScreenProps) {
+function Overview({ t, go, engineError, target }: ScreenProps) {
   const a = t.account
   const engine = engineStatus(t, engineError)
   const positions = a.cashCents === null ? null : a.positions
@@ -74,13 +74,15 @@ function Overview({ t, go, engineError }: ScreenProps) {
       <Section title="Open positions" description={`On ${venueName(t.engine.venue)}${t.engine.recorded ? ", recorded answers" : ""} · as of ${time(a.at, true)}`} testId="positions">
         {positions === null ? <Skeleton className="h-16" /> : (
           <DataTable
+            key={target?.visit}
             label="Open positions"
             columns={["Position", "Stock", "Units", "Open", "Price", "Stop", "Target", "Value"]}
             rows={positions}
+            marked={target?.kind === "positions" ? positions.find(p => p.positionId === target.key) : undefined}
             empty="No open positions."
             cells={p => [
               <Mono>{p.positionId}</Mono>,
-              <span title={p.instrument ?? `position:${p.positionId}`}><Mono>{p.symbol === "UNKNOWN" || p.symbol.startsWith("ID:") ? "Unknown stock" : p.symbol}</Mono></span>,
+              <span title={p.instrument ?? `position:${p.positionId}`}><Mono>{stockName(p.symbol)}</Mono></span>,
               p.units ?? "--", p.openRate ?? "--", p.currentPrice ?? "--", p.stopLossRate ?? "--", p.takeProfitRate ?? "--", usd(p.valueCents),
             ]}
           />
@@ -101,7 +103,7 @@ function Overview({ t, go, engineError }: ScreenProps) {
   )
 }
 
-function PlanCard({ label, plan }: { label: string; plan: SessionPlan | null }) {
+function PlanCard({ label, plan, symbol }: { label: string; plan: SessionPlan | null; symbol?: string }) {
   return (
     <Section
       title={label}
@@ -114,6 +116,7 @@ function PlanCard({ label, plan }: { label: string; plan: SessionPlan | null }) 
           label={`${label} stocks`}
           columns={["Stock", "Rating", "Conviction", "Entry", "Share", "Thesis"]}
           rows={plan ? Object.values(plan.stocks) : []}
+          marked={plan && symbol ? plan.stocks[symbol] : undefined}
           stock={s => s.symbol}
           kind={s => s.rating}
           kindLabel="rating"
@@ -127,54 +130,78 @@ function PlanCard({ label, plan }: { label: string; plan: SessionPlan | null }) 
   )
 }
 
-function Plans({ t }: { t: TraderState }) {
+function StoredPlan({ target, back }: { target: Target; back: () => void }) {
+  const [plan, setPlan] = React.useState<SessionPlan | null>()
+  React.useEffect(() => {
+    let cancelled = false
+    request("trader.search", { list: "plans", limit: 1, from: Number(target.key) }).then(
+      page => { if (!cancelled) setPlan(page.rows[0]?.plan ?? null) },
+      () => { if (!cancelled) setPlan(null) },
+    )
+    return () => { cancelled = true }
+  }, [target])
   return (
     <>
-      <Cap>Plans for {t.plans.today}</Cap>
-      <PlanCard label="UK session" plan={t.plans.uk} />
-      <PlanCard label="US session" plan={t.plans.us} />
+      <div className="flex items-center gap-3">
+        <Button variant="outline" size="sm" onClick={back}>Back to today</Button>
+        <Cap>{plan ? `Plan for ${plan.date}` : plan === null ? "Plan unavailable" : "Reading plan…"}</Cap>
+      </div>
+      {plan && <PlanCard label={`${plan.market.toUpperCase()} session`} plan={plan} symbol={target.symbol} />}
     </>
   )
 }
 
-const orderStock = (row: { symbol: string | null }) => row.symbol ?? "Unknown stock"
-
-function Orders({ t }: { t: TraderState }) {
-  const intents = (rows: TraderState["orders"]["recentIntents"], label: string, empty: React.ReactNode) => (
-    <DataTable
-      label={label}
-      columns={["Kind", "Stock", "State", "Order", "Updated", "Detail"]}
-      rows={rows}
-      stock={orderStock}
-      kind={i => i.kind}
-      kinds={orderKinds}
-      empty={empty}
-      cells={i => [
-        <span title={i.kind}>{orderKinds[i.kind]}</span>,
-        <span title={i.subject}><Mono>{orderStock(i)}</Mono></span>,
-        <Badge title={i.state} className="h-auto whitespace-normal" variant={
-          i.state === "rejected" || i.state === "refused" ? "destructive" :
-          i.state === "unknown" || i.state === "terminal-partial" ? "warning" : "secondary"
-        }>{orderStates[i.state]}</Badge>,
-        <Mono>{i.orderId ?? "--"}</Mono>, time(i.updatedAt, true), i.detail ?? "",
-      ]}
-    />
-  )
+function Plans({ t, target, go }: ScreenProps) {
   return (
-    <Tabs defaultValue="journal" className="min-w-0">
+    <>
+      <div hidden={!!target} className="flex flex-col gap-3">
+        <Cap>Plans for {t.plans.today}</Cap>
+        <PlanCard label="UK session" plan={t.plans.uk} />
+        <PlanCard label="US session" plan={t.plans.us} />
+      </div>
+      {target && <StoredPlan key={`${t.engine.startedAt}:${target.visit}`} target={target} back={() => go("plans")} />}
+    </>
+  )
+}
+
+const orderStock = (row: { symbol: string | null }) => stockName(row.symbol)
+
+function Orders({ t, target, go }: ScreenProps) {
+  const [tab, setTab] = React.useState("journal")
+  React.useLayoutEffect(() => {
+    if (target) setTab(target.kind === "fills" ? "fills" : "journal")
+  }, [target])
+  const intents = {
+    columns: ["Kind", "Stock", "State", "Order", "Updated", "Detail"],
+    stock: orderStock,
+    kind: (i: TraderState["orders"]["recentIntents"][number]) => i.kind,
+    kinds: orderKinds,
+    cells: (i: TraderState["orders"]["recentIntents"][number]) => [
+      <span title={i.kind}>{orderKinds[i.kind]}</span>,
+      <span title={i.subject}><Mono>{orderStock(i)}</Mono></span>,
+      <Badge title={i.state} className="h-auto whitespace-normal" variant={
+        i.state === "rejected" || i.state === "refused" ? "destructive" :
+        i.state === "unknown" || i.state === "terminal-partial" ? "warning" : "secondary"
+      }>{orderStates[i.state]}</Badge>,
+      <Mono>{i.orderId ?? "--"}</Mono>, time(i.updatedAt, true), i.detail ?? "",
+    ],
+  }
+  return (
+    <Tabs value={tab} onValueChange={setTab} className="min-w-0">
       <TabsList>
         <TabsTrigger value="journal" title="Order journal">{terms["Order journal"]}</TabsTrigger>
         <TabsTrigger value="fills">Fills</TabsTrigger>
         <TabsTrigger value="unresolved" title="Unresolved">{terms.Unresolved} ({t.orders.unresolved.length})</TabsTrigger>
       </TabsList>
       <TabsContent value="journal" keepMounted>
-        <Section title={<Term name="Order journal" />} description={<>The newest 40 <Term name="intents" /></>}>
-          {intents(t.orders.recentIntents, terms["Order journal"], <Term name="No order intents recorded yet." />)}
+        <Section title={<Term name="Order journal" />}>
+          <HistoryTable list="orders" t={t} target={target} back={() => go("orders")} active={tab === "journal"} {...intents}
+            label={terms["Order journal"]} rows={t.orders.recentIntents} empty={<Term name="No order intents recorded yet." />} />
         </Section>
       </TabsContent>
       <TabsContent value="fills" keepMounted>
         <Section title={<>Fills, <Term name="Slippage" lowercase /> and realized P&amp;L</>} testId="fills">
-          <DataTable
+          <HistoryTable list="fills" t={t} target={target} back={() => go("orders")} active={tab === "fills"}
             label="Fills"
             columns={["Time", "Kind", "Stock", "Units", "Price", "Slippage", "P&L", "Why", "Code / config"]}
             rows={t.orders.fills}
@@ -200,7 +227,9 @@ function Orders({ t }: { t: TraderState }) {
         </Section>
       </TabsContent>
       <TabsContent value="unresolved" keepMounted>
-        <Section title={<Term name="Unresolved" />}>{intents(t.orders.unresolved, terms.Unresolved, <Term name="No unresolved orders." />)}</Section>
+        <Section title={<Term name="Unresolved" />}>
+          <DataTable {...intents} rows={t.orders.unresolved} label={terms.Unresolved} empty={<Term name="No unresolved orders." />} />
+        </Section>
       </TabsContent>
     </Tabs>
   )
@@ -217,7 +246,7 @@ function Signals({ t }: { t: TraderState }) {
         <PriceChart tick={t.status.lastTickAt} />
       </Section>
       <Section title={<Term name="Jev news screens" />} testId="jev-news">
-        <DataTable
+        <HistoryTable list="news" t={t}
           label={terms["Jev news screens"]}
           columns={["Time", "Stock", "Direction", "Material", "Contradicts", "Escalate", "Headline"]}
           rows={t.jev.newsScreens}
@@ -229,7 +258,7 @@ function Signals({ t }: { t: TraderState }) {
         />
       </Section>
       <Section title={<Term name="Jev chart screens" />} testId="jev-chart">
-        <DataTable
+        <HistoryTable list="charts" t={t}
           label={terms["Jev chart screens"]}
           columns={["Time", "Stock", "Entry match", "Invalidated", "Cost"]}
           rows={t.jev.chartScreens}
@@ -315,7 +344,7 @@ function Models({ t }: { t: TraderState }) {
   )
 }
 
-function Risk({ t }: { t: TraderState }) {
+function Risk({ t, target, go }: ScreenProps) {
   const l = t.limits
   const rows: Array<[string, string]> = [
     ["Per stock / gross / positions", `${l.perStockPct}% / ${l.grossPct}% / ${l.maxPositions}`],
@@ -347,7 +376,7 @@ function Risk({ t }: { t: TraderState }) {
         </div>
       </Section>
       <Section title="Risk gates" description="Approved, reduced and blocked orders" testId="risk-events">
-        <DataTable
+        <HistoryTable list="risk" t={t} target={target} back={() => go("risk")}
           label="Risk gates"
           columns={["Time", "Kind", "Stock", "Gate", "Before", "After", "Limit"]}
           rows={t.orders.riskEvents}
@@ -367,15 +396,13 @@ function Risk({ t }: { t: TraderState }) {
   )
 }
 
-function Activity({ t }: { t: TraderState }) {
-  const last = t.lastLoopError
-  const older = last && !t.loopEvents.some(event => event.seq === last.seq)
+function Activity({ t, target, go }: ScreenProps) {
   return (
-    <Section title="Loop events" description={older ? "The newest 40 and the last error" : "The newest 40"} testId="loop-events">
-      <DataTable
+    <Section title="Loop events" testId="loop-events">
+      <HistoryTable list="events" t={t} target={target} back={() => go("activity")} last={t.lastLoopError}
         label="Loop events"
         columns={["Time", "Kind", "Stock", "Summary", "Detail"]}
-        rows={older ? [...t.loopEvents, last] : t.loopEvents}
+        rows={t.loopEvents}
         stock={e => e.symbol}
         kind={e => e.kind}
         kinds={events}
@@ -396,11 +423,11 @@ const pages = { overview: Overview, plans: Plans, orders: Orders, signals: Signa
 const Page = React.memo(function Page({ id, active, ...props }: ScreenProps & { id: keyof typeof pages; active: boolean }) {
   const Content = pages[id]
   return active ? <Content {...props} /> : null
-}, (prev, next) => !next.active || (prev.active && prev.t === next.t && prev.engineError === next.engineError && prev.go === next.go))
+}, (prev, next) => !next.active || (prev.active && prev.t === next.t && prev.target === next.target && prev.engineError === next.engineError && prev.go === next.go))
 
 export function Screens() {
   const { trader, engineError, actions } = usePanel()
-  const { view, linkedError } = useDestination()
+  const { view, linkedError, target } = useDestination()
   if (!trader) return <Screen id="loading"><Skeleton className="h-24" /><Skeleton className="h-48" /></Screen>
   return (
     <>
@@ -412,7 +439,7 @@ export function Screens() {
               {linkedError.detail && <p>{linkedError.detail}</p>}
             </div>
           )}
-          <Page id={id} active={view === id} t={trader} go={actions.go} engineError={engineError} />
+          <Page id={id} active={view === id} target={target} t={trader} go={actions.go} engineError={engineError} />
         </Screen>
       ))}
       {view === "models" && <Models t={trader} />}

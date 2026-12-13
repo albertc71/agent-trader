@@ -7,13 +7,15 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
+import type { SearchResults } from "../src/panel/model.ts";
 import { desktop, freePort, recordedRun, scratchApp } from "../test/recorded-run.ts";
-import { listReads, median } from "./speed-list-reads.ts";
+import { listReads, median, searchQueries } from "./speed-list-reads.ts";
 
 const linux = process.platform === "linux";
+const base = process.env.AGENT_TRADER_SPEED_BASE;
 
 // Keep the debugger round trip out of the click and input times.
-async function panelTimings() {
+async function panelTimings({ base, seeded, cold }: { base: boolean; seeded: boolean; cold: boolean }) {
   // Keep the lab's 150 ms pause. Idle callbacks align clicks with frames and hide differences between screens.
   const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 150));
   const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -28,7 +30,7 @@ async function panelTimings() {
 
   const screens = ["Plans", "Orders", "Signals", "Models", "Schedule", "Risk", "Activity", "Overview"];
   const screenSwitchMs: Record<string, number> = {};
-  for (const name of screens) {
+  for (const name of cold ? [] : screens) {
     await pause();
     const buttons = document.querySelectorAll<HTMLButtonElement>('nav[aria-label="agent-trader screens"] button');
     const button = [...buttons].find((item) => item.textContent?.trim() === name);
@@ -47,19 +49,94 @@ async function panelTimings() {
   if (!input) throw new Error("Missing palette search input");
   // Use the native setter so React sees a changed value on each input event.
   const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-  const keystrokes: Record<string, number> = {};
-  let query = "";
-  for (const letter of "overview") {
-    query += letter;
-    // These matches follow the screen names and subtitles in desktop/src/panel/shell.tsx.
-    const expected = query === "o" ? ["overview", "plans", "orders", "models", "risk", "activity"] : ["overview"];
-    const event = new Event("input", { bubbles: true });
-    keystrokes[query] = await time(() => {
-      setValue.call(input, query);
-      input.dispatchEvent(event);
-    }, () => screenIds.every((id) => listed(id) === expected.includes(id)));
+  const typeOverview = async (paced: boolean) => {
+    const keystrokes: Record<string, number> = {};
+    let query = "";
+    for (const letter of "overview") {
+      if (paced) await pause();
+      query += letter;
+      // These matches follow the screen names and subtitles in desktop/src/panel/shell.tsx.
+      const expected = query === "o" ? ["overview", "plans", "orders", "models", "risk", "activity"] : ["overview"];
+      const event = new Event("input", { bubbles: true });
+      keystrokes[query] = await time(() => {
+        setValue.call(input, query);
+        input.dispatchEvent(event);
+      }, () => screenIds.every((id) => listed(id) === expected.includes(id)));
+    }
+    return keystrokes;
+  };
+  let keystrokes: Record<string, number> = {}, pacedKeystrokes: Record<string, number> = {};
+  if (!cold) {
+    keystrokes = await typeOverview(false);
+    setValue.call(input, "");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    while (!screenIds.every(listed)) await frame();
+    pacedKeystrokes = await typeOverview(true);
+    setValue.call(input, "");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    while (!screenIds.every(listed)) await frame();
   }
-  return { screenSwitchMs, open, keystrokes };
+  const searchKeystrokes: Record<string, number> = {};
+  let completeMs: number | undefined;
+  for (const query of ["a", "aa", "aap", "aapl"]) {
+    const settled = () => base
+      ? query === "a" ? screenIds.every(listed) : document.querySelector('[role="listbox"]')?.textContent?.trim() === "No matching commands or screens."
+      : document.querySelector(`[data-settled-query="${query}"]`);
+    const answered = cold && !base && query.length >= 2
+      ? () => document.querySelector('[role="listbox"] [data-command]')?.textContent?.includes("AAPL")
+      : settled;
+    await pause();
+    const start = performance.now();
+    setValue.call(input, query);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    do { await frame(); } while (!answered());
+    searchKeystrokes[query] = performance.now() - start;
+    if (cold && query === "aapl") {
+      while (!settled()) await frame();
+      completeMs = performance.now() - start;
+    }
+    if (seeded && !cold && !base && query.length >= 2) {
+      for (const kind of ["orders", "fills", "plans", "risk", "events"]) {
+        if (!document.querySelector(`[data-command^="${kind}:"]`)?.textContent?.includes("AAPL")) {
+          throw new Error(`Missing seeded ${kind} result for ${query}`);
+        }
+      }
+    }
+  }
+  return { screenSwitchMs, open, keystrokes, pacedKeystrokes, searchKeystrokes, completeMs };
+}
+
+async function seededTimings(queries: string[]) {
+  const search = (query: string) => window.traderRequest("trader.search", { query }) as Promise<SearchResults>;
+  function check(query: string, answer: SearchResults) {
+    const found = query === "10000001"
+      ? answer.orders.rows.some(o => o.id === "open-0" && o.orderId === 10000001) &&
+        answer.fills.rows.some(f => f.intentId === "open-0" && f.orderId === 10000001)
+      : query === "tick" || query === "fin"
+        ? answer.events.rows.some(e => e.summary === "Tick finished")
+        : answer.orders.rows.some(o => o.symbol === "AAPL" && o.kind === "open") &&
+          answer.fills.rows.some(f => f.symbol === "AAPL" && f.kind === "open") &&
+          answer.plans.rows.some(p => p.plan.stocks.AAPL?.rating === "Buy") &&
+          answer.risk.rows.some(r => r.symbol === "AAPL" && r.limit === "buy");
+    if (!found || answer.reading) throw new Error(`Missing seeded search results for ${query}`);
+  }
+
+  const start = performance.now();
+  const answer = await search("aapl");
+  const coldMs = Math.round((performance.now() - start) * 100) / 100;
+  check("aapl", answer);
+  const warmMs: Record<string, number> = {};
+  for (const query of queries) {
+    const times: number[] = [];
+    for (let i = 0; i < 15; i++) {
+      const before = performance.now();
+      const result = await search(query);
+      times.push(performance.now() - before);
+      check(query, result);
+    }
+    warmMs[query] = Math.round(times.sort((a, b) => a - b)[7] * 100) / 100;
+  }
+  return { coldMs, warmMs };
 }
 
 // Playwright's default timeout does not cover page.evaluate or page.close.
@@ -71,8 +148,8 @@ function within<T>(what: string, task: Promise<T>, ms = 60_000) {
   return Promise.race([task, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function launch(root: string, interrupted: AbortSignal) {
-  const { app } = scratchApp(root);
+async function launch(root: string, interrupted: AbortSignal, mode: "empty" | "seeded" | "cold" | "unindexed" = "empty") {
+  const { app } = scratchApp(root, base);
   const panelUrl = pathToFileURL(fs.realpathSync(path.join(app, "dist", "panel", "panel.html"))).href;
   const run = recordedRun(root);
   const exe = createRequire(import.meta.url)("electron") as string;
@@ -119,14 +196,26 @@ async function launch(root: string, interrupted: AbortSignal) {
     await page.waitForFunction(() => document.querySelector("[data-testid=positions]")?.textContent?.includes("MSFT"), undefined, { polling: 10 });
     const firstData = performance.now() - start;
 
+    // How long after launch an unindexed history first shows a real match, and answers in full.
+    let backfilling: boolean | undefined, firstMatch: number | undefined, complete: number | undefined;
+    while (mode === "unindexed" && complete === undefined) {
+      const found = await page.evaluate(async () => await window.traderRequest("trader.search", { query: "aapl" }) as SearchResults);
+      backfilling ??= found.reading;
+      if (found.orders.rows.length) firstMatch ??= performance.now() - start;
+      if (!found.reading) complete = performance.now() - start;
+    }
     // Switch screens on the first tick's results, even if the initial state arrived sooner.
     await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--", undefined, { polling: 10 });
-    const panel = await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings));
+    // The first timed request and the first palette opening each need a fresh engine.
+    const search = mode === "seeded" && !base ? await within("seeded history search", page.evaluate(seededTimings, searchQueries)) : undefined;
+    const panel = mode === "unindexed" ? null : await within("screen switches and the Ctrl+K palette", page.evaluate(panelTimings, {
+      base: !!base, seeded: mode !== "empty", cold: mode === "cold",
+    }));
     if (page.url() !== panelUrl) throw new Error("Refusing to close a page outside this launch's scratch app");
     await within("the window to close", page.close());
     await within("the desktop app to exit", closed, process.platform === "win32" ? 240_000 : 120_000);
     if (child.exitCode !== 0) throw exitError();
-    return { appUp, windowDrawn, firstData, ...panel };
+    return { appUp, windowDrawn, firstData, backfilling, firstMatch, complete, search, panel };
   } finally {
     await stop();
     interrupted.removeEventListener("abort", stop);
@@ -162,10 +251,28 @@ async function measure() {
     const histories = [];
     for (const days of [1, 250, 1250]) {
       if (signal.aborted) return;
-      histories.push(listReads(scratch, days));
+      histories.push(await listReads(scratch, days));
       await delay(0); // Let signals and stop messages queued during synchronous seeding through.
     }
     if (signal.aborted) return;
+    const unindexed = base ? undefined : await launch(path.join(scratch, "unindexed"), signal, "unindexed");
+    const history = path.join(scratch, "history-1250", "data");
+    function freshLaunch(mode: "seeded" | "cold", i: number) {
+      const root = path.join(scratch, `${mode}-${i}`);
+      fs.cpSync(history, path.join(root, "data"), { recursive: true });
+      return launch(root, signal, mode);
+    }
+    const seeded = [], cold = [];
+    for (let i = 0; i < runs.length; i++) {
+      if (signal.aborted) return;
+      const run = await freshLaunch("seeded", i);
+      seeded.push({ firstData: run.firstData, ...run.search, searchKeystrokes: run.panel!.searchKeystrokes });
+      if (signal.aborted) return;
+      const { panel } = await freshLaunch("cold", i);
+      cold.push({ firstResultMs: panel!.searchKeystrokes, completeMs: panel!.completeMs! });
+    }
+    const medians = (samples: Record<string, number>[]) =>
+      Object.fromEntries(Object.keys(samples[0]).map(key => [key, median(samples.map(sample => sample[key]))]));
     const pick = (read: (run: Launch) => number) => Math.round(median(runs.map(read)));
     const byName = (read: (run: Launch) => Record<string, number>) =>
       Object.fromEntries(Object.keys(read(runs[0])).map((name) => [name, pick((run) => read(run)[name])]));
@@ -177,16 +284,34 @@ async function measure() {
         windowDrawn: pick((run) => run.windowDrawn),
         firstData: pick((run) => run.firstData),
       },
-      screenSwitchMs: byName((run) => run.screenSwitchMs),
+      screenSwitchMs: byName((run) => run.panel!.screenSwitchMs),
       // These screens can still show an empty chart or a skeleton after the two frames.
       screenSwitchStopsAtShell: ["Signals", "Models", "Schedule"],
-      slowestScreenSwitchMs: pick((run) => Math.max(...Object.values(run.screenSwitchMs))),
+      slowestScreenSwitchMs: pick((run) => Math.max(...Object.values(run.panel!.screenSwitchMs))),
       paletteMs: {
-        open: pick((run) => run.open),
-        keystrokes: byName((run) => run.keystrokes),
-        slowestKeystroke: pick((run) => Math.max(...Object.values(run.keystrokes))),
+        open: pick((run) => run.panel!.open),
+        keystrokes: byName((run) => run.panel!.keystrokes),
+        slowestKeystroke: pick((run) => Math.max(...Object.values(run.panel!.keystrokes))),
+        pacedKeystrokes: byName((run) => run.panel!.pacedKeystrokes),
+        searchKeystrokes: byName((run) => run.panel!.searchKeystrokes),
+        slowestPacedKeystroke: pick((run) => Math.max(...Object.values(run.panel!.pacedKeystrokes))),
       },
       listReads: histories,
+      unindexedStartMs: unindexed && { firstData: unindexed.firstData, stillBackfilling: unindexed.backfilling, firstMatch: unindexed.firstMatch, complete: unindexed.complete },
+      seededSearch: {
+        tradingDays: 1250,
+        firstData: median(seeded.map(run => run.firstData)),
+        coldMs: base ? undefined : median(seeded.map(run => run.coldMs!)),
+        warmMs: base ? undefined : medians(seeded.map(run => run.warmMs!)),
+        searchKeystrokes: medians(seeded.map(run => run.searchKeystrokes)),
+        samples: seeded,
+      },
+      coldPalette: {
+        tradingDays: 1250,
+        firstResultMs: medians(cold.map(run => run.firstResultMs)),
+        completeMs: median(cold.map(run => run.completeMs)),
+        samples: cold,
+      },
     };
   } catch (error) {
     if (!signal.aborted) throw error;

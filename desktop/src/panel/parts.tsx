@@ -74,7 +74,8 @@ function FilterSelect({ label, allLabel, value, values, words, onChange }: {
   )
 }
 
-export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind, kinds, kindLabel = "kind" }: {
+export type TableProps<Row> = {
+  marked?: Row
   label: string
   columns: string[]
   rows: Row[]
@@ -84,7 +85,14 @@ export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind
   kind?: (row: Row) => string
   kinds?: Record<string, string>
   kindLabel?: "kind" | "rating"
-}) {
+}
+
+export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind, kinds, kindLabel = "kind", marked }: TableProps<Row>) {
+  const selected = React.useRef<HTMLTableRowElement>(null)
+  const hasMark = marked !== undefined
+  React.useLayoutEffect(() => {
+    if (hasMark) selected.current?.scrollIntoView({ block: "center" })
+  }, [hasMark])
   const [filter, setFilter] = React.useState(all)
   const filtered = filter.stock || filter.kind
   const matches = stock && filtered ? filterRows(rows, filter, stock, kind) : rows
@@ -106,7 +114,8 @@ export function DataTable<Row>({ label, columns, rows, empty, cells, stock, kind
           </TableHeader>
           <TableBody className={wide ? "@max-[48rem]:block" : ""}>
             {matches.map((row, index) => (
-              <TableRow key={index} className={wide ? "@max-[48rem]:grid @max-[48rem]:grid-cols-3" : ""}>
+              <TableRow key={index} ref={marked === row ? selected : undefined} aria-current={marked === row || undefined}
+                className={`aria-[current=true]:bg-brand-soft aria-[current=true]:ring-1 aria-[current=true]:ring-brand aria-[current=true]:ring-inset ${wide ? "@max-[48rem]:grid @max-[48rem]:grid-cols-3" : ""}`}>
                 {cells(row).map((cell, i) => (
                   <TableCell key={i} className={prose.has(columns[i]) ? "col-span-full min-w-28 px-1.5 break-words whitespace-normal [overflow-wrap:anywhere]!" : "px-1.5"}>
                     {wide && <span data-column-label="" className="hidden text-xs whitespace-normal text-muted-foreground [overflow-wrap:normal] @max-[48rem]:block">{headings[i]}</span>}

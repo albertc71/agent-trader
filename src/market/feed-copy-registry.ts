@@ -70,7 +70,9 @@ export function openFeedCopyRegistry(dataDir: string) {
   function knownEngineFiles(): Set<string> {
     return new Set([
       REGISTRY, DISABLED, 'feed-account-purged', 'feed-policy.json', 'feed-deployment-bindings.json', 'engine.lock', 'engine.lock.pid', 'engine.lock-journal', 'HALT', 'watchdog.log', 'watchdog-restarts.json', 'desktop-halt-owed',
-      ...['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite', 'real.sqlite']
+      // The .search files are history search's indexes of the engine's own stores, rebuilt from them.
+      ...['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite', 'real.sqlite',
+        'orders.search.sqlite', 'risk.search.sqlite', 'loop.search.sqlite', 'planner.search.sqlite']
         .flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => name + suffix)),
     ].map(name => process.platform === 'win32' ? name.toLowerCase() : name));
   }

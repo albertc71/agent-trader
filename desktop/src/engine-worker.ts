@@ -8,6 +8,7 @@ import { createRuntime, type Runtime } from "../../src/loop/runtime.ts";
 import { answerPlannerTimeUpdate, plannerTimeUpdateOffered, readRouteSettings, saveRouteSettings, type PlannerTimeAnswer, type RouteEdit } from "../../src/loop/route-settings.ts";
 import { planningTime } from "../../src/planner/scheduler.ts";
 import { createDashboardServer } from "../../src/loop/dashboard.ts";
+import { createSearch } from "./search.ts";
 import { waitAtRestartGate } from "./restart-gate.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { checkSchedule, parseScheduleConfig, PRESETS, readScheduleFile, saveScheduleConfig } from "../../src/schedule/config.ts";
@@ -51,6 +52,7 @@ const options = {
 };
 
 let runtime: Runtime | null = null;
+let search: ReturnType<typeof createSearch> | null = null;
 // Why the engine is not running, such as another engine holding data/engine.lock or a refused config.
 let refused: string | null = null;
 let starting: Promise<void> | null = null;
@@ -103,6 +105,7 @@ function boot(): Promise<void> {
       startedAt = new Date().toISOString();
       tell({ type: "ready", at: clock(), dataDir: path.resolve(dataDir), label: ENVIRONMENT_DEFAULTS[environment].label });
       // The loop runs on its own timers once its first reconcile and tick finish; requests answer meanwhile.
+      search = createSearch(runtime.service.history);
       if (awaitPanel) awaitPanel = false;
       else runtime.service.start().catch((error: unknown) => { refused = error instanceof Error ? error.message : String(error) });
     } catch (error) {
@@ -117,6 +120,9 @@ function boot(): Promise<void> {
 
 async function shutdown(restart = false): Promise<void> {
   await starting;
+  // The indexer and search read the stores, so they stop before the stores close.
+  await search?.close();
+  search = null;
   closingRuntime = runtime;
   runtime = null;
   const closingApprovals = approvals;
@@ -176,6 +182,10 @@ const handlers: Record<string, (input: unknown) => unknown> = {
     // The first tick can finish without a valuation, or keep working after the positions are ready.
     await Promise.race([service.accountValued, started]);
     return state();
+  },
+  "trader.search"(input) {
+    if (!search || restarting) throw new Error("History is unavailable.");
+    return search.read(input);
   },
   // HALT never waits for a restart. On the closing engine it also stops the orders its last tick
   // would still send, and its risk store keeps the switch for the next engine; the next engine sets
@@ -301,6 +311,7 @@ process.parentPort.on("message", async ({ data }: { data: Message }) => {
   try {
     if (!Object.hasOwn(handlers, name)) throw new Error(`Unknown agent-trader request: ${name}`);
     process.parentPort.postMessage({ id, ok: true, value: await handlers[name](input) });
+    if (name === "trader.state" && search) setImmediate(search.start);
   } catch (error) {
     process.parentPort.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error) });
   }

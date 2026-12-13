@@ -1,9 +1,10 @@
 import type { Direction } from "../../../src/jev/client.ts"
 import type { LoopEvent, LoopEventKind } from "../../../src/loop/store.ts"
-import type { ExitReason, IntentKind, IntentState } from "../../../src/orders/journal.ts"
+import type { ExitReason, FillRow, IntentKind, IntentState } from "../../../src/orders/journal.ts"
 import type { PlannerMode } from "../../../src/planner/config.ts"
-import type { EntryCondition, PlanTrigger } from "../../../src/planner/schema.ts"
+import type { EntryCondition, PlannedStock, PlanTrigger, SessionPlan } from "../../../src/planner/schema.ts"
 import type { EventKind } from "../../../src/risk/store.ts"
+import { foldText } from "../../../src/fold-text.ts"
 
 export const terms = {
   "Run tick": "Check now",
@@ -34,6 +35,9 @@ export const terms = {
   "Kill switch": "HALT switch",
 }
 
+export const fillKey = (fill: FillRow) => fill.intentId ?? `venue:${fill.positionId}`
+export const stockName = (symbol: string | null) => !symbol || symbol === "UNKNOWN" || symbol.startsWith("ID:") ? "Unknown stock" : symbol
+export const gateName = (gate: string) => gate === "kill switch" ? terms["Kill switch"] : gate
 export const venueName = (venue: string) => venue === "etoro" ? "eToro" : venue
 export function pauseReason(reason: string) {
   if (reason.startsWith("kill switch on (")) return "HALT switch on"
@@ -121,6 +125,18 @@ export const modes: Record<PlannerMode, string> = {
   "claude-cli": "Claude CLI", "claude-api": "Claude API", providers: "By role", "jev-only": "Quick checks only",
 }
 
+export function searchWords(text: string) {
+  return foldText(text).match(/[\p{L}\p{N}]+/gu) ?? []
+}
+
+export function planText(plan: SessionPlan) {
+  return [plan.market, plan.date, plan.mode, modes[plan.mode], plan.trigger, triggers[plan.trigger], plan.marketView, ...plan.noTradeReasons].join(" ")
+}
+
+export function stockText(s: PlannedStock) {
+  return [s.symbol, s.rating, s.entryCondition, entries[s.entryCondition], s.thesis].join(" ")
+}
+
 export function roleName(role: string) {
   const words = role.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replaceAll("-", " ").toLowerCase()
   return words.charAt(0).toUpperCase() + words.slice(1)
@@ -132,7 +148,7 @@ function known<T extends string>(labels: Record<T, string>, key: string): key is
 
 export const modeName = (mode: string) => known(modes, mode) ? modes[mode] : mode
 
-const failures = new Map([
+export const failures = new Map([
   ["Jev news marker failed", "Could not mark news as checked"],
   ["Jev news screen failed", "News check failed"],
   ["Jev filing screen failed", "Filing check failed"],

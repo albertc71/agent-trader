@@ -20,9 +20,14 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
+import { openJournal } from "../../src/orders/journal.ts";
+import { loadRiskConfig } from "../../src/risk/config.ts";
+import { createRiskEngine } from "../../src/risk/engine.ts";
+import { openRiskStore } from "../../src/risk/store.ts";
+import { AAPL_BUY, inputs, NOW } from "../../src/risk/test-inputs.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
-import { desktop, freePort, recordedRun, repo, scratchApp } from "./recorded-run.ts";
+import { desktop, freePort, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
 
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
 const packaged = process.env.AGENT_TRADER_DESKTOP_EXE;
@@ -556,6 +561,241 @@ test("desktop window drives every screen and control through its own engine", { 
   assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false);
   const lock = acquireEngineLock(run.data);
   lock.release();
+});
+
+// User request — "a result opens its screen at its row" and "long lists get Show older through the same request"
+test("Ctrl+K opens each matching stock row, Back preserves filters and Show older reaches the end of each list", { timeout: 120_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-history-"));
+  const run = recordedRun(root);
+  const recordLateFill = seedOlderHistory(run);
+  const app = packaged ? desktop : scratchApp(root).app;
+  if (!packaged) fs.appendFileSync(path.join(app, "dist", "preload.cjs"), `
+    ;(() => {
+      const { ipcRenderer, contextBridge } = require("electron");
+      const invoke = ipcRenderer.invoke.bind(ipcRenderer);
+      const reads = [];
+      ipcRenderer.invoke = (...args) => {
+        if (args[1] === "trader.search" && args[2]?.list) reads.push(args[2]);
+        return invoke(...args);
+      };
+      contextBridge.exposeInMainWorld("takeReads", () => reads.splice(0));
+    })();
+  `);
+  const { page } = await launch(t, root, run.args, app);
+  const reads = () => page.evaluate(() => (window as unknown as { takeReads(): { list: string; from?: string }[] }).takeReads());
+  await page.waitForFunction(() => (document.querySelector("#last-tick")?.textContent ?? "--") !== "--");
+
+  const stock = (label: string) => page.getByRole("combobox", { name: label + " stock", exact: true });
+  async function marked(view: string, table?: string) {
+    const selector = `#screen-${view} ${table ? `table[aria-label="${table}"] ` : ""}tr[aria-current="true"]`;
+    await page.waitForFunction(selector => {
+      const row = document.querySelector(selector);
+      const screen = row?.closest('[id^="screen-"]');
+      if (!row || !screen) return false;
+      const box = row.getBoundingClientRect();
+      const bounds = screen.getBoundingClientRect();
+      return box.height > 0 && box.width > 0
+        && box.top >= Math.max(0, bounds.top) && box.bottom <= Math.min(innerHeight, bounds.top + screen.clientHeight)
+        && box.left >= Math.max(0, bounds.left) && box.right <= Math.min(innerWidth, bounds.left + screen.clientWidth);
+    }, selector);
+    return page.locator(selector).innerText();
+  }
+  const back = async (label: string) => {
+    await page.getByRole("button", { name: "Back to newest" }).click();
+    assert.equal(await stock(label).inputValue(), "MSFT");
+    await stock(label).selectOption("");
+  };
+  const query = async (word: string) => {
+    await page.locator("#palette-search").fill(word);
+    await page.locator(`[data-settled-query="${word}"]`).waitFor();
+  };
+  const open = async (word: string) => {
+    await page.keyboard.press("Control+K");
+    await query(word);
+  };
+  async function oldest(section: string, count: number, expected: RegExp) {
+    const area = page.getByTestId(section);
+    const rows = area.getByRole("table").locator("tbody tr");
+    const older = area.getByRole("button", { name: "Show older" });
+    await older.waitFor();
+    while (await older.count()) {
+      const before = await rows.allInnerTexts();
+      await older.click();
+      await rows.nth(before.length).waitFor();
+      const after = await rows.allInnerTexts();
+      assert.deepEqual(after.slice(0, before.length), before, section);
+      assert.ok(after.length <= before.length + 40, section);
+    }
+    const seeded = (await rows.allInnerTexts()).filter(row => /1[567]:00:00/.test(row));
+    assert.equal(seeded.length, count, section);
+    assert.equal(new Set(seeded).size, count, section);
+    assert.match(seeded.at(-1)!, expected, section);
+    assert.equal(await older.count(), 0);
+  }
+
+  await open("aapl");
+  const found = page.locator('[role="listbox"] [role="option"]');
+  for (const kind of ["positions", "plans", "orders", "fills", "risk", "events"]) {
+    const matches = await page.locator(`[data-command^="${kind}:"]`).allInnerTexts();
+    assert.ok(matches.length, kind);
+    for (const row of matches) {
+      assert.match(row, /AAPL/, kind);
+      assert.doesNotMatch(row, /MSFT/, kind);
+    }
+  }
+  const selected = page.locator('[data-command][aria-selected="true"]');
+  const commands = await found.evaluateAll(items => items.map(item => item.getAttribute("data-command")));
+  const fillIndex = commands.indexOf("fills:buy-88");
+  assert.ok(commands.includes("more:orders") && fillIndex > commands.indexOf("more:orders"));
+  for (let i = 0; i < fillIndex; i++) await page.keyboard.press("ArrowDown");
+  assert.equal(await selected.getAttribute("data-command"), "fills:buy-88");
+  await page.locator('[data-command="more:orders"] button').evaluate(button => (button as HTMLButtonElement).click());
+  await page.locator('[data-command^="orders:"]').nth(5).waitFor();
+  assert.equal(await selected.getAttribute("data-command"), "fills:buy-88");
+  await page.locator('[data-command="positions:3384520391"] button').click();
+  assert.match(await marked("overview"), /3384520391[\s\S]*AAPL/);
+
+  await screen(page, "Plans");
+  await stock("US session stocks").selectOption("MSFT");
+  await open("aapl");
+  await page.locator('[data-command^="plans:"] button').filter({ hasText: "US ·" }).first().click();
+  assert.match(await marked("plans"), /AAPL[\s\S]*Breakout above Friday/);
+  await page.getByRole("button", { name: "Back to today" }).click();
+  assert.equal(await stock("US session stocks").inputValue(), "MSFT");
+
+  await screen(page, "Risk");
+  await stock("Risk gates").selectOption("MSFT");
+  const size = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  try {
+    await page.setViewportSize({ width: 1180, height: 360 });
+    assert.ok(await page.getByRole("table", { name: "Risk gates" }).evaluate(table => table.getBoundingClientRect().top >= innerHeight));
+    await open("aapl churn");
+    await page.locator('[data-command="risk:89"] button').click();
+    assert.match(await marked("risk"), /10 Sep.*16:00:00[\s\S]*AAPL[\s\S]*churn brakes/);
+  } finally {
+    await page.setViewportSize(size);
+  }
+  await back("Risk gates");
+  await oldest("risk-events", 90, /3 Jan.*15:00:00[\s\S]*AAPL[\s\S]*US\$400\.00/);
+
+  await screen(page, "Orders");
+  const orders = page.getByRole("table", { name: "All orders" });
+  const rows = orders.locator("tbody tr");
+  assert.equal(await rows.count(), 40);
+  assert.match(await rows.first().innerText(), /13900089/);
+  await page.getByRole("button", { name: "Show older" }).click();
+  await rows.nth(79).waitFor();
+  assert.equal(await rows.count(), 80);
+  assert.match(await rows.nth(40).innerText(), /13900049/);
+  await stock("All orders").selectOption("MSFT");
+  await page.getByRole("tab", { name: "Fills" }).click();
+  await stock("Fills").selectOption("MSFT");
+  await open("13900000");
+  assert.deepEqual(await found.evaluateAll(items => items.map(item => item.getAttribute("data-command"))), ["orders:buy-0", "fills:buy-0"]);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  assert.match(await marked("orders", "Fills"), /AAPL/);
+  await back("Fills");
+  const fills = page.getByRole("table", { name: "Fills" }).locator("tbody tr");
+  await page.getByTestId("fills").getByRole("button", { name: "Show older" }).click();
+  await fills.nth(79).waitFor();
+  const before = await fills.allInnerTexts();
+  const late = fills.filter({ hasText: /27 Feb.*15:00:00[\s\S]*Buy[\s\S]*AAPL/ });
+  assert.equal(await late.count(), 0);
+  if (!packaged) await reads();
+  recordLateFill();
+  await late.waitFor();
+  if (!packaged) assert.deepEqual(await reads(), [{ list: "fills", limit: 40,
+    after: { executedAt: "2024-05-07T15:00:00.000Z", intentId: "buy-70", positionId: 3000000070 } }]);
+  const after = await fills.allInnerTexts();
+  assert.equal(after.length, 80);
+  assert.deepEqual(after.slice(0, 40), before.slice(0, 40));
+  const added = await late.innerText();
+  assert.deepEqual(after.filter(row => row !== added), before.slice(0, 79));
+  await oldest("fills", 180, /3 Jan.*15:00:00[\s\S]*Buy[\s\S]*AAPL/);
+  await open("13900000");
+  await page.keyboard.press("Enter");
+  assert.match(await marked("orders", "All orders"), /13900000/);
+  assert.equal(await stock("All orders").inputValue(), "");
+  await back("All orders");
+  assert.equal(await rows.count(), 80);
+  await page.getByRole("button", { name: "Show older" }).click();
+  await rows.nth(89).waitFor();
+  // Opening the hit reads buy-0. Back reuses the 80 loaded orders, then Show older continues after buy-10.
+  if (!packaged) assert.deepEqual((await reads()).filter(r => r.list === "orders"), [
+    { list: "orders", limit: 40, from: "buy-0" },
+    { list: "orders", limit: 40, after: { updatedAt: "2023-03-14T16:00:00.000Z", createdAt: "2023-03-14T15:00:00.000Z", id: "buy-10" } },
+  ]);
+  assert.equal(await rows.count(), 90);
+  assert.equal(new Set(await rows.allInnerTexts()).size, 90);
+  assert.match(await rows.last().innerText(), /13900000/);
+  assert.equal(await page.getByRole("button", { name: "Show older" }).count(), 0);
+
+  await screen(page, "Activity");
+  await stock("Loop events").selectOption("MSFT");
+  await open("auction");
+  assert.equal(await found.count(), 1);
+  await page.keyboard.press("Enter");
+  assert.match(await marked("activity"), /Opening auction/);
+  await back("Loop events");
+  assert.doesNotMatch(await page.getByTestId("loop-events").innerText(), /Opening auction/);
+  await oldest("loop-events", 90, /Opening auction/);
+
+  await screen(page, "Signals");
+  await oldest("jev-news", 90, /Apple announces January results date/);
+  await oldest("jev-chart", 90, /3 Jan.*15:00:00[\s\S]*AAPL[\s\S]*0\.83/);
+});
+
+// Captain's review decision — "Separate indexing from trading; verify HALT before release".
+test("HALT pressed in the window while an index batch is held is saved before the batch ends", { timeout: 120_000, skip: packaged && "needs a scratch copy of the index thread" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-halt-index-"));
+  const run = recordedRun(root);
+  seedOlderHistory(run);
+  for (const name of ["orders", "risk", "loop", "planner"]) fs.rmSync(path.join(run.data, `${name}.search.sqlite`));
+  const held = path.join(root, "index-held"), release = path.join(root, "index-release"), expired = path.join(root, "index-hold-expired");
+  const app = scratchApp(root).app;
+  // The copy's index thread stops inside its first batch of risk gates, its transactions open, until released.
+  const worker = path.join(app, "dist", "search-worker.mjs");
+  fs.writeFileSync(worker, `
+    import { StatementSync as HeldStatement } from "node:sqlite";
+    import { existsSync as heldExists, writeFileSync as heldWrite } from "node:fs";
+    const heldRun = HeldStatement.prototype.run;
+    HeldStatement.prototype.run = function (...args) {
+      if (/risk_events_fts\\(rowid/.test(this.sourceSQL) && !heldExists(${JSON.stringify(release)})) {
+        heldWrite(${JSON.stringify(held)}, "");
+        const pause = new Int32Array(new SharedArrayBuffer(4));
+        const deadline = Date.now() + 90_000;
+        while (!heldExists(${JSON.stringify(release)}) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 50);
+        if (!heldExists(${JSON.stringify(release)})) heldWrite(${JSON.stringify(expired)}, "");
+      }
+      return heldRun.apply(this, args);
+    };
+  ` + fs.readFileSync(worker, "utf8"));
+  const { page, quit } = await launch(t, root, run.args, app);
+  try {
+    await until("an index batch to be held", Date.now() + 60_000, () => fs.existsSync(held));
+    assert.equal(savedKillSwitch(run.data).on, false);
+    await page.click("#halt");
+    // Only HALT's own answer sets this notice; the banner would also come from a later poll.
+    await page.locator("#notice").filter({ hasText: "HALT is on" }).waitFor({ timeout: 20_000 });
+    assert.equal(savedKillSwitch(run.data).on, true);
+    assert.equal(fs.existsSync(expired), false, "the index batch was still held");
+  } finally {
+    fs.writeFileSync(release, "");
+  }
+  await quit();
+  const risk = openRiskStore(path.join(run.data, "risk.sqlite"));
+  const journal = openJournal(path.join(run.data, "orders.sqlite"));
+  try {
+    const engine = createRiskEngine({ config: loadRiskConfig(), store: risk, haltFile: path.join(run.data, "HALT"), now: () => NOW });
+    let sends = 0;
+    const bought = await engine.placeBuy(journal, { open: async () => ({ orderId: ++sends }) }, AAPL_BUY, inputs());
+    assert.match(JSON.stringify(bought.verdict), /Kill switch on/);
+    assert.equal(sends, 0);
+  } finally {
+    journal.close();
+    risk.close();
+  }
 });
 
 test("desktop filters narrow Orders, Signals and Risk, and Plans keeps its filters while both markets are closed overnight", { timeout: 120_000 }, async (t) => {

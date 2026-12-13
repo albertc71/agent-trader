@@ -1,3 +1,4 @@
+import { historyIndex, sequenceRows } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
@@ -39,6 +40,7 @@ export interface EscalationAdmission {
 export function openPlannerStore(path: string, receipts?: ReturnType<typeof openFeedPlanReceipts>, legacyGeneration?: string | null) {
   const db = new DatabaseSync(path);
   cacheStatements(db);
+  const index = historyIndex(db, 'session_plans');
   db.exec('PRAGMA busy_timeout = 5000;');
   initializeLegacyStore(db, path, SCHEMA);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
@@ -95,6 +97,11 @@ export function openPlannerStore(path: string, receipts?: ReturnType<typeof open
     return null;
   }
 
+  function planEntries(limit: number, from = Number.MAX_SAFE_INTEGER, after = 0, match?: string): { seq: number; plan: SessionPlan }[] {
+    const rows = sequenceRows(match ? index.reader() : db, 'session_plans', limit, from, Math.max(after, legacyFence), match) as { seq: number; data: string }[];
+    return rows.map(row => ({ seq: row.seq, plan: JSON.parse(row.data) as SessionPlan }));
+  }
+
   function plansForDay(day: string): SessionPlan[] {
     return (selectDay.all(day, legacyFence) as { data: string }[]).map(row => JSON.parse(row.data) as SessionPlan);
   }
@@ -135,6 +142,7 @@ export function openPlannerStore(path: string, receipts?: ReturnType<typeof open
     latestPlan,
     latestPlanEntry,
     latestFeedPlanEntry,
+    index, planEntries,
     plansForDay,
     hasScheduledPlan,
     escalationsOn,
