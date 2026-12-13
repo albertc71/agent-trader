@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { failureDetails, windowsOnly, packages, journeys } from './results.mjs';
+import { failureDetails, windowsOnly, linuxKeyring, packages, journeys } from './results.mjs';
 
 const stages = ['isolation', 'npm', 'guards', 'rootInstall', 'desktopInstall', 'rootCheck', 'root', 'dashboard', 'paper',
   'desktopCheck', 'requests', 'dependencies', 'source', 'candidate', 'installed', 'cleanup'];
@@ -8,7 +8,7 @@ function counts(value, suite) {
   const { passed, skipped, exceptions } = value;
   assert(Number.isSafeInteger(passed) && passed >= ({ source: 3, installed: 5 }[suite] ?? 1));
   assert(Array.isArray(exceptions) && exceptions.length === skipped && new Set(exceptions).size === skipped);
-  const allowed = suite === 'source' ? packages : suite === 'root' ? windowsOnly : [];
+  const allowed = suite === 'source' ? packages : suite === 'root' ? [...windowsOnly, ...linuxKeyring] : [];
   assert(exceptions.every(name => allowed.includes(name)));
   if (suite === 'source') assert.equal(skipped, packages.length);
   const clean = { passed, skipped, exceptions: allowed.filter(name => exceptions.includes(name)) };

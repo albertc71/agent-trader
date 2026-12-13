@@ -31,6 +31,39 @@ test('every combination of missing, skipped and passed critical journeys in sour
   }
 });
 
+// The offline sandbox denies the keyring and lacks dbus-run-session, so the Linux keyring tests may skip there
+// for that reason alone, and on Windows as Linux only. Windows-only tests may skip only on Linux; nothing else may
+// (docs/platform-checks.md, result sheet).
+test('every pass or skip state of the named root tests and an unnamed one, with each keyring skip reason, on Linux and Windows', async () => {
+  const { windowsOnly, linuxKeyring } = await import('./results.mjs');
+  const unnamed = "Activity rewords the recorded engine's messages and leaves other text alone";
+  const keyringStates = [null, 'dbus-run-session is not installed', 'dbus-send is not installed',
+    'gnome-keyring-daemon is not installed', 'Linux only', ''];
+  for (const windows of [false, true]) {
+    const allowed = (name, reason) => windows
+      ? linuxKeyring.includes(name) && reason === 'Linux only'
+      : windowsOnly.includes(name) || (linuxKeyring.includes(name) && reason === 'dbus-run-session is not installed');
+    for (let mask = 0; mask < 2 ** 8; mask++) {
+      for (const first of keyringStates) {
+        for (const second of keyringStates) {
+          const states = [...[...windowsOnly, unnamed].map((name, i) => [name, mask >> i & 1 ? 'Windows only' : null]),
+            [linuxKeyring[0], first], [linuxKeyring[1], second]];
+          const lines = ['ok 1 - the recorded account names orders and fills, including a close without an opening order'];
+          for (const [name, reason] of states) {
+            lines.push(`ok ${lines.length + 1} - ${name}${reason === null ? '' : ` # SKIP${reason && ` ${reason}`}`}`);
+          }
+          const skipped = states.filter(([, reason]) => reason !== null);
+          lines.push(`# tests ${lines.length}`, `# pass ${lines.length - skipped.length}`, `# skipped ${skipped.length}`, '# fail 0', '# cancelled 0', '# todo 0');
+          const check = () => results(lines.join('\n'), 'root', windows);
+          const label = `windows=${windows} mask=${mask} keyring=${first}|${second}`;
+          if (skipped.every(([name, reason]) => allowed(name, reason))) assert.deepEqual(check().exceptions, skipped.map(([name]) => name), label);
+          else assert.throws(check, assert.AssertionError, label);
+        }
+      }
+    }
+  }
+});
+
 test('an exact candidate cannot be replaced at the same path', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'candidate-'));
   t.after(() => fs.rmSync(dir, { recursive: true }));
@@ -57,11 +90,11 @@ test('the boundary check refuses a missing or reachable outside listener', async
 // A worker may exit early, or print arbitrary text. Only complete Linux evidence may leave the supervisor.
 test('source evidence requires each stage and a clean exit and strips unknown fields', async () => {
   const { evidence } = await import('./evidence.mjs');
-  const { packages, windowsOnly, journeys } = await import('./results.mjs');
+  const { packages, windowsOnly, linuxKeyring, journeys } = await import('./results.mjs');
   const complete = {
     stage: 'complete', boundary: 'outside denied, private loopback available', node: process.version, npm: '11.21.3',
     guards: { passed: 3, skipped: 0, exceptions: [] }, rootInstall: true, desktopInstall: true, rootCheck: true,
-    root: { passed: 905, skipped: 7, exceptions: windowsOnly }, desktopCheck: true, electron: '45.6.1',
+    root: { passed: 989, skipped: 9, exceptions: [...windowsOnly, ...linuxKeyring] }, desktopCheck: true, electron: '45.6.1',
     dashboard: 'recorded AAPL 0.0487 at 205.02, clean shutdown and lock reuse', paper: 'confirmed stand-in',
     requests: { passed: 13, skipped: 0, exceptions: [] }, dependencies: { passed: 9, skipped: 0, exceptions: [] }, source: { passed: 12, skipped: 2, exceptions: packages, journeys }, cleanup: true,
   };
@@ -75,6 +108,15 @@ test('source evidence requires each stage and a clean exit and strips unknown fi
   assert.equal(read(complete, 1).result, 'failed');
   assert.equal(read({ ...complete, failure: 'execution' }).result, 'failed');
   assert.equal(read({ ...complete, source: { ...complete.source, exceptions: ['private', 'text'] } }).result, 'failed');
+  // Every set of root exceptions drawn from the named tests and one unnamed test.
+  const unnamed = "Activity rewords the recorded engine's messages and leaves other text alone";
+  const names = [...windowsOnly, ...linuxKeyring, unnamed];
+  for (let mask = 0; mask < 2 ** names.length; mask++) {
+    const exceptions = names.filter((_, i) => mask >> i & 1);
+    const report = read({ ...complete, root: { passed: 989, skipped: exceptions.length, exceptions } });
+    if (exceptions.includes(unnamed)) assert.equal(report.result, 'failed', exceptions.join('|'));
+    else assert.deepEqual(report.root.exceptions, exceptions);
+  }
   assert.equal(evidence('', null, 'source').reason, 'worker-exit');
 });
 

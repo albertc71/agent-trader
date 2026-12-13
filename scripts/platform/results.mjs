@@ -35,6 +35,14 @@ export const windowsOnly = [
   'Real read diagnostics: Windows checks each directory chain root first',
   'Real read diagnostics: unsafe Windows ancestors refuse either private file',
 ];
+// The Linux sandbox has no session bus and refuses every keyring call, so these never run there. They may
+// skip only for the reason the test prints for the first program the sandbox lacks, or as Linux only on
+// Windows; any other reason means the sandbox or the test changed and needs a fresh decision, not a pass.
+export const linuxKeyring = [
+  'Linux keyring: the key-store commands write the Secret Service keyring and the engine reads every key back',
+  'Linux keyring: with no Secret Service to reach, storing the Demo keys fails, prints no key and leaves nothing in the kernel keyring',
+];
+const keyringReason = windows => windows ? 'Linux only' : 'dbus-run-session is not installed';
 
 export function results(tap, suite, windows = process.platform === 'win32') {
   const count = key => {
@@ -51,12 +59,17 @@ export function results(tap, suite, windows = process.platform === 'win32') {
     'a keep whose write is refused after its file was created leaves no answer, and the offer can be answered again',
   ] : windowsOnly : [];
   const skips = [...allowed];
+  if (suite === 'root') skips.push(...linuxKeyring);
   if (desktop && windows) skips.push('a saved update whose answer cannot be kept still asks for the restart that applies it');
   if (suite === 'source') skips.push(...packages);
   const rows = [...tap.matchAll(/^\s*ok \d+ - (.+?)\s*$/gm)].map(m => m[1]);
-  const omitted = rows.filter(row => row.includes(' # SKIP')).map(row => row.split(' # SKIP')[0]);
+  const skippedRows = rows.filter(row => row.includes(' # SKIP')).map(row => {
+    const at = row.indexOf(' # SKIP');
+    return [row.slice(0, at), row.slice(at + ' # SKIP'.length).trim()];
+  });
+  const omitted = skippedRows.map(([name]) => name);
   assert.equal(omitted.length, skipped);
-  assert(omitted.every(name => skips.includes(name)));
+  assert(skippedRows.every(([name, reason]) => skips.includes(name) && (!linuxKeyring.includes(name) || reason === keyringReason(windows))));
   if (desktop) {
     for (const name of journeys) assert(rows.includes(name), 'required desktop journey absent');
     for (const name of packages) assert((suite === 'installed' ? rows : omitted).includes(name), 'package assertion absent');
