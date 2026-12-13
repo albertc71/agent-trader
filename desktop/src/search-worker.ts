@@ -1,25 +1,19 @@
-// Builds and updates the history index on its own thread and connections, so the engine thread,
-// which takes HALT, never runs that work, and a fault in it only ends history search.
-import { DatabaseSync } from "node:sqlite";
+// Builds and updates the history index on its own thread. It only reads the trading stores, so
+// indexing never holds up HALT or a trading write, and a fault in it only ends history search.
 import { setImmediate } from "node:timers/promises";
 import { parentPort, workerData } from "node:worker_threads";
-import { historyIndex } from "../../src/history-index.ts";
+import { historyIndexer } from "../../src/history-index.ts";
 
-export type IndexedStore = { file: string; tables: Parameters<typeof historyIndex>[1][] };
+export type IndexedStore = { file: string; tables: Parameters<typeof historyIndexer>[1] };
 
-const stores = (workerData as IndexedStore[]).map(({ file, tables }) => {
-  const db = new DatabaseSync(file);
-  // A lost commit takes its own progress with it, so index work needs no flush of its own.
-  db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL");
-  return { db, index: historyIndex(db, ...tables) };
-});
+const indexers = (workerData as IndexedStore[]).map(({ file, tables }) => historyIndexer(file, tables));
 
 let asked = 0;
 let running = false;
 let stopped = false;
 
 function end() {
-  for (const { db } of stores) db.close();
+  for (const indexer of indexers) indexer.close();
   parentPort!.close();
 }
 
@@ -28,13 +22,13 @@ async function run() {
   let seen;
   do {
     seen = asked;
-    const queue = stores.slice();
+    const queue = indexers.slice();
     while (queue.length) {
       // Between steps a stop request gets in.
       await setImmediate();
       if (stopped) return end();
       const next = queue.shift()!;
-      if (next.index.step()) queue.push(next);
+      if (next.step()) queue.push(next);
     }
   } while (seen !== asked);
   running = false;

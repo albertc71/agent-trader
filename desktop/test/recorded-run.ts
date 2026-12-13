@@ -2,6 +2,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { historyIndexer } from "../../src/history-index.ts";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { openJevStore } from "../../src/jev/store.ts";
@@ -172,7 +173,12 @@ export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
       jev.recordChartScreen({ at: date, symbol, result: { ...fixtures.jevChart, entryMatch: i === 0 ? 0.83 : 0.9 } });
     }
     db.exec("COMMIT");
-    for (const store of stores) while (store.index.step()) {}
+    for (const { index } of stores) {
+      index.install();
+      const indexer = historyIndexer(index.file(), index.tables);
+      while (indexer.step()) {}
+      indexer.close();
+    }
   } finally {
     db.close();
     for (const store of stores) store.close();

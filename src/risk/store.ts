@@ -89,6 +89,7 @@ export class UnreadableStateError extends Error {}
 export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
   const db = new DatabaseSync(path);
   cacheStatements(db);
+  const index = historyIndex(db, 'risk_events');
   db.exec('PRAGMA busy_timeout = 5000;');
   initializeLegacyStore(db, path, SCHEMA, owner);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
@@ -131,7 +132,7 @@ export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
   }
 
   function events(limit = 100, from = Number.MAX_SAFE_INTEGER, match?: string): RiskEvent[] {
-    return (sequenceRows(db, 'risk_events', limit, from, 0, match) as Record<string, any>[]).map(row => ({
+    return (sequenceRows(match ? index.reader() : db, 'risk_events', limit, from, 0, match) as Record<string, any>[]).map(row => ({
       seq: row.seq, at: row.at, day: row.day, kind: row.kind, gate: row.gate, gateName: row.gate_name, limit: row.limit_name,
       symbol: row.symbol, beforeCents: row.before_cents, afterCents: row.after_cents, detail: row.detail ?? null }));
   }
@@ -285,7 +286,7 @@ export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
     });
   }
 
-  return { get, set, clear, transaction, preview, logEvent, events, index: historyIndex(db, 'risk_events'), ordersApprovedOn, approvedOrders, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
+  return { get, set, clear, transaction, preview, logEvent, events, index, ordersApprovedOn, approvedOrders, releaseApproval, reserveBuy, openReservations, bindIntentCost, intentCost, addReading, dayReadings, sinceRestart, latestReadingAt, lossState, lossHalted, spentOn, recordSpend, reserveSpend, settleSpend,
     close: () => db.close() };
 }
 

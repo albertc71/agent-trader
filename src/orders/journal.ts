@@ -400,7 +400,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // A row past the limit on either side cannot make the merged list. Equal times must
   // break the same way in both sorts, including the text order of venue position numbers.
-  const fillQuery = (own: string, venue: string, ownIndex = '', venueIndex = '') => db.prepare(`
+  const index = historyIndex(db, 'intents', 'fills', 'venue_closes');
+  const fillQuery = (own: string, venue: string, ownIndex = '', venueIndex = '', on = db) => on.prepare(`
       WITH own AS (
         SELECT f.intent_id, f.kind, f.order_id, f.position_id, f.instrument, f.price, f.units, f.conversion_rate, f.fees_usd, f.executed_at,
           f.slippage_bps, f.realized_pnl_cents, a.strategy_id, a.plan_seq, a.entry_condition, a.conviction, a.exit_reason, a.git_head,
@@ -430,19 +431,19 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   // For frequent terms, walk the ordered index so the limit applies before joining thousands of fills.
-  function ordered(match: string | undefined, table: string, index: string) {
-    return match && db.prepare(`SELECT rowid FROM ${table}_fts(?) LIMIT 1 OFFSET 99`).get(match) ? 'INDEXED BY ' + index : '';
+  function ordered(match: string | undefined, table: string, sorted: string) {
+    return match && index.reader().prepare(`SELECT rowid FROM ${table}_fts(?) LIMIT 1 OFFSET 99`).get(match) ? 'INDEXED BY ' + sorted : '';
   }
 
   function fills(limit = 50, from?: Pick<FillRow, 'executedAt' | 'intentId' | 'positionId'>, match?: string): FillRow[] {
     if (!from && !match) return listFills.all({ limit }).map(toFill);
     const where = (table: 'fills' | 'venue_closes', alias: string, tuple: string) => 'WHERE ' + [
-      match && `${alias}.rowid IN (${candidates(db, table, ':match')})`,
+      match && `${alias}.rowid IN (${candidates(index.reader(), table, ':match')})`,
       from && `(${tuple}) <= (:at, :key)`,
     ].filter(Boolean).join(' AND ');
     const query = fillQuery(where('fills', 'f', 'f.executed_at, f.intent_id'),
       where('venue_closes', 'v', "v.closed_at, 'venue:' || v.position_id"),
-      ordered(match, 'fills', 'fills_executed'), ordered(match, 'venue_closes', 'venue_closes_closed'));
+      ordered(match, 'fills', 'fills_executed'), ordered(match, 'venue_closes', 'venue_closes_closed'), match ? index.reader() : db);
     return query.all({ limit, ...(match && { match }), ...(from && { at: from.executedAt, key: from.intentId ?? `venue:${from.positionId}` }) }).map(toFill);
   }
 
@@ -739,8 +740,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   function recent(limit = 50, from?: Pick<Intent, 'updatedAt' | 'createdAt' | 'id'>, match?: string): Intent[] {
-    const filters = [match && `rowid IN (${candidates(db, 'intents', '?')})`, from && '(updated_at, created_at, id) <= (?, ?, ?)'].filter(Boolean);
-    return db.prepare(`SELECT * FROM intents ${ordered(match, 'intents', 'intents_recent')} ${filters.length ? 'WHERE ' + filters.join(' AND ') : ''}
+    const filters = [match && `rowid IN (${candidates(index.reader(), 'intents', '?')})`, from && '(updated_at, created_at, id) <= (?, ?, ?)'].filter(Boolean);
+    return (match ? index.reader() : db).prepare(`SELECT * FROM intents ${ordered(match, 'intents', 'intents_recent')} ${filters.length ? 'WHERE ' + filters.join(' AND ') : ''}
       ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?`)
       .all(...(match ? [match] : []), ...(from ? [from.updatedAt, from.createdAt, from.id] : []), limit).map(toIntent);
   }
@@ -854,7 +855,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, savedSymbol, get, recordAttribution, attributionOf, fills,
-    index: historyIndex(db, 'intents', 'fills', 'venue_closes'), fill,
+    index, fill,
     awaitingCloseRecord, tradeHistory, openedAt, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, venueOutcomesAfter, lastEventSeq, heldUnits, heldCostCents, realizedPnlCents, close: () => db.close() };
 }
 

@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { historyIndexer } from "../../src/history-index.ts";
 import { openJevStore } from "../../src/jev/store.ts";
 import { recordedParts } from "../../src/loop/runtime.ts";
 import { createTradingService, storedHistory } from "../../src/loop/service.ts";
@@ -14,8 +15,9 @@ import { loadPlannerConfig } from "../../src/planner/config.ts";
 import { openPlannerStore } from "../../src/planner/store.ts";
 import { cacheStatements } from "../../src/sqlite.ts";
 import { loadRiskConfig } from "../../src/risk/config.ts";
+import { createRiskEngine } from "../../src/risk/engine.ts";
 import { openRiskStore } from "../../src/risk/store.ts";
-import { random } from "../../src/risk/test-inputs.ts";
+import { AAPL_BUY, inputs, NOW, random } from "../../src/risk/test-inputs.ts";
 import { readList, type Loaded } from "../src/panel/read-list.ts";
 import { readResults, searchResults } from "../src/panel/search-results.ts";
 import { listChanges, listCursor, type HistoryRows, type SearchKind } from "../src/panel/model.ts";
@@ -34,6 +36,7 @@ const orderKinds = { open: "Buy", close: "Sell", cancel: "Cancel order", edit: "
 const position = (positionId: number, symbol: string, instrument: `etoro:${number}`) => ({
   positionId, instrument, symbol, units: 2, openRate: 200, currentPrice: 205, stopLossRate: 196, takeProfitRate: 208, valueCents: 41000,
 });
+const indexOf = (file: string) => file.replace(/\.sqlite$/, ".search.sqlite");
 const fillId = (f: FillRow) => f.intentId ?? `venue:${f.positionId}`;
 // A list page also names its log position, which these expectations leave to the Show older test.
 const shownPage = (answer: { rows: unknown[]; more: boolean }) => ({ rows: answer.rows, more: answer.more });
@@ -353,10 +356,11 @@ test("Searching before indexing starts writes nothing, and closing prevents a la
 test("Indexing finishes while the engine thread is busy", t => {
   const data = generated(t, 0x525, 600);
   data.search.start();
-  const db = new DatabaseSync(data.file("orders"), { readOnly: true });
-  t.after(() => db.close());
   const done = () => {
-    try { return !db.prepare("SELECT 1 FROM history_progress WHERE through IS NOT NULL").get(); } catch { return false; }
+    try {
+      const db = new DatabaseSync(indexOf(data.file("orders")), { readOnly: true });
+      try { return !db.prepare("SELECT 1 FROM history_progress WHERE through IS NOT NULL").get(); } finally { db.close(); }
+    } catch { return false; }
   };
   // This thread never yields below, so only another thread can finish the index.
   const pause = new Int32Array(new SharedArrayBuffer(4));
@@ -430,12 +434,12 @@ test("An order stops matching timeout as soon as its detail is cleared", async t
 // User request — search reads stored data: a search index that cannot be built must not stop trading writes.
 test("An index installation error leaves journal writes and list reads available", async t => {
   const { search, db, stores } = generated(t, 0x524, 0);
-  db.exec("CREATE TABLE fills_fts(broken)");
-  await assert.rejects(search.ready(), /fills_fts.*already exists/);
+  db.exec("CREATE TABLE history_dirty(broken)");
+  await assert.rejects(search.ready(), /history_dirty.*already exists/);
   await stores.journal.submitOpen({ open: async () => ({ orderId: 13900001 }) },
     { symbol: "AAPL", instrument: "etoro:1001", units: 2, limitRate: 200, stopLossRate: 196, takeProfitRate: 208 });
   assert.equal(search.read({ list: "orders", limit: 1 }).rows[0].orderId, 13900001);
-  assert.throws(() => search.read({ query: "aapl" }), /fills_fts/);
+  assert.throws(() => search.read({ query: "aapl" }), /history_dirty/);
 });
 
 // Review — index-failure-blocks-trading-writes. A broken index may end search, never a trading write.
@@ -452,7 +456,7 @@ for (const [lost, stored] of Object.entries(bookkeeping)) {
       .run("2026-12-07T13:00:00Z", "2026-12-07T13:00:00Z");
     const spoil = () => {
       for (const [name, tables] of Object.entries(stored)) {
-        const broken = new DatabaseSync(data.file(name));
+        const broken = new DatabaseSync(lost === "indexed words" ? indexOf(data.file(name)) : data.file(name));
         for (const table of tables) broken.exec(`DROP TABLE ${table}`);
         broken.close();
       }
@@ -531,14 +535,44 @@ test("A write refused for its own reason keeps the search triggers", t => {
   assert.equal(db.prepare("SELECT count(*) AS n FROM history_dirty").get()!.n, 2);
 });
 
-// Review — index-backfill-shares-halt-queue. An idle pass must not queue for the lock trading writes take.
-test("An up-to-date index takes no write lock", async t => {
-  const { search, stores, file } = generated(t, 0x532, 4);
-  await search.ready();
-  const writer = new DatabaseSync(file("loop"));
-  t.after(() => writer.close());
-  writer.exec("BEGIN IMMEDIATE");
-  assert.equal(stores.loopStore.index.step(), false);
+// Captain's review decision — "Separate indexing from trading; verify HALT before release".
+test("HALT sent while an index batch is held is saved, stays on after a restart and blocks the next buy", async t => {
+  const data = generated(t, 0x532, 40);
+  const { stores, file, root } = data;
+  const { service } = recordedService(data);
+  const indexers = ([["risk", stores.riskStore], ["loop", stores.loopStore]] as const).map(([name, store]) => {
+    store.index.install();
+    return historyIndexer(file(name), store.index.tables);
+  });
+  const run = StatementSync.prototype.run;
+  let pressed = true, batches = 0;
+  const failures: unknown[] = [];
+  const held = t.mock.method(StatementSync.prototype, "run", function (this: StatementSync, ...args: Parameters<StatementSync["run"]>) {
+    // The indexer is inside its batch here, both of its transactions open.
+    if (!pressed && /_fts\(rowid/.test(this.sourceSQL)) {
+      pressed = true;
+      batches++;
+      try { service.setKillSwitch(true, "desktop"); } catch (error) { failures.push(error); }
+    }
+    return run.apply(this, args);
+  });
+  // Once during a batch of each store HALT writes to.
+  for (const indexer of indexers) {
+    pressed = false;
+    while (indexer.step()) {}
+    indexer.close();
+  }
+  held.mock.restore();
+  assert.equal(batches, 2);
+  assert.deepEqual(failures, []);
+  const riskStore = openRiskStore(file("risk"));
+  t.after(() => riskStore.close());
+  const engine = createRiskEngine({ config: loadRiskConfig(), store: riskStore, haltFile: join(root, "HALT"), now: () => NOW });
+  assert.equal(engine.killSwitch().on, true);
+  let sends = 0;
+  const bought = await engine.placeBuy(stores.journal, { open: async () => ({ orderId: ++sends }) }, AAPL_BUY, inputs());
+  assert.match(JSON.stringify(bought.verdict), /Kill switch on/);
+  assert.equal(sends, 0);
 });
 
 // Captain's review decision — "Retry affected reads before showing complete results".

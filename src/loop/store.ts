@@ -79,6 +79,7 @@ export function openLoopStore(dbPath: string) {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   cacheStatements(db);
+  const index = historyIndex(db, 'loop_events');
   db.exec('PRAGMA busy_timeout = 5000;');
   initializeLegacyStore(db, dbPath, SCHEMA);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
@@ -102,7 +103,7 @@ export function openLoopStore(dbPath: string) {
   let lastError: LoopEvent | null | undefined;
 
   return {
-    index: historyIndex(db, 'loop_events'),
+    index,
     isNewsScreened(newsId: number, symbol: string, generation?: string | null): boolean {
       return generation ? Boolean(db.prepare('SELECT 1 FROM screened_news_generation WHERE generation = ? AND news_id = ? AND symbol = ?').get(generation, newsId, symbol)) : Boolean(hasNewsStmt.get(newsId, symbol));
     },
@@ -159,7 +160,7 @@ export function openLoopStore(dbPath: string) {
       return lastError;
     },
     events(limit = 50, from = Number.MAX_SAFE_INTEGER, match?: string): LoopEvent[] {
-      return sequenceRows(db, 'loop_events', limit, from, 0, match).map(toEvent);
+      return sequenceRows(match ? index.reader() : db, 'loop_events', limit, from, 0, match).map(toEvent);
     },
     close() {
       db.close();

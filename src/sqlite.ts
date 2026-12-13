@@ -17,8 +17,8 @@ export function cacheStatements(db: DatabaseSync): void {
       db.exec('SAVEPOINT without_search');
       try {
         for (const { name } of triggers) db.exec(`DROP TRIGGER ${name}`);
-        // Without its triggers the index falls behind, so it must not count as installed.
-        db.exec('DROP TABLE IF EXISTS history_progress');
+        // Without its triggers the index falls behind, so search stays off for this store.
+        db.exec('DROP TABLE IF EXISTS history_store; CREATE TABLE IF NOT EXISTS history_off(at)');
         const result = write();
         db.exec('RELEASE without_search');
         return result;

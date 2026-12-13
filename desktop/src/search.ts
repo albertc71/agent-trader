@@ -117,7 +117,7 @@ function search(h: History, { query, kind, after, limit }: SearchQuery, reading:
       }
       return "(" + choices.join(" OR ") + ")";
     }).join(" AND ");
-    return h.indexes[list].read(() => {
+    return h.indexes[list].snapshot(() => {
       const cursor = kind === list ? after : undefined;
       let start: ListQuery["after"] = typeof cursor === "string" ? (list === "orders" ? h.order(cursor) : h.fill(cursor)) ?? undefined : cursor;
       if (cursor && !start) return { rows, more: false };
@@ -180,9 +180,11 @@ export function createSearch(history: History) {
   function start() {
     if (closed || failure) return;
     try {
+      // On the engine's thread: a quick change to each store, once.
+      for (const index of indexes) index.install();
       indexer ??= startIndexer(indexes.map(index => ({ file: index.file(), tables: index.tables })), answered, fail);
       indexer.worker.postMessage(++asked);
-    } catch (error) { fail(error as Error); }
+    } catch (error) { fail(new Error(`History indexing failed: ${(error as Error).message}`)); }
   }
   function read(input: SearchQuery): SearchResults;
   function read<K extends List>(input: ListQuery<K>): Page<K>;
@@ -220,6 +222,7 @@ export function createSearch(history: History) {
       for (const request of waiting.splice(0)) request.resolve();
       indexer?.worker.postMessage("stop");
       await indexer?.exited;
+      for (const index of indexes) index.close();
     },
   };
 }
