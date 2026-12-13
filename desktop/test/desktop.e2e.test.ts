@@ -26,6 +26,7 @@ import { createRiskEngine } from "../../src/risk/engine.ts";
 import { openRiskStore } from "../../src/risk/store.ts";
 import { AAPL_BUY, inputs, NOW } from "../../src/risk/test-inputs.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
+import { privateDisplay } from "./private-display.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
 import { desktop, freePort, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
 
@@ -35,6 +36,9 @@ const shotScale = Number(process.env.AGENT_TRADER_DESKTOP_SHOT_SCALE ?? 0);
 const shotTheme = process.env.AGENT_TRADER_DESKTOP_SHOT_THEME as "light" | "dark" | undefined;
 const scaled = new WeakMap<Page, CDPSession>();
 const NOTICE = "TradingView Lightweight Charts™ Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/";
+// On Linux the windows open on an X display of the tests' own; see private-display.ts.
+const display = process.platform === "linux" ? await privateDisplay() : undefined;
+test.after(() => display?.stop());
 
 type App = { page: Page; quit: () => Promise<void> };
 
@@ -55,7 +59,7 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   // Its own Electron profile keeps the app's single-instance lock away from an agent-trader already open,
   // and keeps an installed app's own config and data folder in the scratch folder.
   const diagnostic = process.platform === "linux" && process.env.PLATFORM_PROBE ? startupDiagnostic() : undefined;
-  const child = spawn(exe, [...app, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: ["ignore", "ignore", diagnostic ? "pipe" : "ignore"] });
+  const child = spawn(exe, [...app, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...args], { stdio: ["ignore", "ignore", diagnostic ? "pipe" : "ignore"], env: display?.env });
   if (diagnostic) child.stderr!.on("data", diagnostic.observe);
   const spawned = once(child, "spawn");
   const closed = new Promise<void>((resolve) => child.once("close", resolve));
@@ -1295,7 +1299,7 @@ test("the installed app keeps its own config and data folder in its user data fo
   t.after(() => held.release());
 
   // Recorded answers need a data folder other than the app's own, so the live store is never written.
-  const recorded = spawn(packaged!, [`--user-data-dir=${userData}`, "--fixtures", path.join(root, "fixtures.json")], { stdio: ["ignore", "ignore", "pipe"] });
+  const recorded = spawn(packaged!, [`--user-data-dir=${userData}`, "--fixtures", path.join(root, "fixtures.json")], { stdio: ["ignore", "ignore", "pipe"], env: display?.env });
   let refusal = "";
   recorded.stderr.on("data", (chunk) => { refusal += chunk; });
   assert.equal((await once(recorded, "exit"))[0], 1);

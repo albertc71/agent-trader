@@ -1,0 +1,83 @@
+// A display of the tests' own for the desktop app's windows on Linux.
+//
+// Xvfb listens only on its abstract socket, which Linux keeps per network namespace rather than as a file,
+// and which X clients try first. It makes, replaces and removes no file in the shared /tmp/.X11-unix that
+// holds the desktop's own X0 and X1, and it takes a number no X server on this computer names. Needing no
+// mount namespace, it also runs inside the platform check's sandbox, which has no bubblewrap to nest.
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+
+// xvfb-run -a counts up from 99 by lock files alone: on one of our numbers its server would fail to start,
+// and it would then run its command on our display.
+const FIRST = 1000;
+// Room for the largest window the journeys set, 1280 by 900.
+const SCREEN = "1280x900x24";
+
+export type Readings = { tmp: string[]; unix: string };
+export type PrivateDisplay = { env: NodeJS.ProcessEnv; stop: () => Promise<void> };
+
+// Every display number an X server on this computer holds: a lock file in /tmp, which a server takes before
+// it listens, or a socket in /proc/net/unix, abstract or bound by path in any mount namespace.
+export function namedDisplays({ tmp, unix }: Readings): Set<number> {
+  const named = new Set<number>();
+  for (const name of tmp) {
+    const lock = /^\.X(\d+)-lock$/.exec(name);
+    if (lock) named.add(Number(lock[1]));
+  }
+  for (const [, number] of unix.matchAll(/ @?\/tmp\/\.X11-unix\/X(\d+)/g)) named.add(Number(number));
+  return named;
+}
+
+export function freeDisplay(readings: Readings): number {
+  const named = namedDisplays(readings);
+  let number = FIRST;
+  while (named.has(number)) number++;
+  return number;
+}
+
+// X servers keep their lock files in /tmp whatever TMPDIR says.
+function readings(): Readings {
+  return { tmp: fs.readdirSync("/tmp"), unix: fs.readFileSync("/proc/net/unix", "utf8") };
+}
+
+export async function privateDisplay(): Promise<PrivateDisplay> {
+  for (let attempt = 1; ; attempt++) {
+    const number = freeDisplay(readings());
+    // -displayfd writes the number once the server accepts clients; it also turns off the lock file.
+    // On Linux, X's "unix" transport is the socket file and "local" the abstract socket, which stays on.
+    // Xvfb stays in this process's group, so the Ctrl+C that ends a run ends it too.
+    const server = spawn("Xvfb", [
+      `:${number}`, "-displayfd", "3", "-nolisten", "tcp", "-nolisten", "unix", "-screen", "0", SCREEN,
+    ], { stdio: ["ignore", "ignore", "pipe", "pipe"] });
+    const closed = new Promise<void>((resolve) => server.once("close", () => resolve()));
+    let errors = "";
+    server.stderr!.on("data", (chunk) => { errors += chunk; });
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await new Promise<"ready" | "closed" | "slow">((resolve, reject) => {
+      let written = "";
+      server.stdio[3]!.on("data", (chunk) => {
+        written += chunk;
+        if (written.endsWith("\n")) resolve("ready");
+      });
+      server.once("error", (error) => reject(new Error("A private X display on Linux needs Xvfb", { cause: error })));
+      timer = setTimeout(() => resolve("slow"), 30_000);
+      void closed.then(() => resolve("closed"));
+    }).finally(() => clearTimeout(timer));
+    let stopping: Promise<void> | undefined;
+    const stop = () => stopping ??= (async () => {
+      server.kill();
+      await closed;
+    })();
+    if (outcome === "ready") {
+      const env: NodeJS.ProcessEnv = { ...process.env, DISPLAY: `:${number}`, XDG_SESSION_TYPE: "x11" };
+      // Electron would otherwise open its windows on a Wayland desktop.
+      for (const name of ["WAYLAND_DISPLAY", "ELECTRON_OZONE_PLATFORM_HINT", "OZONE_PLATFORM"]) delete env[name];
+      return { env, stop };
+    }
+    await stop();
+    if (outcome === "slow") throw new Error(`Xvfb did not answer on :${number} within 30 seconds: ${errors.trim()}`);
+    // Another server took the number after it was read, such as another run starting at the same moment.
+    if (attempt < 10 && /server already running/.test(errors)) continue;
+    throw new Error(`Xvfb did not start on :${number} (exit ${server.exitCode ?? server.signalCode}): ${errors.trim()}`);
+  }
+}
