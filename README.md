@@ -49,9 +49,9 @@ npm run desktop           # the desktop app
 
   <img src="docs/media/desktop-orders.webp" alt="The Orders screen switching between All orders, Fills and Not settled, with the buy's state and order number" width="800">
 
-- **Signals.** A five-minute candle chart for each watched stock, with its chart checks and its fills, drawn with TradingView Lightweight Charts. The clip shows AAPL's candles and its chart check.
+- **Signals.** A five-minute candle chart for each watched stock, with its chart checks and its fills, drawn with TradingView Lightweight Charts. The clip shows AAPL's candles, its chart check and the buy's fill.
 
-  <img src="docs/media/desktop-signals.webp" alt="The Signals screen: AAPL's five-minute candles with a chart check marked on the chart, and the chart check table below" width="800">
+  <img src="docs/media/desktop-signals.webp" alt="The Signals screen: AAPL's five-minute candles with a chart check and the buy's fill marked on the chart, and the chart check table below" width="800">
 
 - **Risk.** Read-only limits, loss state, the HALT switch and the risk gates. Each buy passes nine gates in order, and each gate may only block it or shrink its size.
 
