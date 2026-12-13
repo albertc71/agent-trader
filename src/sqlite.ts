@@ -43,7 +43,8 @@ export function cacheStatements(db: DatabaseSync): void {
   db.prepare = sql => {
     const kept = statements.get(sql);
     if (kept) return kept;
-    const statement = guard(guarded(() => prepare(sql)));
+    // Only writes fire triggers. A failed read is the reader's to handle and must not attempt a write.
+    const statement = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql) ? guard(guarded(() => prepare(sql))) : prepare(sql);
     // Node's all() counts columns before SQLite re-prepares a wildcard after a schema change.
     if (sql.includes('*') && sql.replace(/\bCOUNT\s*\(\s*\*\s*\)/gi, '').includes('*')) return statement;
     // The number of placeholders in a batch can vary, so the set of SQL texts is unbounded.

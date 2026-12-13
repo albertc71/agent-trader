@@ -484,6 +484,17 @@ for (const [lost, stored] of Object.entries(bookkeeping)) {
     assert.throws(() => search.read({ query: "aapl" }), /History indexing failed/);
   });
 
+  // Review — search-read-enters-write-recovery: searching reads stored data only.
+  test(`With its ${lost} lost, searching and reading state attempt no write`, async t => {
+    const data = await installed(t);
+    const { service } = recordedService(data);
+    data.spoil();
+    const exec = t.mock.method(DatabaseSync.prototype, "exec");
+    try { data.search.read({ query: "aapl" }); } catch { /* Search may end; it may not write. */ }
+    service.getState();
+    assert.deepEqual(exec.mock.calls.map(call => call.arguments[0]).filter(sql => !/^(BEGIN|ROLLBACK)$/.test(sql)), []);
+  });
+
   test(`With its ${lost} lost, the journal still reopens and settles a saved intent`, async t => {
     const { file, spoil } = await installed(t);
     spoil();
@@ -491,6 +502,20 @@ for (const [lost, stored] of Object.entries(bookkeeping)) {
     try { assert.equal(reopened.get("left")!.state, "unknown"); } finally { reopened.close(); }
   });
 }
+
+// Review — search-stays-settled-after-index-disabled.
+test("A search after a write has removed the triggers does not present its answer as complete", async t => {
+  const data = generated(t, 0x535, 0);
+  const { search, stores, file } = data;
+  await search.ready();
+  assert.equal(search.read({ query: "aapl" }).reading, false);
+  const broken = new DatabaseSync(file("orders"));
+  broken.exec("DROP TABLE orders_changes");
+  broken.close();
+  await stores.journal.submitOpen({ open: async () => ({ orderId: 13900001 }) },
+    { symbol: "AAPL", instrument: "etoro:1001", units: 2, limitRate: 200, stopLossRate: 196, takeProfitRate: 208 });
+  assert.equal(search.read({ query: "aapl" }).reading, true);
+});
 
 // Review — index-failure-blocks-trading-writes. Only a write the search triggers refuse removes them.
 test("A write refused for its own reason keeps the search triggers", t => {

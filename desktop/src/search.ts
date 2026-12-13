@@ -160,7 +160,7 @@ function startIndexer(stores: IndexedStore[], answered: (ask: number) => void, f
 export function createSearch(history: History) {
   const indexes = [...new Set(Object.values(history.indexes))];
   let indexer: ReturnType<typeof startIndexer> | undefined;
-  let ready = false, closed = false, warmed = false, asked = 0;
+  let closed = false, warmed = false, asked = 0;
   let failure: Error | undefined;
   const waiting: { ask: number; resolve: () => void; reject: (error: Error) => void }[] = [];
   function fail(error: Error) {
@@ -200,8 +200,9 @@ export function createSearch(history: History) {
     if ("changes" in request) return history.changes(request.changes, request.since);
     // A search only reads: indexing starts from the engine's own schedule.
     if (failure) throw failure;
-    ready ||= indexes.every(index => index.ready());
-    const installed = ready || indexes.every(index => index.installed);
+    // Asked every time: a trading write can remove a store's index between two searches.
+    const installed = indexes.every(index => index.installed);
+    const ready = installed && indexes.every(index => index.ready());
     return history.indexes.orders.read(() => search(history, request, !ready, installed));
   }
   return {
