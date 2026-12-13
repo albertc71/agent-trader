@@ -113,6 +113,8 @@ See [platform checks](docs/platform-checks.md) before running `npm run platform`
 
 `desktop/` holds the Electron app: `desktop/src/main.ts` opens the window, `desktop/src/panel/` draws the screens, and `desktop/test/desktop.e2e.test.ts` drives every screen on recorded answers. `src/` holds the engine: `src/broker/adapters/etoro/` the eToro adapter, `src/risk/` the risk engine, `src/planner/` the planner, `src/jev/` the fast screen, `src/loop/` the trading loop and `src/watchdog/` the watchdog. `config/` holds the risk, planner, LLM and schedule files.
 
+The detailed rules for the engine, the desktop app, the keys and the command-line tools are in [docs/operator-reference.md](docs/operator-reference.md). `node desktop/intro/record-clips.mjs` records the clips above on a display you start, with `AGENT_TRADER_CLIP_DISPLAY` set to it, and `node desktop/intro/render.ts` makes the intro video.
+
 ## Not clipped
 
 The research lab (`npm run lab`), the research plane (`npm run research`), the Ops monitor (`npm run ops`) and the eToro probes are command-line tools with no window, so they have no clip. Their rules are in `src/lab/`, `src/research/`, `src/ops/` and `src/broker/adapters/etoro/`.

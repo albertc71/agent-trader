@@ -1,7 +1,6 @@
-// Draws the README pictures and the intro video from the screens capture-screens.ts saved.
-//   node intro/render.ts stills   pictures into docs/media
-//   node intro/render.ts video    intro/out/agent-trader-intro.mp4 with its .srt and .vtt captions
-//   node intro/render.ts          both
+// Draws the intro video from the screens capture-screens.ts saved. The README's pictures are recorded by
+// record-clips.mjs instead.
+//   node intro/render.ts    intro/out/agent-trader-intro.mp4 with its .srt and .vtt captions
 // Pictures are laid out as HTML and drawn by Microsoft Edge through playwright-core at twice their size,
 // then scaled down with ImageMagick; the video is put together by ffmpeg (built with libass) from the
 // narration clips in intro/narration, cut where narration.json starts each scene.
@@ -17,7 +16,6 @@ const repo = path.resolve(desktop, "..");
 const out = path.join(intro, "out");
 const screens = path.join(out, "screens");
 const frames = path.join(out, "frames");
-const media = path.join(repo, "docs", "media");
 const ADDRESS = "github.com/albertc71/agent-trader";
 const FPS = 30;
 // Each cut fades over this long, starting at the moment narration.json starts the next scene.
@@ -116,20 +114,6 @@ function closingFrame(): string {
 </div>`);
 }
 
-// The README's banner (1600 x 800) and GitHub's link preview (1280 x 640) share one layout.
-function cardFrame(width: number, height: number): string {
-  const scale = width / 1600;
-  const px = (n: number) => `${Math.round(n * scale)}px`;
-  return page(width, height, `
-<div style="position:absolute;left:${px(84)};top:0;bottom:0;width:${px(560)};display:flex;flex-direction:column;justify-content:center;gap:${px(26)}">
-  <div class="brand" style="font-size:${px(64)};white-space:nowrap">${icon}<span>agent-trader</span></div>
-  <div style="font-size:${px(34)};line-height:1.3;font-weight:550">A multi-agent trader for eToro's Demo account</div>
-  <div class="muted" style="font-size:${px(25)};line-height:1.55">Plans written before the open. Buys only on three signals. Eight risk gates and a one-click kill switch.</div>
-  <div class="chips" style="font-size:${px(21)}"><span class="chip">Windows desktop app</span><span class="chip">Open source, MIT</span></div>
-</div>
-<div style="position:absolute;left:${px(690)};top:50%;transform:translateY(-50%)">${windowFrame("overview", Math.round(850 * scale))}</div>`);
-}
-
 async function draw(browser: Browser, name: string, html: string, width: number, height: number): Promise<string> {
   fs.mkdirSync(frames, { recursive: true });
   const htmlPath = path.join(frames, `${name}.html`);
@@ -150,21 +134,6 @@ async function draw(browser: Browser, name: string, html: string, width: number,
 function tool(command: string, args: string[], cwd = repo): void {
   const result = spawnSync(command, args, { cwd, stdio: ["ignore", "inherit", "inherit"] });
   if (result.status !== 0) throw new Error(`${command} exited with ${result.status ?? result.error}`);
-}
-
-// Scaled down from twice the size, so text stays as sharp as the app draws it.
-function shrink(from: string, to: string, width: number, height?: number): void {
-  tool("magick", [from, "-filter", "Lanczos", "-resize", height ? `${width}x${height}!` : `${width}x`, "-strip", to]);
-}
-
-async function stills(browser: Browser): Promise<void> {
-  fs.mkdirSync(media, { recursive: true });
-  shrink(await draw(browser, "banner", cardFrame(1600, 800), 1600, 800), path.join(media, "banner.png"), 1600, 800);
-  shrink(await draw(browser, "social-preview", cardFrame(1280, 640), 1280, 640), path.join(media, "social-preview.png"), 1280, 640);
-  shrink(await draw(browser, "poster", titleFrame(true), 1920, 1080), path.join(media, "poster.png"), 1920, 1080);
-  const gallery = { overview: "overview", plans: "plans", signals: "signals-fill", risk: "risk" };
-  for (const [name, shot] of Object.entries(gallery)) shrink(path.join(screens, `${shot}.png`), path.join(media, `screen-${name}.png`), 1600);
-  console.log(`Wrote the pictures in ${media}`);
 }
 
 // A scene's line in pieces of at most 64 characters, cut after punctuation wherever it can be. A mid-phrase
@@ -279,14 +248,11 @@ async function video(browser: Browser): Promise<void> {
   console.log(`Wrote ${mp4} (${end.toFixed(2)} s) and its captions`);
 }
 
-const stage = process.argv[2] ?? "all";
-if (!["stills", "video", "all"].includes(stage)) throw new Error(`Unknown stage ${stage}: use stills, video or nothing for both`);
 for (const name of Object.keys(SCREENS)) if (!fs.existsSync(path.join(screens, `${name}.png`))) throw new Error(`No ${name} screen in ${screens}: run intro/capture-screens.ts first`);
 fs.rmSync(frames, { recursive: true, force: true });
 const browser = await chromium.launch({ channel: "msedge" });
 try {
-  if (stage !== "video") await stills(browser);
-  if (stage !== "stills") await video(browser);
+  await video(browser);
 } finally {
   await browser.close();
 }

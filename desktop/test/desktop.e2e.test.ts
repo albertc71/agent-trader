@@ -1016,7 +1016,7 @@ test("closing the window during a restart stops the restarted engine before the 
   lock.release();
 });
 
-// Intent: the approved plan's installer packs the app with Packdeck's fuses, which the README describes:
+// Intent: the approved plan's installer packs the app with Packdeck's fuses, which docs/operator-reference.md describes:
 // no running as plain Node, no NODE_OPTIONS or inspect switches, and only its own checked app archive.
 test("the packaged app carries Packdeck's fuses", { skip: !packaged && "needs AGENT_TRADER_DESKTOP_EXE" }, async () => {
   const wire = await fuses.getCurrentFuseWire(packaged!);

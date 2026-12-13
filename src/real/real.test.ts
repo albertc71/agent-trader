@@ -397,7 +397,7 @@ test('Spec stores: a folder with one store of another engine is refused whole, w
   assert.equal(existsSync(join(dir, 'new.sqlite')), false);
 });
 
-// The computer's one Real lock port, as the README's Real engine section names it to the people who
+// The computer's one Real lock port, as docs/operator-reference.md's Real engine section names it to the people who
 // run an engine, typed here rather than read from the code so a change to it fails these checks.
 const DOCUMENTED_LOCK_PORT = 47301;
 
@@ -949,7 +949,7 @@ test('Spec engines: npm start that fails after it took the Real lock is stopped,
   }
 });
 
-// Intent: one live Real engine per computer (the README's Real engine section), kept whole now that
+// Intent: one live Real engine per computer (docs/operator-reference.md's Real engine section), kept whole now that
 // the checks that start npm start give it their own lock port, so they pass beside another run holding
 // the computer's. A Real start takes the computer's lock port unless it is a recorded run, one given a
 // named recorded answers file, which may name its own; a port named on any other start, Real or Demo,

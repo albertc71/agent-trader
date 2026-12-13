@@ -1,4 +1,4 @@
-// Intent: README's promise that `npm run risk -- try` and `try-close` print the verdict a live check
+// Intent: docs/operator-reference.md's promise that `npm run risk -- try` and `try-close` print the verdict a live check
 // would give. A live check reads the order journal's closes and open times for the churn brakes
 // (risk gate 9), so the previews read them too.
 import test from 'node:test';
