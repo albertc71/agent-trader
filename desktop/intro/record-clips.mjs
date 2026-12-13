@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { DatabaseSync } from "node:sqlite";
 import { recordedRun, freePort, desktop } from "../test/recorded-run.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
 
@@ -99,6 +100,17 @@ function toWebp(raw, name, width, fps) {
   return out;
 }
 
+// Whether the engine has saved HALT on in the data folder's risk store.
+function savedKillSwitchOn(data) {
+  const db = new DatabaseSync(path.join(data, "risk.sqlite"), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT value FROM risk_state WHERE key = 'killSwitch'").get();
+    return row ? JSON.parse(row.value).on === true : false;
+  } finally {
+    db.close();
+  }
+}
+
 // Restarts the engine the way the desktop journey does: the restart is held where the old engine is set
 // aside, HALT is pressed there, and the restart is let go. The restarted engine's first reconcile then
 // records the buy's fill, which the Signals and Orders screens show.
@@ -106,13 +118,20 @@ async function restartWithHalt(page, run) {
   const gate = restartGateFiles(run.data);
   fs.writeFileSync(gate.hold, "");
   try {
+    // The restart button sits on the Models screen, where the journey restarts from.
+    await nav(page, "Models");
+    await page.locator("#screen-models").waitFor();
     await page.click("#engine-restart");
     for (let i = 0; !fs.existsSync(gate.closing); i++) {
       if (i > 300) throw new Error("the restart did not reach its hold");
       await sleep(100);
     }
     await page.click("#halt");
-    await page.locator("#halt-banner").waitFor({ timeout: 30000 });
+    // The banner shows once the hold is let go, so wait for the closing engine to save HALT, as the journey does.
+    for (let i = 0; !savedKillSwitchOn(run.data); i++) {
+      if (i > 300) throw new Error("HALT did not reach the closing engine");
+      await sleep(100);
+    }
   } finally {
     fs.rmSync(gate.hold, { force: true });
   }
