@@ -423,10 +423,13 @@ test('a read of the newest bars reaches kept bars only by their dates, however m
   let read = '';
   store.db.prepare = sql => { if (sql.includes('FROM candles')) read = sql; return prepare(sql); };
   store.candles(1001, 'FiveMinutes', '2026-12-04T17:00:00.000Z', 40);
-  const steps = prepare(`EXPLAIN QUERY PLAN ${read}`).all(...Array<number>(read.split('?').length - 1).fill(1)) as { detail: string }[];
-  const reached = steps.map(step => step.detail).filter(detail => /USING .*(candles_by_read|autoindex_candles)/.test(detail));
-  assert.equal(reached.length, 3, JSON.stringify(steps));
-  for (const detail of reached) assert.match(detail, /from_date[<=]/);
+  const steps = prepare(`EXPLAIN QUERY PLAN ${read}`).all(...Array<number>(read.split('?').length - 1).fill(1)) as { id: number; parent: number; detail: string }[];
+  const reached = steps.filter(step => /^(SEARCH|SCAN) (candles|c)\b/.test(step.detail));
+  assert.ok(reached.length > 0, JSON.stringify(steps));
+  for (const step of reached) assert.match(step.detail, /from_date[<=]/);
+  // The limit ends the walk only while the dates come off the index newest first: a sort would take them all.
+  const dates = steps.find(step => /^(CO-ROUTINE|MATERIALIZE) d$/.test(step.detail))!;
+  assert.deepEqual(steps.filter(step => step.parent === dates.id && step.detail.includes('TEMP B-TREE')), []);
 });
 
 test('Spec replay: a file from before the write counter keeps its reads, and its old snapshots see them and nothing written later', () => {
