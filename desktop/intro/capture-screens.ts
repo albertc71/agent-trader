@@ -1,4 +1,4 @@
-// Saves the desktop app's screens for the intro video. It builds the app and runs
+// Saves the desktop app's screens for the README pictures and the intro video. It builds the app and runs
 // the desktop journey in test/desktop.e2e.test.ts, which drives the real app and its engine on recorded
 // eToro answers in a scratch folder: it reads no key, sends nothing and never opens the data folder.
 // The screens are taken at twice the window's pixels in the dark theme, into intro/out/screens.

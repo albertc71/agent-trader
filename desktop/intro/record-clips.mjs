@@ -203,7 +203,8 @@ const built = spawnSync(process.execPath, ["build.mjs"], { cwd: desktop, stdio: 
 if (built.status !== 0) throw new Error(`build.mjs exited with ${built.status}`);
 const selected = names.length > 0 ? names : Object.keys(scenes);
 // The Overview clip prints the engine's data folder, so the scratch folder sits under a short folder at the
-// drive's root, as capture-screens.ts does on Windows, instead of a temporary folder whose path names the account.
+// drive's root on Windows, instead of a temporary folder whose path names the account. On Linux that root is
+// not writable, so the folder sits under /tmp, which holds no account name.
 const scratchBase = process.platform === "win32" ? path.parse(os.tmpdir()).root : "/tmp";
 const scratchRoot = fs.mkdtempSync(path.join(scratchBase, "agent-trader-clip-"));
 try {
