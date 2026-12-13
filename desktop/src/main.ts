@@ -89,7 +89,7 @@ const watchdogLog = (line: string) => {
   }
 };
 const requests = createRequests({
-  fork: (halt) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), halt ? [...engineArgs, "--halt-on-start"] : engineArgs, { serviceName: "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
+  fork: (halt, awaitPanel) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), [...engineArgs, ...(halt ? ["--halt-on-start"] : []), ...(awaitPanel ? ["--await-panel"] : [])], { serviceName: "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
   quit: () => app.quit(),
   haltOwedPath: watchdogStore.haltOwedPath,
   watchdog: {
@@ -182,6 +182,8 @@ else {
     if (process.platform === "linux" && process.env.PLATFORM_PROBE && app.commandLine.hasSwitch("user-data-dir")) {
       session.defaultSession.setSpellCheckerLanguages([]);
     }
+    // The engine can load alongside the window, but trading must wait until the panel can send HALT.
+    void requests.request("trader.prewarm", {});
     // The panel needs only its own files; nothing else loads, so the page stays offline.
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));

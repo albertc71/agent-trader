@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { setImmediate as tick } from 'node:timers/promises';
@@ -22,6 +23,7 @@ import { BrokerStatusError } from '../broker/errors.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
 import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import { FeedStatusError } from '../news/http.ts';
+import { parseCompanyNews } from '../news/finnhub.ts';
 import type { Candle, CandleInterval, Instrument } from '../broker/adapter.ts';
 import type { WatchedStock } from '../watchlist.ts';
 import { parseOpsConfig } from '../ops/monitor.ts';
@@ -71,7 +73,7 @@ function setup(start = '2026-12-04T15:00:00Z', open: Record<string, boolean | nu
   const finnhub = { async companyNews(symbol: string) { news.push(symbol); return []; } };
   const edgar = { async recentFilings(stock: { symbol: string }) { news.push(`sec ${stock.symbol}`); return []; } };
   const poller = createPoller({ broker, store, stocks: STOCKS, finnhub, edgar, clock });
-  return { dir, store, clock, open, calls, news, poller, cleanup: () => { store.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { dir, store, clock, open, calls, news, broker, poller, cleanup: () => { store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 async function runFor(env: ReturnType<typeof setup>, ms: number) {
@@ -332,6 +334,29 @@ test('Spec check replay: London closes while VOD.L\'s flag is read just before t
     ]);
     assert.deepEqual(sent, [{ at: '2026-12-22T16:30:00.000Z', ids: '1001' }]);
   } finally { env.cleanup(); }
+});
+
+test('Spec polling: one news call commits its items and both log rows together', async () => {
+  const env = setup();
+  const reader = new DatabaseSync(join(env.dir, 'market.sqlite'), { readOnly: true });
+  try {
+    const version = reader.prepare('PRAGMA data_version');
+    const before = Number(version.get()!.data_version);
+    const items = parseCompanyNews([{ id: 25286, datetime: 1796392800, headline: 'Apple reports earnings' },
+      { id: 25287, datetime: 1796393100, headline: 'Apple raises its dividend' }]);
+    const poller = createPoller({
+      broker: env.broker, stocks: [STOCKS[0]], clock: env.clock, edgar: null, finnhub: { companyNews: async () => items },
+      store: { ...env.store, log(...args) {
+        assert.equal(version.get()!.data_version, before);
+        env.store.log(...args);
+      } },
+    });
+    await poller.pollNews();
+    assert.equal(version.get()!.data_version, before + 1);
+    assert.equal(reader.prepare('SELECT count(*) AS n FROM news_items').get()!.n, 2);
+    assert.deepEqual(reader.prepare('SELECT detail FROM fetch_log ORDER BY seq').all().map(row => row.detail),
+      ['2 items', '2 new (feed ids 25286, 25287), 0 seen again, of 2 read']);
+  } finally { reader.close(); env.cleanup(); }
 });
 
 test('Spec polling: a failed call is logged and the other stocks are still read', async () => {

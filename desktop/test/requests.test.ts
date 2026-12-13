@@ -1,6 +1,6 @@
 // Intent: the approved plan's engine watchdog in the desktop app - the app's engine is started again when
 // its heartbeat is missing for 2 minutes, with a notification, and only after a person started it that
-// day: the window's first request or Restart engine while no engine runs. The panel's own polling starts nothing, and closing the
+// day: the app's first request or Restart engine while no engine runs. The panel's own polling starts nothing, and closing the
 // app stops the watchdog. HALT, the panel's one-click stop, is never lost to a restart or to closing the
 // app before an engine confirmed it, and a saved HALT that cannot be written, read or removed is never
 // silently dropped: its answer says so at once, the engine waits and every answer says why, or Resume is
@@ -25,9 +25,11 @@ class StandIn extends EventEmitter implements EngineProcess {
   readonly asked: string[] = [];
   frozen = false;
   readonly halt: boolean;
-  constructor(halt: boolean) {
+  readonly awaitPanel: boolean;
+  constructor(halt: boolean, awaitPanel: boolean) {
     super();
     this.halt = halt;
+    this.awaitPanel = awaitPanel;
   }
   postMessage(message: { id: number; name: string }): void {
     this.asked.push(message.name);
@@ -61,10 +63,10 @@ function setup(haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-"))
   const logs: string[] = [];
   let quits = 0;
   const requests = createRequests({
-    fork: (halt) => {
+    fork: (halt, awaitPanel) => {
       // The engine makes its data folder as it starts.
       mkdirSync(path.dirname(haltOwedPath), { recursive: true });
-      const child = new StandIn(halt);
+      const child = new StandIn(halt, awaitPanel);
       forks.push(child);
       return child;
     },
@@ -89,7 +91,7 @@ function setup(haltOwedPath = path.join(mkdtempSync(path.join(appHomes, "app-"))
   return { requests, forks, alerts, killed, halts, logs, haltOwedPath, quits: () => quits, advance: (ms: number) => { now += ms; }, settle };
 }
 
-test("the panel's first request starts the engine; a frozen engine is force-stopped and started again after 2 minutes", async () => {
+test("the app's first request starts the engine; a frozen engine is force-stopped and started again after 2 minutes", async () => {
   const s = setup();
   const first = await s.requests.request("trader.state", {});
   assert.equal(first.ok && (first.value as { pid: number }).pid, s.forks[0].pid);
@@ -105,6 +107,18 @@ test("the panel's first request starts the engine; a frozen engine is force-stop
   assert.deepEqual(s.alerts, ["Demo 1 false"]);
   const answer = await s.requests.request("trader.state", {});
   assert.equal(answer.ok && (answer.value as { pid: number }).pid, s.forks[1].pid);
+});
+
+// The approved plan keeps HALT pressed before the first engine is up, and its watchdog brings a stalled
+// engine back to trading, also while the window is hidden and asks for nothing.
+test("only the engine the opening window starts leaves its loop for the panel", async () => {
+  const s = setup();
+  await s.requests.request("trader.state", {});
+  s.forks[0].ready();
+  s.advance(120_000);
+  await s.requests.check();
+  await s.settle();
+  assert.deepEqual(s.forks.map(child => child.awaitPanel), [true, false]);
 });
 
 test("a crashed engine is not started by the panel's polling, and Restart engine starts it without a second restart", async () => {

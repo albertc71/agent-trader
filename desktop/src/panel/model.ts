@@ -40,6 +40,7 @@ export const SYMBOLS = WATCHLIST.map((stock) => stock.symbol)
 
 type Requests = {
   "trader.state": [undefined, TraderState]
+  "trader.start": [undefined, TraderState]
   "trader.halt": [undefined, TraderState]
   "trader.resume": [{ confirm: string }, TraderState]
   "trader.flatten": [undefined, TraderState]

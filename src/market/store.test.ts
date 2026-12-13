@@ -249,6 +249,78 @@ test('Spec news de-dup: a file from before news aliases gets them once when it o
 
 const AAPL_1655 = { fromDate: '2026-12-04T16:55:00Z', open: 238.98, high: 239.66, low: 238.94, close: 239.4, volume: 374739 };
 
+// The owner's ruling requires full crash protection even while writes share a commit.
+test('a batch of up to three market writes publishes its successful prefix in one commit', () => {
+  const { store, cleanup } = tempStore();
+  const reader = new DatabaseSync(store.db.location()!, { readOnly: true });
+  try {
+    const at = '2026-12-04T17:00:00.000Z';
+    let id = 1000;
+    const write = {
+      instruments: (time: string) => store.putInstrument(`S${id}`, id, null, time),
+      session_flags: (time: string) => store.putSessionFlag(id, true, 'search-tradable', time),
+      rates: (time: string) => store.putRates([{ instrumentId: id, ask: 239.43, bid: 239.42, lastExecution: 239.425, date: at }], time),
+      // A bad second bar makes the writer fail after its first insert.
+      candles: (time: string) => store.putCandles(id, 'FiveMinutes', time === at ? [AAPL_1655] : [AAPL_1655, { ...AAPL_1655, fromDate: time }], at),
+      news_items: (time: string) => store.putNews({ ...fitch, externalId: String(id), headline: `${fitch.headline} ${id}`, url: null }, 'AAPL', time),
+      filings: (time: string) => store.putFiling({ accession: `0001104659-26-${id}`, cik: 1018724, symbol: 'AMZN', form: '8-K',
+        filedOn: '2026-12-04', acceptedAt: null, description: 'FORM 8-K', url: 'https://www.sec.gov/Archives/edgar/data/1018724/' }, time),
+      fetch_log: (time: string) => store.log('etoro', 'rates AAPL', true, '1 quotes', time),
+      snapshots: (time: string) => store.putSnapshot('AAPL', time, SNAPSHOT_RULES, () => ({ price: 239.425 })),
+    };
+    type Writer = keyof typeof write;
+    const writers = Object.keys(write) as Writer[];
+    const counts = reader.prepare('SELECT ' + writers.map(table => `(SELECT count(*) FROM ${table}) AS ${table}`).join(', '));
+    const version = reader.prepare('PRAGMA data_version');
+    const expected = Object.fromEntries(writers.map(table => [table, 0]));
+
+    function assertDurability() {
+      assert.equal(store.db.prepare('PRAGMA synchronous').get()!.synchronous, 2);
+      assert.equal(store.db.prepare('PRAGMA journal_mode').get()!.journal_mode, 'wal');
+    }
+
+    function check(sequence: Writer[]) {
+      for (let end = sequence.length; end >= 0; end--) {
+        const before = Number(version.get()!.data_version);
+        assertDurability();
+        const batch = () => store.batch(() => {
+          assertDurability();
+          for (const [i, writer] of sequence.entries()) {
+            id++;
+            write[writer](i === end ? 'invalid' : at);
+            assert.deepEqual({ ...counts.get() }, expected);
+          }
+        });
+        if (end === sequence.length) batch();
+        else assert.throws(batch, RangeError);
+        for (const writer of sequence.slice(0, end)) expected[writer]++;
+        assert.deepEqual({ ...counts.get() }, expected);
+        // With no successful writes, only a dirty page from a rolled-back insert can advance data_version.
+        const delta = Number(version.get()!.data_version) - before;
+        assert.ok(delta === 1 || (end === 0 && delta === 0), `${sequence} before index ${end}: data_version advanced by ${delta}`);
+      }
+      if (sequence.length < 3) for (const writer of writers) check([...sequence, writer]);
+    }
+    check([]);
+  } finally { reader.close(); cleanup(); }
+});
+
+test('a SQLite rollback preserves the original error and leaves no part of the batch committed', () => {
+  const { store, cleanup } = tempStore();
+  try {
+    const at = '2026-12-04T17:00:00.000Z';
+    store.db.exec(`CREATE TEMP TRIGGER disk_full AFTER INSERT ON news_symbols
+      BEGIN SELECT RAISE(ROLLBACK, 'database or disk is full'); END;`);
+    const before = store.counts();
+    assert.throws(() => store.batch(() => {
+      store.log('finnhub', 'company-news AAPL', true, '1 items', at);
+      store.putNews(fitch, 'AAPL', at);
+    }), { message: 'database or disk is full' });
+    assert.equal(store.db.isTransaction, false);
+    assert.deepEqual(store.counts(), before);
+  } finally { cleanup(); }
+});
+
 test('Spec replay: a bar read at 16:59:59.999 and stored after a 17:00 snapshot keeps its read time, stays unfinished and stays out of the snapshot', () => {
   const { store, cleanup } = tempStore();
   try {

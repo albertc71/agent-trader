@@ -55,6 +55,7 @@ type ScreenProps = { t: TraderState; go: (view: View, linkedError?: ErrorLink) =
 function Overview({ t, go, engineError }: ScreenProps) {
   const a = t.account
   const engine = engineStatus(t, engineError)
+  const positions = a.cashCents === null ? null : a.positions
   const spendUsd = t.spend.dayMicros / 1e6
   return (
     <>
@@ -68,20 +69,22 @@ function Overview({ t, go, engineError }: ScreenProps) {
           value={microsUsd(t.spend.dayMicros)}
           sub={<div className="flex flex-col gap-1.5"><span>of the US${t.spend.capUsd.toFixed(2)} daily cap</span><Progress value={Math.min(100, (spendUsd / t.spend.capUsd) * 100)} aria-label="AI spend against the daily cap" /></div>}
         />
-        <Metric testId="positions-count" label="Positions" value={`${a.positions.length} / ${t.limits.maxPositions}`} sub={<><Term name="Unresolved" /> {t.orders.unresolved.length} · <Term name="Jev escalations" /> {t.jev.escalationsToday} / {t.jev.maxEscalationsPerDay}</>} />
+        <Metric testId="positions-count" label="Positions" value={`${positions?.length ?? "--"} / ${t.limits.maxPositions}`} sub={<><Term name="Unresolved" /> {t.orders.unresolved.length} · <Term name="Jev escalations" /> {t.jev.escalationsToday} / {t.jev.maxEscalationsPerDay}</>} />
       </div>
       <Section title="Open positions" description={`On ${venueName(t.engine.venue)}${t.engine.recorded ? ", recorded answers" : ""} · as of ${time(a.at, true)}`} testId="positions">
-        <DataTable
-          label="Open positions"
-          columns={["Position", "Stock", "Units", "Open", "Price", "Stop", "Target", "Value"]}
-          rows={a.positions}
-          empty="No open positions."
-          cells={p => [
-            <Mono>{p.positionId}</Mono>,
-            <span title={p.instrument ?? `position:${p.positionId}`}><Mono>{p.symbol === "UNKNOWN" || p.symbol.startsWith("ID:") ? "Unknown stock" : p.symbol}</Mono></span>,
-            p.units ?? "--", p.openRate ?? "--", p.currentPrice ?? "--", p.stopLossRate ?? "--", p.takeProfitRate ?? "--", usd(p.valueCents),
-          ]}
-        />
+        {positions === null ? <Skeleton className="h-16" /> : (
+          <DataTable
+            label="Open positions"
+            columns={["Position", "Stock", "Units", "Open", "Price", "Stop", "Target", "Value"]}
+            rows={positions}
+            empty="No open positions."
+            cells={p => [
+              <Mono>{p.positionId}</Mono>,
+              <span title={p.instrument ?? `position:${p.positionId}`}><Mono>{p.symbol === "UNKNOWN" || p.symbol.startsWith("ID:") ? "Unknown stock" : p.symbol}</Mono></span>,
+              p.units ?? "--", p.openRate ?? "--", p.currentPrice ?? "--", p.stopLossRate ?? "--", p.takeProfitRate ?? "--", usd(p.valueCents),
+            ]}
+          />
+        )}
       </Section>
       <Section title="Engine" testId="engine">
         <div className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs [overflow-wrap:anywhere]">

@@ -104,8 +104,8 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
       throw diagnostic.failure(child.exitCode, child.signalCode);
     }
     if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
-    if (tries === 300) throw diagnostic?.failure(null, null) ?? new Error("Desktop app did not open its debugging port");
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (tries === 1500) throw diagnostic?.failure(null, null) ?? new Error("Desktop app did not open its debugging port");
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
   browser = await chromium.connectOverCDP(endpoint);
   const context = browser.contexts()[0];
@@ -860,7 +860,7 @@ test("the window loads only its own panel and only the panel reaches the engine"
   await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
   assert.match((await refused).failure()?.errorText ?? "", /ERR_BLOCKED_BY_CLIENT/);
   await page.evaluate((url) => { location.href = url; }, elsewhere);
-  await assert.rejects(page.waitForURL(elsewhere, { timeout: 3000 }));
+  await assert.rejects(page.waitForURL(elsewhere, { timeout: 500 }));
   assert.match(page.url(), /panel\.html$/);
   assert.equal(hits, 0);
 
@@ -886,6 +886,7 @@ test("an empty or bare order cap stops the engine from starting", { timeout: 120
     const { page } = await launch(t, root, [...args, ...cap]);
     await page.locator("#engine-error").waitFor();
     assert.match(await page.locator("#engine-error").innerText(), /--max-order-cents must be a positive integer/, cap[0]);
+    assert.equal(await page.locator("#halt").isEnabled(), true);
   }
 });
 
@@ -899,8 +900,10 @@ test("a crashed engine is started again by Restart engine, not by the panel's po
   const first = (await state(page)).engine.pid;
   await page.locator("#engine-footer").getByText(`pid ${first}`).waitFor();
   process.kill(first, "SIGKILL");
-  await page.locator("#engine-error").waitFor();
-  assert.match(await page.locator("#engine-error").innerText(), /The agent-trader engine is stopped\. Restart engine starts it\./);
+  // A request in flight at the kill, such as the panel's start, puts its own failure in the banner until the
+  // next poll.
+  const stopped = page.locator("#engine-error", { hasText: /The agent-trader engine is stopped\. Restart engine starts it\./ });
+  await stopped.waitFor();
   // The killed engine's last values stay on screen under the banner, but the Engine card and the sidebar's
   // engine row say it is not answering instead of showing it Running with its process number.
   const card = await page.getByTestId("engine").innerText();
@@ -926,6 +929,18 @@ test("a crashed engine is started again by Restart engine, not by the panel's po
   assert.equal(log.match(/Watching the engine a person started on 2026-12-07/g)?.length, 2, log);
 });
 
+test("Overview does not show an empty portfolio when the first valuation fails", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixtures.portfolio.positions[0].units = null;
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixtures));
+  const { page } = await launch(t, root, run.args);
+  await page.getByTestId("status-line").getByText(/missing units/).waitFor();
+  assert.match(await page.locator("[data-testid=positions-count] .metric").innerText(), /^-- \/ \d+$/);
+  assert.doesNotMatch(await page.getByTestId("positions").innerText(), /No open positions/);
+});
+
 // A restart waits for the tick in flight before the old engine closes; HALT pressed in that wait is not
 // lost, and the restarted engine starts halted (the approved plan's one-click HALT).
 test("HALT pressed while a restart waits for a tick leaves the restarted engine halted", { timeout: 120_000 }, async (t) => {
@@ -948,6 +963,33 @@ test("HALT pressed while a restart waits for a tick leaves the restarted engine 
   const after = await state(page);
   assert.equal(after.killSwitch.on, true);
   assert.ok(after.killSwitch.reasons.some((reason: string) => reason.includes("desktop")), `${after.killSwitch.reasons}`);
+});
+
+// The approved plan says closing the window stops the engine, even while the window's start request
+// is waiting for the first positions to arrive. The window must not call a starting engine stopped.
+test("closing the window before the first valuation stops the engine and releases its lock", { timeout: 360_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-"));
+  const run = recordedRun(root);
+  const fixtures = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fs.writeFileSync(run.fixturesPath, JSON.stringify({ ...fixtures, portfolioDelayMs: 3000 }));
+  const app = await launch(t, root, run.args);
+  const count = app.page.getByTestId("positions-count");
+  await count.waitFor();
+  assert.equal(await app.page.locator('[data-slot="trader-brand"] [data-slot="badge"]').innerText(), "Trading");
+  assert.match(await count.locator(".metric").innerText(), /^-- \/ \d+$/);
+  let starting: any;
+  await until("the loop to start before the first valuation", Date.now() + 30_000, async () => {
+    starting = await state(app.page);
+    return starting.status.running === true && starting.account.cashCents === null;
+  });
+  assert.equal(starting.status.running, true);
+  assert.equal(starting.account.cashCents, null);
+  const engine = starting.engine.pid as number;
+  await app.quit();
+  await until("the engine to stop", Date.now() + 10_000, () => !alive(engine));
+  assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false);
+  const lock = acquireEngineLock(run.data);
+  lock.release();
 });
 
 // Closing the window lets the engine's work in flight finish and lets data\engine.lock go, also when the

@@ -294,8 +294,16 @@ export function openMarketStore(path: string) {
   db.exec('PRAGMA journal_mode = WAL;');
 
   function transaction<T>(run: () => T): T {
-    db.exec('BEGIN IMMEDIATE');
-    try { const result = run(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+    const nested = db.isTransaction;
+    db.exec(nested ? 'SAVEPOINT market_write' : 'BEGIN IMMEDIATE');
+    try {
+      const result = run();
+      db.exec(nested ? 'RELEASE market_write' : 'COMMIT');
+      return result;
+    } catch (error) {
+      if (db.isTransaction) db.exec(nested ? 'ROLLBACK TO market_write; RELEASE market_write' : 'ROLLBACK');
+      throw error;
+    }
   }
 
   transaction(() => {
@@ -349,6 +357,17 @@ export function openMarketStore(path: string) {
   const toRate = (row: Record<string, any>): StoredRate => ({ instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at, quotedAt: row.quoted_at });
 
   return {
+    // Other stores keep news IDs, so commit before yielding. Keep earlier writes only if the
+    // transaction survives the failed write.
+    batch(run: () => undefined) {
+      const failure = transaction(() => {
+        try { run(); } catch (error) {
+          if (!db.isTransaction) throw error;
+          return { error };
+        }
+      });
+      if (failure) throw failure.error;
+    },
     // asOf leaves out an id resolved later, so a replayed snapshot sees only what was known then.
     instrumentId(symbol: string, asOf = '9999-12-31T23:59:59.999Z'): number | null {
       asOf = iso(asOf);

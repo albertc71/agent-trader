@@ -3,6 +3,7 @@
 import * as React from "react"
 import { flushSync } from "react-dom"
 
+import { createActivation } from "./activation"
 import { request, type TraderState, type View } from "./model"
 import { terms } from "./words"
 
@@ -57,18 +58,16 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   const [ui, setUi] = React.useState<Ui>({ paletteOpen: false, resumeOpen: false, flattenOpen: false, busy: null, error: null, notice: null })
   const set = React.useCallback((patch: Partial<Ui> | ((ui: Ui) => Partial<Ui>)) => setUi((current) => ({ ...current, ...(typeof patch === "function" ? patch(current) : patch) })), [])
 
-  const apply = React.useCallback((next: TraderState) => {
-    setTrader(current => current && JSON.stringify(current) === JSON.stringify(next) ? current : next)
-    setEngineError(null)
+  const failed = React.useCallback((error: unknown) => {
+    setEngineError(error instanceof Error ? error.message : String(error))
   }, [])
 
-  const refresh = React.useCallback(async () => {
-    try {
-      apply(await request("trader.state"))
-    } catch (error) {
-      setEngineError(error instanceof Error ? error.message : String(error))
-    }
-  }, [apply])
+  const apply = React.useMemo(() => createActivation<TraderState>(request, state => {
+    setTrader(current => current && JSON.stringify(current) === JSON.stringify(state) ? current : state)
+    setEngineError(null)
+  }, failed), [failed])
+
+  const refresh = React.useCallback(() => request("trader.state").then(apply, failed), [apply, failed])
 
   // The engine is asked every two seconds while the window is visible, and at once when it shows again.
   React.useEffect(() => {
@@ -88,8 +87,8 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
     }
   }, [refresh])
 
-  // A control's request: its answer replaces the state at once rather than at the next poll, and its
-  // refusal shows as the error.
+  // Show a running loop's reply without waiting for the next poll. If idle, ask the engine to start
+  // the loop and wait for a running state before updating the display. Show any refusal as the error.
   const run = React.useCallback(async (label: string, send: () => Promise<TraderState>, done?: string): Promise<boolean> => {
     set({ busy: label, error: null, notice: null })
     try {

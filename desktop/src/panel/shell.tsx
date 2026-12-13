@@ -161,7 +161,7 @@ export function TopBar() {
         <Button id="flatten" variant="outline" disabled={!trader || busy || halted || trader.flatten.on} title={halted ? "Off while HALT is on" : undefined} onClick={() => set({ flattenOpen: true, error: null })}>
           <TrendingDownIcon data-icon="inline-start" />Flatten
         </Button>
-        <Button id="halt" variant="destructive" disabled={!trader || halted} onClick={actions.halt}>
+        <Button id="halt" variant="destructive" disabled={halted} onClick={actions.halt}>
           <OctagonXIcon data-icon="inline-start" />{halted ? "HALT is on" : "HALT"}
         </Button>
       </div>

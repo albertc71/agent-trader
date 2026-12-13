@@ -49,7 +49,7 @@ function CommandPaletteDialog() {
 
   // The palette offers what the top bar offers at this moment, so it never sends a request the bar would refuse.
   const items: PaletteItem[] = []
-  if (trader && !trader.killSwitch.on) items.push({ id: "halt", title: "HALT", subtitle: "Stop every new order, closes included", badge: "Control", icon: icon(OctagonXIcon), run: () => { close(); actions.halt() } })
+  if (!trader?.killSwitch.on) items.push({ id: "halt", title: "HALT", subtitle: "Stop every new order, closes included", badge: "Control", icon: icon(OctagonXIcon), run: () => { close(); actions.halt() } })
   if (trader && ui.busy === null) {
     if (!trader.killSwitch.on && !trader.flatten.on) items.push({ id: "flatten", title: "Flatten", subtitle: trader.engine.environment === "real" ? "Cancel this engine's resting orders and close the positions it opened" : "Cancel resting orders and close every Demo position", badge: "Control", icon: icon(TrendingDownIcon), run: () => set({ paletteOpen: false, flattenOpen: true, error: null }) })
     if (stopped(trader)) items.push({ id: "resume", title: "Resume", subtitle: "Turn HALT and Flatten off after typing RESUME", badge: "Control", icon: icon(PlayIcon), run: () => set({ paletteOpen: false, resumeOpen: true, error: null }) })
