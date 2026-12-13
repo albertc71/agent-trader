@@ -194,6 +194,13 @@ export function historyIndexer(file: string, tables: Table[]) {
   // A lost commit takes its own progress with it, so index work needs no flush of its own.
   target.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
   const has = (on: DatabaseSync, name: string) => !!on.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(name);
+  // A delete can leave an FTS5 tombstone's id, past 2^53, as the connection's last insert id, which
+  // Node 26 refuses to report as a number.
+  const write = (sql: string) => {
+    const statement = target.prepare(sql);
+    statement.setReadBigInts(true);
+    return statement;
+  };
   const generation = () => has(source, 'history_store') ? source.prepare('SELECT generation FROM history_store').get()!.generation as string : null;
   const pending = () => has(target, 'history_progress')
     ? target.prepare('SELECT name,through FROM history_progress WHERE through IS NOT NULL LIMIT 1').get() : undefined;
@@ -205,15 +212,15 @@ export function historyIndexer(file: string, tables: Table[]) {
     target.exec(`DROP TABLE IF EXISTS indexed_state; DROP TABLE IF EXISTS history_progress;
       CREATE TABLE indexed_state(generation TEXT, seq INTEGER);
       CREATE TABLE history_progress(name TEXT PRIMARY KEY, through INTEGER)`);
-    target.prepare('INSERT INTO indexed_state VALUES(?,0)').run(current);
+    write('INSERT INTO indexed_state VALUES(?,0)').run(current);
     for (const table of tables) {
       if (!words[table]) continue;
       target.exec(`CREATE VIRTUAL TABLE ${table}_fts USING fts5(words,content='',contentless_delete=1,detail=none,prefix='1 2 3 4 5 6 7 8')`);
-      target.prepare('INSERT INTO history_progress VALUES(?,?)').run(table, source.prepare(`SELECT max(rowid) AS id FROM ${table}`).get()!.id);
+      write('INSERT INTO history_progress VALUES(?,?)').run(table, source.prepare(`SELECT max(rowid) AS id FROM ${table}`).get()!.id);
     }
   }
   function add(table: Table, where: string, ...values: (string | number)[]) {
-    const insert = target.prepare(`INSERT OR REPLACE INTO ${table}_fts(rowid,words) VALUES(?,?)`);
+    const insert = write(`INSERT OR REPLACE INTO ${table}_fts(rowid,words) VALUES(?,?)`);
     for (const row of source.prepare(select(table, where)).all(...values)) insert.run(row.id as number, row.words as string);
   }
   function backfill(row: Record<string, unknown>) {
@@ -222,7 +229,7 @@ export function historyIndexer(file: string, tables: Table[]) {
     const through = row.through as number;
     const first = source.prepare(`SELECT min(rowid) AS id FROM (SELECT rowid FROM ${table} WHERE rowid<=? ORDER BY rowid DESC LIMIT ${table === 'session_plans' ? 16 : 128})`).get(through)!.id as number | null;
     if (first !== null) add(table, 't.rowid BETWEEN ? AND ? ORDER BY t.rowid', first, through);
-    target.prepare('UPDATE history_progress SET through=? WHERE name=?')
+    write('UPDATE history_progress SET through=? WHERE name=?')
       .run(first === null ? null : source.prepare(`SELECT max(rowid) AS id FROM ${table} WHERE rowid<?`).get(first)!.id, table);
   }
   function refresh() {
@@ -231,10 +238,10 @@ export function historyIndexer(file: string, tables: Table[]) {
       if (!tables.includes(table)) throw new Error("Invalid history change.");
       const ids = JSON.stringify(rows.filter(row => row.name === table).map(row => row.id));
       const listed = 'IN (SELECT value FROM json_each(?))';
-      target.prepare(`DELETE FROM ${table}_fts WHERE rowid ${listed}`).run(ids);
+      write(`DELETE FROM ${table}_fts WHERE rowid ${listed}`).run(ids);
       add(table, `t.rowid ${listed}`, ids);
     }
-    if (rows.length) target.prepare('UPDATE indexed_state SET seq=?').run(rows.at(-1)!.seq as number);
+    if (rows.length) write('UPDATE indexed_state SET seq=?').run(rows.at(-1)!.seq as number);
   }
   // One bounded piece of work: a fresh start, a backfill batch, or changed rows. True while work
   // may remain.
