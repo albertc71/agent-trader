@@ -75,7 +75,7 @@ npm run desktop           # the desktop app
 
   <img src="docs/media/desktop-schedule.webp" alt="The Schedule screen: a preset chosen, a cron refused for firing every 15 minutes, then a valid cron saved" width="800">
 
-- **Command palette.** `Ctrl+K` opens the palette with the controls and the screens, and matches terms such as "Run tick" and "Jev".
+- **Command palette.** `Ctrl+K` opens the palette with the controls and the screens, and matches terms such as "Run tick" and "Jev". From two characters it also finds positions, plans, orders, fills, risk gates and events by stock, order number or words, such as `aapl buy`.
 
   <img src="docs/media/desktop-palette.webp" alt="The Ctrl+K palette filtered to Run tick, then Overview chosen with Enter" width="800">
 
