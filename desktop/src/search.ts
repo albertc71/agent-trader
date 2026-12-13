@@ -102,7 +102,7 @@ function search(h: History, { query, kind, after, limit }: SearchQuery, reading:
   function find<K extends Kind>(list: K) {
     const n = count(list);
     const rows: HistoryRows[K][number][] = [];
-    if (!installed || !words.length) return { rows, more: false };
+    if (!installed || !words.length || !h.searchable.includes(list)) return { rows, more: false };
     const match = words.map(word => {
       const choices = [`"${word}"*`];
       for (const [value, label] of Object.entries(labels[list])) {
@@ -159,6 +159,8 @@ function startIndexer(stores: IndexedStore[], answered: (ask: number) => void, f
 
 export function createSearch(history: History) {
   const indexes = [...new Set(Object.values(history.indexes))];
+  // Only these need an index file; a fault in another store's history leaves search running.
+  const searched = [...new Set(history.searchable.map(list => history.indexes[list]))];
   let indexer: ReturnType<typeof startIndexer> | undefined;
   let closed = false, warmed = false, asked = 0;
   let failure: Error | undefined;
@@ -181,8 +183,12 @@ export function createSearch(history: History) {
     if (closed || failure) return;
     try {
       // On the engine's thread: a quick change to each store, once.
-      for (const index of indexes) index.install();
-      indexer ??= startIndexer(indexes.map(index => ({ file: index.file(), tables: index.tables })), answered, fail);
+      for (const index of searched) index.install();
+      // The other stores only need their change logs, which Show older reads to keep loaded rows.
+      for (const index of indexes) if (!searched.includes(index)) {
+        try { index.install(); } catch { /* Their lists are then read again in full after any change. */ }
+      }
+      indexer ??= startIndexer(searched.map(index => ({ file: index.file(), tables: index.tables })), answered, fail);
       indexer.worker.postMessage(++asked);
     } catch (error) { fail(new Error(`History indexing failed: ${(error as Error).message}`)); }
   }
@@ -203,8 +209,8 @@ export function createSearch(history: History) {
     // A search only reads: indexing starts from the engine's own schedule.
     if (failure) throw failure;
     // Asked every time: a trading write can remove a store's index between two searches.
-    const installed = indexes.every(index => index.installed);
-    const ready = installed && indexes.every(index => index.ready());
+    const installed = searched.every(index => index.installed);
+    const ready = installed && searched.every(index => index.ready());
     return history.indexes.orders.read(() => search(history, request, !ready, installed));
   }
   return {

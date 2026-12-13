@@ -226,7 +226,7 @@ export async function listReads(scratch: string, tradingDays: number) {
     return { tradingDays, samples, onePassMs: Math.round(total * 100) / 100, readsMs,
       backfillMs, longestStallMs, searchMs, slowestSearchMs: Math.max(...Object.values(searchMs)) };
   } finally {
-    // The indexer closes first: it writes to the stores that follow it.
+    // The indexer closes first: it holds read connections to the stores that follow it.
     for (const store of stores) await store.close();
   }
 }

@@ -202,6 +202,9 @@ export function storedHistory(
     news: jevStore.index, charts: jevStore.index, plans: plannerStore.index };
   return {
     indexes, positions, instruments, named,
+    // The lists the palette can match words in; News and Chart checks have no indexed words, and
+    // the licensed feed's screens hide saved plans.
+    searchable: ['orders', 'fills', 'risk', 'events', ...(licensed ? [] : ['plans' as const])] as const,
     revision: (list: keyof DashboardState['older']) => licensed && (list === 'news' || list === 'charts') ? 0 : indexes[list].revision(list),
     changes: (list: keyof DashboardState['older'], since: number) =>
       licensed && (list === 'news' || list === 'charts') ? [] : indexes[list].changes(list, since),

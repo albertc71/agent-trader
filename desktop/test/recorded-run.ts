@@ -173,7 +173,8 @@ export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {
       jev.recordChartScreen({ at: date, symbol, result: { ...fixtures.jevChart, entryMatch: i === 0 ? 0.83 : 0.9 } });
     }
     db.exec("COMMIT");
-    for (const { index } of stores) {
+    // The stores the palette's groups come from; News and Chart checks have no index.
+    for (const { index } of [journal, risk, loop, planner]) {
       index.install();
       const indexer = historyIndexer(index.file(), index.tables);
       while (indexer.step()) {}

@@ -21,7 +21,8 @@ export async function readResults(query: string, shown: Partial<Record<SearchKin
       const rows: HistoryRows[SearchKind][number][] = [...last.rows]
       while (!moved && last.more && rows.length < count) {
         const next = await read({ query, kind, after: rowKey(rows.at(-1)!), limit: Math.min(100, count - rows.length) })
-        moved = next.revision !== answer.revision
+        // An index removed or rebuilt between two reads leaves the stored rows' revision as it was.
+        moved = next.revision !== answer.revision || next.reading !== answer.reading
         last = next[kind]
         rows.push(...last.rows)
       }

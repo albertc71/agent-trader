@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
@@ -9,6 +9,7 @@ import { openJevStore } from "../../src/jev/store.ts";
 import { recordedParts } from "../../src/loop/runtime.ts";
 import { createTradingService, storedHistory } from "../../src/loop/service.ts";
 import { openLoopStore } from "../../src/loop/store.ts";
+import { openFeedCopyRegistry } from "../../src/market/feed-copy-registry.ts";
 import { openMarketStore } from "../../src/market/store.ts";
 import { openJournal, type FillRow, type IntentKind, type IntentState } from "../../src/orders/journal.ts";
 import { loadPlannerConfig } from "../../src/planner/config.ts";
@@ -573,6 +574,78 @@ test("HALT sent while an index batch is held is saved, stays on after a restart 
   const bought = await engine.placeBuy(stores.journal, { open: async () => ({ orderId: ++sends }) }, AAPL_BUY, inputs());
   assert.match(JSON.stringify(bought.verdict), /Kill switch on/);
   assert.equal(sends, 0);
+});
+
+// Review — index-install-can-block-halt-dispatch. Adding search to a busy store must not hold HALT's thread.
+test("A store another writer holds does not delay HALT and gets its search added later", async t => {
+  const data = generated(t, 0x536, 4);
+  const { service } = recordedService(data);
+  const writer = new DatabaseSync(data.file("orders"));
+  writer.exec("BEGIN IMMEDIATE");
+  const began = performance.now();
+  try {
+    data.search.start();
+    service.setKillSwitch(true, "desktop");
+  } finally { writer.close(); }
+  // Waiting out the writer would take the store's whole five-second busy timeout.
+  assert.ok(performance.now() - began < 2_500);
+  assert.equal(service.getState().killSwitch.on, true);
+  assert.equal(data.stores.journal.index.installed, false);
+  await data.search.ready();
+  assert.deepEqual(data.search.read({ query: "timeout" }).orders.rows.map(o => o.id), ["intent-4"]);
+});
+
+// Review — unsearchable-stores-control-search.
+for (const [source, unused] of [["legacy", ["jev"]], ["tiingo", ["jev", "planner"]]] as const) {
+  test(`With the ${source} feed, search needs an index only for the stores its groups come from`, async t => {
+    const data = generated(t, 0x537, 40);
+    for (const name of unused) {
+      const db = new DatabaseSync(data.file(name));
+      db.exec("CREATE TABLE history_off(at)");
+      db.close();
+    }
+    const search = createSearch(storedHistory({ ...data.stores, feedPolicy: { source, generation: null } }, () => data.rows.positions, () => new Map()));
+    try {
+      await search.ready();
+      const answer = search.read({ query: "timeout" });
+      assert.equal(answer.reading, false);
+      assert.ok(answer.orders.rows.length > 0);
+      assert.deepEqual(unused.map(name => existsSync(indexOf(data.file(name)))), unused.map(() => false));
+    } finally { await search.close(); }
+  });
+}
+
+// Review — search-continuation-drops-not-ready.
+test("More does not settle a shortened list when the index goes between its reads", async t => {
+  const data = generated(t, 0x538, 120);
+  await data.search.ready();
+  let reads = 0;
+  const answer = await readResults("timeout", { orders: 8 }, async input => {
+    const result = data.search.read(input);
+    // An index no longer built for its store, which leaves the store's rows and revision as they were.
+    if (++reads === 1) {
+      const index = new DatabaseSync(indexOf(data.file("orders")));
+      index.exec("DELETE FROM indexed_state");
+      index.close();
+    }
+    return result;
+  });
+  assert.equal(answer.reading, true);
+});
+
+// Review — search-sidecars-block-feed-purge. The README's purge keeps the engine's own state.
+test("A licensed-feed purge after search has indexed keeps the stores and still refuses an unknown file", async t => {
+  const data = generated(t, 0x539, 4);
+  await data.search.ready();
+  await data.search.close();
+  const registry = openFeedCopyRegistry(data.root);
+  const unknown = indexOf(data.file("orders")) + ".bak";
+  writeFileSync(unknown, "a backup nobody registered");
+  assert.throws(() => registry.purge(), /unknown file/);
+  rmSync(unknown);
+  registry.purge();
+  assert.deepEqual(["orders", "risk", "loop", "planner"].map(name => [existsSync(data.file(name)), existsSync(indexOf(data.file(name)))]),
+    Array(4).fill([true, true]));
 });
 
 // Captain's review decision — "Retry affected reads before showing complete results".

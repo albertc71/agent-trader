@@ -20,6 +20,11 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
+import { openJournal } from "../../src/orders/journal.ts";
+import { loadRiskConfig } from "../../src/risk/config.ts";
+import { createRiskEngine } from "../../src/risk/engine.ts";
+import { openRiskStore } from "../../src/risk/store.ts";
+import { AAPL_BUY, inputs, NOW } from "../../src/risk/test-inputs.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
 import { desktop, freePort, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
@@ -739,6 +744,55 @@ test("Ctrl+K opens each matching stock row, Back preserves filters and Show olde
   await screen(page, "Signals");
   await oldest("jev-news", 90, /Apple announces January results date/);
   await oldest("jev-chart", 90, /3 Jan.*15:00:00[\s\S]*AAPL[\s\S]*0\.83/);
+});
+
+// Captain's review decision — "Separate indexing from trading; verify HALT before release".
+test("HALT pressed in the window while an index batch is held is saved before the batch ends", { timeout: 120_000, skip: packaged && "needs a scratch copy of the index thread" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-halt-index-"));
+  const run = recordedRun(root);
+  seedOlderHistory(run);
+  for (const name of ["orders", "risk", "loop", "planner"]) fs.rmSync(path.join(run.data, `${name}.search.sqlite`));
+  const held = path.join(root, "index-held"), release = path.join(root, "index-release");
+  const app = scratchApp(root).app;
+  // The copy's index thread stops inside its first batch of risk gates, its transactions open, until released.
+  const worker = path.join(app, "dist", "search-worker.mjs");
+  fs.writeFileSync(worker, `
+    import { StatementSync as HeldStatement } from "node:sqlite";
+    import { existsSync as heldExists, writeFileSync as heldWrite } from "node:fs";
+    const heldRun = HeldStatement.prototype.run;
+    HeldStatement.prototype.run = function (...args) {
+      if (/risk_events_fts\\(rowid/.test(this.sourceSQL) && !heldExists(${JSON.stringify(release)})) {
+        heldWrite(${JSON.stringify(held)}, "");
+        const pause = new Int32Array(new SharedArrayBuffer(4));
+        const deadline = Date.now() + 90_000;
+        while (!heldExists(${JSON.stringify(release)}) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 50);
+      }
+      return heldRun.apply(this, args);
+    };
+  ` + fs.readFileSync(worker, "utf8"));
+  const { page, quit } = await launch(t, root, run.args, app);
+  try {
+    await until("an index batch to be held", Date.now() + 60_000, () => fs.existsSync(held));
+    assert.equal(savedKillSwitch(run.data).on, false);
+    await page.click("#halt");
+    await page.locator("#halt-banner").waitFor({ timeout: 20_000 });
+    assert.equal(savedKillSwitch(run.data).on, true);
+  } finally {
+    fs.writeFileSync(release, "");
+  }
+  await quit();
+  const risk = openRiskStore(path.join(run.data, "risk.sqlite"));
+  const journal = openJournal(path.join(run.data, "orders.sqlite"));
+  try {
+    const engine = createRiskEngine({ config: loadRiskConfig(), store: risk, haltFile: path.join(run.data, "HALT"), now: () => NOW });
+    let sends = 0;
+    const bought = await engine.placeBuy(journal, { open: async () => ({ orderId: ++sends }) }, AAPL_BUY, inputs());
+    assert.match(JSON.stringify(bought.verdict), /Kill switch on/);
+    assert.equal(sends, 0);
+  } finally {
+    journal.close();
+    risk.close();
+  }
 });
 
 test("desktop filters narrow Orders, Signals and Risk, and Plans keeps its filters while both markets are closed overnight", { timeout: 120_000 }, async (t) => {

@@ -115,9 +115,13 @@ export function historyIndex(db: DatabaseSync, ...tables: Table[]) {
     return matching = next;
   }
   // Adds the triggers once. A store whose writes have had to drop them keeps search off.
+  // It runs on the engine's thread ahead of the next request, which may be HALT, so it never waits for
+  // another writer: a busy store is left for the next start.
   function install() {
     if (noted()) return;
     if (hasTable(db, 'main', 'history_off')) throw new Error('A trading write failed until history search was removed from its store.');
+    const wait = Number(db.prepare('PRAGMA busy_timeout').get()!.timeout);
+    db.exec('PRAGMA busy_timeout=0');
     try {
       db.exec('BEGIN IMMEDIATE');
       db.exec(`CREATE TABLE history_store(generation TEXT);
@@ -128,9 +132,8 @@ export function historyIndex(db: DatabaseSync, ...tables: Table[]) {
       db.exec('COMMIT');
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK');
-      // A busy store is tried again at the next start.
       if ((error as { errcode?: number }).errcode !== 5) throw error;
-    }
+    } finally { db.exec(`PRAGMA busy_timeout=${wait}`); }
   }
   // The index was built for this install of the triggers.
   function installed() {
