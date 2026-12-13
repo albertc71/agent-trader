@@ -415,6 +415,23 @@ test('Spec replay: an older page of bars holds only bars that began before the p
   } finally { cleanup(); }
 });
 
+test('a read of the newest bars reaches kept bars only by their dates, however many are kept', (t) => {
+  const store = openMarketStore(':memory:');
+  t.after(() => store.close());
+  // The plan SQLite makes for the statement candles() really runs: timing it would be flaky on a busy computer.
+  const prepare = store.db.prepare.bind(store.db);
+  let read = '';
+  store.db.prepare = sql => { if (sql.includes('FROM candles')) read = sql; return prepare(sql); };
+  store.candles(1001, 'FiveMinutes', '2026-12-04T17:00:00.000Z', 40);
+  const steps = prepare(`EXPLAIN QUERY PLAN ${read}`).all(...Array<number>(read.split('?').length - 1).fill(1)) as { id: number; parent: number; detail: string }[];
+  const reached = steps.filter(step => /^(SEARCH|SCAN) (candles|c)\b/.test(step.detail));
+  assert.ok(reached.length > 0, JSON.stringify(steps));
+  for (const step of reached) assert.match(step.detail, /from_date[<=]/);
+  // The limit ends the walk only while the dates come off the index newest first: a sort would take them all.
+  const dates = steps.find(step => /^(CO-ROUTINE|MATERIALIZE) d$/.test(step.detail))!;
+  assert.deepEqual(steps.filter(step => step.parent === dates.id && step.detail.includes('TEMP B-TREE')), []);
+});
+
 test('Spec replay: a file from before the write counter keeps its reads, and its old snapshots see them and nothing written later', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-store-'));
   const file = join(dir, 'market.sqlite');
