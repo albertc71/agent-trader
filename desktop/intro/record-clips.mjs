@@ -77,9 +77,17 @@ function windowGeometry() {
   return { id, x: Number(g.X), y: Number(g.Y), w: Number(g.WIDTH), h: Number(g.HEIGHT) };
 }
 
+// Moves the X pointer to the bottom-right corner of the display, outside every window the clips show, so no
+// hover tooltip of the app draws over a clip. The app's own hover states still run; only the X pointer moves.
+function parkPointer() {
+  const [width, height] = execFileSync("xdotool", ["getdisplaygeometry"], { env: { ...process.env, DISPLAY }, encoding: "utf8" }).trim().split(/\s+/).map(Number);
+  execFileSync("xdotool", ["mousemove", String(width - 1), String(height - 1)], { env: { ...process.env, DISPLAY } });
+}
+
 // Starts ffmpeg grabbing the window into a raw capture; the returned function stops it and gives the file.
+// -draw_mouse 0 keeps the X pointer out of the capture; it is an input option, so it comes before -i.
 function startCapture(raw, geo) {
-  const p = spawn("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "x11grab", "-framerate", "12",
+  const p = spawn("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "x11grab", "-framerate", "12", "-draw_mouse", "0",
     "-video_size", `${geo.w}x${geo.h}`, "-i", `${DISPLAY}.0+${geo.x},${geo.y}`, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", raw],
     { stdio: ["pipe", "ignore", "pipe"] });
   let err = "";
@@ -242,6 +250,7 @@ try {
         geo = { ...windowGeometry(), w: 760, h: 560 };
       }
       if (scene.pre) await scene.pre(app.page, app.run);
+      parkPointer();
       const stop = startCapture(raw, geo);
       await scene.steps(app.page, app.run);
       await sleep(600);
