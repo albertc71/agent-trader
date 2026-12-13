@@ -1,4 +1,4 @@
-// Intent (README Planner schedule): skip scheduled plans on all-day exchange closures to avoid AI spend.
+// Intent (docs/operator-reference.md, Planner): skip scheduled plans on all-day exchange closures to avoid AI spend.
 // The exchange calendar is read for the London date the plan serves, whatever zone the window is set in.
 // Intent: a schedule set in another zone starts no second UK plan for a London session whose plan is already
 // saved, so the UK plan too is looked up and written under the London date it serves.

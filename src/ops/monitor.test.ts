@@ -150,7 +150,7 @@ test('Spec ops command: three failing readings in a row switch HALT on for the r
   } finally { store.close(); }
 });
 
-// The watch is the watchdog the README says runs until stopped: a reading that throws, here a
+// The watch is the watchdog docs/operator-reference.md says runs until stopped: a reading that throws, here a
 // half-written state file, is printed and the watch keeps its timer for the next reading.
 test('Spec ops watch: a reading that fails is printed and the watch keeps running', async t => {
   const dir = tempDir(t);

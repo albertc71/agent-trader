@@ -1,4 +1,5 @@
-// Draws the README pictures and the intro video from the screens capture-screens.ts saved.
+// Draws the README pictures (banner, social preview, poster) and the intro video from the screens
+// capture-screens.ts saved.
 //   node intro/render.ts stills   pictures into docs/media
 //   node intro/render.ts video    intro/out/agent-trader-intro.mp4 with its .srt and .vtt captions
 //   node intro/render.ts          both
@@ -162,8 +163,6 @@ async function stills(browser: Browser): Promise<void> {
   shrink(await draw(browser, "banner", cardFrame(1600, 800), 1600, 800), path.join(media, "banner.png"), 1600, 800);
   shrink(await draw(browser, "social-preview", cardFrame(1280, 640), 1280, 640), path.join(media, "social-preview.png"), 1280, 640);
   shrink(await draw(browser, "poster", titleFrame(true), 1920, 1080), path.join(media, "poster.png"), 1920, 1080);
-  const gallery = { overview: "overview", plans: "plans", signals: "signals-fill", risk: "risk" };
-  for (const [name, shot] of Object.entries(gallery)) shrink(path.join(screens, `${shot}.png`), path.join(media, `screen-${name}.png`), 1600);
   console.log(`Wrote the pictures in ${media}`);
 }
 

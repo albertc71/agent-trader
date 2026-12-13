@@ -441,7 +441,7 @@ test('Spec fallback & schedule: falls back to jev-only, enforces gap 30-min rule
       assert.equal(fallbackPlan.mode, 'jev-only');
       assert.equal(fallbackPlan.fallbackFrom, 'claude-cli');
       // jevFallbackCanPermitBuys is false in the shipped config, so a strong plan-time Jev signal alone
-      // does not permit a buy (README: with the flag off, fallback plans hold every stock).
+      // does not permit a buy (docs/operator-reference.md: with jevFallbackCanPermitBuys false, fallback plans hold every stock).
       assert.equal(fallbackPlan.stocks.AAPL.rating, 'Hold');
       assert.equal(store.latestPlan('2026-12-07', 'us')?.mode, 'jev-only');
 

@@ -490,7 +490,7 @@ test('Spec snapshot: a US daily bar dated Thanksgiving or a Saturday is no sessi
 // opens on its own day, with its own close and range, so a bar let in or left out moves the prior day, the
 // averages and the ATR. On each day the snapshot at noon (17:00 UTC for New York, 12:00 UTC for London, an
 // hour later on summer time and before a half day's 12:30 close) is compared with figures worked out here
-// from the typed holidays and weekdays: the newest 300 sessions, as the README says a snapshot reads, today's
+// from the typed holidays and weekdays: the newest 300 sessions, as docs/operator-reference.md says a snapshot reads, today's
 // among them when the exchange opens, and Wilder's ATR over the finished ones by the lab's own tested formula.
 function dailyBarsEveryDay(stock: WatchedStock, holidays: readonly string[], readAt: string, noon: string) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
