@@ -1,12 +1,12 @@
 // Records the desktop app's clips for the README, one short animated WebP per feature, into docs/media.
-// The app runs from the built desktop on recorded answers from desktop/test/recorded-run.ts, in a scratch
-// folder under the system temporary folder. It reads no key, sends no order, and keeps the session bus out of
-// the app's environment, so no keyring is reachable from the recording.
+// It builds the desktop app, then runs it on recorded answers from desktop/test/recorded-run.ts in a scratch
+// folder. Recorded runs read no key and send no order. The app's session bus is set to "disabled:" and its
+// runtime folder points into the scratch folder, so the recording reaches no desktop keyring socket.
 // It draws on a display already running, given in AGENT_TRADER_CLIP_DISPLAY (such as a private Xvfb), and
 // never starts or stops one. Usage:
 //   AGENT_TRADER_CLIP_DISPLAY=:95 node desktop/intro/record-clips.mjs [scene ...]    (no scene: every scene)
-// It needs xdotool and ffmpeg (built with libwebp) on the PATH.
-import { spawn, execFileSync } from "node:child_process";
+// It needs a Linux X11 display, xdotool and ffmpeg built with libwebp on the PATH.
+import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,7 +24,6 @@ const { chromium } = require("playwright-core");
 const electronPath = require("electron");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const wait = sleep;
 const nav = (page, name) => page.getByRole("navigation", { name: "agent-trader screens" }).getByRole("button", { name, exact: true }).click();
 const idle = (page) => page.waitForFunction(() => document.querySelector("#tick:not([disabled])") !== null);
 const addMsft = (fixtures) => {
@@ -42,7 +41,9 @@ async function launch(root, mutate) {
   }
   const port = await freePort();
   const env = { ...process.env, WAYLAND_DISPLAY: "", DISPLAY };
-  delete env.DBUS_SESSION_BUS_ADDRESS;
+  env.DBUS_SESSION_BUS_ADDRESS = "disabled:";
+  env.XDG_RUNTIME_DIR = path.join(root, "runtime");
+  fs.mkdirSync(env.XDG_RUNTIME_DIR, { recursive: true, mode: 0o700 });
   const child = spawn(electronPath, ["--ozone-platform=x11", "--no-sandbox", "--disable-gpu", desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`, ...run.args], { stdio: "ignore", env });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
@@ -126,80 +127,85 @@ async function restartWithHalt(page, run) {
 
 const scenes = {
   overview: { width: 880, async steps(page) {
-    await wait(2500);
+    await sleep(2500);
     await page.click("#tick"); await idle(page);
-    await wait(2500);
+    await sleep(2500);
   } },
   plans: { width: 880, mutate: addMsft, async steps(page) {
-    await nav(page, "Plans"); await wait(1500);
+    await nav(page, "Plans"); await sleep(1500);
     const us = page.getByTestId("plan-us");
-    await us.getByLabel("US session stocks rating").selectOption("Hold"); await wait(1800);
-    await us.getByRole("button", { name: "Clear filters" }).click(); await wait(800);
-    await us.getByLabel("US session stocks stock").selectOption("AAPL"); await wait(1800);
-    await us.getByRole("button", { name: "Clear filters" }).click(); await wait(1200);
+    await us.getByLabel("US session stocks rating").selectOption("Hold"); await sleep(1800);
+    await us.getByRole("button", { name: "Clear filters" }).click(); await sleep(800);
+    await us.getByLabel("US session stocks stock").selectOption("AAPL"); await sleep(1800);
+    await us.getByRole("button", { name: "Clear filters" }).click(); await sleep(1200);
   } },
   orders: { width: 880, async pre(page, run) { await page.click("#tick"); await idle(page); await restartWithHalt(page, run); },
     async steps(page) {
-      await nav(page, "Orders"); await wait(1500);
-      await page.getByRole("tab", { name: "Fills" }).click(); await wait(1500);
-      await page.getByRole("tab", { name: /Not settled/ }).click(); await wait(1500);
-      await page.getByRole("tab", { name: /All orders/ }).click(); await wait(1500);
+      await nav(page, "Orders"); await sleep(1500);
+      await page.getByRole("tab", { name: "Fills" }).click(); await sleep(1500);
+      await page.getByRole("tab", { name: /Not settled/ }).click(); await sleep(1500);
+      await page.getByRole("tab", { name: /All orders/ }).click(); await sleep(1500);
     } },
   signals: { width: 880, async pre(page, run) { await page.click("#tick"); await idle(page); await restartWithHalt(page, run); await nav(page, "Signals"); await page.waitForFunction(() => /1 fill/.test(document.querySelector("#chart-counts")?.textContent ?? ""), undefined, { timeout: 30000 }); },
-    async steps(page) { await wait(3000); } },
+    async steps(page) { await sleep(3000); } },
   risk: { width: 880, async steps(page) {
-    await nav(page, "Risk"); await wait(4000);
+    await nav(page, "Risk"); await sleep(4000);
   } },
   activity: { width: 880, async steps(page) {
-    await nav(page, "Activity"); await wait(1200);
-    await page.getByTestId("loop-events").getByLabel("Loop events kind").selectOption("planner"); await wait(2000);
-    await page.getByTestId("loop-events").getByRole("button", { name: "Clear filters" }).click(); await wait(1200);
+    await nav(page, "Activity"); await sleep(1200);
+    await page.getByTestId("loop-events").getByLabel("Loop events kind").selectOption("planner"); await sleep(2000);
+    await page.getByTestId("loop-events").getByRole("button", { name: "Clear filters" }).click(); await sleep(1200);
   } },
   "halt-resume": { width: 880, async steps(page, run) {
-    await wait(1200);
-    await page.click("#halt"); await page.locator("#halt-banner").waitFor(); await wait(2200);
+    await sleep(1200);
+    await page.click("#halt"); await page.locator("#halt-banner").waitFor(); await sleep(2200);
     fs.writeFileSync(path.join(run.data, "HALT"), "");
-    await page.click("#resume"); await page.locator("#resume-dialog").waitFor(); await wait(900);
-    await page.fill("#resume-word", "RESUME"); await wait(700);
-    await page.click("#resume-confirm"); await page.locator("#resume-error").waitFor(); await wait(2500);
+    await page.click("#resume"); await page.locator("#resume-dialog").waitFor(); await sleep(900);
+    await page.fill("#resume-word", "RESUME"); await sleep(700);
+    await page.click("#resume-confirm"); await page.locator("#resume-error").waitFor(); await sleep(2500);
     fs.rmSync(path.join(run.data, "HALT"));
     await page.click("#resume-confirm"); await page.locator("#resume-dialog").waitFor({ state: "detached" });
-    await idle(page); await wait(2000);
+    await idle(page); await sleep(2000);
   } },
   flatten: { width: 880, async steps(page) {
-    await wait(1500);
-    await page.click("#flatten"); await page.locator("#flatten-dialog").waitFor(); await wait(2200);
+    await sleep(1500);
+    await page.click("#flatten"); await page.locator("#flatten-dialog").waitFor(); await sleep(2200);
     await page.click("#flatten-confirm"); await page.locator("#flatten-dialog").waitFor({ state: "detached" });
-    await idle(page); await page.locator("#flatten-banner").waitFor(); await wait(2000);
-    await nav(page, "Orders"); await wait(2500);
+    await idle(page); await page.locator("#flatten-banner").waitFor(); await sleep(2000);
+    await nav(page, "Orders"); await sleep(2500);
   } },
   models: { width: 880, async steps(page) {
-    await nav(page, "Models"); await page.locator("[data-role=manager]").waitFor(); await wait(1200);
-    await page.selectOption("#planner-mode", "jev-only"); await wait(900);
-    await page.selectOption("[aria-label='manager effort']", "high"); await wait(900);
-    await page.click("#routes-save"); await idle(page); await wait(2500);
+    await nav(page, "Models"); await page.locator("[data-role=manager]").waitFor(); await sleep(1200);
+    await page.selectOption("#planner-mode", "jev-only"); await sleep(900);
+    await page.selectOption("[aria-label='manager effort']", "high"); await sleep(900);
+    await page.click("#routes-save"); await idle(page); await sleep(2500);
   } },
   schedule: { width: 880, async steps(page) {
-    await nav(page, "Schedule"); await page.getByTestId("schedule-reading").waitFor(); await wait(1200);
-    await page.selectOption("#schedule-preset", "twice-daily"); await wait(1600);
-    await page.fill("#schedule-cron", "*/15 9-16 * * 1-5"); await page.getByTestId("schedule-error").first().waitFor(); await wait(2200);
-    await page.fill("#schedule-cron", "30 14 * * 1-5"); await wait(1200);
-    await page.click("#schedule-save"); await idle(page); await wait(2500);
+    await nav(page, "Schedule"); await page.getByTestId("schedule-reading").waitFor(); await sleep(1200);
+    await page.selectOption("#schedule-preset", "twice-daily"); await sleep(1600);
+    await page.fill("#schedule-cron", "*/15 9-16 * * 1-5"); await page.getByTestId("schedule-error").first().waitFor(); await sleep(2200);
+    await page.fill("#schedule-cron", "30 14 * * 1-5"); await sleep(1200);
+    await page.click("#schedule-save"); await idle(page); await sleep(2500);
   } },
   palette: { width: 880, async steps(page) {
-    await wait(1200);
-    await page.keyboard.press("Control+K"); await page.locator("#palette-search").waitFor(); await wait(900);
-    await page.locator("#palette-search").pressSequentially("Run tick", { delay: 120 }); await wait(1500);
-    await page.locator("#palette-search").fill("kill switch"); await wait(1500);
-    await page.locator("#palette-search").fill("Overview"); await wait(900);
-    await page.keyboard.press("Enter"); await page.locator("#screen-overview").waitFor(); await wait(1500);
+    await sleep(1200);
+    await page.keyboard.press("Control+K"); await page.locator("#palette-search").waitFor(); await sleep(900);
+    await page.locator("#palette-search").pressSequentially("Run tick", { delay: 120 }); await sleep(1500);
+    await page.locator("#palette-search").fill("kill switch"); await sleep(1500);
+    await page.locator("#palette-search").fill("Overview"); await sleep(900);
+    await page.keyboard.press("Enter"); await page.locator("#screen-overview").waitFor(); await sleep(1500);
   } },
-  narrow: { width: 760, narrow: true, async steps() { await wait(2500); } },
+  narrow: { width: 760, narrow: true, async steps() { await sleep(2500); } },
 };
 
 const names = process.argv.slice(2);
+const built = spawnSync(process.execPath, ["build.mjs"], { cwd: desktop, stdio: "inherit" });
+if (built.status !== 0) throw new Error(`build.mjs exited with ${built.status}`);
 const selected = names.length > 0 ? names : Object.keys(scenes);
-const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-clip-"));
+// The Overview clip prints the engine's data folder, so the scratch folder sits under a short folder at the
+// drive's root, as capture-screens.ts does on Windows, instead of a temporary folder whose path names the account.
+const scratchBase = process.platform === "win32" ? path.parse(os.tmpdir()).root : "/tmp";
+const scratchRoot = fs.mkdtempSync(path.join(scratchBase, "agent-trader-clip-"));
 try {
   for (const name of selected) {
     const scene = scenes[name];
@@ -208,17 +214,17 @@ try {
     const app = await launch(root, scene.mutate);
     const raw = path.join(scratchRoot, `${name}.raw.mp4`);
     try {
-      await wait(1000);
+      await sleep(1000);
       let geo = windowGeometry();
       if (scene.narrow) {
         execFileSync("xdotool", ["windowsize", geo.id, "760", "560"], { env: { ...process.env, DISPLAY } });
-        await wait(1500);
+        await sleep(1500);
         geo = { ...windowGeometry(), w: 760, h: 560 };
       }
       if (scene.pre) await scene.pre(app.page, app.run);
       const stop = startCapture(raw, geo);
       await scene.steps(app.page, app.run);
-      await wait(600);
+      await sleep(600);
       await stop();
       console.log(name, toWebp(raw, name, scene.width, 8));
     } finally {

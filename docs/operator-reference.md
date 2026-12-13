@@ -2,6 +2,37 @@
 
 The detailed rules for the engine, the desktop app, the keys and the command-line tools. The [README](../README.md) gives the short version; the headings here match the sections the code and its tests cite.
 
+## Checks, fixtures and pictures
+
+TypeScript runs through Node's type stripping, so there is no build step.
+
+```
+npm install
+npm test          # unit tests and the formal checks
+npm run check     # TypeScript type check
+```
+
+The tests' price bars in `src/fixtures/generated-candles.json` are made up, not market data: `node scripts/make-candle-fixture.ts` writes them again from a fixed seed (`--seed` and `--out` choose others), so the file only changes when the generator does.
+
+### Desktop pictures and the intro video
+
+`desktop/intro` makes the README's banner, social preview and poster, and the release's intro video, from the current app. Making the pictures and the video needs Microsoft Edge, ImageMagick (`magick`) and ffmpeg built with libass on the `PATH`. Run the capture first, since the render reads the screens it saves.
+
+```
+node desktop/intro/capture-screens.ts   # the desktop journey on recorded answers, saving each screen at 2x in the dark theme
+node desktop/intro/render.ts stills     # docs/media banner, social preview and poster
+node desktop/intro/render.ts video      # desktop/intro/out/agent-trader-intro.mp4 with .srt and .vtt captions
+```
+
+`node desktop/intro/render.ts` with no argument makes both. The narration clips in `desktop/intro/narration` were spoken by Google's Gemini speech model; `narration.json` holds each line and where its scene starts, and the video cuts at those times. The video is attached to the release, not kept in the repository.
+
+The README's clips come from `desktop/intro/record-clips.mjs`, one scene per feature, each recorded on recorded answers and saved as an animated WebP in `docs/media`. It needs a Linux X11 display that is already running, given in `AGENT_TRADER_CLIP_DISPLAY`, plus `xdotool` and ffmpeg built with libwebp. It builds the desktop app itself, starts it with its session bus set to `disabled:` and its runtime folder in a scratch folder, and reads no key.
+
+```
+AGENT_TRADER_CLIP_DISPLAY=:95 node desktop/intro/record-clips.mjs            # every scene
+AGENT_TRADER_CLIP_DISPLAY=:95 node desktop/intro/record-clips.mjs signals    # one or more scenes by name
+```
+
 ## Keys
 
 The adapter reads eToro keys from Windows Credential Manager under the service `agent-trader`. Each eToro key has a public key, sent as `x-api-key`, and a private key, sent as `x-user-key`. The Demo Read pair is stored as `etoro-demo-read-api-key` and `etoro-demo-read-user-key`; the Demo Write pair as `etoro-demo-write-api-key` and `etoro-demo-write-user-key`. Every read uses the Read pair and every order uses the Write pair. A Write private key equal to the Read private key is refused.

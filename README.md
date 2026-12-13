@@ -4,6 +4,8 @@
 
 A multi-agent trader for eToro with a Windows desktop app. It trades eToro's Demo account unless it is started as a Real engine, which sends no order until it is also started armed. AI analysts write each session's plan in a window before London and New York open, a buy goes out only when the plan allows it and the chart and the risk gates agree, and every order is saved to a journal before it is sent and sent at most once.
 
+https://github.com/user-attachments/assets/c5d37253-f041-4afb-96ed-e48ba0e8bc19
+
 The clips below come from the desktop app running on recorded eToro answers, not a live account.
 
 ## Add it to your computer
@@ -113,7 +115,7 @@ See [platform checks](docs/platform-checks.md) before running `npm run platform`
 
 `desktop/` holds the Electron app: `desktop/src/main.ts` opens the window, `desktop/src/panel/` draws the screens, and `desktop/test/desktop.e2e.test.ts` drives every screen on recorded answers. `src/` holds the engine: `src/broker/adapters/etoro/` the eToro adapter, `src/risk/` the risk engine, `src/planner/` the planner, `src/jev/` the fast screen, `src/loop/` the trading loop and `src/watchdog/` the watchdog. `config/` holds the risk, planner, LLM and schedule files.
 
-The detailed rules for the engine, the desktop app, the keys and the command-line tools are in [docs/operator-reference.md](docs/operator-reference.md). `node desktop/intro/record-clips.mjs` records the clips above on a display you start, with `AGENT_TRADER_CLIP_DISPLAY` set to it, and `node desktop/intro/render.ts` makes the intro video.
+The detailed rules for the engine, the desktop app, the keys and the command-line tools are in [docs/operator-reference.md](docs/operator-reference.md). `AGENT_TRADER_CLIP_DISPLAY=<display> node desktop/intro/record-clips.mjs` records the clips above on a Linux X11 display that is already running, with `xdotool` and ffmpeg built with libwebp. The intro video and the banner come from `node desktop/intro/capture-screens.ts`, then `node desktop/intro/render.ts`; the operator reference says how.
 
 ## Not clipped
 
