@@ -1,7 +1,7 @@
 // Builds and updates the history index on its own thread and connections, so the engine thread,
 // which takes HALT, never runs that work, and a fault in it only ends history search.
 import { DatabaseSync } from "node:sqlite";
-import { setImmediate } from "node:timers/promises";
+import { setTimeout } from "node:timers/promises";
 import { parentPort, workerData } from "node:worker_threads";
 import { historyIndex } from "../../src/history-index.ts";
 
@@ -30,8 +30,9 @@ async function run() {
     seen = asked;
     const queue = stores.slice();
     while (queue.length) {
-      // Between steps a stop request gets in.
-      await setImmediate();
+      // A trading write waiting for a store's write lock only retries every few milliseconds, so the
+      // pause lets it in between two steps. It also lets a stop request in.
+      await setTimeout(5);
       if (stopped) return end();
       const next = queue.shift()!;
       if (next.index.step()) queue.push(next);
