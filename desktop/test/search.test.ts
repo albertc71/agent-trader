@@ -645,7 +645,7 @@ test("More does not settle a shortened list when the index goes between its read
   assert.equal(answer.reading, true);
 });
 
-// Review — search-sidecars-block-feed-purge. The README's purge keeps the engine's own state.
+// Review — search-sidecars-block-feed-purge. The purge in docs/operator-reference.md keeps the engine's own state.
 test("A licensed-feed purge after search has indexed keeps the stores and still refuses an unknown file", async t => {
   const data = generated(t, 0x539, 4);
   await data.search.ready();
