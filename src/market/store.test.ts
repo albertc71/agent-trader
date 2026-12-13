@@ -415,6 +415,20 @@ test('Spec replay: an older page of bars holds only bars that began before the p
   } finally { cleanup(); }
 });
 
+test('a read of the newest bars reaches kept bars only by their dates, however many are kept', (t) => {
+  const store = openMarketStore(':memory:');
+  t.after(() => store.close());
+  // The plan SQLite makes for the statement candles() really runs: timing it would be flaky on a busy computer.
+  const prepare = store.db.prepare.bind(store.db);
+  let read = '';
+  store.db.prepare = sql => { if (sql.includes('FROM candles')) read = sql; return prepare(sql); };
+  store.candles(1001, 'FiveMinutes', '2026-12-04T17:00:00.000Z', 40);
+  const steps = prepare(`EXPLAIN QUERY PLAN ${read}`).all(...Array<number>(read.split('?').length - 1).fill(1)) as { detail: string }[];
+  const reached = steps.map(step => step.detail).filter(detail => /USING .*(candles_by_read|autoindex_candles)/.test(detail));
+  assert.equal(reached.length, 3, JSON.stringify(steps));
+  for (const detail of reached) assert.match(detail, /from_date[<=]/);
+});
+
 test('Spec replay: a file from before the write counter keeps its reads, and its old snapshots see them and nothing written later', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-store-'));
   const file = join(dir, 'market.sqlite');
