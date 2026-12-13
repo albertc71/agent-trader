@@ -1,13 +1,11 @@
 // A display of the tests' own for the desktop app's windows on Linux.
 //
-// Xvfb runs under bubblewrap with a new, empty folder mounted as its /tmp, so the socket file it makes,
-// replaces and removes stays in that folder and never lands in the shared /tmp/.X11-unix that holds the
-// desktop's own X0 and X1. Clients reach it through its abstract socket, which Linux keeps per network
-// namespace rather than in a folder, so it takes a number no X server on this computer names.
+// Xvfb listens only on its abstract socket, which Linux keeps per network namespace rather than as a file,
+// and which X clients try first. It makes, replaces and removes no file in the shared /tmp/.X11-unix that
+// holds the desktop's own X0 and X1, and it takes a number no X server on this computer names. Needing no
+// mount namespace, it also runs inside the platform check's sandbox, which has no bubblewrap to nest.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 // xvfb-run -a counts up from 99 by lock files alone: on one of our numbers its server would fail to start,
 // and it would then run its command on our display.
@@ -45,12 +43,11 @@ function readings(): Readings {
 export async function privateDisplay(): Promise<PrivateDisplay> {
   for (let attempt = 1; ; attempt++) {
     const number = freeDisplay(readings());
-    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-x-"));
     // -displayfd writes the number once the server accepts clients; it also turns off the lock file.
-    // --die-with-parent ends Xvfb when this process ends, however it ends, and when stop ends bwrap.
-    const server = spawn("bwrap", [
-      "--dev-bind", "/", "/", "--bind", folder, "/tmp", "--die-with-parent", "--",
-      "Xvfb", `:${number}`, "-displayfd", "3", "-nolisten", "tcp", "-screen", "0", SCREEN,
+    // On Linux, X's "unix" transport is the socket file and "local" the abstract socket, which stays on.
+    // Xvfb stays in this process's group, so the Ctrl+C that ends a run ends it too.
+    const server = spawn("Xvfb", [
+      `:${number}`, "-displayfd", "3", "-nolisten", "tcp", "-nolisten", "unix", "-screen", "0", SCREEN,
     ], { stdio: ["ignore", "ignore", "pipe", "pipe"] });
     const closed = new Promise<void>((resolve) => server.once("close", () => resolve()));
     let errors = "";
@@ -62,18 +59,14 @@ export async function privateDisplay(): Promise<PrivateDisplay> {
         written += chunk;
         if (written.endsWith("\n")) resolve("ready");
       });
-      server.once("error", (error) => reject(new Error("A private X display on Linux needs bwrap (bubblewrap) and Xvfb", { cause: error })));
+      server.once("error", (error) => reject(new Error("A private X display on Linux needs Xvfb", { cause: error })));
       timer = setTimeout(() => resolve("slow"), 30_000);
       void closed.then(() => resolve("closed"));
-    }).finally(() => clearTimeout(timer)).catch((error) => {
-      fs.rmSync(folder, { recursive: true, force: true });
-      throw error;
-    });
+    }).finally(() => clearTimeout(timer));
     let stopping: Promise<void> | undefined;
     const stop = () => stopping ??= (async () => {
       server.kill();
       await closed;
-      fs.rmSync(folder, { recursive: true, force: true });
     })();
     if (outcome === "ready") {
       const env: NodeJS.ProcessEnv = { ...process.env, DISPLAY: `:${number}`, XDG_SESSION_TYPE: "x11" };
