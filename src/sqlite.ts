@@ -34,8 +34,9 @@ export function cacheStatements(db: DatabaseSync): void {
   }
   function guard(statement: StatementSync): StatementSync {
     for (const method of ['run', 'get', 'all'] as const) {
-      const call = statement[method].bind(statement) as (...args: unknown[]) => unknown;
-      statement[method] = ((...args: unknown[]) => guarded(() => call(...args))) as never;
+      // The prototype's method is looked up at each call, so a cached statement behaves as an uncached one.
+      const call = () => Object.getPrototypeOf(statement)[method] as (...args: unknown[]) => unknown;
+      statement[method] = ((...args: unknown[]) => guarded(() => call().apply(statement, args))) as never;
     }
     return statement;
   }
