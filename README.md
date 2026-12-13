@@ -87,7 +87,7 @@ npm run desktop           # the desktop app
 
 ## Engines
 
-`npm run desktop -- --env real` opens a Real app beside the Demo one, with its own window profile, data folder, configs and dashboard on `127.0.0.1:3001`. Its footer reads "Real, orders held" until it is started with `--arm-real-orders`. Its first 10 orders wait for your approval on that dashboard. Not clipped.
+`npm run desktop -- --env real` opens a Real app beside the Demo one, with its own window profile, data folder, configs and dashboard on `127.0.0.1:3001`. Its footer reads "Real, orders held" until it is started with `--arm-real-orders`. Its first 10 orders wait for your approval on that dashboard. Not clipped: the clips use recorded answers for the Demo account only, and none are recorded for the Real app.
 
 ## Keys and commands
 
