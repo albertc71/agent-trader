@@ -60,7 +60,7 @@ export interface ChartScreenSummary {
 
 export type BuyCandidateDecision =
   | { propose: false; reason: string }
-  | { propose: true; proposal: Proposal; conviction: number; entryCondition: EntryCondition };
+  | { propose: true; proposal: Proposal; conviction: number; entryCondition: EntryCondition; strategyId: string | null };
 
 export function evaluateBuyCandidate(params: {
   stock: WatchedStock;
@@ -73,8 +73,14 @@ export function evaluateBuyCandidate(params: {
   riskConfig: RiskConfig;
   now: Date;
   maxOrderCents?: number | null;
+  // An approved strategy, at a ladder stage that trades this account, whose entry rule holds for the
+  // stock now. Its code signal stands in for the code check of the plan's named chart condition; the
+  // plan must still rate the stock a buy and name an entry for Jev to screen, and the Jev screen, the
+  // news block and every risk gate still apply.
+  registryStrategyId?: string | null;
 }): BuyCandidateDecision {
   const { stock, plan, snapshot, chartScreen, news, account, stockInputs, riskConfig, now, maxOrderCents } = params;
+  const registryStrategyId = params.registryStrategyId ?? null;
   const today = londonDate(now);
 
   if (!plan || plan.date !== today || plan.market !== (stock.market === 'UK' ? 'uk' : 'us')) {
@@ -95,7 +101,7 @@ export function evaluateBuyCandidate(params: {
     return { propose: false, reason: 'Plan conviction is not positive' };
   }
 
-  if (!evaluateChartCondition(planned.entryCondition, snapshot)) {
+  if (registryStrategyId === null && !evaluateChartCondition(planned.entryCondition, snapshot)) {
     return { propose: false, reason: `Chart condition ${planned.entryCondition} is not met` };
   }
 
@@ -138,6 +144,7 @@ export function evaluateBuyCandidate(params: {
     propose: true,
     conviction: planned.conviction,
     entryCondition: planned.entryCondition,
+    strategyId: registryStrategyId,
     proposal: {
       side: 'buy',
       symbol: stock.symbol,

@@ -20,6 +20,8 @@ import { readProvenance } from '../provenance.ts';
 import { createJevClient, createJevScreener } from '../jev/client.ts';
 import type { JevScreener } from '../jev/client.ts';
 import { openJevStore } from '../jev/store.ts';
+import { credentialKeys } from '../lab/registry.ts';
+import { readLiveStrategies } from '../lab/live.ts';
 import { createTradingService } from './service.ts';
 import { openLoopStore } from './store.ts';
 import { openMarketStore } from '../market/store.ts';
@@ -61,6 +63,10 @@ export interface RuntimeOptions {
   llmConfigPath: string;
   // When buys are decided: config/schedule.json for Demo and config/schedule-real.json for Real when not given.
   scheduleConfigPath?: string;
+  // The operator-signed registry and the promotion ladder the loop reads for approved strategies; the
+  // lab's own defaults, relative to the folder the engine is started from, when not given.
+  registryPath?: string;
+  ladderPath?: string;
   maxOrderCents?: number | null;
   // A recorded-answers file (as scripts/start.ts --fixtures takes): no keys are read and nothing is sent.
   fixturesPath?: string;
@@ -133,7 +139,7 @@ export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixt
 }
 
 export async function createRuntime(options: RuntimeOptions) {
-  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath, maxOrderCents = null, fixturesPath, log = console.log,
+  const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath, registryPath, ladderPath, maxOrderCents = null, fixturesPath, log = console.log,
     environment = 'demo', machineLockPort = REAL_LOCK_PORT, armRealOrders = false } = options;
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
@@ -328,6 +334,10 @@ export async function createRuntime(options: RuntimeOptions) {
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
         real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders } : null,
+        // A recorded run reads no key, so it reads no registry and no strategy trades in it.
+        approvedStrategies: fixturesPath ? undefined : () => readLiveStrategies(
+          { registry: registryPath ?? join('registry', 'approved.json'), ladder: ladderPath ?? join('registry', 'ladder.json') },
+          () => credentialKeys(Entry).publicKeyPem(), environment),
       });
     } catch (error) {
       closeStores();

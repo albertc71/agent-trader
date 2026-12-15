@@ -202,3 +202,28 @@ test('Formal verification (bounded, all 5 ratings x 4 entryConditions x 2 chartS
   }
   assert.equal(cases, 240);
 });
+
+// Intent: the approved task "let the trading loop run approved strategies": an approved strategy's code
+// signal stands in for the plan's named chart condition, and nothing else is loosened - the plan must
+// still rate the stock a buy, and the Jev screen and news block still hold.
+test('Registry strategy: its signal replaces only the code check of the plan\'s chart condition; rating, entry, Jev and news still decide', () => {
+  const now = new Date('2026-12-07T15:00:00.000Z');
+  const jev = { screenedAt: '2026-12-07T14:58:00.000Z', entryMatch: 0.9, invalidated: 0.1 };
+  const base = { stock: { symbol: 'AAPL', market: 'US' as const, cik: 320193 }, snapshot: makeSnapshot({ priorHigh: 'below prior-day high' }), chartScreen: jev, news: [], account, stockInputs, riskConfig, now };
+  const failing = evaluateBuyCandidate({ ...base, plan: makePlan('breakout_above_prior_high') });
+  assert.deepEqual(failing, { propose: false, reason: 'Chart condition breakout_above_prior_high is not met' });
+
+  const decision = evaluateBuyCandidate({ ...base, plan: makePlan('breakout_above_prior_high'), registryStrategyId: 'breakout-20@1' });
+  assert.equal(decision.propose, true);
+  if (decision.propose) assert.equal(decision.strategyId, 'breakout-20@1');
+  // The plan must still name an entry for Jev to screen.
+  assert.deepEqual(evaluateBuyCandidate({ ...base, plan: makePlan('none'), registryStrategyId: 'breakout-20@1' }), { propose: false, reason: 'Plan entryCondition is none' });
+
+  assert.deepEqual(evaluateBuyCandidate({ ...base, plan: makePlan('pullback_to_20_avg', 'Hold'), registryStrategyId: 'breakout-20@1' }), { propose: false, reason: 'Plan rating is Hold' });
+  assert.deepEqual(evaluateBuyCandidate({ ...base, plan: makePlan('pullback_to_20_avg'), chartScreen: null, registryStrategyId: 'breakout-20@1' }), { propose: false, reason: 'No fresh Jev chart screen' });
+  assert.deepEqual(evaluateBuyCandidate({ ...base, plan: makePlan('pullback_to_20_avg'), chartScreen: { ...jev, entryMatch: 0.5 }, registryStrategyId: 'breakout-20@1' }),
+    { propose: false, reason: `Jev entry_match 0.50 < ${riskConfig.entryMatchMin}` });
+  assert.deepEqual(evaluateBuyCandidate({ ...base, plan: null, registryStrategyId: 'breakout-20@1' }), { propose: false, reason: 'No session plan for today' });
+  const withNews = evaluateBuyCandidate({ ...base, plan: makePlan('pullback_to_20_avg'), news: [{ at: '2026-12-07T14:50:00.000Z', contradicts: 0.75, promotional: 0.1 }], registryStrategyId: 'breakout-20@1' });
+  assert.deepEqual(withNews, { propose: false, reason: 'Blocked by recent contradicting or promotional news' });
+});

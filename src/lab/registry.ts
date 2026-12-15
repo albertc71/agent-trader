@@ -2,8 +2,8 @@
 // gates it passed. The whole list is signed with the operator's Ed25519 key, kept in the system's
 // key store beside this app's other keys and never in the repository. The signature shows
 // only that whoever holds that key signed this exact list: any later change to an entry, the order
-// or the length is refused when the registry is read. The trading loop does not read the registry
-// yet, so an approval does not let or stop a strategy trading.
+// or the length is refused when the registry is read. The trading loop reads it (src/lab/live.ts), and an
+// approved strategy trades only at a ladder stage that trades the engine's account.
 
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';

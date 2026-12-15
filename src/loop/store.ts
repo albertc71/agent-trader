@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS loop_events (
 
 export type LoopEventKind =
   | 'planner' | 'error' | 'early-exit' | 'jev-news' | 'jev-chart' | 'blocked' | 'approval' | 'order'
-  | 'decision-waits' | 'flatten' | 'ai-paused' | 'ai-resumed' | 'decision' | 'proposal' | 'kill-switch' | 'dashboard-refused';
+  | 'decision-waits' | 'flatten' | 'ai-paused' | 'ai-resumed' | 'decision' | 'proposal' | 'kill-switch' | 'dashboard-refused' | 'registry';
 
 export interface LoopEvent {
   seq: number;

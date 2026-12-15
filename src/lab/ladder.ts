@@ -3,8 +3,9 @@
 // same Ed25519 key that signs registry/approved.json, one stage at a time, and only with the parity
 // evidence the rules ask for. The weekly drift check runs unattended and can only lower a stage. Each
 // event carries the SHA-256 of the one before it, so an edited, removed or reordered event is refused
-// when the ladder is read. The trading loop does not read the ladder yet, so no stage lets or stops a
-// strategy trading, and a pilot promotion does not get past the Real route's own switch and caps.
+// when the ladder is read. The trading loop reads the ladder (src/lab/live.ts): a Demo engine trades a
+// strategy from paper, a Real engine from pilot, and a demotion stops it at the next check. A pilot
+// promotion does not get past the Real route's own switch and caps.
 
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';

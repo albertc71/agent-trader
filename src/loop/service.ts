@@ -54,9 +54,14 @@ import { closedBarRead, decisionBarEnd, decisionGate, scheduleCron } from './dec
 import { checkSchedule, DECISION_WINDOW_MS, decisionAhead } from '../schedule/config.ts';
 import type { DecisionSchedule, ScheduleReview } from '../schedule/config.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
+import { entrySignalNow } from '../lab/live.ts';
+import type { LiveStrategies } from '../lab/live.ts';
 import type { RealLimits } from '../real/config.ts';
 import { boundApproval, createRealGuard } from '../real/guard.ts';
 import type { Approval, CostRecord, RealStore } from '../real/store.ts';
+
+// Enough daily bars for the longest warm-up a template takes (a 400-bar trend EMA) plus the ATR.
+const REGISTRY_DAILY_BARS = 500;
 
 export interface TradingServiceOptions {
   broker: BrokerAdapter;
@@ -96,6 +101,10 @@ export interface TradingServiceOptions {
   // A Real engine's own limits and record. Without them the engine trades as Demo does, on the whole account.
   // ordersArmed is whether this engine may write orders at all; unarmed, every buy and close is held.
   real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean } | null;
+  // The approved strategies that may trade this engine's account, read from the signed registry and the
+  // ladder at each check so a demotion stops one at once. Without it no strategy trades and the plan's
+  // own chart condition decides, as before.
+  approvedStrategies?: () => LiveStrategies;
 }
 
 export interface RealDashboard {
@@ -342,6 +351,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
   let startedAt: string | null = null;
   let lastTickAt: string | null = null;
+  let lastRegistryProblem: string | null = null;
   let lastReconcileAt: string | null = null;
   let lastError: string | null = null;
   let running = false;
@@ -911,6 +921,7 @@ export function createTradingService(options: TradingServiceOptions) {
   async function screenChartsWithJev(
     plans: { uk: SessionPlan | null; us: SessionPlan | null },
     snapshotsBySymbol: Map<string, Snapshot>,
+    registrySignals: ReadonlyMap<string, string>,
   ) {
     if (!jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
     const now = nowDate();
@@ -921,7 +932,7 @@ export function createTradingService(options: TradingServiceOptions) {
       if (!planned || !riskConfig.buyRatings.includes(planned.rating) || planned.entryCondition === 'none') continue;
       const snapshot = snapshotsBySymbol.get(stock.symbol);
       if (!snapshot?.buckets || snapshot.session !== 'open') continue;
-      if (!evaluateChartCondition(planned.entryCondition, snapshot)) continue;
+      if (!registrySignals.has(stock.symbol) && !evaluateChartCondition(planned.entryCondition, snapshot)) continue;
 
       const existing = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
       if (existing) continue;
@@ -1489,7 +1500,26 @@ export function createTradingService(options: TradingServiceOptions) {
           if (instrumentId !== null && riskEngine.buyBrakeHold(symbol, broker.key(instrumentId), since => journal.tradeHistory(since)) !== null) continue;
           screened.set(symbol, due.snapshot);
         }
-        if (!pausedFor && !feedBlocked) await screenChartsWithJev(plans, screened);
+        // The approved strategies that may trade this account, read fresh each check so a demotion or a
+        // registry that stops verifying takes effect at once, and each stock's first one whose entry rule
+        // holds at its last finished daily bar. A signal stands in for the code check of the plan's named
+        // chart condition and tags the order, so the fill is the evidence the ladder's parity replay reads.
+        const approved = options.approvedStrategies?.() ?? { strategies: [], problem: null };
+        if (approved.problem !== lastRegistryProblem) {
+          lastRegistryProblem = approved.problem;
+          if (approved.problem !== null) loopStore.logEvent(at, 'registry', null, 'No approved strategy trades: the registry or ladder could not be trusted', approved.problem);
+        }
+        const registrySignals = new Map<string, string>();
+        if (approved.strategies.length > 0) {
+          for (const stock of stocks) {
+            const instrumentId = decided.get(stock.symbol)?.snapshot.instrumentId ?? null;
+            if (instrumentId === null) continue;
+            const bars = marketStore.candles(instrumentId, 'OneDay', at, REGISTRY_DAILY_BARS).map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }));
+            const hit = approved.strategies.find(({ entry }) => entrySignalNow(entry, stock.market, bars, at.slice(0, 10)));
+            if (hit) registrySignals.set(stock.symbol, hit.entry.strategyId);
+          }
+        }
+        if (!pausedFor && !feedBlocked) await screenChartsWithJev(plans, screened, registrySignals);
         if (valuationComplete && feedBlocked && !pausedFor && planEntries.us) {
           await placeFeedBuys(now, account, planEntries.us.plan, planEntries.us.seq);
         }
@@ -1521,6 +1551,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
             const storedRate = marketStore.latestRate(instrumentId, at);
             const elig = eligibilityBySymbol.get(stock.symbol);
+            const registryStrategyId = registrySignals.get(stock.symbol) ?? null;
             const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
             const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
 
@@ -1534,9 +1565,9 @@ export function createTradingService(options: TradingServiceOptions) {
               eligibility: elig && elig.instrument !== null
                 ? { instrument: elig.instrument, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
                 : null,
-              chartCondition: plan?.stocks[stock.symbol]
+              chartCondition: registryStrategyId !== null || (plan?.stocks[stock.symbol]
                 ? evaluateChartCondition(plan.stocks[stock.symbol].entryCondition, snapshot)
-                : false,
+                : false),
               entryMatch: chartScreen?.entryMatch ?? null,
               invalidated: chartScreen?.invalidated ?? null,
               chartScreenedAt: chartScreen?.screenedAt ?? null,
@@ -1554,6 +1585,7 @@ export function createTradingService(options: TradingServiceOptions) {
               riskConfig,
               now,
               maxOrderCents,
+              registryStrategyId,
             });
 
             if (!decision.propose) continue;
@@ -1562,7 +1594,7 @@ export function createTradingService(options: TradingServiceOptions) {
               at,
               'proposal',
               stock.symbol,
-              `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${decision.entryCondition}, conv=${decision.conviction.toFixed(2)})`,
+              `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${decision.strategyId ?? decision.entryCondition}, conv=${decision.conviction.toFixed(2)})`,
             );
 
             try {
@@ -1601,7 +1633,7 @@ export function createTradingService(options: TradingServiceOptions) {
               checkRejections();
               if (placed.intent) {
                 journal.recordAttribution(placed.intent.id, {
-                  strategyId: plan ? `plan:${plan.mode}` : null,
+                  strategyId: decision.strategyId ?? (plan ? `plan:${plan.mode}` : null),
                   planSeq: stock.market === 'UK' ? planSeqs.uk : planSeqs.us,
                   entryCondition: decision.entryCondition,
                   conviction: decision.conviction,
