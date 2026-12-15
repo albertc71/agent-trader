@@ -31,7 +31,7 @@ npm run desktop           # the desktop app
 ## Safety
 
 - **Demo by default.** An engine trades the account it starts with and never another. Without `--env real` it is the Demo engine, and its transport refuses every route outside the Demo account's list in `src/broker/adapters/etoro/routes.ts`, Real-money routes included.
-- **Real orders held until armed.** A Real engine reads its account but sends no order unless it is started with `--arm-real-orders`.
+- **Real orders held until armed.** A Real engine reads its account but sends no order unless it is started with `--arm-real-orders`. Do not arm one yet: the code does not meet the live-trading rules in `VISION.md`, as [Real engine](docs/operator-reference.md#real-engine) explains.
 - **Keys stay on your computer.** The engines read eToro keys from the system's key store alone: Windows Credential Manager, or on Linux the desktop session's Secret Service keyring. The Finnhub, TypeSafe and Anthropic keys come from that store too, unless `FINNHUB_API_KEY`, `TYPESAFE_API_KEY` or `ANTHROPIC_API_KEY` is set for a run.
 - **Not financial advice.** This is experimental software, provided as is under the MIT licence, with no warranty. Nothing it shows or does is a recommendation to buy or sell anything.
 
@@ -87,7 +87,7 @@ npm run desktop           # the desktop app
 
 ## Engines
 
-`npm run desktop -- --env real` opens a Real app beside the Demo one, with its own window profile, data folder, configs and dashboard on `127.0.0.1:3001`. Its footer reads "Real, orders held" until it is started with `--arm-real-orders`. Its first 10 orders wait for your approval on that dashboard. Not clipped: the clips use recorded answers for the Demo account only, and none are recorded for the Real app.
+`npm run desktop -- --env real` opens a Real app beside the Demo one, with its own window profile, data folder, configs and dashboard on `127.0.0.1:3001`. Its footer reads "Real, orders held" until it is started with `--arm-real-orders`. Its first 10 orders wait for your approval on that dashboard. Do not arm it yet; [Real engine](docs/operator-reference.md#real-engine) says why. Not clipped: the clips use recorded answers for the Demo account only, and none are recorded for the Real app.
 
 ## Keys and commands
 
