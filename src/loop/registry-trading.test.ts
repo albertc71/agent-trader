@@ -7,8 +7,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createContext, runInContext } from 'node:vm';
 import type { BrokerAdapter } from '../broker/adapter.ts';
 import { ETORO_VENUE, etoroVenue } from '../broker/adapters/etoro/venue.ts';
+import { createDashboardServer } from './dashboard.ts';
 import { createJevScreener } from '../jev/client.ts';
 import { openJevStore } from '../jev/store.ts';
 import { backtest } from '../lab/backtest.ts';
@@ -290,6 +292,7 @@ test('Registry trading, Real: an approval asked for a strategy\'s buy sends that
     assert.equal(now.some(a => a.id === asked.id), false);
     assert.equal(now.length, 1);
     assert.match(now[0].decision!, new RegExp(`via breakout-20@1#${'e'.repeat(64)}$`));
+    assert.match(await approvalsDrawn(t, d.service.getState()), /Buy on signal <span class="mono">breakout-20@1#eeeeeeeeeeee<\/span>/);
   });
 
   // The strategy is gone while the plan's own condition holds: a plan-only buy is another decision.
@@ -303,6 +306,7 @@ test('Registry trading, Real: an approval asked for a strategy\'s buy sends that
     assert.equal(now.some(a => a.id === asked.id), false);
     assert.equal(now.length, 1);
     assert.doesNotMatch(now[0].decision!, / via /);
+    assert.match(await approvalsDrawn(t, d.service.getState()), /Buy on the plan alone/);
   });
 });
 
@@ -321,6 +325,9 @@ test('Registry trading, Real, scheduled: a resumed approval sends only its own s
       assert.equal(waiting(d).length, 1, 'the fire asked for one approval');
       const [request] = waiting(d);
       assert.match(request.decision!, new RegExp(`via ${NAMED}$`));
+      // The approval row says which strategy and trial it was asked for, so two trials' requests differ.
+      const drawn = await approvalsDrawn(t, d.service.getState());
+      assert.match(drawn, /Buy on signal <span class="mono">breakout-20@1#aaaaaaaaaaaa<\/span>/);
       assert.deepEqual(d.service.decideApproval(request.id, request.token!, true, 'dashboard'), { ok: true });
       if (replacement) d.setApproved(replacement);
       d.setNow('2026-12-07T16:05:40.000Z');
@@ -336,3 +343,21 @@ test('Registry trading, Real, scheduled: a resumed approval sends only its own s
   const planOnly = await resumeWith(() => ({ strategies: [], problem: null }));
   assert.equal(planOnly.opens, 0);
 });
+
+// The page's own script, run on a stand-in document, draws the approvals a Real engine is waiting on.
+async function approvalsDrawn(t: { after(fn: () => void): void }, state: unknown): Promise<string> {
+  const dashboard = createDashboardServer({ getState: () => ({}) } as never, { environment: 'real' });
+  const { port } = await dashboard.listen(0);
+  t.after(() => dashboard.close());
+  const page = await fetch(`http://127.0.0.1:${port}/`).then(res => res.text());
+  const script = /<script>([\s\S]*?)<\/script>/.exec(page)![1];
+  const elements = new Map<string, Record<string, unknown>>();
+  const element = (id: string): Record<string, unknown> => {
+    if (!elements.has(id)) elements.set(id, new Proxy({ innerHTML: '', textContent: '' } as Record<string, unknown>, { get: (target, key) => key in target ? target[key as string] : () => ({}) }));
+    return elements.get(id)!;
+  };
+  const context = createContext({ document: { getElementById: element, querySelectorAll: () => [], addEventListener() {} }, fetch: async () => ({ ok: false }), setInterval() {}, setTimeout() {}, window: {}, location: { search: '' }, console });
+  runInContext(`${script}\nglobalThis.draw = render;`, context);
+  (context as { draw(state: unknown): void }).draw(state);
+  return String(element('approvals-container').innerHTML);
+}
