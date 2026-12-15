@@ -18,7 +18,7 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 
 ## Live orders come only from what the operator signed, approved or typed
 
-- Every live buy the loop sends by itself comes from one of two sources: a strategy the operator has signed, such as a lab result signed into the registry, whose fixed rules decide the buy with no session plan needed, or a Codex session plan the operator approved for that session, which decides only within the limits it names.
+- Every live buy the loop sends by itself comes from one of two sources: a strategy the operator has signed, such as a lab result signed into the registry, whose fixed rules decide the buy with no session plan needed, or a Codex session plan the operator approved for that session, which only sets the limits code decides within.
 - A live order the operator types into the desktop app is the operator's own decision, under the same checks, caps and journal as any other order.
 - No model output places or closes a live order without the operator's review or signature. Anthropic's consumer terms bar relying on Claude to buy or sell securities, so a Real engine's planner refuses Claude routes, reviewed or not. OpenAI's usage policies allow a financial action only with human review, so a Codex plan the operator has reviewed and approved may set a live session's limits.
 - Inside either source, code decides each buy: the chart condition must hold in code, and the risk checks run in their fixed order.
@@ -67,7 +67,7 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 - Broker keys and tokens are read from the system's key store (Windows Credential Manager, or the Secret Service keyring on Linux), and an environment variable never replaces a stored key. The program never stores a broker password.
 - Each broker sign-in is the operator's own. The operator signs in personally when the broker asks for it, and the program never automates the sign-in, its password or its two-factor step. IB Gateway asks for a two-factor sign-in each week.
 - Reconnecting after IB Gateway's daily restart, or renewing a session the operator opened, such as refreshing a Saxo token, is not automating a sign-in.
-- No broker value reaches a model: not market data, and not account, position, order or execution figures. The one exception, until the licensed feed switch, is that on the eToro Demo engine the planner and Jev, the news and chart screening model, still read snapshots built from eToro's bars and quotes. A Real engine sends no eToro value to a model without eToro's written permission.
+- No broker value reaches a model: not market data, and not account, position, order or execution figures. The one exception, until the licensed feed switch, is eToro's data: on the eToro Demo engine the planner and Jev, the news and chart screening model, still read snapshots built from eToro's bars and quotes, and a Real engine may do the same only once eToro gives written permission.
 - Before a broker's market data feeds the loop, the operator confirms that the broker permits automated use of that feed for this account, and that any written permission the data supplier or exchange requires for automated use is in place. Permission to use data in code is separate from clearance to send it to a model, and neither is permission to trade.
 - Licensed market data is not sent to a model until written, dataset-specific clearance is recorded for that deployment.
 - A read-only probe sends no order.
@@ -90,9 +90,9 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 - It is not a place to test other people's ideas; the lab tests only the templates the repository holds.
 - It is not a simulated broker for people without a broker account.
 - It is multi-broker only under the multi-broker rule above.
-- It sends data only to the brokers, the market and filing sources, and the model providers the operator configured. No broker value goes to a model, apart from the eToro Demo exception above.
+- It sends data only to the brokers, the market and filing sources, and the model providers the operator configured. No broker value goes to a model, apart from the eToro exception above.
 
-A change aligns when it adds a gate that can only block or shrink an order, makes an order easier to recover from the journal, narrows what leaves the computer, or makes the loop trade only signed lab results, signed strategies and approved Codex session plans.
+A change aligns when it adds a gate that can only block or shrink an order, makes an order easier to recover from the journal, narrows what leaves the computer, or makes the loop trade live only on signed lab results, signed strategies and approved Codex session plans.
 
 A change should be resisted when it:
 
@@ -102,7 +102,7 @@ A change should be resisted when it:
 - lets an exit wait on a buy signal or a plan, or lets an order pass HALT or the kill switch;
 - lets a clean week on one broker waive another broker's first ten approvals, turns a Real engine on without arming, or lets a waived approval exceed the Real caps;
 - stores a broker password or automates a broker sign-in;
-- sends any broker value to a model beyond the eToro Demo exception;
+- sends any broker value to a model beyond the eToro exception, or eToro values from a Real engine without eToro's written permission;
 - lets an order of unknown outcome be sent again;
 - runs the loop when the operator did not start it, or relaxes the churn brakes on Demo;
 - adds a broker outside the multi-broker rule, or makes Webull UK a live broker.
