@@ -38,9 +38,11 @@ function run(sequence: readonly Event[]) {
   let ledger = asLotLedger(lots);
   const pending: IbExecution[] = [];
   const standIn = createGatewayStandIn({ contracts: [AAPL] });
+  let nowMs = 1_700_000_000_000;
+  const clock = { now: () => nowMs, sleep: async (ms: number) => { nowMs += ms; } };
   let session = createPaperSession(ACCOUNT);
   const wire = () => { standIn.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts)); standIn.gateway.onDisconnect(() => session.onDisconnect()); };
-  const makeBroker = () => createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger, clientId: 3, baseCurrency: 'USD', protection: 'verified' });
+  const makeBroker = () => createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock });
   wire();
   let broker = makeBroker();
   const violations: string[] = [];

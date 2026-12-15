@@ -1,7 +1,7 @@
 import { NotSentError } from '../../errors.ts';
 import { executionIdentity, sameEconomics } from './execution-reconciliation.ts';
 import { toRecorded } from './own-orders.ts';
-import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPriceIncrement, IbQuote, IbSide, IbWhatIf } from './gateway.ts';
+import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbHistoricalBar, IbHistoricalRequest, IbOrder, IbOrderStatus, IbPriceIncrement, IbQuote, IbSide, IbWhatIf } from './gateway.ts';
 
 // Marks a Gateway that answers from a script and opens no socket. Only such a gateway may be given
 // simulated writes or the verified-protection setting: a real connection stays read-only until a paper
@@ -21,6 +21,9 @@ export function createGatewayStandIn(script: {
   positions?: Awaited<ReturnType<IbGateway['positions']>>;
   // Marks by contract id, as a market-data snapshot would give them; a contract with none answers empty.
   quotes?: Record<number, IbQuote>;
+  // Historical bars keyed by `${conId}:${barSizeSetting}`, `${symbol}:${barSizeSetting}`, or `${conId}`.
+  bars?: Record<string, IbHistoricalBar[]>;
+  historical?: (request: IbHistoricalRequest) => IbHistoricalBar[];
   whatIf?: IbWhatIf;
   nextId?: number;
   placeFails?: Error;
@@ -40,6 +43,22 @@ export function createGatewayStandIn(script: {
   const namedRows = (order: { clientId?: number; orderId: number; permId: number }) => [...state.statuses, ...state.completed].filter(item => (!item.completed && item.clientId === order.clientId && item.orderId === order.orderId) || (order.permId > 0 && item.permId === order.permId));
   const isTheOrder = (row: IbOrderStatus, order: { clientId?: number; orderId: number; permId: number; conId: number; account: string; action: IbSide }) =>
     row.permId === order.permId && row.conId === order.conId && row.account === order.account && row.action === order.action && (row.completed || (row.clientId === order.clientId && row.orderId === order.orderId));
+  const matchContracts = (symbol: string): IbContract[] => {
+    const exact = contracts.filter(item => item.symbol === symbol);
+    if (exact.length > 0) return exact.map(item => ({ ...item }));
+    if (symbol.toUpperCase() === 'GBPUSD') {
+      return contracts
+        .filter(item => (item.secType === 'CASH' && item.symbol === 'GBP' && item.currency === 'USD') || item.symbol === 'GBPUSD')
+        .map(item => ({ ...item }));
+    }
+    if (symbol.toUpperCase().endsWith('.L')) {
+      const bare = symbol.slice(0, -2).toUpperCase();
+      return contracts
+        .filter(item => item.symbol.toUpperCase() === bare && (item.exchange === 'LSE' || item.primaryExch === 'LSE' || item.currency === 'GBP'))
+        .map(item => ({ ...item }));
+    }
+    return [];
+  };
   const gateway: IbGateway = {
     async nextOrderId() { const id = state.nextId; state.nextId += 3; return note('nextOrderId', id); },
     async managedAccounts() { return note('managedAccounts', ''); },
@@ -49,19 +68,27 @@ export function createGatewayStandIn(script: {
     async completedOrders() { return note('completedOrders', state.completed.map(item => ({ ...item }))); },
     async executions() { return note('executions', state.executions.map(item => ({ ...item }))); },
     async priceIncrements() { return note('priceIncrements', script.increments ?? [{ lowEdge: 0, increment: 0.01 }]); },
-    async contract(conId) { return note('contract', contracts.find(item => item.conId === conId) ?? null); },
-    async contractBySymbol(symbol) { return note('contractBySymbol', contracts.find(item => item.symbol === symbol) ?? null); },
+    async contract(conId) { const found = contracts.find(item => item.conId === conId); return note('contract', found ? { ...found } : null); },
+    async contractBySymbol(symbol) { const found = matchContracts(symbol); return note('contractBySymbol', found.length === 1 ? found[0] : null); },
+    async searchContracts(symbol) { return note('searchContracts', matchContracts(symbol)); },
     async quote(conId): Promise<IbQuote> { return note('quote', script.quotes?.[conId] ?? { conId, ask: null, bid: null, marketDataType: null, tickType: null, sourceTimeMs: null }); },
+    async historicalData(request): Promise<IbHistoricalBar[]> {
+      if (script.historical) return note('historicalData', script.historical(request).map(bar => ({ ...bar })));
+      const key = `${request.contract.conId}:${request.barSizeSetting}`;
+      const symKey = `${request.contract.symbol}:${request.barSizeSetting}`;
+      const rows = script.bars?.[key] ?? script.bars?.[symKey] ?? script.bars?.[String(request.contract.conId)] ?? [];
+      return note('historicalData', rows.map(bar => ({ ...bar })));
+    },
     async place(contract, orders, expect) {
       if (script.placeFails) { calls.push('place'); throw script.placeFails; }
+      const ended = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'];
       // The lot as the gateway holds it right now: a sale sized to an older reading of it is refused here, at dispatch.
       // Every row that names an order of the lot, by its pair or its permanent id, open or completed, has to agree
       // with what was checked and has to be ended, so one cancelled row cannot hide another that works or filled.
       // Each execution the gateway lists for the lot has to be the one that was validated, and no other, so a
       // different row under the same id, or a new one, is a refusal and never a replacement.
-      if (expect) {
+      if (expect && 'lot' in expect) {
         const stale = (why: string): never => { calls.push('place-refused'); throw new NotSentError(`The lot changed after the sale was sized: ${why}`); };
-        const ended = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive'];
         for (const order of expect.lot.orders) {
           const rows = namedRows(order);
           if (rows.length === 0 || rows.some(row => !isTheOrder(row, order) || row.filled !== order.filled)) stale('an order of the lot reports another identity or fill');
@@ -78,6 +105,23 @@ export function createGatewayStandIn(script: {
         }
         const left = expect.lot.executions.reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
         if (left !== expect.lot.units) stale('the lot holds other units');
+      }
+      if (expect && 'editOrders' in expect) {
+        for (const target of expect.editOrders) {
+          const rows = namedRows({ clientId: target.clientId, orderId: target.orderId, permId: target.permId });
+          if (rows.length === 0 || rows.some(row => row.completed || !isTheOrder(row, target) || ended.includes(row.status))) {
+            calls.push('place-refused');
+            throw new NotSentError('The protective order changed before it was modified');
+          }
+        }
+        for (const next of orders) {
+          for (const row of state.statuses) {
+            if (row.orderId === next.orderId && !row.completed) {
+              if (next.lmtPrice !== undefined) row.lmtPrice = next.lmtPrice;
+              if (next.auxPrice !== undefined) row.auxPrice = next.auxPrice;
+            }
+          }
+        }
       }
       placed.push({ contract, orders: [...orders] });
       note('place', undefined);

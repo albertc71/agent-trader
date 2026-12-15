@@ -263,6 +263,8 @@ export function createTradingService(options: TradingServiceOptions) {
   // that cannot take them is refused before anything is read or sent.
   const unsupported = engineOrderSupport(broker.capabilities);
   if (unsupported !== null) throw new Error(`The ${broker.venue} adapter cannot serve the risk engine: ${unsupported}`);
+  // Without a licensed feed, IBKR data stays strictly code-only and never reaches any model request.
+  const ibkrCodeOnly = broker.venue === 'ibkr' && options.feedPolicy?.source !== 'tiingo';
 
   const nowDate = () => new Date(clock.now());
   const nowIso = () => nowDate().toISOString();
@@ -675,7 +677,7 @@ export function createTradingService(options: TradingServiceOptions) {
     if (!clock) return null;
     try {
       const plan = await runPlanner({
-        config: plannerConfig,
+        config: ibkrCodeOnly ? { ...plannerConfig, mode: 'jev-only', fallbackToJev: true } : plannerConfig,
         market,
         trigger,
         snapshots,
@@ -686,6 +688,7 @@ export function createTradingService(options: TradingServiceOptions) {
         spendCap,
         now: clock,
         date,
+        venue: broker.venue,
       });
       loopStore.logEvent(
         now.toISOString(),
@@ -750,7 +753,7 @@ export function createTradingService(options: TradingServiceOptions) {
   }
 
   async function screenNewsWithJev(account: AccountInputs, snapshotsBySymbol: Map<string, Snapshot>) {
-    if (!jevScreener) return;
+    if (!jevScreener || ibkrCodeOnly) return;
     const now = nowDate();
     const at = now.toISOString();
     const today = londonDate(now);
@@ -899,7 +902,7 @@ export function createTradingService(options: TradingServiceOptions) {
     plans: { uk: SessionPlan | null; us: SessionPlan | null },
     snapshotsBySymbol: Map<string, Snapshot>,
   ) {
-    if (!jevScreener) return;
+    if (!jevScreener || ibkrCodeOnly) return;
     const now = nowDate();
     const at = now.toISOString();
     for (const stock of stocks) {

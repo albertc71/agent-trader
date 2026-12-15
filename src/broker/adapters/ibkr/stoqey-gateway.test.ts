@@ -42,6 +42,9 @@ function fakeApi(patch: Partial<IbApiLike> = {}, details: Record<string, unknown
       bus.emit('contractDetailsEnd', id); }); },
     reqMarketRule: (ruleId) => { sent.push(`reqMarketRule ${ruleId}`); later(() => bus.emit('marketRule', ruleId, [{ lowEdge: 0, increment: 0.01 }])); },
     reqMktData: () => { throw new Error('not used'); },
+    cancelMktData: (id) => { sent.push(`cancelMktData ${id}`); },
+    reqHistoricalData: (id) => { sent.push(`reqHistoricalData ${id}`); later(() => bus.emit('historicalData', id, 'finished  -  ', -1, -1, -1, -1, -1, -1, -1, false)); },
+    cancelHistoricalData: (id) => { sent.push(`cancelHistoricalData ${id}`); },
     placeOrder: (id, _contract, order) => { sent.push(`placeOrder ${id} ${order.orderType} ${order.transmit} ${order.whatIf}`); if (order.whatIf) later(() => bus.emit('openOrder', id, {}, { ...order, clientId: 3, account: ACCOUNT }, { commission: 1.7976931348623157e308 })); },
     cancelOrder: (id) => { sent.push(`cancelOrder ${id}`); },
     ...patch,
@@ -395,4 +398,75 @@ test('Approved offline paper plan: two different commission reports, or one unre
   // One report with no readable figure is malformed, not a fee still to come, so it cannot pass for a missing report.
   assert.ok(Number.isNaN(await run([{ commission: Number.NaN, currency: 'USD' }]) as number));
   assert.ok(Number.isNaN(await run([{ commission: undefined as unknown as number, currency: 'USD' }]) as number));
+});
+
+test('IBKR loop adapter (AGT-259): SDK wrapper parses contract search (.L/GBPUSD), level-1 last tick, openOrder prices, and historicalData sentinel', async () => {
+  let bus!: EventEmitter;
+  const queries: Record<string, unknown>[] = [];
+  const t = await ready({
+    reqContractDetails: (id, query) => {
+      queries.push(query);
+      queueMicrotask(() => {
+        if (query.secType === 'CASH') {
+          bus.emit('contractDetails', id, {
+            contract: { conId: 12087792, symbol: 'GBP', secType: 'CASH', currency: 'USD', exchange: 'IDEALPRO' },
+            longName: 'British pound',
+            orderTypes: 'LMT,MKT',
+            validExchanges: 'IDEALPRO',
+            marketRuleIds: '239',
+          });
+        } else if (query.currency === 'GBP') {
+          bus.emit('contractDetails', id, {
+            contract: { conId: 39341214, symbol: 'SHEL', secType: 'STK', currency: 'GBP', exchange: 'SMART', primaryExch: 'LSE' },
+            longName: 'SHELL PLC',
+            orderTypes: 'LMT,STP,MKT',
+            minSize: 1,
+            sizeIncrement: 1,
+            ineligibilityReasonList: [{ id: 'PERM', description: 'No LSE permission' }],
+            validExchanges: 'SMART,LSE',
+            marketRuleIds: '26,26',
+          });
+        }
+        bus.emit('contractDetailsEnd', id);
+      });
+    },
+    reqMktData: (id) => queueMicrotask(() => {
+      bus.emit('marketDataType', id, 1);
+      bus.emit('tickPrice', id, 1, 238.48, {});
+      bus.emit('tickPrice', id, 2, 238.50, {});
+      bus.emit('tickPrice', id, 4, 238.49, {});
+      bus.emit('tickSnapshotEnd', id);
+    }),
+    reqAllOpenOrders: () => queueMicrotask(() => {
+      bus.emit('orderStatus', 101, 'PreSubmitted', 0, 4, 0, 7101, 100, 0, 3, '', 0);
+      bus.emit('openOrder', 101, { conId: 265598 }, { clientId: 3, account: ACCOUNT, action: 'SELL', permId: 7101, auxPrice: 233.74, lmtPrice: 1.7976931348623157e308 }, {});
+      bus.emit('openOrderEnd');
+    }),
+    reqHistoricalData: (id) => queueMicrotask(() => {
+      bus.emit('historicalData', id, '20261204', 237.0, 239.5, 236.2, 238.5, 120000, 500, 238.1, false);
+      bus.emit('historicalData', id, '20261207', 238.5, 240.0, 238.0, 239.2, 95000, 410, 239.0, false);
+      bus.emit('historicalData', id, 'finished-20261204  -20261207  ', -1, -1, -1, -1, -1, -1, -1, false);
+    }),
+  });
+  bus = t.bus;
+
+  const fx = await t.gateway.searchContracts('GBPUSD');
+  assert.deepEqual(queries[0], { symbol: 'GBP', secType: 'CASH', currency: 'USD', exchange: 'IDEALPRO' });
+  assert.deepEqual(fx.map(item => [item.conId, item.symbol, item.secType]), [[12087792, 'GBPUSD'.slice(0, 3), 'CASH']]);
+
+  const uk = await t.gateway.searchContracts('SHEL.L');
+  assert.deepEqual(queries[1], { symbol: 'SHEL', secType: 'STK', currency: 'GBP', exchange: 'SMART', primaryExch: 'LSE' });
+  assert.deepEqual(uk[0].ineligibilityReasons, ['No LSE permission']);
+  assert.equal(uk[0].longName, 'SHELL PLC');
+
+  const q = await t.gateway.quote(265598);
+  assert.deepEqual({ ask: q.ask, bid: q.bid, last: q.last, marketDataType: q.marketDataType, tickType: q.tickType }, { ask: 238.5, bid: 238.48, last: 238.49, marketDataType: 1, tickType: 2 });
+
+  const open = await t.gateway.openOrderStatuses();
+  assert.equal(open[0].auxPrice, 233.74);
+  assert.equal(open[0].lmtPrice, undefined);
+
+  const bars = await t.gateway.historicalData({ contract, durationStr: '5 D', barSizeSetting: '1 day' });
+  assert.equal(bars.length, 2);
+  assert.deepEqual(bars[0], { time: '20261204', open: 237.0, high: 239.5, low: 236.2, close: 238.5, volume: 120000 });
 });

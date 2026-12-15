@@ -75,13 +75,13 @@ function toEvent(row: Record<string, any>): LoopEvent {
   };
 }
 
-export function openLoopStore(dbPath: string) {
+export function openLoopStore(dbPath: string, owner?: 'ibkr-recorded') {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   cacheStatements(db);
   const index = historyIndex(db, 'loop_events');
   db.exec('PRAGMA busy_timeout = 5000;');
-  initializeLegacyStore(db, dbPath, SCHEMA);
+  initializeLegacyStore(db, dbPath, SCHEMA, owner);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
 
   const hasNewsStmt = db.prepare('SELECT 1 FROM screened_news WHERE news_id = ? AND symbol = ? LIMIT 1');

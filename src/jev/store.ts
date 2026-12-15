@@ -57,12 +57,12 @@ CREATE INDEX IF NOT EXISTS chart_screens_by_symbol_at ON chart_screens (symbol, 
 CREATE TABLE IF NOT EXISTS legacy_screen_fences (generation TEXT PRIMARY KEY, last_news INTEGER NOT NULL, last_chart INTEGER NOT NULL);
 `;
 
-export function openJevStore(dbPath: string, legacyGeneration?: string | null) {
+export function openJevStore(dbPath: string, legacyGeneration?: string | null, owner?: 'ibkr-recorded') {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000;');
-  initializeLegacyStore(db, dbPath, SCHEMA);
+  initializeLegacyStore(db, dbPath, SCHEMA, owner);
   db.exec('PRAGMA journal_mode = WAL;');
   if (legacyGeneration) db.prepare('INSERT OR IGNORE INTO legacy_screen_fences SELECT ?, (SELECT COALESCE(MAX(id), 0) FROM news_screens), (SELECT COALESCE(MAX(id), 0) FROM chart_screens)').run(legacyGeneration);
   const fence = legacyGeneration ? db.prepare('SELECT last_news, last_chart FROM legacy_screen_fences WHERE generation = ?').get(legacyGeneration) as { last_news: number; last_chart: number } : { last_news: 0, last_chart: 0 };

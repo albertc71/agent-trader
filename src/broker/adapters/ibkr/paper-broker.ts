@@ -1,7 +1,9 @@
 import { NotSentError, BrokerUnconfirmedError } from '../../errors.ts';
-import type { BrokerAdapter, CloseState, CostQuote, Eligibility, InstrumentKey, OpenOrder, OpenState, Portfolio, VenueCapabilities } from '../../adapter.ts';
-import type { IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbPlaceExpectation, IbPriceIncrement } from './gateway.ts';
+import type { Clock } from '../../budget.ts';
+import type { BrokerAdapter, Candle, CandleInterval, CandleReply, CloseState, CostQuote, Eligibility, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate, VenueCapabilities } from '../../adapter.ts';
+import type { IbContract, IbEditExpectation, IbExecution, IbGateway, IbHistoricalRequest, IbOrder, IbOrderStatus, IbPlaceExpectation, IbPriceIncrement } from './gateway.ts';
 import { isGatewayStandIn } from './gateway-stand-in.ts';
+import { createIbkrPacing } from './pacing.ts';
 import { IBKR, IBKR_CAPABILITIES, IBKR_COSTS, ibkrContractId, ibkrKey } from './venue.ts';
 import { projectRecordedLots } from './execution-reconciliation.ts';
 import type { RecordedExecution } from './execution-reconciliation.ts';
@@ -21,6 +23,7 @@ export interface PaperBrokerOptions {
   // can show it, so it starts unverified and the broker then refuses every write; only a stand-in gateway
   // may be given verified, since a real connection has no such run yet.
   protection?: 'unverified' | 'verified';
+  clock?: Clock;
 }
 
 // IBKR sets no minimum order value, so one whole share is the floor; the per-order share cap is this engine's own.
@@ -32,7 +35,8 @@ const VERIFIED_CAPABILITIES: VenueCapabilities = Object.freeze({
   ...IBKR_CAPABILITIES,
   orderTypes: Object.freeze(['limit-ioc'] as const),
   attachedStops: true,
-  rateBudgets: Object.freeze({ trading: 60, data: 60, costs: 30 }),
+  historyBarCap: 1000,
+  rateBudgets: Object.freeze({ trading: 600, data: 600, costs: 600 }),
 });
 
 // Tick size at a price comes from the contract's market rule: increments listed by the price they start at.
@@ -52,7 +56,7 @@ export function roundToTick(price: number, increments: readonly IbPriceIncrement
 
 export type { LotLedger };
 
-type Reads = Pick<IbGateway, 'nextOrderId' | 'accountSummary' | 'positions' | 'openOrderStatuses' | 'completedOrders' | 'executions' | 'priceIncrements' | 'contract' | 'contractBySymbol' | 'whatIf'>;
+type Reads = Pick<IbGateway, 'nextOrderId' | 'accountSummary' | 'positions' | 'openOrderStatuses' | 'completedOrders' | 'executions' | 'priceIncrements' | 'contract' | 'contractBySymbol' | 'searchContracts' | 'quote' | 'historicalData' | 'whatIf'>;
 
 // One reconciled reading of the account: cash, the holds of working buys, the journal's lots, the venue's own
 // positions and the open-order rows, all taken inside one request on one connection.
@@ -70,6 +74,7 @@ export type PaperBroker = BrokerAdapter & { reading(): Promise<PaperReading> };
 
 export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker {
   const { gateway, session, ledger, clientId, baseCurrency } = options;
+  const pacing = createIbkrPacing(options.clock);
   const verified = options.protection === 'verified';
   if (verified && !isGatewayStandIn(gateway)) throw new Error('IBKR protection is not verified on a real connection; only a stand-in gateway may be given it');
 
@@ -78,7 +83,24 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   function begin() {
     const token = session.begin();
     // The call starts only while the epoch stands, and its answer is used only if it still does.
-    const read = async <T>(call: () => Promise<T>): Promise<T> => { session.assertCurrent(token); const value = await call(); session.assertCurrent(token); return value; };
+    const read = async <T>(call: () => Promise<T>): Promise<T> => {
+      session.assertCurrent(token);
+      return pacing.run(async () => {
+        session.assertCurrent(token);
+        const value = await call();
+        session.assertCurrent(token);
+        return value;
+      });
+    };
+    const readHistorical = async <T>(call: () => Promise<T>): Promise<T> => {
+      session.assertCurrent(token);
+      return pacing.runHistorical(async () => {
+        session.assertCurrent(token);
+        const value = await call();
+        session.assertCurrent(token);
+        return value;
+      });
+    };
     const g: Reads = {
       nextOrderId: () => read(() => gateway.nextOrderId()),
       accountSummary: tags => read(() => gateway.accountSummary(tags)),
@@ -89,6 +111,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       priceIncrements: conId => read(() => gateway.priceIncrements(conId)),
       contract: conId => read(() => gateway.contract(conId)),
       contractBySymbol: symbol => read(() => gateway.contractBySymbol(symbol)),
+      searchContracts: symbol => read(() => gateway.searchContracts(symbol)),
+      quote: conId => read(() => gateway.quote(conId)),
+      historicalData: req => readHistorical(() => gateway.historicalData(req)),
       whatIf: (contract, order) => read(() => gateway.whatIf(contract, order)),
     };
     // The journal as this request sees it: every write checks the connection first, in the same synchronous
@@ -169,10 +194,15 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: Math.ceil(limit * order.units * 100) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
     r.ledger.addIntents(intents);
     // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
-    try { beforeWrite?.(); r.check(); } catch (error) { ledger.dropIntents(intents); throw error; }
-    try { await gateway.place(contract, orders); } catch (error) {
+    let dispatching = false;
+    try {
+      await pacing.run(
+        () => { dispatching = true; return gateway.place(contract, orders); },
+        () => { beforeWrite?.(); r.check(); },
+      );
+    } catch (error) {
       // Refused before anything left: the intents describe orders that were never sent, so they go.
-      if (error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
+      if (!dispatching || error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
       throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
     }
     return { orderId: parentId };
@@ -276,7 +306,13 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       orderId = await r.g.nextOrderId();
       await verifyFills(statuses);
       // Each cancel names the order it checked; a changed order under that number is refused where it is dispatched.
-      for (const { guard, status } of live) { r.check(); await gateway.cancel(guard.orderId, clientId, { permId: status.permId, conId, account: session.account, action: 'SELL' }); }
+      for (const { guard, status } of live) {
+        r.check();
+        await pacing.run(
+          () => gateway.cancel(guard.orderId, clientId, { permId: status.permId, conId, account: session.account, action: 'SELL' }),
+          () => r.check(),
+        );
+      }
       statuses = await allStatuses(r);
       const ended = [opened, ...guards].map(item => ({ item, status: statusOf(ledger, statuses, item) }));
       for (const { status } of ended) {
@@ -298,12 +334,14 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       } };
     } catch (error) { ledger.releaseSale(opened.lotId); throw error; }
     const lotUnits = sale.units;
+    let dispatching = false;
     try {
-      beforeWrite?.();
-      r.check();
-      await gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], expectation!);
+      await pacing.run(
+        () => { dispatching = true; return gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], expectation!); },
+        () => { beforeWrite?.(); r.check(); },
+      );
     } catch (error) {
-      if (error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
+      if (!dispatching || error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
       throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
     }
     return { orderId };
@@ -357,10 +395,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     if (!intent || intent.account !== session.account) throw new NotSentError('IBKR order is not one this engine sent');
     const row = statusOf(ledger, await allStatuses(r), intent);
     if (!row) throw new NotSentError('IBKR order is not one this engine sent');
-    beforeWrite?.();
-    r.check();
     // The cancel names the order that was checked, and the gateway refuses it if another now carries the number.
-    await gateway.cancel(orderId, clientId, { permId: row.permId, conId: intent.contractId, account: session.account, action: intent.side === 'BOT' ? 'BUY' : 'SELL' });
+    await pacing.run(
+      () => gateway.cancel(orderId, clientId, { permId: row.permId, conId: intent.contractId, account: session.account, action: intent.side === 'BOT' ? 'BUY' : 'SELL' }),
+      () => { beforeWrite?.(); r.check(); },
+    );
     return { accepted: true as const };
   }
 
@@ -372,11 +411,200 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const notional = order.units * order.limitRate;
     const charges = [{ kind: 'commission', amount: whatIf.commission, currency: whatIf.commissionCurrency }];
     if (contract.currency !== baseCurrency) charges.push({ kind: 'fx', amount: notional * FX_BPS / 10_000, currency: contract.currency });
-    if (contract.exchange === 'LSE' && contract.currency === 'GBP') charges.push({ kind: 'sdrt', amount: notional * STAMP_DUTY_BPS / 10_000, currency: contract.currency });
+    if ((contract.exchange === 'LSE' || contract.primaryExch === 'LSE') && (contract.currency === 'GBP' || contract.currency === 'GBX')) {
+      charges.push({ kind: 'sdrt', amount: notional * STAMP_DUTY_BPS / 10_000, currency: contract.currency });
+    }
     return { charges };
   }
 
-  const unavailable = async (): Promise<never> => { throw new NotSentError('IBKR data stays code-only; this call is not served here'); };
+  const loopSymbolOf = (contract: IbContract): string => {
+    if (contract.secType === 'CASH' && contract.symbol === 'GBP' && contract.currency === 'USD') return 'GBPUSD';
+    if ((contract.exchange === 'LSE' || contract.primaryExch === 'LSE') && !contract.symbol.toUpperCase().endsWith('.L')) return `${contract.symbol}.L`;
+    return contract.symbol;
+  };
+
+  function candleTimeIso(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (/^\d{8}$/.test(trimmed)) {
+      const iso = `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}T00:00:00.000Z`;
+      return Number.isFinite(Date.parse(iso)) ? iso : null;
+    }
+    if (/^\d{9,13}$/.test(trimmed)) {
+      const num = Number(trimmed);
+      const ms = trimmed.length <= 10 ? num * 1000 : num;
+      return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+    }
+    const twsIso = isoExecutionTime(trimmed);
+    if (twsIso) return twsIso;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+  }
+
+  async function editStops(positionId: number, stops: { stopLossRate?: number; takeProfitRate?: number }, requestId: string) {
+    refuseUnverified();
+    if (stops.stopLossRate === undefined && stops.takeProfitRate === undefined) throw new NotSentError('No stop or target rate given');
+    if (stops.stopLossRate !== undefined && (!Number.isFinite(stops.stopLossRate) || stops.stopLossRate <= 0)) throw new NotSentError('Stop rate is not usable');
+    if (stops.takeProfitRate !== undefined && (!Number.isFinite(stops.takeProfitRate) || stops.takeProfitRate <= 0)) throw new NotSentError('Target rate is not usable');
+    const r = begin();
+    const opened = ownIntent(ledger, clientId, positionId);
+    if (!opened || opened.role !== 'open' || opened.account !== session.account) throw new NotSentError('The journal owns no such lot');
+    let reserved = false;
+    try {
+      r.ledger.reserveSale(opened.lotId);
+      reserved = true;
+    } catch (error) {
+      throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open');
+    }
+    try {
+      const guards = protective(opened.lotId);
+      const stopIntent = guards.find(item => item.role === 'stop');
+      const targetIntent = guards.find(item => item.role === 'target');
+      if (!stopIntent || !targetIntent || guards.length !== 2) throw new NotSentError('IBKR protective orders of this lot are not both saved');
+      const statuses = await allStatuses(r);
+      const now = await lotsNow(r, statuses);
+      const lot = now.lots.find(item => item.lotId === opened.lotId);
+      if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to edit');
+      const parentStatus = statusOf(ledger, statuses, opened);
+      const stopStatus = statusOf(ledger, statuses, stopIntent);
+      const targetStatus = statusOf(ledger, statuses, targetIntent);
+      if (!parentStatus || !TERMINAL.includes(parentStatus.status)) throw new NotSentError('IBKR has not confirmed that the buy ended');
+      if (!stopStatus || TERMINAL.includes(stopStatus.status) || !targetStatus || TERMINAL.includes(targetStatus.status)) {
+        throw new NotSentError('IBKR protective orders are no longer working');
+      }
+      const contract = await contractOf(r, ibkrKey(opened.contractId));
+      const increments = await r.g.priceIncrements(contract.conId);
+      const nextStop = stops.stopLossRate !== undefined ? roundToTick(stops.stopLossRate, increments, 'up') : (stopStatus.auxPrice ?? null);
+      const nextTarget = stops.takeProfitRate !== undefined ? roundToTick(stops.takeProfitRate, increments, 'up') : (targetStatus.lmtPrice ?? null);
+      if (nextStop !== null && nextTarget !== null && !(nextStop < nextTarget)) throw new NotSentError('Stop and target are out of order');
+      const modified: { intent: OwnIntent; status: IbOrderStatus; order: Omit<IbOrder, 'transmit'> }[] = [];
+      const orderRef = requestId.slice(0, 64);
+      if (stops.stopLossRate !== undefined && nextStop !== null) {
+        modified.push({
+          intent: stopIntent,
+          status: stopStatus,
+          order: { orderId: stopIntent.orderId, parentId: opened.orderId, action: 'SELL', orderType: 'STP', totalQuantity: lot.remaining, auxPrice: nextStop, tif: 'GTC', account: session.account, orderRef },
+        });
+      }
+      if (stops.takeProfitRate !== undefined && nextTarget !== null) {
+        modified.push({
+          intent: targetIntent,
+          status: targetStatus,
+          order: { orderId: targetIntent.orderId, parentId: opened.orderId, action: 'SELL', orderType: 'LMT', totalQuantity: lot.remaining, lmtPrice: nextTarget, tif: 'GTC', account: session.account, orderRef },
+        });
+      }
+      const orders: IbOrder[] = modified.map((entry, idx) => ({ ...entry.order, transmit: idx === modified.length - 1 }));
+      const expectation: IbEditExpectation = {
+        editOrders: modified.map(({ intent, status }) => ({
+          clientId: intent.clientId,
+          orderId: intent.orderId,
+          permId: status.permId,
+          conId: intent.contractId,
+          account: session.account,
+          action: 'SELL' as const,
+          totalQuantity: lot.remaining,
+        })),
+      };
+      await pacing.run(() => gateway.place(contract, orders, expectation), () => r.check());
+      return { accepted: true as const };
+    } finally {
+      if (reserved) ledger.releaseSale(opened.lotId);
+    }
+  }
+
+  async function search(symbol: string): Promise<Instrument<number>[]> {
+    const r = begin();
+    const trimmed = symbol.trim();
+    if (!trimmed) return [];
+    const contracts = await r.g.searchContracts(trimmed);
+    return contracts.map(c => ({
+      instrumentId: c.conId,
+      symbol: loopSymbolOf(c),
+      displayName: c.longName ?? loopSymbolOf(c),
+      exchangeId: null,
+      isCurrentlyTradable: !(c.ineligibilityReasons && c.ineligibilityReasons.length > 0),
+      currentRate: null,
+    }));
+  }
+
+  async function instruments(ids: readonly number[]): Promise<Record<string, unknown>[]> {
+    const r = begin();
+    const out: Record<string, unknown>[] = [];
+    for (const id of ids) {
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      const contract = await r.g.contract(id);
+      if (!contract) continue;
+      out.push({
+        instrumentId: contract.conId,
+        symbol: loopSymbolOf(contract),
+        displayName: contract.longName ?? loopSymbolOf(contract),
+        currency: contract.currency,
+        exchange: contract.exchange,
+      });
+    }
+    return out;
+  }
+
+  async function rates(ids: readonly number[]): Promise<Rate<number>[]> {
+    const r = begin();
+    const out: Rate<number>[] = [];
+    for (const id of ids) {
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      const q = await r.g.quote(id);
+      // Accept only live level-1 snapshots (marketDataType === 1, non-delayed tickType).
+      if (q.marketDataType !== 1) continue;
+      if (q.tickType !== null && q.tickType >= 66) continue;
+      if (q.ask === null || !Number.isFinite(q.ask) || !(q.ask > 0)) continue;
+      if (q.bid === null || !Number.isFinite(q.bid) || !(q.bid > 0)) continue;
+      const lastExecution = q.last !== undefined && q.last !== null && Number.isFinite(q.last) && q.last > 0 ? q.last : null;
+      const date = q.sourceTimeMs !== null && Number.isFinite(q.sourceTimeMs) ? new Date(q.sourceTimeMs).toISOString() : null;
+      out.push({ instrumentId: id, ask: q.ask, bid: q.bid, lastExecution, date });
+    }
+    return out;
+  }
+
+  async function candles(id: number, interval: CandleInterval, count: number): Promise<CandleReply> {
+    if (!Number.isSafeInteger(id) || id <= 0) throw new NotSentError('Not an IBKR instrument');
+    if (!Number.isSafeInteger(count) || count < 1) throw new NotSentError('Invalid candle count');
+    if (interval !== 'OneDay' && interval !== 'FiveMinutes') {
+      throw new NotSentError(`IBKR candles serve daily and 5-minute bars only, not ${interval}`);
+    }
+    const r = begin();
+    const contract = await r.g.contract(id);
+    if (!contract) throw new NotSentError('IBKR contract is not readable');
+    const capped = Math.min(count, VERIFIED_CAPABILITIES.historyBarCap);
+    const barSizeSetting = interval === 'OneDay' ? '1 day' : '5 mins';
+    const durationStr = interval === 'OneDay'
+      ? (Math.ceil(capped * 1.6) <= 365 ? `${Math.max(1, Math.ceil(capped * 1.6))} D` : `${Math.min(5, Math.ceil(capped / 250))} Y`)
+      : `${Math.min(30, Math.max(1, Math.ceil(capped / 60)))} D`;
+    const req: IbHistoricalRequest = {
+      contract,
+      endDateTime: '',
+      durationStr,
+      barSizeSetting,
+      whatToShow: contract.secType === 'CASH' ? 'MIDPOINT' : 'TRADES',
+      useRTH: 1,
+      formatDate: 2,
+    };
+    const raw = await r.g.historicalData(req);
+    const parsed: Candle[] = [];
+    let rejected = 0;
+    for (const bar of raw) {
+      const fromDate = candleTimeIso(bar.time);
+      const volume = bar.volume === null ? null : (Number.isFinite(bar.volume) && bar.volume >= 0 ? bar.volume : NaN);
+      const valid = fromDate !== null
+        && [bar.open, bar.high, bar.low, bar.close].every(v => Number.isFinite(v) && v > 0)
+        && bar.high >= Math.max(bar.open, bar.close, bar.low)
+        && bar.low <= Math.min(bar.open, bar.close, bar.high)
+        && (volume === null || Number.isFinite(volume));
+      if (!valid) {
+        rejected += 1;
+        continue;
+      }
+      parsed.push({ fromDate, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume });
+    }
+    parsed.sort((a, b) => a.fromDate.localeCompare(b.fromDate));
+    return { bars: parsed.slice(-capped), rejected };
+  }
 
   async function reading(): Promise<PaperReading> {
     const r = begin();
@@ -397,7 +625,18 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const held = heldOrders.reduce((sum, item) => sum + item.cents, 0);
     const positions = lots.filter(lot => lot.remaining > 0).map(lot => {
       const opening = ledger.intents().find(item => item.lotId === lot.lotId && item.role === 'open')!;
-      return { positionId: opening.orderId, instrument: ibkrKey(lot.contractId), units: lot.remaining, openRate: null, stopLossRate: null, takeProfitRate: null };
+      const stopIntent = ledger.intents().find(item => item.lotId === lot.lotId && item.role === 'stop');
+      const targetIntent = ledger.intents().find(item => item.lotId === lot.lotId && item.role === 'target');
+      const stopStatus = stopIntent ? statusOf(ledger, statuses, stopIntent) : undefined;
+      const targetStatus = targetIntent ? statusOf(ledger, statuses, targetIntent) : undefined;
+      return {
+        positionId: opening.orderId,
+        instrument: ibkrKey(lot.contractId),
+        units: lot.remaining,
+        openRate: null,
+        stopLossRate: stopStatus && !TERMINAL.includes(stopStatus.status) ? (stopStatus.auxPrice ?? null) : null,
+        takeProfitRate: targetStatus && !TERMINAL.includes(targetStatus.status) ? (targetStatus.lmtPrice ?? null) : null,
+      };
     });
     r.check();
     return { cashCents: Math.max(0, Math.floor(dollars * 100) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed), equityDollars: Number.isFinite(equity) ? equity : null };
@@ -414,15 +653,36 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       return { cashCents, heldOrders, positions };
     },
     reading,
-    // Whole shares only; a stock can open only once protection is verified, so unverified answers canOpen false.
+    // Whole shares only; checks contract details and account permissions, and a stock can open only once
+    // protection is verified, so unverified answers canOpen false.
     async eligibility(symbols: readonly string[]): Promise<Eligibility[]> {
       const r = begin();
-      return Promise.all(symbols.map(async symbol => {
-        const contract = await r.g.contractBySymbol(symbol);
+      const contracts = await Promise.all(symbols.map(symbol => r.g.contractBySymbol(symbol)));
+      const summary = symbols.length > 0 ? await r.g.accountSummary(['TradingType-S', 'AccountType']) : [];
+      const tradingType = summary.find(row => row.tag === 'TradingType-S');
+      const accountAllowsStocks = tradingType ? /STK/i.test(tradingType.value) : true;
+      return symbols.map((symbol, index) => {
+        const contract = contracts[index];
         const found = contract !== null;
-        return { symbol, instrument: found ? ibkrKey(contract.conId) : null, canOpen: found && verified, canClose: found && verified, allowOpenPosition: found, allowEntryOrders: found,
-          fractionalUnits: false, maxUnits: found ? MAX_UNITS_PER_ORDER : null, minimumCents: found ? 0 : null, allowedOrderQuantityType: null, unitsQuantityType: 'shares' };
-      }));
+        const blockedByContract = !found
+          || (contract.secType !== undefined && contract.secType !== 'STK')
+          || (contract.ineligibilityReasons !== undefined && contract.ineligibilityReasons.length > 0)
+          || (contract.orderTypes !== undefined && !contract.orderTypes.split(',').map(item => item.trim()).includes('LMT'));
+        const allowed = found && accountAllowsStocks && !blockedByContract;
+        return {
+          symbol,
+          instrument: found ? ibkrKey(contract.conId) : null,
+          canOpen: allowed && verified,
+          canClose: allowed && verified,
+          allowOpenPosition: allowed,
+          allowEntryOrders: allowed,
+          fractionalUnits: false,
+          maxUnits: found ? MAX_UNITS_PER_ORDER : null,
+          minimumCents: found ? 0 : null,
+          allowedOrderQuantityType: null,
+          unitsQuantityType: 'shares',
+        };
+      });
     },
     open, lookupOpen, close, lookupClose, cancel,
     // The exits the app did not send itself, valued from the trusted executions of one reconciled read. An exit
@@ -455,8 +715,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       }
       return out;
     },
-    editStops: async () => { throw new NotSentError('IBKR protective orders are not edited; cancel and replace is a later step'); },
-    search: unavailable, instruments: unavailable, rates: unavailable, candles: unavailable,
+    editStops,
+    search,
+    instruments,
+    rates,
+    candles,
     quoteCosts,
   } as PaperBroker);
 }

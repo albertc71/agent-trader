@@ -6,7 +6,19 @@ import type { RecordedExecution } from './execution-reconciliation.ts';
 
 export type IbSide = 'BUY' | 'SELL';
 
-export interface IbContract { conId: number; symbol: string; currency: string; exchange: string }
+export interface IbContract {
+  conId: number;
+  symbol: string;
+  currency: string;
+  exchange: string;
+  secType?: string;
+  primaryExch?: string;
+  longName?: string;
+  orderTypes?: string;
+  minSize?: number | null;
+  sizeIncrement?: number | null;
+  ineligibilityReasons?: readonly string[];
+}
 
 // One order as the API takes it. transmit false holds the order at Gateway until a later order in the
 // same placement sets it true, which is how a bracket is sent as one unit.
@@ -40,6 +52,9 @@ export interface IbPlaceExpectation {
     units: number;
   };
 }
+export interface IbEditExpectation {
+  editOrders: readonly { clientId: number; orderId: number; permId: number; conId: number; account: string; action: IbSide; totalQuantity: number }[];
+}
 export interface IbCancelExpectation { permId: number; conId: number; account: string; action: IbSide }
 
 export interface IbOrderStatus {
@@ -56,6 +71,8 @@ export interface IbOrderStatus {
   filled: number;
   remaining: number;
   avgFillPrice: number;
+  lmtPrice?: number;
+  auxPrice?: number;
 }
 
 export interface IbExecution {
@@ -78,7 +95,26 @@ export interface IbWhatIf { commission: number | null; commissionCurrency: strin
 
 export interface IbPriceIncrement { lowEdge: number; increment: number }
 
-export interface IbQuote { conId: number; ask: number | null; bid: number | null; marketDataType: number | null; tickType: number | null; sourceTimeMs: number | null }
+export interface IbQuote { conId: number; ask: number | null; bid: number | null; last?: number | null; marketDataType: number | null; tickType: number | null; sourceTimeMs: number | null }
+
+export interface IbHistoricalBar {
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number | null;
+}
+
+export interface IbHistoricalRequest {
+  contract: IbContract;
+  endDateTime?: string;
+  durationStr: string;
+  barSizeSetting: string;
+  whatToShow?: string;
+  useRTH?: number;
+  formatDate?: number;
+}
 
 export interface IbAccountRow { tag: string; value: string; currency: string }
 
@@ -95,11 +131,13 @@ export interface IbGateway {
   priceIncrements(conId: number): Promise<IbPriceIncrement[]>;
   contract(conId: number): Promise<IbContract | null>;
   contractBySymbol(symbol: string): Promise<IbContract | null>;
+  searchContracts(symbol: string): Promise<IbContract[]>;
   quote(conId: number): Promise<IbQuote>;
+  historicalData(request: IbHistoricalRequest): Promise<IbHistoricalBar[]>;
   // Sends the orders in one placement; the last must carry transmit true. A sale of a lot names, in expect, the
   // orders of that lot and the units the caller sized it to, so the gateway refuses it at the moment of
   // dispatch if the lot has changed since the caller read it.
-  place(contract: IbContract, orders: readonly IbOrder[], expect?: IbPlaceExpectation): Promise<void>;
+  place(contract: IbContract, orders: readonly IbOrder[], expect?: IbPlaceExpectation | IbEditExpectation): Promise<void>;
   whatIf(contract: IbContract, order: IbOrder): Promise<IbWhatIf>;
   // Gateway cancels only an order the named API client placed, so the client travels with the number.
   // The expectation is the identity the caller corroborated; the gateway refuses the cancel at dispatch if the

@@ -1,5 +1,5 @@
 import { NotSentError } from '../../errors.ts';
-import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbOrder, IbOrderStatus, IbOrderStatusName, IbPriceIncrement, IbQuote, IbWhatIf } from './gateway.ts';
+import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbHistoricalBar, IbHistoricalRequest, IbOrder, IbOrderStatus, IbOrderStatusName, IbPriceIncrement, IbQuote, IbWhatIf } from './gateway.ts';
 import { isoExecutionTime } from './own-orders.ts';
 import { isPaperAccountId } from './paper-session.ts';
 
@@ -20,14 +20,17 @@ export interface IbApiLike {
   reqContractDetails(reqId: number, contract: Record<string, unknown>): unknown;
   reqMarketRule(marketRuleId: number): unknown;
   reqMktData(reqId: number, contract: Record<string, unknown>, genericTickList: string, snapshot: boolean, regulatorySnapshot: boolean): unknown;
+  cancelMktData(reqId: number): unknown;
+  reqHistoricalData(reqId: number, contract: Record<string, unknown>, endDateTime: string, durationStr: string, barSizeSetting: string, whatToShow: string, useRTH: number, formatDate: number, keepUpToDate: boolean): unknown;
+  cancelHistoricalData(reqId: number): unknown;
   placeOrder(id: number, contract: Record<string, unknown>, order: Record<string, unknown>): unknown;
   cancelOrder(orderId: number): unknown;
 }
 
 // Every event the wrapper listens to and every method it calls, so a check can hold the list against the
 // SDK's own surface and see when the two drift apart.
-export const LISTENED_EVENTS = Object.freeze(['nextValidId', 'managedAccounts', 'disconnected', 'orderStatus', 'commissionReport', 'accountSummary', 'accountSummaryEnd', 'position', 'positionEnd', 'openOrder', 'openOrderEnd', 'completedOrder', 'completedOrdersEnd', 'execDetails', 'execDetailsEnd', 'contractDetails', 'contractDetailsEnd', 'marketRule', 'tickPrice', 'tickSnapshotEnd', 'marketDataType', 'error']);
-export const USED_METHODS = Object.freeze(['on', 'reqManagedAccts', 'reqAccountSummary', 'cancelAccountSummary', 'reqPositions', 'cancelPositions', 'reqAllOpenOrders', 'reqCompletedOrders', 'reqExecutions', 'reqContractDetails', 'reqMarketRule', 'reqMktData', 'placeOrder', 'cancelOrder']);
+export const LISTENED_EVENTS = Object.freeze(['nextValidId', 'managedAccounts', 'disconnected', 'orderStatus', 'commissionReport', 'accountSummary', 'accountSummaryEnd', 'position', 'positionEnd', 'openOrder', 'openOrderEnd', 'completedOrder', 'completedOrdersEnd', 'execDetails', 'execDetailsEnd', 'contractDetails', 'contractDetailsEnd', 'marketRule', 'tickPrice', 'tickString', 'tickSnapshotEnd', 'marketDataType', 'historicalData', 'error']);
+export const USED_METHODS = Object.freeze(['on', 'reqManagedAccts', 'reqAccountSummary', 'cancelAccountSummary', 'reqPositions', 'cancelPositions', 'reqAllOpenOrders', 'reqCompletedOrders', 'reqExecutions', 'reqContractDetails', 'reqMarketRule', 'reqMktData', 'cancelMktData', 'reqHistoricalData', 'cancelHistoricalData', 'placeOrder', 'cancelOrder']);
 
 // Gateway's paper ports: IB Gateway 4002, Trader Workstation 7497. The live ports (4001, 7496) and any
 // other host are refused before an endpoint reaches the SDK.
@@ -80,7 +83,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
   const keyOf = (clientId: number | undefined, orderId: number) => `${clientId}:${orderId}`;
   let statuses = new Map<string, IbOrderStatus>();
   // What each open order's own report named, with the permanent id the status row has to agree with.
-  const identities = new Map<string, Pick<IbOrderStatus, 'conId' | 'account' | 'action' | 'permId'>>();
+  const identities = new Map<string, Pick<IbOrderStatus, 'conId' | 'account' | 'action' | 'permId' | 'lmtPrice' | 'auxPrice'>>();
   // Set when one order was reported two different ways inside a read; that read then fails.
   let contradictory = false;
   // Order ids a what-if used: their replies are not orders of the account and never enter a snapshot.
@@ -108,10 +111,17 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     if (earlier && earlier.permId > 0 && permId > 0 && earlier.permId !== permId) contradictory = true;
     statuses.set(key, { orderId, clientId, permId: earlier && earlier.permId > 0 && !(permId > 0) ? earlier.permId : permId, status: status as IbOrderStatusName, filled, remaining, avgFillPrice });
   });
-  listen('openOrder', (orderId: number, contract: { conId?: number }, order: { clientId?: number; account?: string; action?: string; permId?: number }) => {
+  listen('openOrder', (orderId: number, contract: { conId?: number }, order: { clientId?: number; account?: string; action?: string; permId?: number; lmtPrice?: number; auxPrice?: number }) => {
     if (whatIfIds.has(orderId) && order?.clientId === options.clientId) return;
     const key = keyOf(order?.clientId, orderId);
-    const next = { conId: contract?.conId, account: order?.account, action: order?.action === 'BUY' ? 'BUY' as const : order?.action === 'SELL' ? 'SELL' as const : undefined, permId: Number(order?.permId) };
+    const next: Pick<IbOrderStatus, 'conId' | 'account' | 'action' | 'permId' | 'lmtPrice' | 'auxPrice'> = {
+      conId: contract?.conId,
+      account: order?.account,
+      action: order?.action === 'BUY' ? 'BUY' as const : order?.action === 'SELL' ? 'SELL' as const : undefined,
+      permId: Number(order?.permId),
+    };
+    if (typeof order?.lmtPrice === 'number' && Number.isFinite(order.lmtPrice) && order.lmtPrice > 0 && order.lmtPrice < 1e300) next.lmtPrice = order.lmtPrice;
+    if (typeof order?.auxPrice === 'number' && Number.isFinite(order.auxPrice) && order.auxPrice > 0 && order.auxPrice < 1e300) next.auxPrice = order.auxPrice;
     const earlier = identities.get(key);
     if (earlier && JSON.stringify(earlier) !== JSON.stringify(next)) contradictory = true;
     identities.set(key, next);
@@ -173,7 +183,26 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     return next;
   };
 
-  const contractOf = (row: any): IbContract => ({ conId: row.contract.conId, symbol: row.contract.symbol, currency: row.contract.currency, exchange: row.contract.primaryExch ?? row.contract.exchange });
+  const contractOf = (row: any): IbContract => {
+    const out: IbContract = { conId: row.contract.conId, symbol: row.contract.symbol, currency: row.contract.currency, exchange: row.contract.primaryExch ?? row.contract.exchange };
+    if (typeof row.contract.secType === 'string' && row.contract.secType) out.secType = row.contract.secType;
+    if (typeof row.contract.primaryExch === 'string' && row.contract.primaryExch && row.contract.primaryExch !== out.exchange) out.primaryExch = row.contract.primaryExch;
+    if (typeof row.longName === 'string' && row.longName) out.longName = row.longName;
+    if (typeof row.orderTypes === 'string' && row.orderTypes) out.orderTypes = row.orderTypes;
+    if (typeof row.minSize === 'number' && Number.isFinite(row.minSize)) out.minSize = row.minSize;
+    if (typeof row.sizeIncrement === 'number' && Number.isFinite(row.sizeIncrement)) out.sizeIncrement = row.sizeIncrement;
+    if (Array.isArray(row.ineligibilityReasonList) && row.ineligibilityReasonList.length > 0) {
+      out.ineligibilityReasons = row.ineligibilityReasonList.map((reason: any) => String(reason?.description || reason?.id || reason));
+    }
+    return out;
+  };
+
+  const contractQuery = (symbol: string): Record<string, unknown> => {
+    const upper = symbol.trim().toUpperCase();
+    if (upper === 'GBPUSD') return { symbol: 'GBP', secType: 'CASH', currency: 'USD', exchange: 'IDEALPRO' };
+    if (upper.endsWith('.L')) return { symbol: symbol.trim().slice(0, -2).toUpperCase(), secType: 'STK', currency: 'GBP', exchange: 'SMART', primaryExch: 'LSE' };
+    return { symbol: symbol.trim(), secType: 'STK', currency: 'USD', exchange: 'SMART' };
+  };
 
   async function details(query: Record<string, unknown>) {
     account();
@@ -188,12 +217,18 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     orderId: order.orderId, parentId: order.parentId, action: order.action, orderType: order.orderType, totalQuantity: order.totalQuantity,
     lmtPrice: order.lmtPrice, auxPrice: order.auxPrice, tif: order.tif, transmit: order.transmit, account: order.account, orderRef: order.orderRef, whatIf: order.whatIf ?? false,
   });
-  const apiContract = (contract: IbContract) => ({ conId: contract.conId, symbol: contract.symbol, currency: contract.currency, exchange: 'SMART', secType: 'STK' });
+  const apiContract = (contract: IbContract) => ({
+    conId: contract.conId,
+    symbol: contract.symbol,
+    currency: contract.currency,
+    exchange: contract.secType === 'CASH' ? (contract.exchange || 'IDEALPRO') : 'SMART',
+    secType: contract.secType ?? 'STK',
+  });
   // The snapshot is anchored on the open-order rows this read brought back: each needs the status row of
   // its own client and order, and the two have to agree on the permanent id. A status row with no open-order
   // row is an asynchronous update, not part of the snapshot, so it is left out; an incomplete or
   // contradictory order fails the read instead of passing for an empty answer.
-  const statusList = (mine: string, snapshot: { statuses: Map<string, IbOrderStatus>; identities: Map<string, Pick<IbOrderStatus, 'conId' | 'account' | 'action' | 'permId'>>; contradictory: boolean }): IbOrderStatus[] => {
+  const statusList = (mine: string, snapshot: { statuses: Map<string, IbOrderStatus>; identities: Map<string, Pick<IbOrderStatus, 'conId' | 'account' | 'action' | 'permId' | 'lmtPrice' | 'auxPrice'>>; contradictory: boolean }): IbOrderStatus[] => {
     if (snapshot.contradictory) throw new Error('IBKR reported one open order two different ways');
     return [...snapshot.identities.entries()].map(([key, identity]) => {
       const status = snapshot.statuses.get(key);
@@ -310,21 +345,70 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
       }));
     },
     async contract(conId) { const rows = await details({ conId }); return rows.length === 1 ? contractOf(rows[0]) : null; },
-    async contractBySymbol(symbol) { const rows = await details({ symbol, secType: 'STK', currency: 'USD', exchange: 'SMART' }); return rows.length === 1 ? contractOf(rows[0]) : null; },
+    async contractBySymbol(symbol) { const rows = await details(contractQuery(symbol)); return rows.length === 1 ? contractOf(rows[0]) : null; },
+    async searchContracts(symbol) { const rows = await details(contractQuery(symbol)); return rows.map(contractOf); },
     async quote(conId): Promise<IbQuote> {
       account();
+      const asked = epoch;
       const id = ++reqId;
-      const quote: IbQuote = { conId, ask: null, bid: null, marketDataType: null, tickType: null, sourceTimeMs: null };
-      await gather<never>(() => api.reqMktData(id, { conId, exchange: 'SMART' }, '', true, false), (event, args) => {
-        if (event === 'tickPrice' && args[0] === id) {
-          if (args[1] === 2 || args[1] === 67) { quote.ask = Number(args[2]); quote.tickType = Number(args[1]); }
-          if (args[1] === 1 || args[1] === 66) quote.bid = Number(args[2]);
-        }
-        if (event === 'marketDataType' && args[0] === id) quote.marketDataType = Number(args[1]);
-        return event === 'tickSnapshotEnd' && args[0] === id;
-      }, [], [id]);
+      const quote: IbQuote = { conId, ask: null, bid: null, last: null, marketDataType: null, tickType: null, sourceTimeMs: null };
+      try {
+        await gather<never>(() => api.reqMktData(id, { conId, exchange: 'SMART' }, '', true, false), (event, args) => {
+          if (event === 'tickPrice' && args[0] === id) {
+            const price = Number(args[2]);
+            if (args[1] === 2 || args[1] === 67) { quote.ask = price > 0 ? price : null; quote.tickType = Number(args[1]); }
+            if (args[1] === 1 || args[1] === 66) quote.bid = price > 0 ? price : null;
+            if (args[1] === 4 || args[1] === 68) quote.last = price > 0 ? price : null;
+          }
+          if (event === 'marketDataType' && args[0] === id) quote.marketDataType = Number(args[1]);
+          return event === 'tickSnapshotEnd' && args[0] === id;
+        }, [], [id]);
+      } catch (error) {
+        if (asked === epoch) { try { api.cancelMktData(id); } catch { /* ignore */ } }
+        throw error;
+      }
       // Gateway's tick carries no source time, so a quote from here never counts as fresh.
       return quote;
+    },
+    async historicalData(request: IbHistoricalRequest): Promise<IbHistoricalBar[]> {
+      account();
+      const asked = epoch;
+      const id = ++reqId;
+      try {
+        return await gather<IbHistoricalBar>(
+          () => api.reqHistoricalData(
+            id,
+            apiContract(request.contract),
+            request.endDateTime ?? '',
+            request.durationStr,
+            request.barSizeSetting,
+            request.whatToShow ?? 'TRADES',
+            request.useRTH ?? 1,
+            request.formatDate ?? 2,
+            false,
+          ),
+          (event, args, sink) => {
+            if (event !== 'historicalData' || args[0] !== id) return false;
+            const time = String(args[1] ?? '');
+            if (time.startsWith('finished')) return true;
+            const volume = Number(args[6]);
+            sink.push({
+              time,
+              open: Number(args[2]),
+              high: Number(args[3]),
+              low: Number(args[4]),
+              close: Number(args[5]),
+              volume: Number.isFinite(volume) && volume >= 0 ? volume : null,
+            });
+            return false;
+          },
+          [],
+          [id],
+        );
+      } catch (error) {
+        if (asked === epoch) { try { api.cancelHistoricalData(id); } catch { /* ignore */ } }
+        throw error;
+      }
     },
     async place(contract, orders) {
       planPlacement(account(), orders, reserved);

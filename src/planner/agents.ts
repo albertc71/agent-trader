@@ -279,6 +279,7 @@ export interface RunSessionPlanOptions {
   readLlmKey?: (route: Route) => string | null;
   fetch?: FetchLike;
   licensedFeed?: { binding: BoundDeployment; generation: string; datasets: readonly FeedDataset[]; snapshots: readonly ReturnType<typeof buildFeedSnapshot>[] };
+  venue?: string;
 }
 
 const PLANNER_ROLES = ['analyst', 'researcher', 'manager'] as const;
@@ -341,6 +342,9 @@ async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'u
 
 async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, market: 'uk' | 'us'): Promise<AgentCaller> {
   const { config } = options;
+  if (options.venue === 'ibkr' && !options.licensedFeed) {
+    throw new FeedClearanceError('IBKR data stays code-only without a licensed feed');
+  }
   if (options.licensedFeed && (mode === 'claude-cli' || options.sendApi)) {
     throw new FeedClearanceError('Licensed feed data cannot use this model route');
   }
@@ -437,6 +441,20 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
   if (config.mode === 'jev-only') {
     if (options.licensedFeed) throw new FeedClearanceError('Licensed feed data requires a cleared model route');
     return saveAndReturn(buildJevFallbackPlan({ date, market, generatedAt, trigger, snapshots, jevSignals, allowBuys: config.jevFallbackCanPermitBuys }));
+  }
+
+  if (options.venue === 'ibkr' && !options.licensedFeed) {
+    return saveAndReturn(buildJevFallbackPlan({
+      date,
+      market,
+      generatedAt,
+      trigger,
+      fallbackFrom: config.mode,
+      snapshots,
+      jevSignals,
+      allowBuys: config.jevFallbackCanPermitBuys,
+      reason: 'IBKR stays code-only without a licensed feed',
+    }));
   }
 
   const mode = config.mode;
