@@ -9,9 +9,11 @@ import type { Plan, Proposal, StockInputs } from '../../../risk/engine.ts';
 import { loadRiskConfig, DEFAULT_CONFIG_PATH } from '../../../risk/config.ts';
 import { createSpendCap } from '../../../risk/spend.ts';
 import { openRiskStore } from '../../../risk/store.ts';
-import type { IbContract, IbGateway, IbOrder, IbOrderStatus } from './gateway.ts';
+import type { Clock } from '../../budget.ts';
+import type { IbContract, IbGateway, IbOrder } from './gateway.ts';
 import { isGatewayStandIn } from './gateway-stand-in.ts';
-import { bindOwnOrders, explainsAll, reconcileOwn, validatedExecutions } from './own-orders.ts';
+import { explainsAll, reconcileGateway } from './own-orders.ts';
+import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
 import { createPaperSession } from './paper-session.ts';
 import { isFreshIbkrAsk } from './quote-freshness.ts';
@@ -39,6 +41,7 @@ export interface IbkrPaperEngineOptions {
   baseCurrency: string;
   riskConfigPath?: string;
   now?: () => Date;
+  clock?: Clock;
   protection?: 'unverified' | 'verified';
   // Lets a check stand in for verified ask provenance. Honoured only over a stand-in gateway.
   askGate?: (ask: IbkrAsk, nowMs: number) => boolean;
@@ -70,7 +73,7 @@ export function fenceWrites(gateway: IbGateway): IbGateway {
 
 export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
   const { dataDir, clientId } = options;
-  const gateway = fenceWrites(options.gateway);
+  const gateway = paceGateway(fenceWrites(options.gateway), options.clock);
   const now = options.now ?? (() => new Date());
   // Inputs are judged before any file is created or stamped.
   const session = createPaperSession(options.account);
@@ -97,7 +100,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     const risk = createRiskEngine({ config, store: riskStore, haltFile: join(dataDir, 'HALT'), now });
     const spend = createSpendCap({ config, store: riskStore, now });
     const ledger = asLotLedger(lots);
-    const broker = createPaperIbkrBroker({ gateway, session, clientId, baseCurrency: options.baseCurrency, protection: options.protection, ledger });
+    const broker = createPaperIbkrBroker({ gateway, session, clientId, baseCurrency: options.baseCurrency, protection: options.protection, ledger, clock: options.clock });
 
     const askGate = isGatewayStandIn(options.gateway) && options.askGate ? options.askGate : isFreshIbkrAsk;
     const refuse = (reason: string) => ({ admitted: false as const, reason });
@@ -170,19 +173,8 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     }
 
     // Trusts the executions of this engine's own orders that Gateway reports, so lots and sales read them.
-    async function reconcile(pinnedToken?: number): Promise<number> {
-      const token = pinnedToken ?? session.begin();
-      session.assertCurrent(token);
-      const open = await gateway.openOrderStatuses();
-      session.assertCurrent(token);
-      const completed = await gateway.completedOrders();
-      session.assertCurrent(token);
-      // Every row is kept: statusOf refuses a pair whose rows disagree, so one source cannot hide another.
-      const statuses: IbOrderStatus[] = [...open, ...completed];
-      const executions = validatedExecutions(await gateway.executions());
-      session.assertCurrent(token);
-      bindOwnOrders(ledger, statuses, executions);
-      return reconcileOwn(options.account, executions, ledger);
+    function reconcile(pinnedToken?: number): Promise<number> {
+      return reconcileGateway(gateway, session, ledger, pinnedToken);
     }
 
     // The shared order journal's own reconcile round, run against this engine's broker: it moves each unresolved

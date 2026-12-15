@@ -286,11 +286,11 @@ const INTERVAL_MS: Record<CandleInterval, number> = {
   OneHour: 60 * MINUTE_MS, FourHours: 240 * MINUTE_MS, OneDay: 1440 * MINUTE_MS, OneWeek: 7 * 1440 * MINUTE_MS,
 };
 
-export function openMarketStore(path: string) {
+export function openMarketStore(path: string, owner?: 'ibkr-recorded') {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-  initializeLegacyStore(db, path, SCHEMA);
+  initializeLegacyStore(db, path, SCHEMA, owner);
   db.exec('PRAGMA journal_mode = WAL;');
 
   function transaction<T>(run: () => T): T {

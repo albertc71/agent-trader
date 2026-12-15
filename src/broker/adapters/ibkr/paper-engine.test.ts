@@ -20,10 +20,15 @@ import { EngineLockedError } from '../../../loop/engine-lock.ts';
 
 const ACCOUNT = 'DU1234567';
 const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART' };
+const ACCOUNT_VALUES = [{ tag: 'TradingType-S', value: 'STKNOPT', currency: '' }];
 
 function engineIn(t: { after(fn: () => void): void }, script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified') {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-engine-'));
-  const standIn = createGatewayStandIn({ contracts: [AAPL], ...script });
+  const standIn = createGatewayStandIn({
+    contracts: [AAPL],
+    accountValues: ACCOUNT_VALUES,
+    ...script,
+  });
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, engine, ...standIn };
@@ -165,7 +170,7 @@ test('Approved offline paper plan: a trusted execution Gateway later reports dif
 
 const ready = (t: { after(fn: () => void): void }, script: Parameters<typeof createGatewayStandIn>[0] = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-buy-'));
-  const standIn = createGatewayStandIn({ contracts: [AAPL, { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' }], quotes: { 265598: AAPL_QUOTE }, ...script });
+  const standIn = createGatewayStandIn({ contracts: [AAPL, { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' }], quotes: { 265598: AAPL_QUOTE }, accountValues: ACCOUNT_VALUES, ...script });
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   standIn.managedAccounts(ACCOUNT);
@@ -345,7 +350,7 @@ test('Approved offline paper plan: through the runnable buy, each cap refuses al
 test('Approved offline paper plan: a runtime tick settles an order in the shared journal from what the stand-in Gateway reports', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-settle-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE } });
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE } });
   const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
   t.after(() => runtime.stop());
   standIn.managedAccounts(ACCOUNT);
@@ -408,7 +413,7 @@ test('Approved offline paper plan: a reconnect during the journal round leaves t
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-reconnect-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let reads = 0, armed = false, pendingStatus: ReturnType<typeof runtime.status> | null = null;
-  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE }, afterCall: call => { if (armed && call === 'openOrderStatuses' && ++reads === 2) { standIn.disconnect(); pendingStatus = runtime.status(); standIn.managedAccounts(ACCOUNT); } } });
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE }, afterCall: call => { if (armed && call === 'openOrderStatuses' && ++reads === 2) { standIn.disconnect(); pendingStatus = runtime.status(); standIn.managedAccounts(ACCOUNT); } } });
   const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
   t.after(() => runtime.stop());
   standIn.managedAccounts(ACCOUNT);
@@ -531,7 +536,7 @@ test('Approved offline paper plan: a reconnect after any one of the first fourte
     const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-order-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     let count = 0, armed = false;
-    const standIn = createGatewayStandIn({ contracts: [AAPL, MSFT], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE, 272093: MSFT_ASK }, afterCall: () => { if (armed && ++count === k) { standIn.disconnect(); standIn.managedAccounts(ACCOUNT); } } });
+    const standIn = createGatewayStandIn({ contracts: [AAPL, MSFT], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE, 272093: MSFT_ASK }, afterCall: () => { if (armed && ++count === k) { standIn.disconnect(); standIn.managedAccounts(ACCOUNT); } } });
     const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
     t.after(() => runtime.stop());
     standIn.managedAccounts(ACCOUNT);
@@ -570,7 +575,7 @@ test('Approved offline paper plan: a reconnect after any one of the first fourte
 test('Approved offline paper plan: a stop that sold part of the lot and a sale of the rest are two recorded exits, once each, and a second tick adds nothing', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-split-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE } });
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE } });
   const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
   t.after(() => runtime.stop());
   standIn.managedAccounts(ACCOUNT);
@@ -610,7 +615,7 @@ test('Approved offline paper plan: a stop that sold part of the lot and a sale o
 test('Approved offline paper plan: a sale cancelled after a partial fill saves that fill once, after its fee has been reported', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-partial-sale-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, quotes: { 265598: AAPL_QUOTE } });
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE } });
   const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
   t.after(() => runtime.stop());
   standIn.managedAccounts(ACCOUNT);

@@ -1,4 +1,5 @@
-import type { IbExecution, IbOrderStatus } from './gateway.ts';
+import type { IbExecution, IbGateway, IbOrderStatus } from './gateway.ts';
+import type { PaperSession } from './paper-session.ts';
 import type { RecordedExecution, RecordedOrderBinding } from './execution-reconciliation.ts';
 import { projectRecordedLots } from './execution-reconciliation.ts';
 import type { OwnIntent } from './recorded-stores.ts';
@@ -172,6 +173,27 @@ export function reconcileOwn(account: string, executions: readonly IbExecution[]
   const reported = validatedExecutions(executions).map(toRecorded);
   checkSizes(ledger, reported);
   return ledger.appendTrusted(account, reported, storableOwn(reported, new Set(ledger.bindings().map(item => `${item.clientId}:${item.orderId}`))));
+}
+
+// Reconciles Gateway's open orders, completed orders, and executions against one confirmed connection epoch
+// and stores any new trusted executions in the ledger. Shared by paper-engine and paper-loop.
+export async function reconcileGateway(
+  gateway: Pick<IbGateway, 'openOrderStatuses' | 'completedOrders' | 'executions'>,
+  session: PaperSession,
+  ledger: LotLedger,
+  pinnedToken?: number,
+): Promise<number> {
+  const token = pinnedToken ?? session.begin();
+  session.assertCurrent(token);
+  const open = await gateway.openOrderStatuses();
+  session.assertCurrent(token);
+  const completed = await gateway.completedOrders();
+  session.assertCurrent(token);
+  const statuses: IbOrderStatus[] = [...open, ...completed];
+  const executions = validatedExecutions(await gateway.executions());
+  session.assertCurrent(token);
+  bindOwnOrders(ledger, statuses, executions);
+  return reconcileOwn(session.account, executions, ledger);
 }
 
 // What of Gateway's answer the ledger may store as trusted: only a bound pair is trusted (an execution of an

@@ -37,12 +37,17 @@ export interface EscalationAdmission {
   limit: number;
 }
 
-export function openPlannerStore(path: string, receipts?: ReturnType<typeof openFeedPlanReceipts>, legacyGeneration?: string | null) {
+export function openPlannerStore(
+  path: string,
+  receipts?: ReturnType<typeof openFeedPlanReceipts>,
+  legacyGeneration?: string | null,
+  owner?: 'ibkr-recorded',
+) {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   const index = historyIndex(db, 'session_plans');
   db.exec('PRAGMA busy_timeout = 5000;');
-  initializeLegacyStore(db, path, SCHEMA);
+  initializeLegacyStore(db, path, SCHEMA, owner);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
   if (legacyGeneration) db.prepare('INSERT OR IGNORE INTO legacy_plan_fences SELECT ?, COALESCE(MAX(seq), 0) FROM session_plans').run(legacyGeneration);
   const legacyFence = legacyGeneration ? (db.prepare('SELECT last_seq FROM legacy_plan_fences WHERE generation = ?').get(legacyGeneration) as { last_seq: number }).last_seq : 0;

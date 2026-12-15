@@ -1,0 +1,244 @@
+// Runs the shared trading loop on top of IBKR's paper broker and recorded lot journal. Auto-reconciles
+// Gateway executions on loop reads so the loop sees confirmed lots and protective fills without skipping
+// execution validation, and isolates IBKR stores in data-ibkr under the ibkr-recorded owner.
+
+import { mkdirSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { claimStores, storeOwner } from '../../../environment.ts';
+import type { JevScreener } from '../../../jev/client.ts';
+import { openJevStore } from '../../../jev/store.ts';
+import { acquireEngineLock } from '../../../loop/engine-lock.ts';
+import { createTradingService } from '../../../loop/service.ts';
+import type { TradingServiceOptions } from '../../../loop/service.ts';
+import { openLoopStore } from '../../../loop/store.ts';
+import { openMarketStore } from '../../../market/store.ts';
+import type { Edgar } from '../../../news/edgar.ts';
+import type { Finnhub } from '../../../news/finnhub.ts';
+import { openJournal } from '../../../orders/journal.ts';
+import type { LlmConfig, Route } from '../../../llm/config.ts';
+import type { runSessionPlan } from '../../../planner/agents.ts';
+import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../../../planner/config.ts';
+import type { PlannerConfig } from '../../../planner/config.ts';
+import { openPlannerStore } from '../../../planner/store.ts';
+import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../../../risk/config.ts';
+import type { RiskConfig } from '../../../risk/config.ts';
+import { openRiskStore } from '../../../risk/store.ts';
+import type { DecisionSchedule } from '../../../schedule/config.ts';
+import type { WatchedStock } from '../../../watchlist.ts';
+import type { Clock } from '../../budget.ts';
+import { systemClock } from '../../budget.ts';
+import type { IbGateway } from './gateway.ts';
+import { reconcileGateway } from './own-orders.ts';
+import type { LotLedger } from './own-orders.ts';
+import { paceGateway } from './pacing.ts';
+import { createPaperIbkrBroker } from './paper-broker.ts';
+import type { PaperBroker } from './paper-broker.ts';
+import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
+import { createPaperSession } from './paper-session.ts';
+import type { PaperSession } from './paper-session.ts';
+import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
+
+export interface IbkrLoopBrokerOptions {
+  gateway: IbGateway;
+  session: PaperSession;
+  ledger: LotLedger;
+  clientId: number;
+  baseCurrency: string;
+  protection?: 'unverified' | 'verified';
+  clock?: Clock;
+}
+
+export type IbkrLoopBroker = PaperBroker & { reconcileNow(): Promise<void> };
+
+// Wraps createPaperIbkrBroker with execution reconciliation on reads and writes so service.ts drives IBKR
+// through BrokerAdapter without calling internal LotLedger reconciliation helpers itself.
+export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBroker {
+  const gateway = paceGateway(fenceWrites(options.gateway), options.clock);
+  const { session, ledger, clientId, baseCurrency, protection, clock } = options;
+  const inner = createPaperIbkrBroker({ gateway, session, ledger, clientId, baseCurrency, protection, clock });
+
+  async function reconcileNow(): Promise<void> {
+    await reconcileGateway(gateway, session, ledger);
+  }
+
+  return Object.freeze({
+    venue: inner.venue,
+    capabilities: inner.capabilities,
+    costs: inner.costs,
+    key: inner.key,
+    native: inner.native,
+    reconcileNow,
+    async portfolio() {
+      await reconcileNow();
+      return inner.portfolio();
+    },
+    async reading() {
+      await reconcileNow();
+      return inner.reading();
+    },
+    eligibility: inner.eligibility,
+    open: inner.open,
+    async lookupOpen(expected: Parameters<PaperBroker['lookupOpen']>[0]) {
+      await reconcileNow();
+      return inner.lookupOpen(expected);
+    },
+    async close(...args: Parameters<PaperBroker['close']>) {
+      await reconcileNow();
+      return inner.close(...args);
+    },
+    async lookupClose(orderId: number) {
+      await reconcileNow();
+      return inner.lookupClose(orderId);
+    },
+    async closedPositions(since: string) {
+      await reconcileNow();
+      return inner.closedPositions(since);
+    },
+    cancel: inner.cancel,
+    async editStops(...args: Parameters<PaperBroker['editStops']>) {
+      await reconcileNow();
+      return inner.editStops(...args);
+    },
+    search: inner.search,
+    instruments: inner.instruments,
+    rates: inner.rates,
+    candles: inner.candles,
+    quoteCosts: inner.quoteCosts,
+  });
+}
+
+export interface IbkrPaperLoopOptions {
+  dataDir: string;
+  gateway: IbGateway;
+  account: string;
+  clientId: number;
+  baseCurrency?: string;
+  protection?: 'unverified' | 'verified';
+  clock?: Clock;
+  riskConfig?: RiskConfig;
+  plannerConfig?: PlannerConfig;
+  jevScreener?: JevScreener | null;
+  feedPolicy?: TradingServiceOptions['feedPolicy'];
+  feedPlanning?: TradingServiceOptions['feedPlanning'];
+  feedHistory?: TradingServiceOptions['feedHistory'];
+  feedScheduler?: TradingServiceOptions['feedScheduler'];
+  finnhub?: Finnhub | null;
+  edgar?: Edgar | null;
+  stocks?: readonly WatchedStock[];
+  tickIntervalMs?: number;
+  reconcileIntervalMs?: number;
+  refreshMetadataIntervalMs?: number;
+  schedule?: DecisionSchedule;
+  maxOrderCents?: number | null;
+  anthropicApiKey?: string | null;
+  llmConfig?: LlmConfig;
+  readLlmKey?: (route: Route) => string | null;
+  runPlanner?: typeof runSessionPlan;
+  readGbpUsdRate?: () => Promise<number | null>;
+}
+
+const LOOP_STORES = ['orders.sqlite', 'risk.sqlite', 'lots.sqlite', 'market.sqlite', 'loop.sqlite', 'planner.sqlite', 'jev.sqlite'] as const;
+
+export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
+  const { dataDir, clientId } = options;
+  const baseCurrency = options.baseCurrency ?? 'USD';
+  if (baseCurrency !== 'USD') throw new Error('IBKR paper cash is read in US dollars only');
+  const clock = options.clock ?? systemClock;
+  const now = () => new Date(clock.now());
+  const session = createPaperSession(options.account);
+  const riskConfig = options.riskConfig ?? loadRiskConfig(DEFAULT_CONFIG_PATH);
+  const plannerConfig = options.plannerConfig ?? loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
+  mkdirSync(dataDir, { recursive: true });
+  const owner = IBKR_PAPER_DEFAULTS.owner;
+  const paths = LOOP_STORES.map(name => join(dataDir, name));
+  const lock = acquireEngineLock(dataDir);
+  const opened: { close(): void }[] = [{ close: () => lock.release() }];
+
+  try {
+    for (const path of readdirSync(dataDir).filter(name => name.endsWith('.sqlite')).map(name => join(dataDir, name)).filter(item => !paths.includes(item))) {
+      const found = storeOwner(path);
+      if (found !== null && found !== owner) {
+        throw new Error(`${path} belongs to a ${found === 'demo' ? 'Demo' : found} engine and this folder is not its own`);
+      }
+    }
+    claimStores(paths, owner);
+    options.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
+    options.gateway.onDisconnect(() => session.onDisconnect());
+
+    const [ordersPath, riskPath, lotsPath, marketPath, loopPath, plannerPath, jevPath] = paths;
+    const journal = openJournal(ordersPath, now, { owner, recoverOwnBook: true }); opened.push(journal);
+    const riskStore = openRiskStore(riskPath, owner); opened.push(riskStore);
+    const lots = openRecordedJournal(lotsPath); opened.push(lots);
+    const marketStore = openMarketStore(marketPath, owner); opened.push(marketStore);
+    const loopStore = openLoopStore(loopPath, owner); opened.push(loopStore);
+    const plannerStore = openPlannerStore(plannerPath, undefined, undefined, owner); opened.push(plannerStore);
+    const jevStore = openJevStore(jevPath, undefined, owner); opened.push(jevStore);
+
+    const ledger = asLotLedger(lots);
+    const broker = createIbkrLoopBroker({
+      gateway: options.gateway,
+      session,
+      ledger,
+      clientId,
+      baseCurrency,
+      protection: options.protection,
+      clock,
+    });
+
+    const service = createTradingService({
+      broker,
+      journal,
+      riskStore,
+      riskConfig,
+      marketStore,
+      jevStore,
+      plannerStore,
+      plannerConfig,
+      loopStore,
+      finnhub: options.finnhub ?? null,
+      edgar: options.edgar ?? null,
+      jevScreener: options.jevScreener ?? null,
+      feedPolicy: options.feedPolicy,
+      feedPlanning: options.feedPlanning,
+      feedHistory: options.feedHistory,
+      feedScheduler: options.feedScheduler,
+      anthropicApiKey: options.anthropicApiKey,
+      llmConfig: options.llmConfig,
+      readLlmKey: options.readLlmKey,
+      stocks: options.stocks,
+      haltFile: join(dataDir, 'HALT'),
+      clock,
+      tickIntervalMs: options.tickIntervalMs,
+      reconcileIntervalMs: options.reconcileIntervalMs,
+      refreshMetadataIntervalMs: options.refreshMetadataIntervalMs,
+      runPlanner: options.runPlanner,
+      maxOrderCents: options.maxOrderCents,
+      schedule: options.schedule,
+      readGbpUsdRate: options.readGbpUsdRate,
+    });
+
+    const close = async () => {
+      await service.stop();
+      while (opened.length > 0) opened.pop()!.close();
+    };
+
+    return Object.freeze({
+      owner,
+      service,
+      broker,
+      session,
+      ledger,
+      lots,
+      journal,
+      riskStore,
+      marketStore,
+      loopStore,
+      plannerStore,
+      jevStore,
+      close,
+    });
+  } catch (error) {
+    while (opened.length > 0) opened.pop()!.close();
+    throw error;
+  }
+}

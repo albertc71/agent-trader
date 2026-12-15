@@ -65,6 +65,7 @@ export function replayApi(script: ReplayScript): new (options: { host: string; p
     reqManagedAccts() { this.answer('reqManagedAccts'); }
     reqAccountSummary(reqId: number) { this.answer('reqAccountSummary', reqId); }
     cancelAccountSummary() {}
+    reqAccountUpdates() {}
     reqPositions() { this.answer('reqPositions'); }
     cancelPositions() {}
     reqAllOpenOrders() { this.answer('reqAllOpenOrders'); }
@@ -73,6 +74,9 @@ export function replayApi(script: ReplayScript): new (options: { host: string; p
     reqContractDetails(reqId: number) { this.answer('reqContractDetails', reqId); }
     reqMarketRule() { throw new Error('This read-only replay answers no market-rule request'); }
     reqMktData() { throw new Error('This read-only replay answers no market-data request'); }
+    cancelMktData() {}
+    reqHistoricalData() { throw new Error('This read-only replay answers no historical-data request'); }
+    cancelHistoricalData() {}
     placeOrder(): never { throw new Error('This read-only replay sends no order'); }
     cancelOrder(): never { throw new Error('This read-only replay cancels no order'); }
   };
