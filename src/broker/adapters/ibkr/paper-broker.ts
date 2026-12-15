@@ -397,6 +397,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     return { accepted: true as const };
   }
 
+  const isLseContract = (contract: IbContract) =>
+    contract.exchange === 'LSE' || contract.primaryExch === 'LSE';
+
   async function quoteCosts(order: OpenOrder): Promise<CostQuote> {
     const r = begin();
     const contract = await contractOf(r, order.instrument);
@@ -407,7 +410,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const notional = (order.units * order.limitRate) / magnifier;
     const charges = [{ kind: 'commission', amount: whatIf.commission, currency: whatIf.commissionCurrency }];
     if (contract.currency !== baseCurrency) charges.push({ kind: 'fx', amount: notional * FX_BPS / 10_000, currency: contract.currency });
-    if ((contract.exchange === 'LSE' || contract.primaryExch === 'LSE') && contract.currency === 'GBP') {
+    if (isLseContract(contract) && contract.currency === 'GBP') {
       charges.push({ kind: 'sdrt', amount: notional * STAMP_DUTY_BPS / 10_000, currency: contract.currency });
     }
     return { charges };
@@ -415,7 +418,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
 
   const loopSymbolOf = (contract: IbContract): string => {
     if (contract.secType === 'CASH' && contract.symbol === 'GBP' && contract.currency === 'USD') return 'GBPUSD';
-    if ((contract.exchange === 'LSE' || contract.primaryExch === 'LSE') && !contract.symbol.toUpperCase().endsWith('.L')) return `${contract.symbol}.L`;
+    if (isLseContract(contract) && !contract.symbol.toUpperCase().endsWith('.L')) return `${contract.symbol}.L`;
     return contract.symbol;
   };
 
@@ -667,7 +670,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       return symbols.map((symbol, index) => {
         const contract = contracts[index];
         const found = contract !== null;
+        // Loop caps always read .L prices as pence, so refuse LSE buys unless priceMagnifier === 100.
+        const lseSymbolOrRoute = found && (isLseContract(contract) || symbol.toUpperCase().endsWith('.L'));
+        const lsePenceOk = !lseSymbolOrRoute || contract.priceMagnifier === 100;
         const blockedByContract = !found
+          || !lsePenceOk
           || (contract.secType !== undefined && contract.secType !== 'STK')
           || (contract.ineligibilityReasons !== undefined && contract.ineligibilityReasons.length > 0)
           || (contract.orderTypes !== undefined && !contract.orderTypes.split(',').map(item => item.trim()).includes('LMT'));

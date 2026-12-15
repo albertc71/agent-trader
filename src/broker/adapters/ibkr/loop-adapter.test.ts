@@ -344,6 +344,19 @@ test('IBKR loop adapter (AGT-259): eligibility fails closed when TradingType-S i
   const denied = await deniedBroker.eligibility(['AAPL']);
   assert.deepEqual([denied[0].canOpen, denied[0].canClose], [false, true]);
 
+  // An LSE contract quoted in pounds (priceMagnifier !== 100) is refused for buys while keeping closes allowed.
+  const lsePoundsStandIn = createGatewayStandIn({
+    contracts: [AAPL, { ...SHEL_L, priceMagnifier: 1 }],
+    accountValues: STOCK_ACCOUNT_VALUES,
+  });
+  const lsePoundsSession = createPaperSession(ACCOUNT);
+  lsePoundsStandIn.gateway.onManagedAccounts(a => lsePoundsSession.onManagedAccounts(a));
+  const lsePoundsBroker = createPaperIbkrBroker({ gateway: lsePoundsStandIn.gateway, session: lsePoundsSession, ledger, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock });
+  lsePoundsStandIn.managedAccounts(ACCOUNT);
+  const lsePounds = await lsePoundsBroker.eligibility(['AAPL', 'SHEL.L']);
+  assert.deepEqual([lsePounds[0].canOpen, lsePounds[0].canClose], [true, true]);
+  assert.deepEqual([lsePounds[1].canOpen, lsePounds[1].canClose], [false, true]);
+
   // Foreign Demo store in data-ibkr refuses startup.
   const root = mkdtempSync(join(tmpdir(), 'ibkr-readonly-'));
   try {

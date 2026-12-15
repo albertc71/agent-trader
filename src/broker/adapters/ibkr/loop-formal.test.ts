@@ -11,6 +11,8 @@ import type { JevScreener } from '../../../jev/client.ts';
 import type { WatchedStock } from '../../../watchlist.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
 import type { IbContract } from './gateway.ts';
+import { reconcileGateway } from './own-orders.ts';
+import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER } from './paper-broker.ts';
 import { createPaperSession } from './paper-session.ts';
 import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
@@ -296,10 +298,14 @@ test('Formal rule 2 (property test, seed=agt-259-ibkr-caps-v1): no IBKR order se
   const nowMs = Date.parse(nowIso);
   let approvedCount = 0;
   let refusedCount = 0;
+  let dailyRefusedCount = 0;
+  let brakeRefusedCount = 0;
+  let bandRefusedCount = 0;
+  let minRefusedCount = 0;
 
   for (let i = 0; i < cases; i += 1) {
     const riskStore = openRiskStore(':memory:');
-    const journal = openJournal(':memory:', () => new Date(nowMs));
+    const journal = openJournal(':memory:', () => new Date(nowMs), { recoverOwnBook: true });
     const lots = openRecordedJournal(':memory:');
     const ledger = asLotLedger(lots);
     const engine = createRiskEngine({ config: riskConfig, store: riskStore, haltFile: join(tmpdir(), 'nonexistent-halt-file-ibkr'), now: () => new Date(nowMs) });
@@ -308,6 +314,7 @@ test('Formal rule 2 (property test, seed=agt-259-ibkr-caps-v1): no IBKR order se
     const contract = isUk ? SHEL_L : AAPL;
     const increments = i % 4 === 0 ? [{ lowEdge: 0, increment: 0.05 }] : [{ lowEdge: 0, increment: 0.01 }];
     const step = increments[0].increment;
+    const isOnTick = (price: number) => Math.abs(Math.round(price / step) * step - price) <= 1e-6;
     const equityCents = Math.floor((5_000 + rand() * 195_000) * 100);
     const heldCount = Math.floor(rand() * 10);
     const heldValueCents = heldCount === 0 ? 0 : Math.floor(rand() * equityCents * 0.55);
@@ -325,32 +332,74 @@ test('Formal rule 2 (property test, seed=agt-259-ibkr-caps-v1): no IBKR order se
     const bid = Number((ask * (0.995 - rand() * 0.01)).toFixed(2));
     const gbpUsd = 1.15 + rand() * 0.3;
     const usdPerQuoteUnit = isUk ? Number((gbpUsd / 100).toFixed(10)) : 1;
-    const maxUnits = rand() < 0.1 ? 0 : Math.floor(1 + rand() * 500);
-    const minimumCents = rand() < 0.1 ? 25_000 : 0;
-    const outOfBand = rand() < 0.1;
+    const seedFullDay = rand() < 0.12;
+    const seedStopExit = !seedFullDay && !isUk && rand() < 0.14;
+    const maxUnits = (seedFullDay || seedStopExit) ? 500 : (rand() < 0.1 ? 0 : Math.floor(1 + rand() * 500));
+    const minimumCents = (seedFullDay || seedStopExit) ? 0 : (rand() < 0.1 ? 25_000 : 0);
+    const outOfBand = !seedFullDay && !seedStopExit && rand() < 0.1;
     const limitRate = outOfBand ? Number((ask * 1.15).toFixed(2)) : ask;
 
-    // Seed prior orders or stop-loss exits on some cases so daily count and churn brakes are exercised.
-    if (rand() < 0.15) {
+    if (seedFullDay) {
       for (let k = 0; k < riskConfig.maxOrdersPerDay; k += 1) {
         riskStore.logEvent(new Date(nowMs), { kind: 'approve', gate: 8, gateName: 'order-shape', limit: 'buy', symbol: 'PRIOR', beforeCents: 100, afterCents: 100, detail: '{}' });
       }
     }
-    const clock = { now: () => nowMs, sleep: async (ms: number) => { void ms; } };
+    let clockMs = nowMs;
+    const clock = { now: () => clockMs, sleep: async (ms: number) => { clockMs += ms; } };
     const standIn = createGatewayStandIn({
       contracts: [contract],
       increments,
+      summary: [
+        { tag: 'TotalCashValue', value: String((cashCents / 100).toFixed(2)), currency: 'USD' },
+        { tag: 'NetLiquidation', value: String((equityCents / 100).toFixed(2)), currency: 'USD' },
+      ],
       accountValues: STOCK_ACCOUNT_VALUES,
     });
+    const paced = paceGateway(standIn.gateway, clock);
     const session = createPaperSession(ACCOUNT);
-    standIn.gateway.onManagedAccounts(a => session.onManagedAccounts(a));
-    const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock });
+    paced.onManagedAccounts(a => session.onManagedAccounts(a));
+    const broker = createPaperIbkrBroker({ gateway: paced, session, ledger, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock });
     standIn.managedAccounts(ACCOUNT);
+
+    let baselinePlaced = 0;
+    if (seedStopExit) {
+      const priorStop = Number((Math.max(step, Math.floor((ask * 0.98) / step) * step)).toFixed(2));
+      const priorTarget = Number((Math.ceil((ask * 1.04) / step) * step).toFixed(2));
+      const prior = await journal.submitOpen(broker, { symbol: 'AAPL', instrument: ibkrKey(AAPL.conId), units: 1, limitRate: ask, stopLossRate: priorStop, takeProfitRate: priorTarget });
+      assert.equal(prior.state, 'accepted');
+      const openOid = prior.orderId!;
+      const stopOid = openOid + 1;
+      const targetOid = openOid + 2;
+      const exitIso = new Date(nowMs - 30 * 60_000).toISOString();
+      standIn.state.statuses.push(
+        { orderId: openOid, permId: 8100, status: 'Filled', filled: 1, remaining: 0, avgFillPrice: ask, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'BUY', lmtPrice: ask },
+        { orderId: stopOid, permId: 8101, status: 'Submitted', filled: 0, remaining: 1, avgFillPrice: 0, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL', auxPrice: priorStop },
+        { orderId: targetOid, permId: 8102, status: 'Submitted', filled: 0, remaining: 1, avgFillPrice: 0, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL', lmtPrice: priorTarget },
+      );
+      standIn.state.executions.push(
+        { execId: `0000e0d5.seed${i}.01.01`, orderId: openOid, permId: 8100, clientId: 3, conId: AAPL.conId, account: ACCOUNT, side: 'BOT', shares: 1, price: ask, at: new Date(nowMs - 90 * 60_000).toISOString(), commission: 1, commissionCurrency: 'USD' },
+      );
+      await reconcileGateway(paced, session, ledger);
+      await journal.reconcile(broker);
+      standIn.state.statuses = [
+        { orderId: openOid, permId: 8100, status: 'Filled', filled: 1, remaining: 0, avgFillPrice: ask, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'BUY', lmtPrice: ask },
+        { orderId: stopOid, permId: 8101, status: 'Filled', filled: 1, remaining: 0, avgFillPrice: priorStop, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL', auxPrice: priorStop },
+        { orderId: targetOid, permId: 8102, status: 'Cancelled', filled: 0, remaining: 1, avgFillPrice: 0, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL', lmtPrice: priorTarget },
+      ];
+      standIn.state.executions.push(
+        { execId: `0000e0d5.seed${i}.02.01`, orderId: stopOid, permId: 8101, clientId: 3, conId: AAPL.conId, account: ACCOUNT, side: 'SLD', shares: 1, price: priorStop, at: exitIso, commission: 1, commissionCurrency: 'USD' },
+      );
+      await reconcileGateway(paced, session, ledger);
+      await journal.reconcile(broker);
+      const history = journal.tradeHistory(new Date(nowMs - 86_400_000).toISOString());
+      assert.ok(history.closes.some(c => c.exit === 'stop-loss' && c.instrument === ibkrKey(AAPL.conId)));
+      baselinePlaced = standIn.placed.length;
+    }
 
     const market = isUk ? 'uk' as const : 'us' as const;
     const symbol = isUk ? 'SHEL.L' : 'AAPL';
-    const rating = rand() < 0.1 ? 'Hold' : 'Buy';
-    const entryMatch = rand() < 0.1 ? 0.2 : 0.85;
+    const rating = (seedFullDay || seedStopExit) ? 'Buy' : (rand() < 0.1 ? 'Hold' : 'Buy');
+    const entryMatch = (seedFullDay || seedStopExit) ? 0.85 : (rand() < 0.1 ? 0.2 : 0.85);
     const instrument = ibkrKey(contract.conId);
     const notionalCents = Math.round(equityCents * 0.1);
 
@@ -373,11 +422,23 @@ test('Formal rule 2 (property test, seed=agt-259-ibkr-caps-v1): no IBKR order se
 
     if (!decision.verdict.approved) {
       refusedCount += 1;
-      assert.equal(standIn.placed.length, 0);
+      assert.equal(standIn.placed.length, baselinePlaced);
+      if (seedFullDay) {
+        assert.ok(decision.verdict.gate <= 8);
+        if (decision.verdict.gate === 8) dailyRefusedCount += 1;
+      }
+      if (seedStopExit) {
+        assert.ok(decision.verdict.gate <= 9);
+        if (decision.verdict.gate === 9) brakeRefusedCount += 1;
+      }
+      if (outOfBand && decision.verdict.gate === 8) bandRefusedCount += 1;
+      if (minimumCents > 0 && decision.verdict.gate === 8) minRefusedCount += 1;
     } else {
+      assert.equal(seedFullDay, false, 'full day seed must refuse buy');
+      assert.equal(seedStopExit, false, 'stop exit seed must refuse buy under churn brake');
       approvedCount += 1;
-      assert.equal(standIn.placed.length, 1);
-      const sent = standIn.placed[0].orders;
+      assert.equal(standIn.placed.length, baselinePlaced + 1);
+      const sent = standIn.placed[baselinePlaced].orders;
       assert.deepEqual(sent.map(o => [o.action, o.orderType, o.tif, o.transmit]), [
         ['BUY', 'LMT', 'IOC', false],
         ['SELL', 'STP', 'GTC', false],
@@ -389,6 +450,9 @@ test('Formal rule 2 (property test, seed=agt-259-ibkr-caps-v1): no IBKR order se
       const targetPrice = sent[2].lmtPrice!;
       assert.equal(Number.isSafeInteger(units) && units >= 1 && units <= maxUnits, true);
       assert.ok(stopPrice > 0 && stopPrice < orderLimit && orderLimit < targetPrice);
+      assert.ok(isOnTick(orderLimit), `limit ${orderLimit} is not aligned to tick ${step}`);
+      assert.ok(isOnTick(stopPrice), `stop ${stopPrice} is not aligned to tick ${step}`);
+      assert.ok(isOnTick(targetPrice), `target ${targetPrice} is not aligned to tick ${step}`);
       const microUsdPerUnit = BigInt(Math.round(usdPerQuoteUnit * 1e6));
       const microLimit = BigInt(Math.round(orderLimit * 1e6));
       const orderCentsExact = (BigInt(units) * microLimit * microUsdPerUnit) / 10_000_000_000n;
@@ -407,15 +471,19 @@ test('Formal rule 2 (property test, seed=agt-259-ibkr-caps-v1): no IBKR order se
     journal.close();
     riskStore.close();
   }
-  assert.ok(approvedCount >= 40, `expected >= 40 approved orders across property cases, got ${approvedCount}`);
+  assert.ok(approvedCount >= 35, `expected >= 35 approved orders across property cases, got ${approvedCount}`);
   assert.ok(refusedCount >= 40, `expected >= 40 refused orders across property cases, got ${refusedCount}`);
+  assert.ok(dailyRefusedCount >= 5, `expected >= 5 daily-count refusals at gate 8, got ${dailyRefusedCount}`);
+  assert.ok(brakeRefusedCount >= 5, `expected >= 5 stop-exit churn-brake refusals at gate 9, got ${brakeRefusedCount}`);
+  assert.ok(bandRefusedCount >= 1, `expected >= 1 limit-band refusals, got ${bandRefusedCount}`);
+  assert.ok(minRefusedCount >= 1, `expected >= 1 minimum-order refusals, got ${minRefusedCount}`);
 });
 
 // Rule 3:
 // An order whose outcome at IB Gateway is unknown is never resent to Gateway across any sequence of
 // up to three recovery or retry operations (reconcile, tick, restart, buyAgain, closeLot, deliverConfirm).
 test('Formal rule 3 (bounded sequence check, depth <= 3): an order of unknown outcome is never resent even on retry buys or closes', async () => {
-  const OPS = ['reconcile', 'tick', 'restart', 'buyAgain', 'deliverConfirm'] as const;
+  const OPS = ['reconcile', 'tick', 'restart', 'buyAgain', 'closeLot', 'deliverConfirm'] as const;
   type Op = typeof OPS[number];
   const sequences: Op[][] = [];
   const collect = (prefix: Op[]) => {
@@ -430,6 +498,7 @@ test('Formal rule 3 (bounded sequence check, depth <= 3): an order of unknown ou
     const dataDir = join(root, 'data-ibkr');
     try {
       const clock = clockAt('2026-12-04T15:00:00.000Z');
+      let failClose = false;
       const standIn = createGatewayStandIn({
         contracts: [AAPL],
         quotes: { [AAPL.conId]: { conId: AAPL.conId, ask: 238.5, bid: 238.48, last: 238.49, marketDataType: 1, tickType: 2, sourceTimeMs: null } },
@@ -441,9 +510,15 @@ test('Formal rule 3 (bounded sequence check, depth <= 3): an order of unknown ou
         placeFails: new Error('gateway socket reset mid-place'),
       });
       let placeAttempts = 0;
+      let closeAttempts = 0;
       const origPlace = standIn.gateway.place;
       standIn.gateway.place = async (contract, orders, expect) => {
-        placeAttempts += 1;
+        if (orders[0].orderType === 'MKT') {
+          closeAttempts += 1;
+          if (failClose) throw new Error('gateway reset on close');
+        } else {
+          placeAttempts += 1;
+        }
         return origPlace(contract, orders, expect);
       };
 
@@ -471,6 +546,7 @@ test('Formal rule 3 (bounded sequence check, depth <= 3): an order of unknown ou
 
       let confirmed = false;
       let settled = false;
+      let closeSubmitted = false;
       for (const op of seq) {
         if (op === 'reconcile') {
           await loop.service.reconcile();
@@ -505,6 +581,24 @@ test('Formal rule 3 (bounded sequence check, depth <= 3): an order of unknown ou
             },
           );
           assert.equal(secondBuy.verdict.approved, false);
+        } else if (op === 'closeLot') {
+          if (!closeSubmitted) {
+            failClose = true;
+            const c = await loop.journal.submitClose(loop.broker, 100, ibkrKey(AAPL.conId), 'AAPL');
+            if (c.state === 'unknown') {
+              closeSubmitted = true;
+              assert.equal(closeAttempts, 1);
+            } else {
+              assert.equal(c.state, 'refused');
+              assert.equal(closeAttempts, 0);
+            }
+          } else {
+            await assert.rejects(
+              () => loop.journal.submitClose(loop.broker, 100, ibkrKey(AAPL.conId), 'AAPL'),
+              /already covers/,
+            );
+            assert.equal(closeAttempts, 1);
+          }
         } else if (op === 'deliverConfirm' && !confirmed) {
           confirmed = true;
           standIn.state.statuses.push(
@@ -517,18 +611,38 @@ test('Formal rule 3 (bounded sequence check, depth <= 3): an order of unknown ou
             side: 'BOT', shares: 4, price: 238.5, at: new Date(clock.now()).toISOString(), commission: 1.25, commissionCurrency: 'USD',
           });
         }
-        assert.equal(placeAttempts, 1, `resent after ${op} in sequence [${seq.join(', ')}]`);
+        assert.equal(placeAttempts, 1, `resent open after ${op} in sequence [${seq.join(', ')}]`);
       }
+      await loop.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 
-      // Also verify an unknown close intent blocks a second close on the same lot across reconcile, tick, restart, and retry close.
+  // Depth-3 exploration directly from an unknown close over reconcile, tick, restart, closeLot, deliverConfirm.
+  const CLOSE_OPS = ['reconcile', 'tick', 'restart', 'closeLot', 'deliverConfirm'] as const;
+  type CloseOp = typeof CLOSE_OPS[number];
+  const closeSeqs: CloseOp[][] = [];
+  const collectClose = (prefix: CloseOp[]) => {
+    if (prefix.length > 0) closeSeqs.push(prefix);
+    if (prefix.length === 3) return;
+    for (const op of CLOSE_OPS) collectClose([...prefix, op]);
+  };
+  collectClose([]);
+
+  for (const seq of closeSeqs) {
+    const closeDir = mkdtempSync(join(tmpdir(), 'ibkr-fv3-close-'));
+    try {
+      const clock = clockAt('2026-12-04T15:00:00.000Z');
       const lotStandIn = createGatewayStandIn({
         contracts: [AAPL],
         summary: [{ tag: 'TotalCashValue', value: '50000', currency: 'USD' }, { tag: 'NetLiquidation', value: '50000', currency: 'USD' }],
         accountValues: STOCK_ACCOUNT_VALUES,
       });
-      const closeDir = mkdtempSync(join(tmpdir(), 'ibkr-fv3-close-'));
-      try {
-        const closeLoop = createIbkrPaperLoop({
+      const stocks: WatchedStock[] = [{ symbol: 'AAPL', market: 'US' }];
+      const plannerConfig = { ...loadPlannerConfig(), mode: 'jev-only' as const, fallbackToJev: true, jevFallbackCanPermitBuys: true };
+      const openCloseLoop = () => {
+        const l = createIbkrPaperLoop({
           dataDir: closeDir,
           gateway: lotStandIn.gateway,
           account: ACCOUNT,
@@ -539,38 +653,64 @@ test('Formal rule 3 (bounded sequence check, depth <= 3): an order of unknown ou
           plannerConfig,
         });
         lotStandIn.managedAccounts(ACCOUNT);
-        const opened = await closeLoop.journal.submitOpen(closeLoop.broker, { symbol: 'AAPL', instrument: ibkrKey(AAPL.conId), units: 4, limitRate: 238.5, stopLossRate: 233.74, takeProfitRate: 248.05 });
-        lotStandIn.state.statuses.push(
-          { orderId: opened.orderId!, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'BUY', lmtPrice: 238.5 },
-          { orderId: opened.orderId! + 1, permId: 7101, status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL', auxPrice: 233.74 },
-          { orderId: opened.orderId! + 2, permId: 7102, status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL', lmtPrice: 248.05 },
-        );
-        lotStandIn.state.executions.push({
-          execId: '0000e0d5.65a100.01.01', orderId: opened.orderId!, permId: 7100, clientId: 3, conId: AAPL.conId, account: ACCOUNT,
-          side: 'BOT', shares: 4, price: 238.5, at: new Date(clock.now()).toISOString(), commission: 1.25, commissionCurrency: 'USD',
-        });
-        await closeLoop.service.reconcile();
-        const origPlaceClose = lotStandIn.gateway.place;
-        let closeDispatches = 0;
-        lotStandIn.gateway.place = async (contract, orders, expect) => {
-          closeDispatches += 1;
-          if (orders[0].orderType === 'MKT') throw new Error('gateway reset on close');
-          return origPlaceClose(contract, orders, expect);
-        };
-        const closeRes = await closeLoop.journal.submitClose(closeLoop.broker, opened.orderId!, ibkrKey(AAPL.conId), 'AAPL');
-        assert.equal(closeRes.state, 'unknown');
-        assert.equal(closeDispatches, 1);
-        await closeLoop.service.reconcile();
-        await assert.rejects(() => closeLoop.journal.submitClose(closeLoop.broker, opened.orderId!, ibkrKey(AAPL.conId), 'AAPL'), /already covers/);
-        assert.equal(closeDispatches, 1);
-        await closeLoop.close();
-      } finally {
-        rmSync(closeDir, { recursive: true, force: true });
-      }
+        return l;
+      };
+      let closeLoop = openCloseLoop();
+      const opened = await closeLoop.journal.submitOpen(closeLoop.broker, { symbol: 'AAPL', instrument: ibkrKey(AAPL.conId), units: 4, limitRate: 238.5, stopLossRate: 233.74, takeProfitRate: 248.05 });
+      lotStandIn.state.statuses.push(
+        { orderId: opened.orderId!, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'BUY', lmtPrice: 238.5 },
+        { orderId: opened.orderId! + 1, permId: 7101, status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL', auxPrice: 233.74 },
+        { orderId: opened.orderId! + 2, permId: 7102, status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL', lmtPrice: 248.05 },
+      );
+      lotStandIn.state.executions.push({
+        execId: '0000e0d5.65a100.01.01', orderId: opened.orderId!, permId: 7100, clientId: 3, conId: AAPL.conId, account: ACCOUNT,
+        side: 'BOT', shares: 4, price: 238.5, at: new Date(clock.now()).toISOString(), commission: 1.25, commissionCurrency: 'USD',
+      });
+      await closeLoop.service.reconcile();
+      const origPlaceClose = lotStandIn.gateway.place;
+      let closeDispatches = 0;
+      lotStandIn.gateway.place = async (contract, orders, expect) => {
+        closeDispatches += 1;
+        if (orders[0].orderType === 'MKT') throw new Error('gateway reset on close');
+        return origPlaceClose(contract, orders, expect);
+      };
+      const closeRes = await closeLoop.journal.submitClose(closeLoop.broker, opened.orderId!, ibkrKey(AAPL.conId), 'AAPL');
+      assert.equal(closeRes.state, 'unknown');
+      assert.equal(closeDispatches, 1);
 
-      await loop.close();
+      let closeConfirmed = false;
+      let closeSettled = false;
+      for (const op of seq) {
+        if (op === 'reconcile') {
+          await closeLoop.service.reconcile();
+          if (closeConfirmed) closeSettled = true;
+        } else if (op === 'tick') {
+          clock.advance(20_000);
+          await closeLoop.service.tick();
+        } else if (op === 'restart') {
+          await closeLoop.close();
+          closeLoop = openCloseLoop();
+        } else if (op === 'closeLot') {
+          if (!closeSettled) {
+            await assert.rejects(() => closeLoop.journal.submitClose(closeLoop.broker, opened.orderId!, ibkrKey(AAPL.conId), 'AAPL'), /already covers/);
+          } else {
+            await assert.rejects(() => closeLoop.journal.submitClose(closeLoop.broker, opened.orderId!, ibkrKey(AAPL.conId), 'AAPL'));
+          }
+        } else if (op === 'deliverConfirm' && !closeConfirmed) {
+          closeConfirmed = true;
+          lotStandIn.state.statuses.push({
+            orderId: closeRes.orderId!, permId: 7109, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 239, clientId: 3, conId: AAPL.conId, account: ACCOUNT, action: 'SELL',
+          });
+          lotStandIn.state.executions.push({
+            execId: '0000e0d5.65a109.01.01', orderId: closeRes.orderId!, permId: 7109, clientId: 3, conId: AAPL.conId, account: ACCOUNT,
+            side: 'SLD', shares: 4, price: 239, at: new Date(clock.now()).toISOString(), commission: 1.25, commissionCurrency: 'USD',
+          });
+        }
+        assert.equal(closeDispatches, 1, `resent close after ${op} in close sequence [${seq.join(', ')}]`);
+      }
+      await closeLoop.close();
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(closeDir, { recursive: true, force: true });
     }
   }
 });
