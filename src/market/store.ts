@@ -286,7 +286,10 @@ const INTERVAL_MS: Record<CandleInterval, number> = {
   OneHour: 60 * MINUTE_MS, FourHours: 240 * MINUTE_MS, OneDay: 1440 * MINUTE_MS, OneWeek: 7 * 1440 * MINUTE_MS,
 };
 
-export function openMarketStore(path: string, owner?: 'ibkr-recorded') {
+const codeOnlyStores = new WeakSet<object>();
+export const isCodeOnlyMarketStore = (store: unknown): boolean => typeof store === 'object' && store !== null && codeOnlyStores.has(store);
+
+export function openMarketStore(path: string, owner?: 'ibkr-recorded' | 'saxo-sim') {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
@@ -356,7 +359,7 @@ export function openMarketStore(path: string, owner?: 'ibkr-recorded') {
   const validQuote = 'quoted_at IS NOT NULL AND (last > 0 OR (ask > 0 AND bid > 0))';
   const toRate = (row: Record<string, any>): StoredRate => ({ instrumentId: row.instrument_id, ask: row.ask, bid: row.bid, lastExecution: row.last, date: row.quote_at, fetchedAt: row.fetched_at, quotedAt: row.quoted_at });
 
-  return {
+  const store = {
     // Other stores keep news IDs, so commit before yielding. Keep earlier writes only if the
     // transaction survives the failed write.
     batch(run: () => undefined) {
@@ -553,6 +556,8 @@ export function openMarketStore(path: string, owner?: 'ibkr-recorded') {
     db,
     close: () => db.close(),
   };
+  if (owner === 'saxo-sim') codeOnlyStores.add(store);
+  return store;
 }
 
 export type MarketStore = ReturnType<typeof openMarketStore>;

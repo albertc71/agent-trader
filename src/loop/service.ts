@@ -15,7 +15,7 @@ import { feedPlanningState, scheduledFeedState } from '../market/feed-plan-sched
 import { isRestoredFeedPlan } from '../market/feed-plan-receipts.ts';
 import { buildSnapshot } from '../market/snapshot.ts';
 import type { Snapshot } from '../market/snapshot.ts';
-import { observe } from '../market/store.ts';
+import { isCodeOnlyMarketStore, observe } from '../market/store.ts';
 import type { MarketStore } from '../market/store.ts';
 import { buyApprovalDecision } from '../market/feed-policy.ts';
 import type { FeedPolicy } from '../market/feed-policy.ts';
@@ -266,6 +266,7 @@ export function createTradingService(options: TradingServiceOptions) {
   // Without a licensed feed, IBKR data stays strictly code-only and never reaches any model request.
   const ibkrCodeOnly = broker.venue === 'ibkr' && options.feedPolicy?.source !== 'tiingo';
 
+  const saxoCodeOnly = broker.venue === 'saxo' || isCodeOnlyMarketStore(marketStore);
   const nowDate = () => new Date(clock.now());
   const nowIso = () => nowDate().toISOString();
 
@@ -648,6 +649,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
   async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: EntryOf) {
     const now = nowDate();
+    if (saxoCodeOnly && options.feedPolicy?.source !== 'tiingo') return null;
     if (options.feedPolicy?.source === 'tiingo') {
       const context = options.feedPlanning;
       const generation = options.feedPolicy.generation;
@@ -753,7 +755,7 @@ export function createTradingService(options: TradingServiceOptions) {
   }
 
   async function screenNewsWithJev(account: AccountInputs, snapshotsBySymbol: Map<string, Snapshot>) {
-    if (!jevScreener || ibkrCodeOnly) return;
+    if (!jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
     const now = nowDate();
     const at = now.toISOString();
     const today = londonDate(now);
@@ -902,7 +904,7 @@ export function createTradingService(options: TradingServiceOptions) {
     plans: { uk: SessionPlan | null; us: SessionPlan | null },
     snapshotsBySymbol: Map<string, Snapshot>,
   ) {
-    if (!jevScreener || ibkrCodeOnly) return;
+    if (!jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
     const now = nowDate();
     const at = now.toISOString();
     for (const stock of stocks) {
@@ -1383,7 +1385,7 @@ export function createTradingService(options: TradingServiceOptions) {
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
         // The span is read on a fresh clock: the broker reads above can carry a check that began inside the
         // window past its end. Such a plan is caught up, if the catch-up span still holds as the planner starts.
-        if (!feedBlocked) {
+        if (!feedBlocked && !saxoCodeOnly) {
           // Admission reads the clock again: the tick's own moment was taken before broker and exit work.
           const admittedAt = nowDate();
           for (const due of pausedFor ? [] : scheduledPlansDue(plannerStore, plannerConfig, admittedAt, aheadFor)) {
@@ -1690,6 +1692,7 @@ export function createTradingService(options: TradingServiceOptions) {
   // A Real engine not armed for orders may buy nothing, and its eToro-derived charts and plans may not
   // go to a model provider before eToro's clearance, so it sends no planner or Jev call either.
   function aiPauseReason(state?: Pick<DashboardState, 'killSwitch' | 'flatten'>): string | null {
+    if (saxoCodeOnly && options.feedPolicy?.source !== 'tiingo') return 'Saxo market data is code-only; AI model calls are paused';
     if (real && !real.ordersArmed) return 'Real order writes are not armed';
     const switchState = state?.killSwitch ?? riskEngine.killSwitch();
     if (switchState.on) return `kill switch on (${switchState.reasons.join('; ')})`;

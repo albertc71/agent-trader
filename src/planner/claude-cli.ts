@@ -1,6 +1,7 @@
 // The Claude subscription route: runs the installed claude CLI once per agent call with tools off,
 // no setting sources, no tool servers, no saved session, and no auto memory, isolating it from any
 // API-key or cloud-provider environment. Never reads, copies, or stores a Claude credential; auth status is asked of claude.
+import { assertNoSaxoDataForModel } from '../broker/model-fence.ts';
 import { answeringModel, asRecord, count, inScratch, missingFlags, runProgram, StartFailure, word } from './cli-process.ts';
 import type { CliProgram, CliResult, Finished } from './cli-process.ts';
 
@@ -188,6 +189,7 @@ function readResult(run: Finished, spec: ClaudeCliSendSpec): ClaudeCliResult {
 }
 
 export async function sendWithClaudeCli(program: ClaudeProgram, spec: ClaudeCliSendSpec): Promise<ClaudeCliResult> {
+  assertNoSaxoDataForModel(spec, 'Claude CLI request');
   if (!MODEL_NAME.test(spec.model)) throw new ClaudeCliError(`Invalid Claude model name: ${spec.model}`);
   spec.signal?.throwIfAborted();
   const timeoutMs = spec.timeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;

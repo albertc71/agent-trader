@@ -57,7 +57,7 @@ CREATE INDEX IF NOT EXISTS chart_screens_by_symbol_at ON chart_screens (symbol, 
 CREATE TABLE IF NOT EXISTS legacy_screen_fences (generation TEXT PRIMARY KEY, last_news INTEGER NOT NULL, last_chart INTEGER NOT NULL);
 `;
 
-export function openJevStore(dbPath: string, legacyGeneration?: string | null, owner?: 'ibkr-recorded') {
+export function openJevStore(dbPath: string, legacyGeneration?: string | null, owner?: 'ibkr-recorded' | 'saxo-sim') {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   cacheStatements(db);

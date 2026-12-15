@@ -5,7 +5,7 @@ import type { Buckets, SessionState } from './buckets.ts';
 import { inRegularHours, sessionState } from './sessions.ts';
 import { tradingHours } from './calendar.ts';
 import { isDeepStrictEqual } from 'node:util';
-import { observe } from './store.ts';
+import { isCodeOnlyMarketStore, observe } from './store.ts';
 import type { MarketStore, SavedSnapshot, StoredCandle } from './store.ts';
 import { hasNewsFeed } from '../watchlist.ts';
 import type { WatchedStock } from '../watchlist.ts';
@@ -103,6 +103,44 @@ function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedS
   return sessions;
 }
 
+const codeOnlySnapshots = new WeakSet<object>();
+interface CodeOnlySignature { symbol: string; at: string; instrumentId: number | null; }
+const codeOnlySignatures: CodeOnlySignature[] = [];
+
+function recordCodeOnlySnapshot(snapshot: Snapshot): void {
+  codeOnlySnapshots.add(snapshot);
+  if (!codeOnlySignatures.some(s => s.symbol === snapshot.symbol && s.at === snapshot.at && s.instrumentId === snapshot.instrumentId)) {
+    if (codeOnlySignatures.length >= 2048) codeOnlySignatures.shift();
+    codeOnlySignatures.push({ symbol: snapshot.symbol, at: snapshot.at, instrumentId: snapshot.instrumentId });
+  }
+}
+
+export const isCodeOnlySnapshot = (snapshot: unknown): boolean => {
+  if (typeof snapshot !== 'object' || snapshot === null) return false;
+  if (codeOnlySnapshots.has(snapshot)) return true;
+  const rec = snapshot as Record<string, unknown>;
+  if (typeof rec.symbol !== 'string' || typeof rec.at !== 'string' || !('indicators' in rec) || !('buckets' in rec)) return false;
+  return codeOnlySignatures.some(s => s.symbol === rec.symbol && s.at === rec.at && s.instrumentId === rec.instrumentId);
+};
+
+export const containsSerializedCodeOnlySnapshot = (text: string): boolean => {
+  if (codeOnlySignatures.length === 0 || !text.includes('"indicators"') || !text.includes('"buckets"')) return false;
+  return codeOnlySignatures.some(s =>
+    text.includes(s.at) &&
+    text.includes(`"${s.symbol}"`) &&
+    text.includes('"instrumentId"') &&
+    text.includes(String(s.instrumentId)));
+};
+
+export function markCodeOnlySnapshot<T extends object>(snapshot: T): T {
+  codeOnlySnapshots.add(snapshot);
+  const rec = snapshot as Record<string, unknown>;
+  if (typeof rec.symbol === 'string' && typeof rec.at === 'string' && ('instrumentId' in rec)) {
+    recordCodeOnlySnapshot(snapshot as unknown as Snapshot);
+  }
+  return snapshot;
+}
+
 // With barEnd, the snapshot is a decision snapshot: its price and indicators stand at the close of
 // the 5-minute bar that ended then, from the rows read by now. Bars after it, quotes and the trades
 // seen after it are left out, so a scheduled decision reads the closed bar, never a tick inside the
@@ -125,7 +163,9 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   // Without an instrument id no open flag can be read, but the exchange's hours still say when it is shut.
   if (instrumentId === null) {
     const session = inRegularHours(stock.market, at) ? 'unknown' : 'closed';
-    return { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators: null, buckets: null, news, filings };
+    const snapshot: Snapshot = { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators: null, buckets: null, news, filings };
+    if (isCodeOnlyMarketStore(store)) recordCodeOnlySnapshot(snapshot);
+    return snapshot;
   }
 
   const rate = store.latestRate(instrumentId, at);
@@ -151,5 +191,7 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   const decisionBar = barEnd ? fiveMinute.find(bar => Date.parse(bar.fromDate) + BAR_MS === barEnd.getTime()) : undefined;
   const priceMs = barEnd ? (decisionBar ? Date.parse(decisionBar.askedAt) : NaN) : quoteMs;
   const buckets = bucketize({ indicators, session, quoteAgeMs: Number.isFinite(priceMs) ? Math.max(0, now.getTime() - priceMs) : null });
-  return { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators, buckets, news, filings, ...(barEnd ? { pricedAt: barEnd.toISOString() } : {}) };
+  const snapshot: Snapshot = { symbol: stock.symbol, market: stock.market, at, instrumentId, session, indicators, buckets, news, filings, ...(barEnd ? { pricedAt: barEnd.toISOString() } : {}) };
+  if (isCodeOnlyMarketStore(store)) recordCodeOnlySnapshot(snapshot);
+  return snapshot;
 }

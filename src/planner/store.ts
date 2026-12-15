@@ -41,7 +41,7 @@ export function openPlannerStore(
   path: string,
   receipts?: ReturnType<typeof openFeedPlanReceipts>,
   legacyGeneration?: string | null,
-  owner?: 'ibkr-recorded',
+  owner?: 'ibkr-recorded' | 'saxo-sim',
 ) {
   const db = new DatabaseSync(path);
   cacheStatements(db);

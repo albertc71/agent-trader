@@ -75,7 +75,7 @@ function toEvent(row: Record<string, any>): LoopEvent {
   };
 }
 
-export function openLoopStore(dbPath: string, owner?: 'ibkr-recorded') {
+export function openLoopStore(dbPath: string, owner?: 'ibkr-recorded' | 'saxo-sim') {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   cacheStatements(db);

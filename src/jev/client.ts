@@ -1,3 +1,4 @@
+import { assertNoSaxoDataForModel } from '../broker/model-fence.ts';
 import { choice, noul, TypeSafeClient } from '@typesafe-ai/sdk';
 import type { Fetch, SystemOneRequest, SystemOneResult } from '@typesafe-ai/sdk';
 import type { Buckets } from '../market/buckets.ts';
@@ -183,6 +184,7 @@ export function createJevScreener({ client, model = JEV_MODEL }: { client: Syste
   }
 
   async function screenNewsItem(input: NewsScreenInput, budget?: JevBudget): Promise<NewsScreenResult> {
+    assertNoSaxoDataForModel(input, 'Jev news screen');
     const generation = licensed ? feedNewsGeneration(input) : undefined;
     if (licensed && !generation) throw new Error('Licensed Jev requires a verified feed news input');
     const watchlist = [...new Set((input.watchlist ?? WATCHLIST.map(stock => stock.symbol)).filter(s => s !== 'none'))];
@@ -258,6 +260,7 @@ export function createJevScreener({ client, model = JEV_MODEL }: { client: Syste
   }
 
   async function screenChart(input: ChartScreenInput, budget?: JevBudget): Promise<ChartScreenResult> {
+    assertNoSaxoDataForModel(input, 'Jev chart screen');
     const generation = licensed ? feedChartGeneration(input) : undefined;
     if (licensed && !generation) throw new Error('Licensed Jev requires a verified feed chart input');
     const response = await send({
