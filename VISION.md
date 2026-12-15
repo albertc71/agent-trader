@@ -16,16 +16,17 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 
 ## Live orders come only from what the operator signed or approved
 
-- A live order is sent only when it comes from a strategy the operator has signed, or from a Codex session plan the operator approved for that session.
-- No model output places a live order without the operator's review or signature. Anthropic's and OpenAI's usage terms do not allow a model's output to buy or sell securities without a person reviewing it.
-- Inside a signed strategy or an approved plan, code decides each order: the plan must permit it, the chart condition must hold in code, and the risk checks run in their fixed order.
-- A broker session that lapses pauses new buys until the operator signs in again. A close is never paused by it.
+- A live buy is sent only when it comes from one of two sources: a strategy the operator has signed, whose fixed rules decide the buy, or a Codex session plan the operator approved for that session, which decides only within the limits it names. A signed strategy needs no session plan.
+- No model output places a live order without the operator's review or signature. Anthropic's consumer terms bar relying on Claude to buy or sell securities, so Claude never decides a live order, reviewed or not. OpenAI's usage policies allow a financial action only with human review, so an OpenAI output the operator has reviewed may underlie a session plan the operator approves.
+- Inside either source, code decides each buy: the chart condition must hold in code, and the risk checks run in their fixed order.
+- Exits are not gated by a strategy, a plan or a buy signal. A stop, a target, a Flatten, a drawdown close or a HALT on a position already held runs whether or not a strategy or plan is current, and whether or not the planner is paused.
+- A broker session that lapses pauses new buys. Stops and targets already resting at the broker stay in force. New closes wait until the operator has signed in, the account is reconfirmed and the journal is reconciled, and a close is never assumed to have gone through until the broker confirms it.
 
 ## Money moves only through code that can refuse it
 
 - A proposed buy passes the risk checks in a fixed order, and each check can only block it or shrink it.
 - A change may replace those checks with a different set when every limit it enforces stays testable and fails closed.
-- A model may propose a buy, but a buy goes out only when the plan permits it and a chart condition holds in code.
+- A model never approves an order, on Demo or on any live broker. A model may propose a buy, but a buy goes out only when its source permits it and a chart condition holds in code.
 - News alone never buys.
 - A stale quote, an input that cannot be read or unreadable loss state blocks the buy.
 - Any failure inside the risk engine blocks the order rather than letting it through.
@@ -52,15 +53,16 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 
 - Buys and closes happen only in each market's regular session, and the session is read again at the moment of the write.
 - Holidays, early closes and one-off closures come from the exchange's calendar, so a daily bar dated a closed day is not a session.
-- The churn brakes apply to Demo and Real alike, and keep the app inside each broker's ban on scalping: one order per stock an hour, no re-entry for four hours after a close, and no buys after three stop-loss exits in a day.
+- The churn brakes apply to Demo and Real alike, on every engine, as the app's own limits against scalping: one order per stock an hour, no re-entry for four hours after a close, and no buys after three stop-loss exits in a day. eToro's terms ban scalping; the brakes are not a claim that other brokers' terms say the same.
 - A change that relaxes the churn brakes on Demo is resisted.
 - A schedule that would decide a stock more often than those brakes allow is refused when it is saved.
 
 ## Keys, sign-ins and data stay where the operator put them
 
 - Broker keys are read from the system's key store (Windows Credential Manager, or the Secret Service keyring on Linux), and an environment variable never replaces a stored key.
-- Each broker sign-in is the operator's own. The operator signs in personally, and the program never automates the sign-in, its password or its two-factor step.
-- Broker market data never reaches a model.
+- Each broker sign-in is the operator's own. The operator signs in personally, and the program never automates the sign-in, its password or its two-factor step. Interactive Brokers asks for a two-factor sign-in each week, which the operator completes personally.
+- No broker value reaches a model: not market data, and not account, position, order or execution figures.
+- Before a broker's market data feeds the loop, the operator confirms that the broker permits automated use of that feed for this account. Permission to use data in code is separate from clearance to send it to a model, and neither is permission to trade.
 - Licensed market data is not sent to a model until written, dataset-specific clearance is recorded for that deployment.
 - A read-only probe sends no order.
 - The ops monitor can only switch HALT or FLATTEN on, and it may clear a HALT it set itself once its readings have been clean for thirty minutes; it never clears a HALT an operator set.
@@ -82,7 +84,7 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 - It is not a place to test other people's ideas; the lab tests only the templates the repository holds.
 - It is not a simulated broker for people without a broker account.
 - It is multi-broker only under the multi-broker rule above.
-- It sends data only to the brokers, the market and filing sources, and the model providers the operator configured. Broker market data goes to no model.
+- It sends data only to the brokers, the market and filing sources, and the model providers the operator configured. No broker value goes to a model.
 
 A change aligns when it adds a gate that can only block or shrink an order, makes an order easier to recover from the journal, narrows what leaves the computer, or makes the loop trade only signed lab results and signed or approved live strategies.
-A change should be resisted when it lets a model approve or place a live order without the operator's review or signature, lets a live order come from an unsigned strategy or an unapproved plan, automates a broker sign-in, sends broker market data to a model, lets an order of unknown outcome be sent again, turns a Real engine on without arming, lets a waived approval exceed the Real caps, runs the loop when the operator did not start it, relaxes the churn brakes on Demo, adds a broker outside the multi-broker rule, or makes Webull UK a live broker.
+A change should be resisted when it lets a model approve or place a live order without the operator's review or signature, lets a live order come from an unsigned strategy or an unapproved plan, automates a broker sign-in, sends any broker value to a model, lets an exit wait on a buy signal or a plan, lets an order of unknown outcome be sent again, turns a Real engine on without arming, lets a waived approval exceed the Real caps, runs the loop when the operator did not start it, relaxes the churn brakes on Demo, adds a broker outside the multi-broker rule, or makes Webull UK a live broker.
