@@ -3,7 +3,7 @@
 `agent-trader` exists so that one operator can let a trading loop act on their own broker accounts without an order leaving the computer unless code has checked it, and without the loop buying with real money on anything the operator has not signed or approved.
 It serves that operator, who runs it on a Windows or Linux computer.
 Live means real money on any broker, and an engine that trades live is a Real engine: eToro's Real pilot, or an Interactive Brokers UK or Saxo UK engine.
-Demo means a broker's practice account: eToro Demo, Interactive Brokers paper or Saxo simulation. AI session plans keep running on Demo.
+Demo means a broker's practice account: eToro Demo, Interactive Brokers paper or Saxo simulation. AI session plans, Claude's included, keep running on Demo, where no real security is bought or sold.
 Unattended means the operator is not watching each order; it does not mean the operator is absent from starting the run.
 It turns a signed strategy, an approved Codex session plan or, on Demo, an AI session plan, together with current quotes and news, into an order that the code approves, or into a recorded refusal.
 It owns exactly one thing: the path from a proposed order to a broker, and the checks it must pass first.
@@ -18,12 +18,12 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 
 ## Live orders come only from what the operator signed, approved or typed
 
-- Every live buy the loop sends by itself comes from one of two sources: a strategy the operator has signed, whose fixed rules decide the buy with no session plan needed, or a Codex session plan the operator approved for that session, which decides only within the limits it names.
+- Every live buy the loop sends by itself comes from one of two sources: a strategy the operator has signed, such as a lab result signed into the registry, whose fixed rules decide the buy with no session plan needed, or a Codex session plan the operator approved for that session, which decides only within the limits it names.
 - A live order the operator types into the desktop app is the operator's own decision, under the same checks, caps and journal as any other order.
 - No model output places or closes a live order without the operator's review or signature. Anthropic's consumer terms bar relying on Claude to buy or sell securities, so a Real engine's planner refuses Claude routes, reviewed or not. OpenAI's usage policies allow a financial action only with human review, so a Codex plan the operator has reviewed and approved may set a live session's limits.
 - Inside either source, code decides each buy: the chart condition must hold in code, and the risk checks run in their fixed order.
 - A live exit is decided by code, by the operator or by orders resting at the broker, never by an unreviewed model verdict.
-- An exit on a position already held is not gated by a strategy, a plan or a buy signal: a stop, a target, a Flatten close or a drawdown close runs whether or not a strategy or plan is current, and whether or not the planner is paused.
+- An exit on a position already held is not gated by a strategy, a plan or a buy signal: a stop, a target, a Flatten close or a drawdown close runs whether or not a strategy or plan is current, and whether or not the planner is paused, which is not the same as HALT.
 - HALT and the kill switch block every new order the program sends, closes and Flatten included. Stops and targets already resting at the broker stay in force.
 - While a broker session is down or unconfirmed, buys are refused until the account is reconfirmed. Stops and targets already resting at the broker stay in force. A close is sent only over a confirmed session, waits only for its own position's unresolved order rather than the whole journal, and is never assumed to have gone through until the broker confirms it.
 
@@ -42,7 +42,7 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 
 - Demo is the default, and an engine trades only the account it was started with.
 - A Real engine, on any broker, sends no order until it is started armed.
-- Each of its first ten orders waits for the operator's approval, which the operator may waive only after a clean week of runs on that same broker's Demo or paper engine.
+- Each of its first ten orders waits for the operator's approval, which the operator may waive only after a clean week of runs on that same broker's Demo engine.
 - A waived approval still meets the same caps, and an approval covers only the decision that asked for it.
 - Its limits are set in its own config file, and a loader refuses any value looser than the Real caps.
 - A Real engine values, limits and closes only the positions its own orders opened.
@@ -67,7 +67,7 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 - Broker keys and tokens are read from the system's key store (Windows Credential Manager, or the Secret Service keyring on Linux), and an environment variable never replaces a stored key. The program never stores a broker password.
 - Each broker sign-in is the operator's own. The operator signs in personally when the broker asks for it, and the program never automates the sign-in, its password or its two-factor step. IB Gateway asks for a two-factor sign-in each week.
 - Reconnecting after IB Gateway's daily restart, or renewing a session the operator opened, such as refreshing a Saxo token, is not automating a sign-in.
-- No broker value reaches a model: not market data, and not account, position, order or execution figures. The one exception, until the licensed feed switch, is that the eToro Demo engine's planner and Jev, the news and chart screening model, still read snapshots built from eToro's bars and quotes. A Real engine sends no eToro value to a model without eToro's written permission.
+- No broker value reaches a model: not market data, and not account, position, order or execution figures. The one exception, until the licensed feed switch, is that on the eToro Demo engine the planner and Jev, the news and chart screening model, still read snapshots built from eToro's bars and quotes. A Real engine sends no eToro value to a model without eToro's written permission.
 - Before a broker's market data feeds the loop, the operator confirms that the broker permits automated use of that feed for this account, and that any written permission the data supplier or exchange requires for automated use is in place. Permission to use data in code is separate from clearance to send it to a model, and neither is permission to trade.
 - Licensed market data is not sent to a model until written, dataset-specific clearance is recorded for that deployment.
 - A read-only probe sends no order.
