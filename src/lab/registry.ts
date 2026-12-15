@@ -43,6 +43,12 @@ export function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
+// What an order's attribution, a Real approval and the parity replay name a strategy by: the id plus
+// the approved trial's digest. The id alone is template name and journal sequence, so two registries
+// can give it to different trials; only the full name keeps one trial's fills, approvals and
+// promotions from counting for another's.
+export const attributedStrategy = (entry: Pick<ApprovedEntry, 'strategyId' | 'journal'>) => `${entry.strategyId}#${entry.journal.sha256}`;
+
 const signedBytes = (entries: readonly ApprovedEntry[]) => Buffer.from(canonical({ format: 1, entries }), 'utf8');
 
 export interface OperatorKeys {

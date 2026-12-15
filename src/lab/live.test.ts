@@ -10,10 +10,11 @@ import { entrySignalNow, readLiveStrategies, strategiesFor, TRADES_FROM } from '
 import type { FinishedBar } from './live.ts';
 import type { LadderEvent, Stage } from './ladder.ts';
 import { canonical } from './registry.ts';
-import { A, B, climb, drop, entryOf, KEYS, pair, scratch, writeRegistry } from './test-registry.ts';
+import { promote } from './ladder.ts';
+import { A, B, climb, drop, entryOf, goodDaysBefore, KEYS, OPERATOR, pair, scratch, writeRegistry } from './test-registry.ts';
 
 test('Live strategies: Demo trades from paper and Real from pilot, and a strategy off the ladder trades neither', () => {
-  const stages = new Map([['breakout-20@1', { stage: 'paper' as const, trials: [A.journal.sha256] }], ['breakout-20@2', { stage: 'pilot' as const, trials: [B.journal.sha256] }]]);
+  const stages = new Map([['breakout-20@1', { stage: 'paper' as const, trial: A.journal.sha256 }], ['breakout-20@2', { stage: 'pilot' as const, trial: B.journal.sha256 }]]);
   assert.deepEqual(strategiesFor('demo', [A, B, entryOf('x@3', 'd')], stages).map(s => [s.entry.strategyId, s.stage]), [['breakout-20@1', 'paper'], ['breakout-20@2', 'pilot']]);
   assert.deepEqual(strategiesFor('real', [A, B], stages).map(s => s.entry.strategyId), ['breakout-20@2']);
   assert.deepEqual(strategiesFor('real', [A], new Map()), []);
@@ -33,12 +34,24 @@ test('Live strategies: a promotion names the approved trial it was signed for, a
 test('Live strategies: a promotion written without a trial digest, signed correctly, gives no permission', t => {
   const paths = scratch(t);
   writeRegistry(paths.registry, [A]);
-  const event: LadderEvent = { seq: 1, at: '2026-10-01T15:00:00.000Z', strategyId: 'breakout-20@1', kind: 'promote', from: 'none', to: 'paper', reason: 'approved in the signed registry',
+  const event: LadderEvent = { seq: 1, at: '2026-08-01T15:00:00.000Z', strategyId: 'breakout-20@1', kind: 'promote', from: 'none', to: 'paper', reason: 'approved in the signed registry',
     evidence: null, operator: 'operator', prev: '', signature: null };
   event.signature = sign(null, Buffer.from(canonical({ ...event, signature: null }), 'utf8'), createPrivateKey(KEYS.priv)).toString('base64');
   mkdirSync(join(paths.ladder, '..'), { recursive: true });
   writeFileSync(paths.ladder, JSON.stringify({ format: 1, events: [event] }));
   assert.deepEqual(readLiveStrategies(paths, () => KEYS.pub, 'demo'), { strategies: [], problem: null });
+});
+
+test('Live strategies: a promotion for another trial under the same id is refused before it is signed, and the ladder file is untouched', t => {
+  const paths = scratch(t);
+  writeRegistry(paths.registry, [A]);
+  climb(paths, [A], 'breakout-20@1', 'paper');
+  const before = readFileSync(paths.ladder, 'utf8');
+  const reused = { ...A, journal: { seq: 1, sha256: 'e'.repeat(64) } };
+  const now = new Date('2026-10-10T15:00:00.000Z');
+  assert.throws(() => promote({ path: paths.ladder, strategyId: 'breakout-20@1', operator: 'operator', now, registry: [reused], days: goodDaysBefore(now) }, OPERATOR), /not all signed for this approved trial/);
+  assert.equal(readFileSync(paths.ladder, 'utf8'), before);
+  assert.deepEqual(readLiveStrategies(paths, () => KEYS.pub, 'demo').strategies.map(s => s.stage), ['paper']);
 });
 
 test('Live strategies: no registry or ladder file approves nothing, reports nothing and never reads the key store', t => {
@@ -76,13 +89,14 @@ test('Live strategies: a registry edited after signing, signed by another key, o
   assert.match(readLiveStrategies(paths, () => { throw new Error('keyring entry lab-operator-public-key is missing'); }, 'demo').problem!, /public-key is missing/);
 });
 
-// Rule: a strategy trades an account exactly when its stage on the signed ladder is at or above that
-// account's lowest trading stage (paper for Demo, pilot for Real). Checked over every history the ladder
-// allows up to scale and one drift demotion after it - none, paper, pilot, scale, and each of those
-// lowered one stage by drift - on both accounts, through the real reader. The expected answer is typed
-// from the rule, not from TRADES_FROM. Limits: three strategies per ladder file are not combined, and
-// parity evidence is the lab's own days, not a replay.
-test('Formal live strategies (bounded, 2 accounts x 7 ladder histories = 14 cases): a strategy trades exactly when its stage reaches the account\'s trading stage', t => {
+// Rule: a strategy whose every promotion was signed for its own approved trial is read as eligible for an
+// account exactly when its stage on the signed ladder is at or above that account's lowest trading stage
+// (paper for Demo, pilot for Real). This is the reader's eligibility, not an order sent. Checked over every
+// history the ladder allows up to scale and one drift demotion after it - none, paper, pilot, scale, and each
+// of those lowered one stage by drift - on both accounts, through the real reader. The expected answer is
+// typed from the rule, not from TRADES_FROM. Limits: one strategy per ladder file, a trial that always
+// matches, and parity evidence that is the lab's synthetic days, not a replay.
+test('Formal live strategies (bounded, 2 accounts x 7 ladder histories = 14 cases): a correctly bound strategy is eligible for an account exactly when its stage reaches that account\'s trading stage', t => {
   const histories: { name: string; stage: Stage; build: (paths: { ladder: string }) => void }[] = [
     { name: 'off the ladder', stage: 'none', build: () => {} },
     { name: 'paper', stage: 'paper', build: p => climb(p, [A], 'breakout-20@1', 'paper') },
@@ -115,7 +129,7 @@ function sessions(lastClose: number, from = '2026-11-02', askedAfter = 1): Finis
   while (day.toISOString().slice(0, 10) <= '2026-12-11') {
     const date = day.toISOString().slice(0, 10);
     if (day.getUTCDay() !== 0 && day.getUTCDay() !== 6 && date !== '2026-11-26') {
-      bars.push({ date, open: 100, high: 101, low: 99, close: 100, askedAt: new Date(Date.parse(`${date}T00:00:00Z`) + (24 + askedAfter) * 3_600_000).toISOString() });
+      bars.push({ date, fromDate: `${date}T00:00:00.000Z`, open: 100, high: 101, low: 99, close: 100, askedAt: new Date(Date.parse(`${date}T00:00:00Z`) + (24 + askedAfter) * 3_600_000).toISOString() });
     }
     day.setUTCDate(day.getUTCDate() + 1);
   }
@@ -127,7 +141,7 @@ function sessions(lastClose: number, from = '2026-11-02', askedAfter = 1): Finis
 test('Entry signal: a close over the lookback high at the last finished session signals, and the session in progress is ignored', () => {
   assert.equal(entrySignalNow(A, 'US', sessions(105), '2026-12-14'), true);
   assert.equal(entrySignalNow(A, 'US', sessions(100), '2026-12-14'), false);
-  const forming: FinishedBar = { date: '2026-12-14', open: 100, high: 130, low: 99, close: 129, askedAt: '2026-12-14T15:00:00.000Z' };
+  const forming: FinishedBar = { date: '2026-12-14', fromDate: '2026-12-14T00:00:00.000Z', open: 100, high: 130, low: 99, close: 129, askedAt: '2026-12-14T15:00:00.000Z' };
   assert.equal(entrySignalNow(A, 'US', [...sessions(100), forming], '2026-12-14'), false);
   assert.equal(entrySignalNow(A, 'US', [...sessions(105), forming], '2026-12-14'), true);
 });
@@ -136,6 +150,14 @@ test('Entry signal: a version of a past day requested before it ended is not a c
   const bars = sessions(105);
   bars[bars.length - 1] = { ...bars[bars.length - 1], askedAt: '2026-12-11T15:30:00.000Z' };
   assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), false);
+});
+
+test('Entry signal: a bar that starts in the afternoon ends a day later, so a request early the next day read it forming', () => {
+  const bars = sessions(105);
+  bars[bars.length - 1] = { ...bars[bars.length - 1], fromDate: '2026-12-11T14:30:00.000Z', askedAt: '2026-12-12T01:00:00.000Z' };
+  assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), false);
+  bars[bars.length - 1] = { ...bars[bars.length - 1], askedAt: '2026-12-12T14:30:00.000Z' };
+  assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), true);
 });
 
 test('Entry signal: a missing session gives no signal at the end, is not bridged inside the run, and a short unbroken run is not enough', () => {

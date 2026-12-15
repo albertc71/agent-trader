@@ -56,6 +56,7 @@ import type { DecisionSchedule, ScheduleReview } from '../schedule/config.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
 import { entrySignalNow } from '../lab/live.ts';
 import type { LiveStrategies } from '../lab/live.ts';
+import { attributedStrategy, canonical } from '../lab/registry.ts';
 import type { ApprovedEntry } from '../lab/registry.ts';
 import type { RealLimits } from '../real/config.ts';
 import { approvalSource, askedForDecision, boundApproval, createRealGuard } from '../real/guard.ts';
@@ -1555,7 +1556,8 @@ export function createTradingService(options: TradingServiceOptions) {
 
             const storedRate = marketStore.latestRate(instrumentId, at);
             const elig = eligibilityBySymbol.get(stock.symbol);
-            const registryStrategyId = registrySignals.get(stock.symbol)?.strategyId ?? null;
+            const signalled = registrySignals.get(stock.symbol);
+            const registryStrategyId = signalled ? attributedStrategy(signalled) : null;
             const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
             const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
 
@@ -1642,7 +1644,7 @@ export function createTradingService(options: TradingServiceOptions) {
               const chosen = registrySignals.get(stock.symbol) ?? null;
               const stillEligible = chosen === null ? undefined : () => {
                 const current = options.approvedStrategies?.();
-                return current?.problem === null && current.strategies.some(item => JSON.stringify(item.entry) === JSON.stringify(chosen));
+                return current?.problem === null && current.strategies.some(item => canonical(item.entry) === canonical(chosen));
               };
               // The attribution is saved with the intent, before anything is sent, so a stop between the
               // venue's acceptance and a later write cannot leave a fill the parity replay never credits.

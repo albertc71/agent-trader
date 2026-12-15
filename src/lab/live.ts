@@ -31,12 +31,12 @@ export const TRADES_FROM: Readonly<Record<'demo' | 'real', Stage>> = Object.free
 // A strategy trades when its stage reaches the account's lowest trading stage and every promotion that
 // raised it was signed for this entry's trial digest: an id alone is only template name and journal
 // sequence, so a promotion naming no trial, or another one, gives this entry no permission.
-export function strategiesFor(environment: 'demo' | 'real', registry: readonly ApprovedEntry[], stages: ReadonlyMap<string, Pick<StageAt, 'stage' | 'trials'>>): LiveStrategy[] {
+export function strategiesFor(environment: 'demo' | 'real', registry: readonly ApprovedEntry[], stages: ReadonlyMap<string, Pick<StageAt, 'stage' | 'trial'>>): LiveStrategy[] {
   const lowest = STAGES.indexOf(TRADES_FROM[environment]);
   return registry.flatMap(entry => {
     const at = stages.get(entry.strategyId);
     const stage = at?.stage ?? 'none';
-    const bound = at !== undefined && at.trials.length > 0 && at.trials.every(trial => trial === entry.journal.sha256);
+    const bound = at !== undefined && at.trial === entry.journal.sha256;
     return bound && STAGES.indexOf(stage) >= lowest ? [{ entry, stage }] : [];
   });
 }
@@ -59,6 +59,9 @@ export function readLiveStrategies(paths: { registry: string; ladder: string }, 
 
 export interface FinishedBar extends SignalBar {
   date: string;
+  // The bar's actual start, which the broker may give at any time of day, not only midnight: the
+  // bar ends a day after it, as the market store counts it.
+  fromDate: string;
   // When the request that read this bar was sent; the bar is finished only if that was after it ended.
   askedAt: string;
 }
@@ -84,7 +87,7 @@ function priorSession(market: Market, today: string): string | null {
 // seeded as the backtest's are; a shorter one, or a last bar that is not the prior session, gives no signal.
 export function entrySignalNow(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], today: string): boolean {
   const finished = bars.filter(bar => bar.date < today && tradingHours(market, bar.date) !== null
-    && Date.parse(bar.askedAt) >= Date.parse(`${bar.date}T00:00:00Z`) + DAY_MS);
+    && Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS);
   const prior = priorSession(market, today);
   if (prior === null || finished.length === 0 || finished[finished.length - 1].date !== prior) return false;
   let start = finished.length - 1;

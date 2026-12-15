@@ -283,7 +283,7 @@ function render(state) {
         esc(f.symbol ?? '--') + '</td><td>' + f.units + '</td><td>' + f.price + '</td><td>' + (f.slippageBps == null ? '--' : f.slippageBps.toFixed(2) + ' bps') +
         '</td><td class="' + (f.realizedPnlCents == null ? '' : f.realizedPnlCents >= 0 ? 'pos' : 'neg') + '">' + (f.realizedPnlCents == null ? '--' : usd(f.realizedPnlCents)) +
         '</td><td>' + esc(f.kind === 'open' ? (f.entryCondition ?? '--') + (f.conviction == null ? '' : ' · conv ' + f.conviction.toFixed(2)) : (f.exitReason ?? '--')) +
-        '</td><td class="mono">' + esc(f.strategyId ?? '--') + (f.planSeq == null ? '' : ' #' + f.planSeq) +
+        '</td><td class="mono">' + esc((f.strategyId ?? '--').replace(/#([0-9a-f]{12})[0-9a-f]+$/, '#$1')) + (f.planSeq == null ? '' : ' #' + f.planSeq) +
         '</td><td class="mono">' + esc((f.gitHead ?? '--').slice(0, 8) + ' / ' + (f.riskConfigSha256 ?? '--').slice(0, 8)) + '</td></tr>').join('') +
       '</tbody></table>';
 

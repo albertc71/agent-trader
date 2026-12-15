@@ -72,8 +72,9 @@ const rank = (stage: unknown) => STAGES.indexOf(stage as Stage);
 export interface StageAt {
   stage: Stage;
   since: string;
-  // The trial digest of each promotion so far, '' for one that names none.
-  trials: string[];
+  // The one trial digest every promotion so far was signed for; null when one named none or two named
+  // different trials, which the loop reads as no permission and promote refuses to build on.
+  trial: string | null;
 }
 
 export function replayLadder(events: readonly LadderEvent[], publicKeyPem: string): Map<string, StageAt> {
@@ -93,8 +94,10 @@ export function replayLadder(events: readonly LadderEvent[], publicKeyPem: strin
     } else if (event.kind === 'demote') {
       if (rank(event.from) < 1 || rank(event.to) !== rank(event.from) - 1) throw new LadderTamperedError(`${where} moves ${event.strategyId} from ${event.from} to ${event.to}; a demotion drops one stage`);
     } else throw new LadderTamperedError(`${where} is neither a promotion nor a demotion`);
-    const trials = stages.get(event.strategyId)?.trials ?? [];
-    stages.set(event.strategyId, { stage: event.to, since: event.at, trials: event.kind === 'promote' ? [...trials, typeof event.trial === 'string' ? event.trial : ''] : trials });
+    const before = stages.get(event.strategyId);
+    const named = typeof event.trial === 'string' && event.trial !== '' ? event.trial : null;
+    const trial = event.kind !== 'promote' ? before?.trial ?? null : before === undefined ? named : before.trial === named ? named : null;
+    stages.set(event.strategyId, { stage: event.to, since: event.at, trial });
   });
   return stages;
 }
@@ -178,6 +181,9 @@ export function promote(request: PromoteRequest, keys: OperatorKeys): LadderEven
     }
   }
   const approved = request.registry.find(entry => entry.strategyId === request.strategyId)!;
+  // A stage earned for another trial, or for none, cannot be built on: the loop would read the mixed
+  // history as no permission at all, so the promotion is refused before it is signed.
+  if (at && at.trial !== approved.journal.sha256) throw new Error(`${request.strategyId} reached ${from} on promotions not all signed for this approved trial; promoting it would leave it unable to trade`);
   const event: LadderEvent = {
     seq: events.length + 1, at: request.now.toISOString(), strategyId: request.strategyId, kind: 'promote', from, to, trial: approved.journal.sha256,
     reason: from === 'none' ? 'approved in the signed registry' : `${evidence!.okDays} of ${evidence!.observedDays} trading days in parity tolerance`,
