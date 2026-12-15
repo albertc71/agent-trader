@@ -83,8 +83,9 @@ function priorSession(market: Market, today: string): string | null {
 // first. A bar counts only when it is dated before today and the request that read it was sent after it
 // ended (a forming version of a past day is not a close), and the signal is worked out on the newest
 // unbroken run of exchange sessions ending at the session just before today, so a missing day is never
-// bridged. That run must be at least twice the longest period the strategy takes, so its averages are
-// seeded as the backtest's are; a shorter one, or a last bar that is not the prior session, gives no signal.
+// bridged. That run must be at least twice the longest period the strategy takes, a warm-up floor that
+// does not make its averages equal the backtest's, whose values depend on where its history starts. A shorter
+// run, or a last bar that is not the prior session, gives no signal.
 export function entrySignalNow(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], today: string): boolean {
   const finished = bars.filter(bar => bar.date < today && tradingHours(market, bar.date) !== null
     && Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS);

@@ -49,5 +49,5 @@ export function climb(paths: { ladder: string }, registry: ApprovedEntry[], id: 
     promote({ path: paths.ladder, strategyId: id, operator: 'operator', now, registry, days: goodDaysBefore(now) }, OPERATOR);
   }
 }
-export const drop = (paths: { ladder: string }, id: string) => demoteForDrift({ path: paths.ladder, strategyId: id, now: new Date('2027-01-07T15:00:00.000Z'), days: BAD_DAYS }, KEYS.pub);
+export const drop = (paths: { ladder: string }, entry: ApprovedEntry) => demoteForDrift({ path: paths.ladder, strategyId: entry.strategyId, trial: entry.journal.sha256, now: new Date('2027-01-07T15:00:00.000Z'), days: BAD_DAYS }, KEYS.pub);
 

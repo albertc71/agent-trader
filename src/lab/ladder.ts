@@ -199,6 +199,8 @@ export interface DriftRequest {
   path: string;
   strategyId: string;
   now: Date;
+  // The approved trial's digest whose live fills `days` replays; the stage must have been earned for it.
+  trial: string;
   days: readonly ParityDay[];
   rules?: LadderRules;
 }
@@ -211,6 +213,8 @@ export function demoteForDrift(request: DriftRequest, publicKeyPem: string): Lad
   const { events, stages } = loadLadder(request.path, publicKeyPem);
   const at = stages.get(request.strategyId);
   if (!at || at.stage === 'none') return null;
+  // Fills of another trial under the same id cannot show this trial's stage drifting, nor excuse it.
+  if (at.trial !== request.trial) throw new Error(`${request.strategyId} reached ${at.stage} on promotions not all signed for the trial whose fills were replayed; its drift cannot be judged from them`);
   const latest = request.days.filter(d => d.day > at.since.slice(0, 10)).slice(-rules.driftDays);
   const bad = latest.filter(d => !d.ok);
   if (bad.length < rules.driftBad) return null;

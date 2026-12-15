@@ -35,6 +35,10 @@ export const terms = {
   "Kill switch": "HALT switch",
 }
 
+// A buy placed on a signed strategy's signal is attributed `id#trial digest`; the plan's entry condition is then
+// context the plan named, not what the order was bought on.
+export const signedSignal = (strategyId: string | null) => (strategyId?.includes("#") ? strategyId.split("#")[0] : null)
+
 export const fillKey = (fill: FillRow) => fill.intentId ?? `venue:${fill.positionId}`
 export const stockName = (symbol: string | null) => !symbol || symbol === "UNKNOWN" || symbol.startsWith("ID:") ? "Unknown stock" : symbol
 export const gateName = (gate: string) => gate === "kill switch" ? terms["Kill switch"] : gate

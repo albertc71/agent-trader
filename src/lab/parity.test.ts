@@ -9,7 +9,6 @@ import { readFileSync } from 'node:fs';
 import { backtest } from './backtest.ts';
 import type { CostLegs } from './backtest.ts';
 import { parityReplay } from './parity.ts';
-import { attributedStrategy } from './registry.ts';
 import type { ApprovedEntry } from './registry.ts';
 import type { DailyBar } from './data.ts';
 import type { Candle } from '../broker/adapter.ts';
@@ -25,7 +24,7 @@ const chosen = { atrPeriod: 14, stopAtr: 1, targetAtr: 1.5, maxHoldBars: 3, cool
 const entry: ApprovedEntry = { strategyId: 'aapl-breakout@1', approvedAt: '2026-10-01T09:00:00.000Z', operator: 'Operator One', journal: { seq: 1, sha256: 'b'.repeat(64) },
   template: { id: 'aapl-breakout', kind: 'breakout' }, chosen, dataDigest: 'a'.repeat(64), costs: {} };
 // Fills carry the strategy's id and its trial's digest; the same id under another trial is another strategy.
-const NAMED = attributedStrategy(entry);
+const NAMED = `aapl-breakout@1#${'b'.repeat(64)}`;
 const replayed = backtest(securities, { kind: 'breakout', params: chosen, from: bars[0].date, to: bars.at(-1)!.date, legsFor: () => FREE }).trades;
 
 const fill = (kind: 'open' | 'close', positionId: number, date: string, price: number, strategyId: string | null, exitReason: string | null = null): FillRow => ({

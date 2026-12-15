@@ -1,6 +1,6 @@
 // Fixture rationale: the operator keys are scratch Ed25519 pairs standing in for the key store; registries
 // and ladders are written by the lab's own signing and promotion code, and the daily bars are weekday
-// sessions of December 2026 on the NYSE calendar.
+// sessions from 2 November to 11 December 2026 on the NYSE calendar, with Thanksgiving closed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPrivateKey, sign } from 'node:crypto';
@@ -102,9 +102,9 @@ test('Formal live strategies (bounded, 2 accounts x 7 ladder histories = 14 case
     { name: 'paper', stage: 'paper', build: p => climb(p, [A], 'breakout-20@1', 'paper') },
     { name: 'pilot', stage: 'pilot', build: p => climb(p, [A], 'breakout-20@1', 'pilot') },
     { name: 'scale', stage: 'scale', build: p => climb(p, [A], 'breakout-20@1', 'scale') },
-    { name: 'scale lowered to pilot', stage: 'pilot', build: p => { climb(p, [A], 'breakout-20@1', 'scale'); drop(p, 'breakout-20@1'); } },
-    { name: 'pilot lowered to paper', stage: 'paper', build: p => { climb(p, [A], 'breakout-20@1', 'pilot'); drop(p, 'breakout-20@1'); } },
-    { name: 'paper lowered to none', stage: 'none', build: p => { climb(p, [A], 'breakout-20@1', 'paper'); drop(p, 'breakout-20@1'); } },
+    { name: 'scale lowered to pilot', stage: 'pilot', build: p => { climb(p, [A], 'breakout-20@1', 'scale'); drop(p, A); } },
+    { name: 'pilot lowered to paper', stage: 'paper', build: p => { climb(p, [A], 'breakout-20@1', 'pilot'); drop(p, A); } },
+    { name: 'paper lowered to none', stage: 'none', build: p => { climb(p, [A], 'breakout-20@1', 'paper'); drop(p, A); } },
   ];
   assert.deepEqual(TRADES_FROM, { demo: 'paper', real: 'pilot' });
   const reach = { demo: ['paper', 'pilot', 'scale'], real: ['pilot', 'scale'] };

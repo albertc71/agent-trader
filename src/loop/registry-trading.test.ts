@@ -1,5 +1,6 @@
-// Fixture rationale: recorded eToro answers, with a plan whose named condition (a pullback to the 20-day
-// average) does not hold at the quoted price, so only a registry strategy can supply the code signal. The
+// Fixture rationale: recorded eToro answers. On Demo the plan names a pullback to the 20-day average, which
+// does not hold at the quoted price, so only a registry strategy can supply the code signal; the Real runs
+// name a breakout above the prior day's high instead, which holds as well as the strategy's own signal. The
 // strategies come from signed scratch files through the real reader; the fill is a priced, timed one.
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -13,7 +14,6 @@ import { openJevStore } from '../jev/store.ts';
 import { backtest } from '../lab/backtest.ts';
 import type { CostLegs } from '../lab/backtest.ts';
 import { parityDays } from '../lab/ladder.ts';
-import { attributedStrategy } from '../lab/registry.ts';
 import { readLiveStrategies } from '../lab/live.ts';
 import type { LiveStrategies } from '../lab/live.ts';
 import { parityReplay } from '../lab/parity.ts';
@@ -38,11 +38,12 @@ import { buildRecordedBars } from './test-fixtures.ts';
 const aapl = ETORO_VENUE.key(1001);
 const chosen = { atrPeriod: 3, lookback: 5, trendPeriod: 0, stopAtr: 1, targetAtr: 2, maxHoldBars: 3, cooldownLosses: 0, cooldownBars: 0 };
 const entry: ApprovedEntry = { ...A, chosen };
-// What the order, the approval and the parity replay name the strategy by: its id and its trial's digest.
-const NAMED = attributedStrategy(entry);
+// What the order, the approval and the parity replay name the strategy by: its id and its trial's whole
+// digest, typed here so a shortened digest in the stored name fails.
+const NAMED = `breakout-20@1#${'a'.repeat(64)}`;
 const FREE: CostLegs = { buyBps: 0, sellBps: 0, financingBpsPerDay: 0, weekendMultiplier: 1 };
 
-// Weekday daily bars to Friday 4 December 2026, the session before the Monday the run is on; the last
+// Weekday daily bars from 2 November to Friday 4 December 2026, the session before the Monday the run is on; the last
 // closes over the five highs before it only when `breakout` is true. Monday's own forming bar follows.
 // `overlap` makes Friday close over the five highs while staying under Monday's price, so the plan's own
 // breakout above the prior day's high holds as well.
@@ -60,7 +61,7 @@ function dailyBars(id: number, breakout: boolean, overlap = false) {
 
 // beforeWrite runs inside the broker's open, just ahead of the engine's last guard.
 // With `real`, the engine is a Real one on the committed Real caps that asks for an approval before its
-// first ten buys, the plan names a breakout above the prior day's high (which holds beside the strategy's
+// first ten orders (closes count too), the plan names a breakout above the prior day's high (which holds beside the strategy's
 // own signal), and the test drives the ticks itself.
 interface RealDrive {
   service: TradingService;
@@ -217,7 +218,7 @@ test('Registry trading: a strategy demoted below the account\'s stage while the 
   writeRegistry(paths.registry, [entry, second]);
   climb(paths, [entry, second], entry.strategyId, 'paper');
   climb(paths, [entry, second], second.strategyId, 'paper');
-  const result = await run(() => readLiveStrategies(paths, () => KEYS.pub, 'demo'), true, () => drop(paths, entry.strategyId));
+  const result = await run(() => readLiveStrategies(paths, () => KEYS.pub, 'demo'), true, () => drop(paths, entry));
   assert.deepEqual(readLiveStrategies(paths, () => KEYS.pub, 'demo').strategies.map(s => s.entry.strategyId), [second.strategyId]);
   assert.equal(result.opens, 0);
   assert.deepEqual([result.intent?.state, result.intent?.detail], ['refused', 'The approved strategy or its ladder stage changed before the order write']);
@@ -285,7 +286,7 @@ test('Registry trading, Real: an approval asked for a strategy\'s buy sends that
     const now = waiting(d);
     assert.equal(now.some(a => a.id === asked.id), false);
     assert.equal(now.length, 1);
-    assert.match(now[0].decision!, new RegExp(`via ${attributedStrategy({ strategyId: entry.strategyId, journal: { seq: 1, sha256: 'e'.repeat(64) } })}$`));
+    assert.match(now[0].decision!, new RegExp(`via breakout-20@1#${'e'.repeat(64)}$`));
   });
 
   // The strategy is gone while the plan's own condition holds: a plan-only buy is another decision.

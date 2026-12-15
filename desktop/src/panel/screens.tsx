@@ -17,7 +17,7 @@ import { displayStatus, engineStatus, fixed, microsUsd, planTime, request, signe
 import { usePanel, useDestination, type ErrorLink, type Target } from "./panel-state"
 import { Schedule } from "./schedule"
 import { Cap, DataTable, Metric, Mono, Section, Term } from "./parts"
-import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, planProgress, riskKinds, roleName, stockName, terms, triggers, venueName } from "./words"
+import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, planProgress, riskKinds, roleName, signedSignal, stockName, terms, triggers, venueName } from "./words"
 
 function Screen({ id, active = true, children }: { id: View | "loading"; active?: boolean; children: React.ReactNode }) {
   return <div hidden={!active} id={active ? `screen-${id}` : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px] *:shrink-0">{children}</div>
@@ -216,7 +216,7 @@ function Orders({ t, target, go }: ScreenProps) {
               f.slippageBps == null ? "--" : <span title={bpsTitle}>{f.slippageBps.toFixed(2)} bps</span>,
               f.realizedPnlCents == null ? "--" : signedUsd(f.realizedPnlCents),
               f.kind === "open" ? <>
-                {reason(entries, f.entryCondition)}
+                {signedSignal(f.strategyId) !== null && <>Signal {signedSignal(f.strategyId)} · plan: </>}{reason(entries, f.entryCondition)}
                 {f.conviction != null && <> · <Term name="Conviction" /> {fixed(f.conviction)}</>}
               </> : reason(exits, f.exitReason),
               <span title={`Git commit: ${f.gitHead ?? "--"} · Risk configuration SHA-256: ${f.riskConfigSha256 ?? "--"}`}>

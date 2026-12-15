@@ -222,7 +222,12 @@ switch (command) {
       const entry = registry.find(e => e.strategyId === strategyId);
       if (!entry) throw new Error(`${strategyId} is on the ladder but not in the signed registry`);
       const days = parityDays(await parityOf(entry, dataset), tradingDays(dataset), '0000-00-00', LADDER_RULES.toleranceBps);
-      const event = demoteForDrift({ path: values.ladder as string, strategyId, now: new Date(), days }, keys.publicKeyPem());
+      let event: ReturnType<typeof demoteForDrift>;
+      try { event = demoteForDrift({ path: values.ladder as string, strategyId, now: new Date(), trial: entry.journal.sha256, days }, keys.publicKeyPem()); } catch (error) {
+        console.log(`${strategyId}: NOT CHECKED: ${error instanceof Error ? error.message : 'the drift check failed'}`);
+        process.exitCode = 1;
+        continue;
+      }
       console.log(event ? `DEMOTED ${strategyId} from ${event.from} to ${event.to}: ${event.reason}` : `${strategyId}: stays at ${at.stage}`);
     }
     break;
