@@ -30,8 +30,6 @@ const SAXO_TEXT_MARKERS = [
   '"owner": "saxo-sim"',
   '"owner":"saxo-live"',
   '"owner": "saxo-live"',
-  '"codeOnly":true',
-  '"codeOnly": true',
   '"AccountKey"',
   '"ClientKey"',
   '"AccountSubType"',
@@ -40,13 +38,6 @@ const SAXO_TEXT_MARKERS = [
   '"PreTradeDisclaimers"',
   '"ManualOrder"',
 ];
-
-const markedSaxoData = new WeakSet<object>();
-
-export function markSaxoData<T extends object>(value: T): T {
-  markedSaxoData.add(value);
-  return value;
-}
 
 export function containsSaxoData(value: unknown, seen = new Set<unknown>()): boolean {
   if (value === null || value === undefined) return false;
@@ -58,7 +49,7 @@ export function containsSaxoData(value: unknown, seen = new Set<unknown>()): boo
   if (typeof value !== 'object') return false;
   if (seen.has(value)) return false;
   seen.add(value);
-  if (markedSaxoData.has(value) || isCodeOnlySnapshot(value)) return true;
+  if (isCodeOnlySnapshot(value)) return true;
   if (Array.isArray(value)) return value.some(item => containsSaxoData(item, seen));
 
   const record = value as Record<string, unknown>;

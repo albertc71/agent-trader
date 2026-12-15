@@ -48,7 +48,7 @@ export interface Intent {
   updatedAt: string;
 }
 
-export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio' | 'closedPositions'>;
+export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio' | 'closedPositions'> & Pick<Partial<BrokerAdapter>, 'lookupOpenByRequestId'>;
 
 // The states of a close the app sent, with an order number, that a lookup can still settle: such a
 // close may still bring its own fill. An unknown close without an order number and a terminal-partial
@@ -653,6 +653,14 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           const result = await lookupOwnOpen(broker, intent.orderId, payload);
           const positionId = 'positionId' in result ? result.positionId : undefined;
           write(intent.id, result.state === 'unknown' ? intent.state : result.state, { positionId, detail: null, lookup: true });
+          if ('fill' in result && result.fill && positionId) writeFill(get(intent.id)!, positionId, result.fill);
+        } else if (intent.kind === 'open' && !intent.orderId && broker.lookupOpenByRequestId) {
+          const instrument = intentInstrument(payload);
+          if (instrument === null) throw new Error('The saved order names no instrument');
+          const result = await broker.lookupOpenByRequestId(intent.id, { instrument, symbol: payload.symbol });
+          const orderId = 'orderId' in result ? result.orderId : undefined;
+          const positionId = 'positionId' in result ? result.positionId : undefined;
+          write(intent.id, result.state === 'unknown' ? intent.state : result.state, { orderId, positionId, detail: null, lookup: true });
           if ('fill' in result && result.fill && positionId) writeFill(get(intent.id)!, positionId, result.fill);
         } else if (intent.kind === 'close' && intent.orderId) {
           const result = await broker.lookupClose(intent.orderId);

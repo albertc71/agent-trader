@@ -144,17 +144,24 @@ test('Formal verification (property, seed 202612152, 400 interleaved steps): <= 
     const orderWrite = (entry.method === 'POST' || entry.method === 'PATCH' || entry.method === 'DELETE') && path.startsWith('/trade/v2/orders') && !path.endsWith('/precheck');
     const group: SaxoServiceGroup = path.startsWith('/port/') ? 'port' : path.startsWith('/ref/') ? 'ref' : path.startsWith('/chart/') ? 'chart' : path.startsWith('/dm/') ? 'dm' : path.startsWith('/cs/') ? 'cs' : 'trade';
     starts.push({ group, orderWrite, at: clock.now() });
+    const rlHeaders: Record<string, string> = {};
+    if (!orderWrite && next() < 0.08) {
+      rlHeaders['x-ratelimit-session-remaining'] = '0';
+      rlHeaders['x-ratelimit-session-reset'] = '2';
+    } else if (next() < 0.03) {
+      rlHeaders['x-ratelimit-appday-remaining'] = '0';
+      rlHeaders['x-ratelimit-appday-reset'] = '2';
+    }
     if (orderWrite) {
       writeAttempts++;
-      if (next() < 0.2) return { status: 429, headers: { 'retry-after': '2' }, body: '{}' };
-      return { status: 201, body: '{"OrderId":"1"}' };
+      if (next() < 0.2) return { status: 429, headers: { 'x-ratelimit-sessionorders-remaining': '0', 'x-ratelimit-sessionorders-reset': '2' }, body: '{}' };
+      return { status: 201, headers: { 'x-ratelimit-sessionorders-remaining': '0', 'x-ratelimit-sessionorders-reset': '1', ...rlHeaders }, body: '{"OrderId":"1"}' };
     }
-    if (next() < 0.15) return { status: 429, headers: { 'retry-after': '1' }, body: '{}' };
-    return { status: 200, body: '{"Data":[]}' };
+    if (next() < 0.15) return { status: 429, headers: { 'retry-after': '1', ...rlHeaders }, body: '{}' };
+    return { status: 200, headers: rlHeaders, body: '{"Data":[]}' };
   });
 
-  // Use small windows/limits? No: run real 1/s and 120/min defaults!
-  const send = createSaxoTransport({ request, clock, environment: 'sim' });
+  const send = createSaxoTransport({ request, standInOrigin: 'http://127.0.0.1:1', clock, environment: 'sim' });
   const creds = { accessToken: 'tok' };
   let writesSent = 0;
 
@@ -200,35 +207,37 @@ test('Formal verification (property, seed 202612152, 400 interleaved steps): <= 
   }
 });
 
-// Rule 3 (bounded check: all combinations of PreTradeDisclaimers source x recurring x follow-up)
-test('Formal verification (bounded, 12 disclaimer combinations): any PreTradeDisclaimers blocks, fetches GET /dm/v2/disclaimers, never auto-accepts, and recurring blocks unattended buys', async t => {
+// Rule 3 (bounded check: all combinations of PreTradeDisclaimers source x follow-up)
+test('Formal verification (bounded, 12 disclaimer combinations): any PreTradeDisclaimers blocks, fetches GET /dm/v2/disclaimers, never auto-accepts, and blocks unattended buys', async t => {
   const sources = ['precheck-body', 'precheck-error', 'placement-error'] as const;
-  const recurringOptions = [false, true] as const;
-  const autoCheckDisclaimers = [false, true] as const; // whether stand-in clears after 1st hit
+  const followUpModes = ['still-present', 'cleared-on-server'] as const;
+  const tokenVariants = ['single-token', 'multi-token'] as const;
   let cases = 0;
 
   for (const source of sources) {
-    for (const recurring of recurringOptions) {
-      for (const clearsAfterFirst of autoCheckDisclaimers) {
+    for (const followUp of followUpModes) {
+      for (const variant of tokenVariants) {
         cases++;
+        const tokens = variant === 'single-token' ? [`tok-${cases}-a`] : [`tok-${cases}-a`, `tok-${cases}-b`];
+        const ctx = `ctx-${cases}`;
         let hit = 0;
         const standIn = createSaxoStandIn({
           disclaimers: {
-            211: [{ DisclaimerId: 700 + cases, Title: 'Legal', Body: 'Read carefully', IsRecurring: recurring }],
+            211: tokens.map((tok, i) => ({ DisclaimerToken: tok, Title: `Legal ${i}`, Body: 'Read carefully' })),
           },
           onRequest: req => {
             if (req.path === '/trade/v2/orders/precheck' && (source === 'precheck-body' || source === 'precheck-error')) {
               hit++;
-              if (hit === 1 || !clearsAfterFirst) {
+              if (hit === 1 || followUp === 'still-present') {
                 return source === 'precheck-body'
-                  ? { status: 200, body: { PreTradeDisclaimers: [{ DisclaimerId: 700 + cases }] } }
-                  : { status: 400, body: { ErrorInfo: { ErrorCode: 'PreTradeDisclaimers' }, PreTradeDisclaimers: [{ DisclaimerId: 700 + cases }] } };
+                  ? { status: 200, body: { PreTradeDisclaimers: { DisclaimerContext: ctx, DisclaimerTokens: tokens } } }
+                  : { status: 400, body: { ErrorInfo: { ErrorCode: 'PreTradeDisclaimers' }, PreTradeDisclaimers: { DisclaimerContext: ctx, DisclaimerTokens: tokens } } };
               }
             }
             if (req.method === 'POST' && req.path === '/trade/v2/orders' && source === 'placement-error') {
               hit++;
-              if (hit === 1 || !clearsAfterFirst) {
-                return { status: 400, body: { ErrorInfo: { ErrorCode: 'PreTradeDisclaimers' }, PreTradeDisclaimers: [{ DisclaimerId: 700 + cases }] } };
+              if (hit === 1 || followUp === 'still-present') {
+                return { status: 400, body: { ErrorInfo: { ErrorCode: 'PreTradeDisclaimers' }, PreTradeDisclaimers: { DisclaimerContext: ctx, DisclaimerTokens: tokens } } };
               }
             }
             return null;
@@ -246,19 +255,17 @@ test('Formal verification (bounded, 12 disclaimer combinations): any PreTradeDis
             broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, `c558c3ac-554e-4474-a30d-${String(cases).padStart(12, '0')}`),
             NotSentError,
           );
-          // Never auto-accepted via POST /dm/v2/disclaimers
           assert.equal(standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'POST').length, 0);
-          // Fetched GET /dm/v2/disclaimers when PreTradeDisclaimers came back
-          assert.equal(standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'GET').length >= 1, true);
-          // Zero successful order placements
+          const dmGets = standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'GET');
+          assert.equal(dmGets.length >= 1, true);
+          assert.equal(dmGets[0].query.DisclaimerTokens, tokens.join(','));
           assert.equal(standIn.state.positions.length, 0);
 
-          if (recurring) {
-            await assert.rejects(
-              broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, `d558c3ac-554e-4474-a30d-${String(cases).padStart(12, '0')}`),
-              error => error instanceof NotSentError && /recurring/i.test(error.message),
-            );
-          }
+          // Follow-up unattended buy stays blocked for that Uic even if tokens are cleared
+          await assert.rejects(
+            broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, `d558c3ac-554e-4474-a30d-${String(cases).padStart(12, '0')}`),
+            NotSentError,
+          );
         } finally {
           await standIn.close();
         }
@@ -378,12 +385,14 @@ test('Formal verification (property, seed 202612155, 250 sequences across restar
       if (path === '/port/v1/closedpositions/me') return { status: 200, body: '{"Data":[]}' };
       if (path === '/cs/v1/audit/orderactivities') {
         const oid = entry.url.searchParams.get('OrderId');
-        if (auditState === 'none' || !oid) return { status: 200, body: '{"Data":[]}' };
+        const extRef = entry.url.searchParams.get('ExternalReference');
+        if (auditState === 'none' || (!oid && !extRef)) return { status: 200, body: '{"Data":[]}' };
         return {
           status: 200,
           body: JSON.stringify({
             Data: [{
-              OrderId: Number(oid),
+              OrderId: Number(oid || (10_000 + run * 20)),
+              ExternalReference: extRef ?? '',
               Uic: 211,
               Status: auditState === 'cancelled' ? 'Cancelled' : 'FinalFill',
               FilledAmount: auditState === 'cancelled' ? 0 : 1,
@@ -406,7 +415,7 @@ test('Formal verification (property, seed 202612155, 250 sequences across restar
     const openStack = () => {
       const journal = openJournal(dbPath, () => new Date(simNow), { owner: 'saxo-sim', recoverOwnBook: true });
       const broker = createSaxoBroker({
-        send: createSaxoTransport({ request, clock: { now: () => simNow, sleep: async ms => { simNow += ms; } }, environment: 'sim' }),
+        send: createSaxoTransport({ request, standInOrigin: 'http://127.0.0.1:1', clock: { now: () => simNow, sleep: async ms => { simNow += ms; } }, environment: 'sim' }),
         vault: { read: async () => ({ accessToken: 'tok' }), write: async () => ({ accessToken: 'tok' }) },
         environment: 'sim',
         accountKey: 'ak',

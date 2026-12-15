@@ -7,18 +7,10 @@ export const SAXO = 'saxo';
 export const SAXO_ENVIRONMENTS = ['sim', 'live'] as const;
 export type SaxoEnvironment = typeof SAXO_ENVIRONMENTS[number];
 
-export function parseSaxoEnvironment(value: unknown): SaxoEnvironment {
-  if (value === undefined) return 'sim';
-  if (typeof value === 'string' && (SAXO_ENVIRONMENTS as readonly string[]).includes(value)) return value as SaxoEnvironment;
-  throw new Error(`Saxo environment must be ${SAXO_ENVIRONMENTS.join(' or ')}`);
-}
-
 // Isolated store defaults for Saxo Sim: separate data folder, dashboard port, and store stamp.
 export const SAXO_SIM_DEFAULTS = Object.freeze({
   dataDir: 'data-saxo-sim',
   port: 3004,
-  riskConfig: 'config/risk.json',
-  scheduleConfig: 'config/schedule.json',
   owner: 'saxo-sim' as const,
 });
 

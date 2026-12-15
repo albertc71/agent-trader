@@ -41,34 +41,58 @@ export interface SaxoSendInput {
 export type SaxoSend = (input: SaxoSendInput) => Promise<unknown>;
 
 export class SaxoStatusError extends BrokerStatusError {
-  readonly disclaimerIds: readonly number[];
-  constructor(status: number, retryAfter: number | null, code: unknown = null, disclaimerIds: readonly number[] = []) {
+  readonly disclaimerContext: string | null;
+  readonly disclaimerTokens: readonly string[];
+  constructor(
+    status: number,
+    retryAfter: number | null,
+    code: unknown = null,
+    disclaimerContext: string | null = null,
+    disclaimerTokens: readonly string[] = [],
+  ) {
     super(status, retryAfter, 'Saxo', code);
-    this.disclaimerIds = Object.freeze([...disclaimerIds]);
+    this.disclaimerContext = disclaimerContext;
+    this.disclaimerTokens = Object.freeze([...disclaimerTokens]);
   }
 }
 
 const VENUE = 'Saxo';
 const unconfirmed = (reason: string) => new BrokerUnconfirmedError(reason, VENUE);
 
-function parseErrorPayload(text: string): { code: unknown; disclaimerIds: number[] } {
+export function extractPreTradeDisclaimers(raw: unknown): { hasDisclaimers: boolean; context: string | null; tokens: string[] } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { hasDisclaimers: false, context: null, tokens: [] };
+  const record = raw as Record<string, unknown>;
+  const info = record.ErrorInfo && typeof record.ErrorInfo === 'object' && !Array.isArray(record.ErrorInfo)
+    ? record.ErrorInfo as Record<string, unknown>
+    : null;
+  const candidate = record.PreTradeDisclaimers ?? info?.PreTradeDisclaimers;
+  const discObj = candidate && typeof candidate === 'object' && !Array.isArray(candidate) ? candidate as Record<string, unknown> : null;
+  const rawContext = discObj?.DisclaimerContext ?? record.DisclaimerContext ?? info?.DisclaimerContext;
+  const context = typeof rawContext === 'string' && rawContext.trim() ? rawContext.trim() : null;
+  const rawTokens = Array.isArray(discObj?.DisclaimerTokens) ? discObj.DisclaimerTokens
+    : Array.isArray(record.DisclaimerTokens) ? record.DisclaimerTokens
+    : Array.isArray(info?.DisclaimerTokens) ? info.DisclaimerTokens
+    : [];
+  const tokens = rawTokens
+    .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    .map(t => t.trim());
+  const hasDisclaimers = discObj !== null || tokens.length > 0;
+  return { hasDisclaimers, context, tokens };
+}
+
+function parseErrorPayload(text: string): { code: unknown; disclaimerContext: string | null; disclaimerTokens: string[] } {
   try {
     const body: unknown = JSON.parse(text);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return { code: null, disclaimerIds: [] };
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return { code: null, disclaimerContext: null, disclaimerTokens: [] };
     const record = body as Record<string, unknown>;
     const info = record.ErrorInfo && typeof record.ErrorInfo === 'object' && !Array.isArray(record.ErrorInfo)
       ? record.ErrorInfo as Record<string, unknown>
       : null;
     const code = info?.ErrorCode ?? record.ErrorCode ?? record.errorCode ?? null;
-    const rawDisclaimers = Array.isArray(record.PreTradeDisclaimers) ? record.PreTradeDisclaimers
-      : Array.isArray(info?.PreTradeDisclaimers) ? info.PreTradeDisclaimers
-      : [];
-    const disclaimerIds = rawDisclaimers
-      .map(item => item && typeof item === 'object' ? (item as Record<string, unknown>).DisclaimerId : null)
-      .filter((id): id is number => Number.isSafeInteger(id) && (id as number) > 0);
-    return { code, disclaimerIds };
+    const disc = extractPreTradeDisclaimers(record);
+    return { code, disclaimerContext: disc.context, disclaimerTokens: disc.tokens };
   } catch {
-    return { code: null, disclaimerIds: [] };
+    return { code: null, disclaimerContext: null, disclaimerTokens: [] };
   }
 }
 
@@ -147,7 +171,14 @@ function createSaxoRateLimiter(clock: Clock, groupLimit: number, orderLimit: num
     if (ms > 0) orderWindow.pausedUntil = Math.max(orderWindow.pausedUntil, clock.now() + ms);
   }
 
-  return { acquire, pauseGroup, pauseOrders };
+  function pauseAll(ms: number) {
+    if (ms <= 0) return;
+    const until = clock.now() + ms;
+    for (const win of groups.values()) win.pausedUntil = Math.max(win.pausedUntil, until);
+    orderWindow.pausedUntil = Math.max(orderWindow.pausedUntil, until);
+  }
+
+  return { acquire, pauseGroup, pauseOrders, pauseAll };
 }
 
 type RequestFn = typeof https.request;
@@ -156,62 +187,58 @@ export interface SaxoTransportOptions {
   request?: RequestFn;
   clock?: Clock;
   deadlineMs?: number;
-  groupLimitPerMin?: number;
-  orderLimitPerSec?: number;
   onRequestStart?: (start: RequestStart) => void;
   environment?: SaxoEnvironment;
   // LIVE order writes stay refused unless liveOrdersArmed is true.
   liveOrdersArmed?: boolean;
   // Local stand-in loopback origin (http://127.0.0.1:<port>) for offline testing.
   standInOrigin?: string;
-  retryGetOnRateLimit?: boolean;
 }
 
 export function createSaxoTransport({
   request,
   clock = systemClock,
   deadlineMs = DEADLINE_MS,
-  groupLimitPerMin = SAXO_GROUP_LIMIT_PER_MIN,
-  orderLimitPerSec = SAXO_ORDER_LIMIT_PER_SEC,
   onRequestStart,
   environment = 'sim',
   liveOrdersArmed = false,
   standInOrigin,
-  retryGetOnRateLimit = true,
 }: SaxoTransportOptions = {}): SaxoSend {
-  const limiter = createSaxoRateLimiter(clock, groupLimitPerMin, orderLimitPerSec);
+  const limiter = createSaxoRateLimiter(clock, SAXO_GROUP_LIMIT_PER_MIN, SAXO_ORDER_LIMIT_PER_SEC);
   const defaultRequester: RequestFn = standInOrigin && standInOrigin.startsWith('http://')
     ? (http.request as unknown as RequestFn)
     : https.request;
   const requester = request ?? defaultRequester;
-  const isRealNetworkTransport = standInOrigin === undefined && request === undefined;
+  // Real-network lock follows destination (absence of standInOrigin), never whether request is injected.
+  const isRealNetworkDestination = standInOrigin === undefined;
 
   function applyRateLimitHeaders(headers: IncomingHttpHeaders, group: SaxoServiceGroup, orderWrite: boolean, statusCode: number) {
     const now = clock.now();
-    const groupRem = parseRemaining(headers[`x-ratelimit-${group}minute-remaining`] ?? headers['x-ratelimit-remaining']);
-    const groupReset = rateLimitResetMs(headers[`x-ratelimit-${group}minute-reset`] ?? headers['x-ratelimit-reset'], now);
-    if (groupRem === 0 && groupReset !== null) limiter.pauseGroup(group, groupReset);
-
-    const sessionRem = parseRemaining(headers['x-ratelimit-session-remaining']);
-    const sessionReset = rateLimitResetMs(headers['x-ratelimit-session-reset'], now);
+    const sessionRem = parseRemaining(headers['x-ratelimit-session-remaining'] ?? headers['x-ratelimit-remaining']);
+    const sessionReset = rateLimitResetMs(headers['x-ratelimit-session-reset'] ?? headers['x-ratelimit-reset'], now);
     if (sessionRem === 0 && sessionReset !== null) limiter.pauseGroup(group, sessionReset);
 
-    const orderRem = parseRemaining(headers['x-ratelimit-orderplacement-remaining'] ?? headers['x-ratelimit-orders-remaining']);
-    const orderReset = rateLimitResetMs(headers['x-ratelimit-orderplacement-reset'] ?? headers['x-ratelimit-orders-reset'], now);
-    if (orderRem === 0 && orderReset !== null) limiter.pauseOrders(orderReset);
+    const sessionOrdersRem = parseRemaining(headers['x-ratelimit-sessionorders-remaining']);
+    const sessionOrdersReset = rateLimitResetMs(headers['x-ratelimit-sessionorders-reset'], now);
+    if (sessionOrdersRem === 0 && sessionOrdersReset !== null) limiter.pauseOrders(sessionOrdersReset);
+
+    const appDayRem = parseRemaining(headers['x-ratelimit-appday-remaining']);
+    const appDayReset = rateLimitResetMs(headers['x-ratelimit-appday-reset'], now);
+    if (appDayRem === 0 && appDayReset !== null) limiter.pauseAll(appDayReset);
 
     if (statusCode === 429) {
       const hasRetryAfter = headers['retry-after'] !== undefined;
       const retryMs = hasRetryAfter ? retryAfterMs(headers['retry-after'], now) : null;
-      const effectiveGroupWait = retryMs ?? groupReset ?? MINUTE_MS;
-      if (orderWrite && orderReset !== null && !hasRetryAfter) {
-        limiter.pauseOrders(orderReset);
-        if (groupRem === 0 || groupReset !== null) limiter.pauseGroup(group, groupReset ?? MINUTE_MS);
+      const effectiveGroupWait = retryMs ?? appDayReset ?? sessionReset ?? MINUTE_MS;
+      if (orderWrite && sessionOrdersReset !== null && !hasRetryAfter) {
+        limiter.pauseOrders(sessionOrdersReset);
+        if (sessionRem === 0 || sessionReset !== null) limiter.pauseGroup(group, sessionReset ?? MINUTE_MS);
       } else {
         limiter.pauseGroup(group, effectiveGroupWait);
-        if (orderWrite) limiter.pauseOrders(orderReset ?? Math.min(effectiveGroupWait, retryMs ?? SECOND_MS));
+        if (orderWrite) limiter.pauseOrders(sessionOrdersReset ?? Math.min(effectiveGroupWait, retryMs ?? SECOND_MS));
       }
-      return retryMs ?? orderReset ?? groupReset ?? MINUTE_MS;
+      if (appDayRem === 0 && appDayReset !== null) limiter.pauseAll(appDayReset);
+      return retryMs ?? sessionOrdersReset ?? sessionReset ?? appDayReset ?? MINUTE_MS;
     }
     return null;
   }
@@ -256,7 +283,7 @@ export function createSaxoTransport({
             }
             if (status! < 200 || status! >= 300) {
               const parsed = parseErrorPayload(text);
-              finish(new SaxoStatusError(status!, status === 429 ? rateWait : null, parsed.code, parsed.disclaimerIds));
+              finish(new SaxoStatusError(status!, status === 429 ? rateWait : null, parsed.code, parsed.disclaimerContext, parsed.disclaimerTokens));
               return;
             }
             if (text.trim() === '') {
@@ -283,7 +310,7 @@ export function createSaxoTransport({
     if (!match) throw new NotSentError(`Saxo route not allowed: ${method} ${path}`);
     if (match.orderWrite) {
       if (environment === 'live' && !liveOrdersArmed) throw new NotSentError('Saxo LIVE order writes are not armed');
-      if (isRealNetworkTransport && !SAXO_REAL_WRITES_ENABLED) {
+      if (isRealNetworkDestination && !SAXO_REAL_WRITES_ENABLED) {
         throw new NotSentError('Saxo real writes are disabled until SIM confirms IOC brackets');
       }
     }
@@ -312,7 +339,7 @@ export function createSaxoTransport({
       try {
         return await once(url, method, headers, payload, match.group, match.orderWrite);
       } catch (error) {
-        if (retryGetOnRateLimit && method === 'GET' && attempt === 0 && error instanceof BrokerStatusError && error.status === 429) {
+        if (method === 'GET' && attempt === 0 && error instanceof BrokerStatusError && error.status === 429) {
           continue;
         }
         throw error;

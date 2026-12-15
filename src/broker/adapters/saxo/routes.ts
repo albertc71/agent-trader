@@ -12,11 +12,6 @@ export const SAXO_BASE_PATH: Readonly<Record<SaxoEnvironment, string>> = Object.
   live: '/openapi',
 });
 
-export const SAXO_BASE_URL: Readonly<Record<SaxoEnvironment, string>> = Object.freeze({
-  sim: `${SAXO_ORIGIN}/sim/openapi/`,
-  live: `${SAXO_ORIGIN}/openapi/`,
-});
-
 export type Method = HttpMethod;
 export type Query = Record<string, string>;
 
@@ -45,7 +40,7 @@ export const CANDLE_HORIZONS: Readonly<Record<CandleInterval, number>> = Object.
 
 const ID = '[1-9]\\d{0,15}';
 const ID_LIST = /^[1-9]\d{0,15}(?:,[1-9]\d{0,15}){0,99}$/;
-const SAFE_KEY = /^[A-Za-z0-9_=+/.-]{1,128}$/;
+const SAFE_KEY = /^[A-Za-z0-9_=+|/.-]{1,128}$/;
 const EXCHANGE_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const KEYWORDS = /^[A-Za-z0-9._:/ -]{1,64}$/;
 const ASSET_TYPE_STOCK = /^Stock$/;
@@ -59,6 +54,7 @@ const EXT_REF = /^[A-Za-z0-9:._-]{1,50}$/;
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 const MODE = /^(?:UpTo|From)$/;
 const TOKEN = /^[A-Za-z0-9._=-]{1,128}$/;
+const TOKEN_LIST = /^[A-Za-z0-9._=-]{1,128}(?:,[A-Za-z0-9._=-]{1,128}){0,49}$/;
 const BOOL_STR = /^(?:true|false)$/;
 const STATUS_LIST = /^[A-Za-z0-9,]{1,64}$/;
 
@@ -107,7 +103,7 @@ const RULES: readonly Rule[] = Object.freeze<Rule[]>([
   // port group (/port/v1/* read-only endpoints)
   { method: 'GET', path: /^\/port\/v1\/clients\/me$/, group: 'port', query: NO_QUERY },
   { method: 'GET', path: /^\/port\/v1\/accounts\/me$/, group: 'port', query: NO_QUERY },
-  { method: 'GET', path: /^\/port\/v1\/accounts\/[A-Za-z0-9_=+.-]{1,128}$/, group: 'port', query: NO_QUERY },
+  { method: 'GET', path: /^\/port\/v1\/accounts\/[A-Za-z0-9_=+|.-]{1,128}$/, group: 'port', query: NO_QUERY },
   { method: 'GET', path: /^\/port\/v1\/balances\/me$/, group: 'port', query: ACCOUNT_QUERY },
   { method: 'GET', path: /^\/port\/v1\/balances$/, group: 'port', query: { required: { AccountKey: SAFE_KEY }, optional: { ClientKey: SAFE_KEY } } },
   { method: 'GET', path: /^\/port\/v1\/positions\/me$/, group: 'port', query: PORT_LIST_QUERY },
@@ -165,7 +161,7 @@ const RULES: readonly Rule[] = Object.freeze<Rule[]>([
     group: 'dm',
     query: {
       required: {},
-      optional: { DisclaimerIds: ID_LIST, Context: /^[A-Za-z0-9_.-]{1,64}$/, AssetType: ASSET_TYPE_STOCK, Uic: new RegExp(`^${ID}$`), AccountKey: SAFE_KEY, LanguageCode: /^[a-z]{2}(?:-[A-Z]{2})?$/ },
+      optional: { DisclaimerTokens: TOKEN_LIST, Context: /^[A-Za-z0-9_.-]{1,64}$/, AssetType: ASSET_TYPE_STOCK, Uic: new RegExp(`^${ID}$`), AccountKey: SAFE_KEY, LanguageCode: /^[a-z]{2}(?:-[A-Z]{2})?$/ },
     },
   },
 
@@ -297,9 +293,15 @@ export const saxoRoutes = Object.freeze({
     return { method: 'DELETE', path: `/trade/v2/orders/${orderIds.map(positiveOrderId).join(',')}`, query: { AccountKey: safeKey(accountKey) } };
   },
   precheckOrder: (): SaxoRequest => ({ method: 'POST', path: '/trade/v2/orders/precheck' }),
-  disclaimers: (opts: { disclaimerIds?: readonly number[]; uic?: number; accountKey?: string } = {}): SaxoRequest => {
+  disclaimers: (opts: { disclaimerTokens?: readonly string[]; context?: string; uic?: number; accountKey?: string } = {}): SaxoRequest => {
     const query: Query = {};
-    if (opts.disclaimerIds && opts.disclaimerIds.length > 0) query.DisclaimerIds = opts.disclaimerIds.map(positiveUic).join(',');
+    if (opts.disclaimerTokens && opts.disclaimerTokens.length > 0) {
+      if (opts.disclaimerTokens.length > 50 || opts.disclaimerTokens.some(t => typeof t !== 'string' || !TOKEN.test(t))) {
+        throw new TypeError('Invalid Saxo DisclaimerTokens');
+      }
+      query.DisclaimerTokens = opts.disclaimerTokens.join(',');
+    }
+    if (opts.context !== undefined) query.Context = opts.context;
     if (opts.uic !== undefined) { query.AssetType = 'Stock'; query.Uic = positiveUic(opts.uic); }
     if (opts.accountKey !== undefined) query.AccountKey = safeKey(opts.accountKey);
     return { method: 'GET', path: '/dm/v2/disclaimers', ...(Object.keys(query).length ? { query } : {}) };

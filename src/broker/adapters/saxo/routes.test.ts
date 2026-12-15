@@ -38,7 +38,9 @@ test('Spec allow-list: every built Saxo route maps to its expected service group
     { req: saxoRoutes.instrumentDetails([211], 'acct-1'), group: 'ref', orderWrite: false },
     { req: saxoRoutes.instrumentDetail(211, 'acct-1'), group: 'ref', orderWrite: false },
     { req: saxoRoutes.charts(211, 'FiveMinutes', 1200), group: 'chart', orderWrite: false },
-    { req: saxoRoutes.disclaimers({ uic: 211, accountKey: 'acct-1' }), group: 'dm', orderWrite: false },
+    { req: saxoRoutes.disclaimers({ disclaimerTokens: ['tok-1', 'tok-2'], context: 'ctx-1', uic: 211, accountKey: 'acct-1' }), group: 'dm', orderWrite: false },
+    { req: saxoRoutes.balancesMe('cf400|abc+1/2=='), group: 'port', orderWrite: false },
+    { req: { method: 'GET', path: '/port/v1/accounts/cf400|abc==' }, group: 'port', orderWrite: false },
     { req: saxoRoutes.orderActivities({ accountKey: 'acct-1', orderId: 101 }), group: 'cs', orderWrite: false },
   ];
   for (const c of cases) {
@@ -58,6 +60,8 @@ test('Spec allow-list: POST /dm/v2/disclaimers, >1200 chart count, non-Stock Ass
   assert.equal(matchRoute({ method: 'DELETE', path: '/trade/v2/orders/12.5', query: { AccountKey: 'acct-1' } }), null);
   assert.equal(matchRoute({ method: 'GET', path: '/port/v1/clients/me/../orders/me' }), null);
   assert.equal(matchRoute({ method: 'GET', path: '/port/v1/clients%2Fme' }), null);
+  assert.equal(matchRoute({ method: 'GET', path: '/port/v1/accounts/cf400|abc==' })?.group, 'port');
+  assert.equal(matchRoute({ method: 'GET', path: '/port/v1/balances/me', query: { AccountKey: 'cf400|abc+1/2==' } })?.group, 'port');
   assert.equal(matchRoute({ method: 'PUT' as SaxoRequest['method'], path: '/trade/v2/orders' }), null);
 });
 
@@ -71,7 +75,7 @@ const ALLOWED_SAMPLES: { req: SaxoRequest; group: string; orderWrite: boolean }[
   { req: saxoRoutes.ordersMe({ accountKey: 'acct-1' }), group: 'port', orderWrite: false },
   { req: saxoRoutes.instrumentDetail(211), group: 'ref', orderWrite: false },
   { req: saxoRoutes.charts(211, 'OneDay', 300), group: 'chart', orderWrite: false },
-  { req: saxoRoutes.disclaimers({ uic: 211 }), group: 'dm', orderWrite: false },
+  { req: saxoRoutes.disclaimers({ disclaimerTokens: ['tok-211'], uic: 211 }), group: 'dm', orderWrite: false },
   { req: saxoRoutes.orderActivities({ accountKey: 'acct-1' }), group: 'cs', orderWrite: false },
 ];
 

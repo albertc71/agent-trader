@@ -330,6 +330,14 @@ export function createTradingService(options: TradingServiceOptions) {
       if (id !== null) noteOrderState(marketStore, id, state, nowIso());
       return state;
     },
+    ...(broker.lookupOpenByRequestId ? {
+      lookupOpenByRequestId: async (requestId, expected) => {
+        const state = await broker.lookupOpenByRequestId!(requestId, expected);
+        const id = broker.native(expected.instrument);
+        if (id !== null) noteOrderState(marketStore, id, state, nowIso());
+        return state;
+      },
+    } : {}),
   };
 
   let startedAt: string | null = null;

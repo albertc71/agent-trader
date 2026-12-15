@@ -28,11 +28,9 @@ export interface StandInQuote {
 }
 
 export interface StandInDisclaimer {
-  DisclaimerId: number;
+  DisclaimerToken: string;
   Title: string;
   Body: string;
-  IsRecurring?: boolean;
-  AcceptanceType?: string;
 }
 
 export interface StandInRecordedRequest {
@@ -61,8 +59,8 @@ export interface SaxoStandInOptions {
   quotes?: Record<number, StandInQuote>;
   candles?: Record<number, Record<number, { Time: string; Open: number; High: number; Low: number; Close: number; Volume?: number }[]>>;
   disclaimers?: Record<number, StandInDisclaimer[]>;
-  precheckDisclaimers?: Record<number, number[]>;
-  placeDisclaimers?: Record<number, number[]>;
+  precheckDisclaimers?: Record<number, string[]>;
+  placeDisclaimers?: Record<number, string[]>;
   autoFillIocBuys?: boolean;
   onRequest?: (req: StandInRecordedRequest) => StandInOverrideReply | 'hang' | 'drop' | null | void;
   now?: () => number;
@@ -83,7 +81,7 @@ const DEFAULT_INSTRUMENTS: StandInInstrument[] = [
     symbol: 'VOD.L',
     saxoSymbol: 'VOD:xlon',
     description: 'Vodafone Group PLC',
-    exchangeId: 'XLON',
+    exchangeId: 'LSE_SETS',
     currency: 'GBX',
     format: {
       Decimals: 2,
@@ -124,8 +122,8 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
       Object.entries(options.candles ?? {}).map(([k, v]) => [Number(k), v]),
     ),
     disclaimers: new Map<number, StandInDisclaimer[]>(Object.entries(options.disclaimers ?? {}).map(([k, v]) => [Number(k), [...v]])),
-    precheckDisclaimers: new Map<number, number[]>(Object.entries(options.precheckDisclaimers ?? {}).map(([k, v]) => [Number(k), [...v]])),
-    placeDisclaimers: new Map<number, number[]>(Object.entries(options.placeDisclaimers ?? {}).map(([k, v]) => [Number(k), [...v]])),
+    precheckDisclaimers: new Map<number, string[]>(Object.entries(options.precheckDisclaimers ?? {}).map(([k, v]) => [Number(k), [...v]])),
+    placeDisclaimers: new Map<number, string[]>(Object.entries(options.placeDisclaimers ?? {}).map(([k, v]) => [Number(k), [...v]])),
     openOrders: [] as Record<string, any>[],
     positions: [] as Record<string, any>[],
     closedPositions: [] as Record<string, any>[],
@@ -139,11 +137,20 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
     }
   }
 
-  function sendJson(res: http.ServerResponse, status: number, body: unknown, group: SaxoServiceGroup, extraHeaders?: Record<string, string>) {
+  function sendJson(res: http.ServerResponse, status: number, body: unknown, orderWrite = false, extraHeaders?: Record<string, string>) {
     res.writeHead(status, {
       'content-type': 'application/json',
-      [`x-ratelimit-${group}minute-remaining`]: '119',
-      [`x-ratelimit-${group}minute-reset`]: '60',
+      'x-ratelimit-session-limit': '120',
+      'x-ratelimit-session-remaining': '119',
+      'x-ratelimit-session-reset': '60',
+      'x-ratelimit-appday-limit': '10000000',
+      'x-ratelimit-appday-remaining': '9999999',
+      'x-ratelimit-appday-reset': '86400',
+      ...(orderWrite ? {
+        'x-ratelimit-sessionorders-limit': '1',
+        'x-ratelimit-sessionorders-remaining': '0',
+        'x-ratelimit-sessionorders-reset': '1',
+      } : {}),
       ...(extraHeaders ?? {}),
     });
     res.end(JSON.stringify(body));
@@ -151,13 +158,13 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
 
   function handlePlaceOrder(body: Record<string, any>): { status: number; body: unknown } {
     const uic = Number(body.Uic);
-    const placeDisc = state.placeDisclaimers.get(uic) ?? [];
-    if (placeDisc.length > 0) {
+    const placeTokens = state.placeDisclaimers.get(uic) ?? [];
+    if (placeTokens.length > 0) {
       return {
         status: 400,
         body: {
           ErrorInfo: { ErrorCode: 'PreTradeDisclaimers' },
-          PreTradeDisclaimers: placeDisc.map(id => ({ DisclaimerId: id })),
+          PreTradeDisclaimers: { DisclaimerContext: `ctx-place-${uic}`, DisclaimerTokens: placeTokens },
         },
       };
     }
@@ -327,21 +334,22 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
       };
       state.requests.push(recorded);
       const group = groupForPath(path);
+      const isOrderWrite = group === 'trade' && (recorded.method === 'POST' || recorded.method === 'PATCH' || recorded.method === 'DELETE') && path !== '/trade/v2/orders/precheck';
 
       const override = options.onRequest?.(recorded);
       if (override === 'hang') return;
       if (override === 'drop') { req.destroy(); return; }
       if (override) {
-        sendJson(res, override.status, override.body ?? {}, group, override.headers);
+        sendJson(res, override.status, override.body ?? {}, isOrderWrite, override.headers);
         return;
       }
 
       if (recorded.method === 'GET' && path === '/port/v1/clients/me') {
-        sendJson(res, 200, { ClientKey: clientKey, Name: 'StandIn Client' }, group);
+        sendJson(res, 200, { ClientKey: clientKey, Name: 'StandIn Client' });
         return;
       }
       if (recorded.method === 'GET' && path === '/port/v1/accounts/me') {
-        sendJson(res, 200, { Data: [{ AccountKey: accountKey, ClientKey: clientKey, AccountSubType: accountSubType, Currency: currency, IsDefault: true, Active: true }] }, group);
+        sendJson(res, 200, { Data: [{ AccountKey: accountKey, ClientKey: clientKey, AccountSubType: accountSubType, Currency: currency, IsDefault: true, Active: true }] });
         return;
       }
       if (recorded.method === 'GET' && (path === '/port/v1/balances/me' || path === '/port/v1/balances')) {
@@ -352,21 +360,21 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
           CashBalance: state.cashBalance,
           CashAvailableForTrading: Math.max(0, state.cashBalance - holds),
           Currency: currency,
-        }, group);
+        });
         return;
       }
       if (recorded.method === 'GET' && (path === '/port/v1/positions/me' || path === '/port/v1/positions')) {
-        sendJson(res, 200, { Data: state.positions }, group);
+        sendJson(res, 200, { Data: state.positions });
         return;
       }
       if (recorded.method === 'GET' && (path === '/port/v1/orders/me' || path === '/port/v1/orders')) {
         const filterId = query.OrderId ? Number(query.OrderId) : null;
         const rows = filterId !== null ? state.openOrders.filter(o => o.OrderId === filterId) : state.openOrders;
-        sendJson(res, 200, { Data: rows }, group);
+        sendJson(res, 200, { Data: rows });
         return;
       }
       if (recorded.method === 'GET' && (path === '/port/v1/closedpositions/me' || path === '/port/v1/closedpositions')) {
-        sendJson(res, 200, { Data: state.closedPositions }, group);
+        sendJson(res, 200, { Data: state.closedPositions });
         return;
       }
       if (recorded.method === 'GET' && path === '/cs/v1/audit/orderactivities') {
@@ -376,7 +384,7 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
           (orderId === null || a.OrderId === orderId) &&
           (extRef === undefined || a.ExternalReference === extRef),
         );
-        sendJson(res, 200, { Data: rows }, group);
+        sendJson(res, 200, { Data: rows });
         return;
       }
       if (recorded.method === 'GET' && path === '/ref/v1/instruments') {
@@ -395,13 +403,13 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
             IsTradable: i.isTradable ?? true,
             CurrentRate: state.quotes.get(i.uic)?.lastTraded ?? null,
           })),
-        }, group);
+        });
         return;
       }
       if (recorded.method === 'GET' && path.startsWith('/ref/v1/instruments/details/')) {
         const uic = Number(path.split('/')[5]);
         const inst = state.instruments.find(i => i.uic === uic);
-        if (!inst) { sendJson(res, 404, { ErrorInfo: { ErrorCode: 'InstrumentNotFound' } }, group); return; }
+        if (!inst) { sendJson(res, 404, { ErrorInfo: { ErrorCode: 'InstrumentNotFound' } }); return; }
         sendJson(res, 200, {
           Uic: inst.uic,
           Symbol: inst.saxoSymbol,
@@ -413,7 +421,7 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
           IsTradable: inst.isTradable ?? true,
           Format: inst.format,
           OrderSetting: { MinOrderSize: inst.minOrderSize ?? 1, MaxOrderSize: inst.maxOrderSize ?? 10_000, TickSize: inst.format.TickSize },
-        }, group);
+        });
         return;
       }
       if (recorded.method === 'GET' && path === '/ref/v1/instruments/details') {
@@ -430,7 +438,7 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
           Format: inst.format,
           OrderSetting: { MinOrderSize: inst.minOrderSize ?? 1, MaxOrderSize: inst.maxOrderSize ?? 10_000, TickSize: inst.format.TickSize },
         }));
-        sendJson(res, 200, { Data: rows }, group);
+        sendJson(res, 200, { Data: rows });
         return;
       }
       if (recorded.method === 'GET' && path === '/trade/v1/infoprices/list') {
@@ -447,7 +455,7 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
             PriceInfoDetails: { LastTraded: q.lastTraded },
           }];
         });
-        sendJson(res, 200, { Data: rows }, group);
+        sendJson(res, 200, { Data: rows });
         return;
       }
       if (recorded.method === 'GET' && path === '/chart/v3/charts') {
@@ -455,17 +463,17 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
         const horizon = Number(query.Horizon);
         const count = Number(query.Count);
         const series = state.candles.get(uic)?.[horizon] ?? [];
-        sendJson(res, 200, { Data: series.slice(-count) }, group);
+        sendJson(res, 200, { Data: series.slice(-count) });
         return;
       }
       if (recorded.method === 'GET' && path === '/dm/v2/disclaimers') {
         const uic = query.Uic ? Number(query.Uic) : null;
-        const ids = query.DisclaimerIds ? query.DisclaimerIds.split(',').map(Number) : null;
+        const tokens = query.DisclaimerTokens ? query.DisclaimerTokens.split(',') : null;
         let rows: StandInDisclaimer[] = [];
         if (uic !== null && state.disclaimers.has(uic)) rows = state.disclaimers.get(uic)!;
         else rows = [...state.disclaimers.values()].flat();
-        if (ids) rows = rows.filter(d => ids.includes(d.DisclaimerId));
-        sendJson(res, 200, { Data: rows }, group);
+        if (tokens) rows = rows.filter(d => tokens.includes(d.DisclaimerToken));
+        sendJson(res, 200, { Data: rows });
         return;
       }
       if (recorded.method === 'POST' && path === '/trade/v2/orders/precheck') {
@@ -473,9 +481,9 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
         const uic = Number(reqBody.Uic);
         const amount = Number(reqBody.Amount ?? 1);
         const price = Number(reqBody.OrderPrice ?? 1);
-        const discIds = state.precheckDisclaimers.get(uic) ?? [];
-        if (discIds.length > 0) {
-          sendJson(res, 200, { PreTradeDisclaimers: discIds.map(id => ({ DisclaimerId: id })) }, group);
+        const discTokens = state.precheckDisclaimers.get(uic) ?? [];
+        if (discTokens.length > 0) {
+          sendJson(res, 200, { PreTradeDisclaimers: { DisclaimerContext: `ctx-pre-${uic}`, DisclaimerTokens: discTokens } });
           return;
         }
         const inst = state.instruments.find(i => i.uic === uic);
@@ -487,24 +495,31 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
           EstimatedCashRequired: Number((notional + comm + duty).toFixed(2)),
           EstimatedCashRequiredCurrency: cur,
           Commissions: { Commission: comm, StampDuty: duty, Currency: cur },
-        }, group);
+        });
         return;
       }
       if (recorded.method === 'POST' && path === '/trade/v2/orders') {
         const result = handlePlaceOrder((body && typeof body === 'object' ? body : {}) as Record<string, any>);
-        sendJson(res, result.status, result.body, group);
+        sendJson(res, result.status, result.body, true);
         return;
       }
       if (recorded.method === 'PATCH' && path === '/trade/v2/orders') {
         const reqBody = (body && typeof body === 'object' ? body : {}) as Record<string, any>;
         if (reqBody.ManualOrder !== false) {
-          sendJson(res, 400, { ErrorInfo: { ErrorCode: 'InvalidManualOrder' } }, group);
+          sendJson(res, 400, { ErrorInfo: { ErrorCode: 'InvalidManualOrder' } }, true);
+          return;
+        }
+        if (typeof reqBody.AccountKey !== 'string' || !Number.isSafeInteger(Number(reqBody.OrderId)) || reqBody.AssetType !== 'Stock' ||
+            !Number.isSafeInteger(Number(reqBody.Uic)) || !Number.isSafeInteger(Number(reqBody.Amount)) ||
+            !['Buy', 'Sell'].includes(String(reqBody.BuySell)) || typeof reqBody.OrderType !== 'string' ||
+            typeof reqBody.OrderPrice !== 'number' || typeof reqBody.OrderDuration?.DurationType !== 'string') {
+          sendJson(res, 400, { ErrorInfo: { ErrorCode: 'InvalidOrderPatchFields' } }, true);
           return;
         }
         const order = state.openOrders.find(o => o.OrderId === Number(reqBody.OrderId));
-        if (!order) { sendJson(res, 404, { ErrorInfo: { ErrorCode: 'OrderNotFound' } }, group); return; }
+        if (!order) { sendJson(res, 404, { ErrorInfo: { ErrorCode: 'OrderNotFound' } }, true); return; }
         order.OrderPrice = reqBody.OrderPrice;
-        sendJson(res, 200, { OrderId: String(order.OrderId) }, group);
+        sendJson(res, 200, { OrderId: String(order.OrderId) }, true);
         return;
       }
       if (recorded.method === 'DELETE' && path.startsWith('/trade/v2/orders/')) {
@@ -526,11 +541,11 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
             });
           }
         }
-        sendJson(res, 200, { Orders: ids.map(id => ({ OrderId: String(id) })) }, group);
+        sendJson(res, 200, { Orders: ids.map(id => ({ OrderId: String(id) })) }, true);
         return;
       }
 
-      sendJson(res, 404, { ErrorInfo: { ErrorCode: 'NotFound' } }, group);
+      sendJson(res, 404, { ErrorInfo: { ErrorCode: 'NotFound' } });
     });
   });
 

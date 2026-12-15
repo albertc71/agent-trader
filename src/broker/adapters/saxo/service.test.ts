@@ -23,7 +23,7 @@ import { parseOpsConfig } from '../../../ops/monitor.ts';
 import { readOps } from '../../../ops/readings.ts';
 import { createSaxoBroker } from './broker.ts';
 import { createSaxoStandIn } from './stand-in.ts';
-import { createSaxoTransport } from './transport.ts';
+import { createSaxoTransport, SAXO_REAL_WRITES_ENABLED } from './transport.ts';
 import { SAXO_SIM_DEFAULTS } from './venue.ts';
 
 test('Spec saxo-sim stores: isolated from Demo, Real, IBKR and legacy ops; defaults match data-saxo-sim and port 3004', () => {
@@ -208,14 +208,29 @@ test('Spec saxo e2e: src/loop/service.ts runs on Saxo OpenAPI against stand-in.t
     assert.equal(afterReconcile.state, 'filled');
     assert.ok(afterReconcile.positionId !== null);
 
-    // Verify wire request had ManualOrder: false and 2 nested GTC orders
+    // Verify all completion signals: precheck -> ManualOrder: false IOC entry with 2 GTC legs -> audit reconcile -> DELETE >= 1s before Sell -> 0 real-network writes
+    const precheckReq = standIn.state.requests.find(r => r.method === 'POST' && r.path === '/trade/v2/orders/precheck');
     const buyWire = standIn.state.requests.find(r => r.method === 'POST' && r.path === '/trade/v2/orders' && (r.body as any).BuySell === 'Buy')!;
-    assert.ok(buyWire);
+    assert.ok(precheckReq && buyWire);
+    assert.ok(precheckReq.receivedAt <= buyWire.receivedAt);
+    assert.deepEqual((precheckReq.body as any).FieldGroups, ['Costs']);
+    assert.equal((precheckReq.body as any).ManualOrder, false);
+    assert.equal((buyWire.body as any).OrderDuration?.DurationType, 'ImmediateOrCancel');
+    assert.equal((buyWire.body as any).ExternalReference, opens[0].id);
+    assert.equal(buyWire.headers['x-request-id'], opens[0].id);
     assert.equal((buyWire.body as any).ManualOrder, false);
     assert.equal((buyWire.body as any).Orders.length, 2);
+    assert.equal((buyWire.body as any).Orders[0].OrderType, 'Stop');
+    assert.equal((buyWire.body as any).Orders[0].OrderDuration?.DurationType, 'GoodTillCancel');
+    assert.equal((buyWire.body as any).Orders[0].ManualOrder, false);
+    assert.equal((buyWire.body as any).Orders[1].OrderType, 'Limit');
+    assert.equal((buyWire.body as any).Orders[1].OrderDuration?.DurationType, 'GoodTillCancel');
+    assert.equal((buyWire.body as any).Orders[1].ManualOrder, false);
     assert.equal(Number.isSafeInteger((buyWire.body as any).Amount), true);
+    assert.ok(standIn.state.requests.some(r => r.path === '/port/v1/orders/me'));
+    assert.ok(standIn.state.requests.some(r => r.path === '/cs/v1/audit/orderactivities'));
 
-    // Advance past churn-brake 60 min gap and flatten -> safe close cancels working stops then sells
+    // Advance past churn-brake 60 min gap and flatten -> safe close cancels working stops then sells >= 1 s later
     nowMs += 65 * 60_000;
     service.setFlatten(true, 'e2e-close-test');
     await service.tick();
@@ -225,8 +240,15 @@ test('Spec saxo e2e: src/loop/service.ts runs on Saxo OpenAPI against stand-in.t
     const closes = journal.recent(10).filter(i => i.kind === 'close');
     assert.equal(closes.length, 1);
     assert.equal(closes[0].state, 'closed');
+    const deleteReq = standIn.state.requests.find(r => r.method === 'DELETE' && r.path.startsWith('/trade/v2/orders/'));
+    const sellWire = standIn.state.requests.find(r => r.method === 'POST' && r.path === '/trade/v2/orders' && (r.body as any).BuySell === 'Sell');
+    assert.ok(deleteReq && sellWire);
+    assert.ok(sellWire.receivedAt - deleteReq.receivedAt >= 1_000);
+    assert.equal((sellWire.body as any).ManualOrder, false);
     assert.equal(standIn.state.positions.length, 0);
     assert.equal(standIn.state.openOrders.length, 0);
+    assert.equal(SAXO_REAL_WRITES_ENABLED, false);
+    assert.ok(standIn.state.requests.every(r => r.environment === 'sim'));
     assert.equal(plannerCalls, 0);
     assert.equal(jevModelCalls, 0);
   } finally {

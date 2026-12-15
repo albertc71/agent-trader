@@ -3,11 +3,15 @@
 // reconciliation via /port/v1/orders/me + /cs/v1/audit/orderactivities, and safe close.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createSaxoBroker, parseSaxoIntId, roundSaxoPrice } from './broker.ts';
 import { createSaxoStandIn } from './stand-in.ts';
 import { createSaxoTransport } from './transport.ts';
 import { saxoKey, saxoUic } from './venue.ts';
 import { BrokerStatusError, BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
+import { openJournal } from '../../../orders/journal.ts';
 
 const vault = {
   read: async () => ({ accessToken: 'sim-access-token' }),
@@ -110,12 +114,13 @@ test('Spec saxo broker: open runs precheck (FieldGroups: [Costs]), sends 1 Manua
   }
 });
 
-test('Spec saxo broker: safe close cancels working related orders, confirms terminal state and fills, then sends ManualOrder:false Sell obeying 1 order/s', async t => {
+test('Spec saxo broker: safe close guards DELETE with beforeWrite, leaves foreign Sells untouched, confirms terminal fills before Sell, and flags post-cancel failure as unprotected', async t => {
   let simTime = Date.parse('2026-12-15T10:00:00.000Z');
   const clock = {
     now: () => simTime,
     sleep: async (ms: number) => { simTime += ms; },
   };
+  let blockPostCancelSell = false;
   const standIn = createSaxoStandIn({ now: () => simTime });
   const origin = await standIn.start();
   t.after(() => standIn.close());
@@ -132,8 +137,31 @@ test('Spec saxo broker: safe close cancels working related orders, confirms term
   assert.equal(state.state, 'filled');
   if (state.state !== 'filled') return;
 
-  assert.equal(standIn.state.openOrders.length, 2);
-  const closed = await broker.close(state.positionId, 'saxo:211', reqId(11));
+  // Standalone foreign working Sell order on same Uic must NOT be cancelled by close().
+  standIn.state.openOrders.push({
+    OrderId: 99_777,
+    OpenOrderType: 'Limit',
+    OrderType: 'Limit',
+    OrderPrice: 45,
+    Amount: 1,
+    Uic: 211,
+    BuySell: 'Sell',
+    ManualOrder: true,
+    OrderDuration: { DurationType: 'DayOrder' },
+    Status: 'Working',
+  });
+  assert.equal(standIn.state.openOrders.length, 3);
+
+  // If HALT triggers before DELETE, beforeWrite aborts BEFORE cancel and leaves resting stops intact.
+  await assert.rejects(
+    broker.close(state.positionId, 'saxo:211', reqId(11), () => { throw new NotSentError('HALT active'); }),
+    NotSentError,
+  );
+  assert.equal(standIn.state.openOrders.length, 3);
+
+  const closed = await broker.close(state.positionId, 'saxo:211', reqId(11), () => {
+    if (blockPostCancelSell) throw new NotSentError('HALT during Sell');
+  });
   assert.ok(Number.isSafeInteger(closed.orderId));
 
   const deleteReq = standIn.state.requests.find(r => r.method === 'DELETE');
@@ -142,21 +170,38 @@ test('Spec saxo broker: safe close cancels working related orders, confirms term
   assert.ok(sellReq.receivedAt - deleteReq.receivedAt >= 1_000, 'Sell waited at least 1 s after DELETE cancel');
   assert.equal((sellReq.body as any).ManualOrder, false);
   assert.equal((sellReq.body as any).Amount, 2);
-  assert.equal(standIn.state.openOrders.length, 0);
+  // Only the 2 position-linked stops were cancelled; foreign order 99_777 stays working.
+  assert.deepEqual(standIn.state.openOrders.map(o => o.OrderId), [99_777]);
 
   const closeLookup = await broker.lookupClose(closed.orderId);
   assert.equal(closeLookup.state, 'filled');
   if (closeLookup.state === 'filled') assert.equal(closeLookup.remainingUnits, 0);
+
+  // If beforeWrite blocks AFTER DELETE cancelled protection, close() throws BrokerUnconfirmedError (never NotSentError).
+  simTime += 2_000;
+  const opened2 = await broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 2, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(12));
+  const state2 = await broker.lookupOpen({ orderId: opened2.orderId, instrument: 'saxo:211' });
+  assert.equal(state2.state, 'filled');
+  if (state2.state !== 'filled') return;
+  let guardCalls = 0;
+  await assert.rejects(
+    broker.close(state2.positionId, 'saxo:211', reqId(13), () => {
+      if (++guardCalls >= 2) throw new NotSentError('Kill switch after cancel');
+    }),
+    error => error instanceof BrokerUnconfirmedError && /protection cancelled/i.test(error.message),
+  );
+  blockPostCancelSell = false;
+  void blockPostCancelSell;
 });
 
-test('Spec saxo broker: PreTradeDisclaimers on precheck or placement blocks order, fetches GET /dm/v2/disclaimers, never auto-accepts, and recurring blocks unattended buys', async t => {
+test('Spec saxo broker: PreTradeDisclaimers (DisclaimerContext/DisclaimerTokens) blocks order, fetches GET /dm/v2/disclaimers, never auto-accepts, and blocks unattended buys', async t => {
   const standIn = createSaxoStandIn({
     disclaimers: {
-      211: [{ DisclaimerId: 401, Title: 'US Market Notice', Body: 'Terms text', IsRecurring: false }],
-      2568: [{ DisclaimerId: 402, Title: 'Recurring Notice', Body: 'Every order notice', IsRecurring: true, AcceptanceType: 'PerOrder' }],
+      211: [{ DisclaimerToken: 'tok-us-401', Title: 'US Market Notice', Body: 'Terms text' }],
+      2568: [{ DisclaimerToken: 'tok-uk-402', Title: 'UK Risk Notice', Body: 'Every order notice' }],
     },
-    precheckDisclaimers: { 2568: [402] },
-    placeDisclaimers: { 211: [401] },
+    precheckDisclaimers: { 2568: ['tok-uk-402'] },
+    placeDisclaimers: { 211: ['tok-us-401'] },
   });
   const origin = await standIn.start();
   t.after(() => standIn.close());
@@ -171,28 +216,32 @@ test('Spec saxo broker: PreTradeDisclaimers on precheck or placement blocks orde
     broker.open({ symbol: 'VOD.L', instrument: 'saxo:2568', units: 2, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(20)),
     error => error instanceof NotSentError && /PreTradeDisclaimers/.test(error.message),
   );
-  // Precheck blocked before any POST /trade/v2/orders!
+  // Precheck blocked before any POST /trade/v2/orders and queried DisclaimerTokens!
   assert.equal(standIn.state.requests.filter(r => r.path === '/trade/v2/orders').length, 0);
-  assert.equal(standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'GET').length, 1);
+  const dmReqs = standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'GET');
+  assert.equal(dmReqs.length, 1);
+  assert.equal(dmReqs[0].query.DisclaimerTokens, 'tok-uk-402');
   assert.equal(standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'POST').length, 0);
 
-  // Clear precheck disclaimer on stand-in, recurring disclaimer STILL blocks unattended buys in adapter!
+  // Even if tokens clear on stand-in, unattended buys stay blocked without operator acceptance!
   standIn.state.precheckDisclaimers.clear();
   await assert.rejects(
     broker.open({ symbol: 'VOD.L', instrument: 'saxo:2568', units: 2, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(21)),
-    error => error instanceof NotSentError && /recurring/i.test(error.message),
+    error => error instanceof NotSentError && /PreTradeDisclaimers/i.test(error.message),
   );
 
-  // Placement disclaimer also blocks and fetches GET /dm/v2/disclaimers
+  // Placement disclaimer also blocks and fetches GET /dm/v2/disclaimers?DisclaimerTokens=...
   await assert.rejects(
     broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 2, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(22)),
     error => error instanceof NotSentError && /PreTradeDisclaimers/.test(error.message),
   );
-  assert.equal(standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'GET').length, 2);
+  const allDmReqs = standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'GET');
+  assert.equal(allDmReqs.length, 2);
+  assert.equal(allDmReqs[1].query.DisclaimerTokens, 'tok-us-401');
   assert.equal(standIn.state.requests.filter(r => r.path === '/dm/v2/disclaimers' && r.method === 'POST').length, 0);
 });
 
-test('Spec saxo broker: rejects DelayedByMinutes > 0 for LIVE buys/rates while allowing delayed SIM, rejects non-integer IDs, and edits stops with ManualOrder: false', async t => {
+test('Spec saxo broker: rejects DelayedByMinutes > 0 for LIVE buys/rates, edits both stops with full body + distinct x-request-id, searches VOD.L without XLON filter, fails closed on multi-account', async t => {
   const standIn = createSaxoStandIn({
     quotes: { 211: { ask: 40, bid: 39.95, lastTraded: 40, delayedByMinutes: 15 } },
   });
@@ -201,6 +250,13 @@ test('Spec saxo broker: rejects DelayedByMinutes > 0 for LIVE buys/rates while a
 
   const simBroker = createSaxoBroker({ send: createSaxoTransport({ standInOrigin: origin, environment: 'sim' }), vault, environment: 'sim' });
   assert.equal((await simBroker.rates([211])).length, 1);
+
+  // Search VOD.L resolves against LSE_SETS ExchangeId without XLON ExchangeId query parameter
+  const vod = await simBroker.search('VOD.L');
+  assert.equal(vod.length, 1);
+  assert.equal(vod[0].instrumentId, 2568);
+  const searchReq = standIn.state.requests.find(r => r.path === '/ref/v1/instruments')!;
+  assert.equal(searchReq.query.ExchangeId, undefined);
 
   const liveBroker = createSaxoBroker({
     send: createSaxoTransport({ standInOrigin: origin, environment: 'live', liveOrdersArmed: true }),
@@ -213,28 +269,58 @@ test('Spec saxo broker: rejects DelayedByMinutes > 0 for LIVE buys/rates while a
     error => error instanceof NotSentError && /delayed/i.test(error.message),
   );
 
-  // Enable live real-time quote (DelayedByMinutes: 0), buy succeeds and editStops sets ManualOrder: false
+  // Enable live real-time quote (DelayedByMinutes: 0), buy succeeds and editStops sends full body + distinct x-request-id
   standIn.state.quotes.set(211, { ask: 40, bid: 39.95, lastTraded: 40, delayedByMinutes: 0 });
   const opened = await liveBroker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(31));
   const lookup = await liveBroker.lookupOpen({ orderId: opened.orderId, instrument: 'saxo:211' });
   assert.equal(lookup.state, 'filled');
   if (lookup.state !== 'filled') return;
 
-  await liveBroker.editStops(lookup.positionId, { stopLossRate: 39 }, reqId(32));
-  const patchReq = standIn.state.requests.find(r => r.method === 'PATCH' && r.path === '/trade/v2/orders');
-  assert.ok(patchReq);
-  assert.equal((patchReq.body as any).ManualOrder, false);
-  assert.equal((patchReq.body as any).OrderPrice, 39);
+  await liveBroker.editStops(lookup.positionId, { stopLossRate: 39, takeProfitRate: 43 }, reqId(32));
+  const patchReqs = standIn.state.requests.filter(r => r.method === 'PATCH' && r.path === '/trade/v2/orders');
+  assert.equal(patchReqs.length, 2);
+  assert.notEqual(patchReqs[0].headers['x-request-id'], patchReqs[1].headers['x-request-id']);
+  for (const p of patchReqs) {
+    const b = p.body as Record<string, any>;
+    assert.equal(b.ManualOrder, false);
+    assert.equal(b.AssetType, 'Stock');
+    assert.equal(b.Uic, 211);
+    assert.equal(b.Amount, 1);
+    assert.equal(b.BuySell, 'Sell');
+    assert.ok(b.OrderType === 'Stop' || b.OrderType === 'Limit');
+    assert.equal(b.OrderDuration?.DurationType, 'GoodTillCancel');
+  }
+  assert.equal((patchReqs[0].body as any).OrderPrice, 39);
+  assert.equal((patchReqs[1].body as any).OrderPrice, 43);
+
+  // Multiple active accounts with none IsDefault fail closed
+  const multiStandIn = createSaxoStandIn({
+    onRequest: req => req.path === '/port/v1/accounts/me'
+      ? { status: 200, body: { Data: [{ AccountKey: 'a1', Active: true, IsDefault: false }, { AccountKey: 'a2', Active: true, IsDefault: false }] } }
+      : null,
+  });
+  const multiOrigin = await multiStandIn.start();
+  t.after(() => multiStandIn.close());
+  const multiBroker = createSaxoBroker({ send: createSaxoTransport({ standInOrigin: multiOrigin, environment: 'sim' }), vault, environment: 'sim' });
+  await assert.rejects(
+    multiBroker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(33)),
+    NotSentError,
+  );
 
   // Reject non-integer position id in portfolio
   standIn.state.positions.push({ PositionId: 12.5, PositionBase: { Uic: 211, Amount: 1 } });
   await assert.rejects(liveBroker.portfolio(), /Non-integer Saxo position id/);
 });
 
-test('Spec saxo broker: 409/408/5xx/timeout throw unconfirmed/status and reconcile via /port/v1/orders/me and /cs/v1/audit/orderactivities', async t => {
+test('Spec saxo broker: pre-write failures throw NotSentError, while 409/408/5xx/timeout reconcile via journal.reconcile', async t => {
+  let failPrecheck = true;
   let inject409 = true;
   const standIn = createSaxoStandIn({
     onRequest: req => {
+      if (req.path === '/trade/v2/orders/precheck' && failPrecheck) {
+        failPrecheck = false;
+        return { status: 503, body: { ErrorInfo: { ErrorCode: 'Unavailable' } } };
+      }
       if (req.method === 'POST' && req.path === '/trade/v2/orders' && inject409) {
         inject409 = false;
         return { status: 409, body: { ErrorInfo: { ErrorCode: 'DuplicateOrder' } } };
@@ -251,21 +337,51 @@ test('Spec saxo broker: 409/408/5xx/timeout throw unconfirmed/status and reconci
     environment: 'sim',
   });
 
+  // Pre-write read failure (precheck 503) becomes NotSentError so journal does not stick
+  await assert.rejects(
+    broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(39)),
+    NotSentError,
+  );
+
   const err = await broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(40)).catch(e => e);
   assert.ok(err instanceof BrokerStatusError && err.status === 409);
 
-  // Before activity exists, reconcileByExternalReference stays unknown
-  const unknownState = await broker.reconcileByExternalReference(reqId(40), { instrument: 'saxo:211' });
+  // Before activity exists, lookupOpenByRequestId stays unknown
+  const unknownState = await broker.lookupOpenByRequestId(reqId(40), { instrument: 'saxo:211' });
   assert.equal(unknownState.state, 'unknown');
 
-  // When Saxo audit records the fill under ExternalReference, reconcile settles it!
+  // When Saxo audit records the fill under ExternalReference, journal/broker lookup settles it!
   standIn.state.positions.push({ PositionId: 91001, PositionBase: { Uic: 211, Amount: 1, OpenPrice: 40, SourceOrderId: 61001 } });
   standIn.state.auditActivities.push({
     OrderId: 61001, ExternalReference: reqId(40), Uic: 211, BuySell: 'Buy', Status: 'FinalFill',
     FilledAmount: 1, ExecutionPrice: 40, ActivityTime: '2026-12-15T10:05:00.000Z', PositionId: 91001,
   });
-  const settled = await broker.reconcileByExternalReference(reqId(40), { instrument: 'saxo:211' });
+  const settled = await broker.lookupOpenByRequestId(reqId(40), { instrument: 'saxo:211' });
   assert.equal(settled.state, 'filled');
+
+  // Same path driven end-to-end through openJournal -> unknown open -> journal.reconcile(broker)
+  const dir = mkdtempSync(join(tmpdir(), 'saxo-journal-extref-'));
+  const journal = openJournal(join(dir, 'orders.sqlite'), () => new Date('2026-12-15T10:06:00.000Z'), { owner: 'saxo-sim', recoverOwnBook: true });
+  try {
+    inject409 = true;
+    const saved = await journal.submitOpen(broker, { symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 });
+    assert.equal(saved.state, 'unknown');
+    assert.equal(saved.orderId, null);
+
+    standIn.state.positions.push({ PositionId: 91002, PositionBase: { Uic: 211, Amount: 1, OpenPrice: 40, SourceOrderId: 61002 } });
+    standIn.state.auditActivities.push({
+      OrderId: 61002, ExternalReference: saved.id, Uic: 211, BuySell: 'Buy', Status: 'FinalFill',
+      FilledAmount: 1, ExecutionPrice: 40, ActivityTime: '2026-12-15T10:06:05.000Z', PositionId: 91002,
+    });
+    await journal.reconcile(broker);
+    const reconciled = journal.get(saved.id)!;
+    assert.equal(reconciled.state, 'filled');
+    assert.equal(reconciled.orderId, 61002);
+    assert.equal(reconciled.positionId, 91002);
+  } finally {
+    journal.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 
   // Non-integer OrderId in response leaves order unconfirmed
   const badIdStandIn = createSaxoStandIn({

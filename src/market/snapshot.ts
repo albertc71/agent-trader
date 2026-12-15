@@ -132,15 +132,6 @@ export const containsSerializedCodeOnlySnapshot = (text: string): boolean => {
     text.includes(String(s.instrumentId)));
 };
 
-export function markCodeOnlySnapshot<T extends object>(snapshot: T): T {
-  codeOnlySnapshots.add(snapshot);
-  const rec = snapshot as Record<string, unknown>;
-  if (typeof rec.symbol === 'string' && typeof rec.at === 'string' && ('instrumentId' in rec)) {
-    recordCodeOnlySnapshot(snapshot as unknown as Snapshot);
-  }
-  return snapshot;
-}
-
 // With barEnd, the snapshot is a decision snapshot: its price and indicators stand at the close of
 // the 5-minute bar that ended then, from the rows read by now. Bars after it, quotes and the trades
 // seen after it are left out, so a scheduled decision reads the closed bar, never a tick inside the

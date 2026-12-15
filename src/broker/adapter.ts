@@ -101,7 +101,7 @@ export type OpenState =
   | { state: 'partial' | 'unknown' }
   | { state: 'rejected' | 'cancelled'; executed: false }
   | { state: 'filled' | 'partial-terminal'; orderId: number; positionId: number; fill?: Fill }
-  | { state: 'filled-closed'; positionId: number; fill?: Fill };
+  | { state: 'filled-closed'; orderId?: number; positionId: number; fill?: Fill };
 
 export type CloseState =
   | { state: 'pending' | 'partial' | 'unknown' }
@@ -255,6 +255,7 @@ export interface BrokerAdapter<Native = number> {
   eligibility(symbols: readonly string[]): Promise<Eligibility[]>;
   open(order: OpenOrder, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }>;
   lookupOpen(expected: { orderId: number; instrument: InstrumentKey; symbol?: string }): Promise<OpenState>;
+  lookupOpenByRequestId?(requestId: string, expected: { instrument: InstrumentKey; symbol?: string }): Promise<OpenState>;
   close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }>;
   lookupClose(orderId: number): Promise<CloseState>;
   // Positions the venue reports closed from the start of since, a UTC calendar date such as

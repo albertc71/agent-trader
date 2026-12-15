@@ -3,6 +3,7 @@
 // PreTradeDisclaimers blocking (no auto-accept), DelayedByMinutes live buy rejection,
 // safe closes (cancel related orders + confirm terminal/fills before Sell), and reconciliation
 // via /port/v1/orders/me and /cs/v1/audit/orderactivities.
+import { randomUUID } from 'node:crypto';
 import type {
   BrokerAdapter,
   Candle,
@@ -26,7 +27,7 @@ import type {
 import { BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
 import { decimalCents, scaledDecimal, unscaled } from '../../../money.ts';
 import { saxoRoutes } from './routes.ts';
-import { SaxoStatusError } from './transport.ts';
+import { extractPreTradeDisclaimers, SaxoStatusError } from './transport.ts';
 import type { SaxoCredentials, SaxoSend } from './transport.ts';
 import { saxoKey, saxoUic, saxoVenue } from './venue.ts';
 import type { SaxoEnvironment } from './venue.ts';
@@ -48,15 +49,6 @@ export interface SaxoInstrumentFormat {
     DefaultTickSize?: number;
     Elements?: SaxoTickSchemeElement[];
   };
-}
-
-export interface SaxoDisclaimerRecord {
-  disclaimerId: number;
-  title: string | null;
-  text: string | null;
-  recurring: boolean;
-  uic: number;
-  fetchedAt: string;
 }
 
 export interface SaxoBrokerOptions {
@@ -219,10 +211,9 @@ export function buildSaxoBuyOrder(params: {
   };
 }
 
-function normalizeSymbolForSearch(symbol: string): { keyword: string; exchangeHint: 'XLON' | 'US' | null } {
+function normalizeSymbolForSearch(symbol: string): string {
   const upper = symbol.trim().toUpperCase();
-  if (upper.endsWith('.L')) return { keyword: upper.slice(0, -2), exchangeHint: 'XLON' };
-  return { keyword: upper, exchangeHint: null };
+  return upper.endsWith('.L') ? upper.slice(0, -2) : upper;
 }
 
 function matchesSaxoSymbol(saxoSymbol: unknown, targetSymbol: string): boolean {
@@ -232,10 +223,10 @@ function matchesSaxoSymbol(saxoSymbol: unknown, targetSymbol: string): boolean {
   if (actual === target) return true;
   if (target.endsWith('.L')) {
     const base = target.slice(0, -2);
-    return actual === `${base}:XLON` || actual === `${base}.XLON` || actual === base;
+    return actual === `${base}:XLON` || actual === `${base}.XLON` || actual === `${base}:LSE` || actual === base;
   }
   const colon = actual.indexOf(':');
-  return colon > 0 && actual.slice(0, colon) === target && !actual.endsWith(':XLON');
+  return colon > 0 && actual.slice(0, colon) === target && !actual.endsWith(':XLON') && !actual.endsWith(':LSE');
 }
 
 function extractFormat(detail: Record<string, any> | null): SaxoInstrumentFormat {
@@ -253,20 +244,6 @@ function extractFormat(detail: Record<string, any> | null): SaxoInstrumentFormat
       Elements: Array.isArray(scheme.Elements) ? scheme.Elements : undefined,
     } : undefined,
   };
-}
-
-function extractDisclaimerIds(items: unknown[]): number[] {
-  return items
-    .map(item => record(item))
-    .map(item => parseSaxoIntId(item?.DisclaimerId ?? item?.Id))
-    .filter((id): id is number => id !== null);
-}
-
-function isRecurringDisclaimer(raw: Record<string, any>, seenBefore: boolean): boolean {
-  if (raw.IsRecurring === true || raw.Recurring === true) return true;
-  const acceptance = typeof raw.AcceptanceType === 'string' ? raw.AcceptanceType.toLowerCase() : '';
-  if (acceptance === 'perorder' || acceptance === 'recurring' || acceptance === 'always') return true;
-  return seenBefore;
 }
 
 const WORKING_STATUSES = new Set(['working', 'placed', 'pending', 'inprogress', 'parked', 'unplaced']);
@@ -295,12 +272,20 @@ export function createSaxoBroker({
   let cachedAccountKey: string | null = initialAccountKey ?? null;
   let cachedClientKey: string | null = initialClientKey ?? null;
   const formatCache = new Map<number, SaxoInstrumentFormat>();
-  const seenDisclaimerIdsByUic = new Map<number, Set<number>>();
-  const blockedByRecurringDisclaimer = new Map<number, SaxoDisclaimerRecord[]>();
-  const blockedDisclaimersHistory: SaxoDisclaimerRecord[] = [];
+  const blockedByDisclaimer = new Set<number>();
 
   async function writeCredentials(): Promise<SaxoCredentials> {
     try { return await vault.write(); } catch { throw new NotSentError('Saxo write credentials unavailable'); }
+  }
+
+  // Every failure before the first order write is guaranteed not sent, so the journal records refused rather than stuck unknown.
+  async function preWriteStep<T>(label: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error instanceof NotSentError) throw error;
+      throw new NotSentError(`Saxo ${label} failed before order write: ${error instanceof Error ? error.message : 'failed'}`);
+    }
   }
 
   function ownUic(key: InstrumentKey): number {
@@ -320,8 +305,14 @@ export function createSaxoBroker({
       const accounts = record(await send({ ...saxoRoutes.accountsMe(), credentials: creds }));
       const list = Array.isArray(accounts?.Data) ? accounts.Data.map(record).filter((a): a is Record<string, any> => !!a) : [];
       const active = list.filter(a => a.Active !== false && typeof a.AccountKey === 'string' && a.AccountKey.length > 0);
-      const chosen = active.find(a => a.IsDefault === true) ?? (active.length === 1 ? active[0] : active[0]);
-      if (!chosen || typeof chosen.AccountKey !== 'string') throw new NotSentError('Saxo AccountKey unavailable');
+      const defaults = active.filter(a => a.IsDefault === true);
+      if (defaults.length > 1) throw new NotSentError('Multiple default Saxo accounts returned; configure accountKey');
+      const chosen = defaults.length === 1 ? defaults[0] : active.length === 1 ? active[0] : null;
+      if (!chosen || typeof chosen.AccountKey !== 'string') {
+        throw new NotSentError(active.length > 1
+          ? 'Multiple active Saxo accounts and none marked default; configure accountKey'
+          : 'Saxo AccountKey unavailable');
+      }
       cachedAccountKey = chosen.AccountKey;
     }
     return { accountKey: cachedAccountKey, clientKey: cachedClientKey };
@@ -339,57 +330,31 @@ export function createSaxoBroker({
     return fmt;
   }
 
-  async function handleDisclaimers(uic: number, accountKey: string, disclaimerIds: number[], creds: SaxoCredentials): Promise<never> {
-    const fetched = record(await send({
-      ...saxoRoutes.disclaimers({ disclaimerIds: disclaimerIds.length > 0 ? disclaimerIds : undefined, uic, accountKey }),
-      credentials: creds,
-    }));
-    const rows = Array.isArray(fetched?.Data) ? fetched.Data.map(record).filter((r): r is Record<string, any> => !!r)
-      : Array.isArray(fetched?.Disclaimers) ? fetched.Disclaimers.map(record).filter((r): r is Record<string, any> => !!r)
-      : [];
-    const seenSet = seenDisclaimerIdsByUic.get(uic) ?? new Set<number>();
-    seenDisclaimerIdsByUic.set(uic, seenSet);
-    const records: SaxoDisclaimerRecord[] = [];
-    const seenAt = new Date(now()).toISOString();
-
-    for (const row of rows) {
-      const id = parseSaxoIntId(row.DisclaimerId ?? row.Id) ?? 0;
-      const seenBefore = id > 0 && seenSet.has(id);
-      if (id > 0) seenSet.add(id);
-      const recurring = isRecurringDisclaimer(row, seenBefore);
-      const item: SaxoDisclaimerRecord = {
-        disclaimerId: id,
-        title: typeof row.Title === 'string' ? row.Title : null,
-        text: typeof row.Body === 'string' ? row.Body : typeof row.Text === 'string' ? row.Text : null,
-        recurring,
-        uic,
-        fetchedAt: seenAt,
-      };
-      records.push(item);
-      blockedDisclaimersHistory.push(item);
-    }
-    if (records.length === 0) {
-      const ids = disclaimerIds.length > 0 ? disclaimerIds : [0];
-      for (const id of ids) {
-        const seenBefore = id > 0 && seenSet.has(id);
-        if (id > 0) seenSet.add(id);
-        const item: SaxoDisclaimerRecord = {
-          disclaimerId: id,
-          title: null,
-          text: null,
-          recurring: seenBefore,
+  async function handleDisclaimers(
+    uic: number,
+    accountKey: string,
+    disc: { context: string | null; tokens: readonly string[] },
+    creds: SaxoCredentials,
+  ): Promise<never> {
+    blockedByDisclaimer.add(uic);
+    const label = disc.tokens.length > 0
+      ? disc.tokens.join(', ')
+      : disc.context ?? 'unspecified';
+    try {
+      await send({
+        ...saxoRoutes.disclaimers({
+          ...(disc.tokens.length > 0 ? { disclaimerTokens: disc.tokens } : {}),
+          ...(disc.context ? { context: disc.context } : {}),
           uic,
-          fetchedAt: seenAt,
-        };
-        records.push(item);
-        blockedDisclaimersHistory.push(item);
-      }
+          accountKey,
+        }),
+        credentials: creds,
+      });
+    } catch (fetchError) {
+      const why = fetchError instanceof Error ? fetchError.message : 'lookup failed';
+      throw new NotSentError(`Blocked by Saxo PreTradeDisclaimers (${label}); disclaimer fetch failed: ${why}`);
     }
-    if (records.some(r => r.recurring)) {
-      blockedByRecurringDisclaimer.set(uic, records.filter(r => r.recurring));
-    }
-    const idsText = records.map(r => r.disclaimerId).filter(id => id > 0).join(', ') || 'unspecified';
-    throw new NotSentError(`Blocked by Saxo PreTradeDisclaimers (${idsText}); never auto-accepted`);
+    throw new NotSentError(`Blocked by Saxo PreTradeDisclaimers (${label}); never auto-accepted`);
   }
 
   async function fetchLivePriceCheck(uic: number, accountKey: string, creds: SaxoCredentials): Promise<void> {
@@ -510,14 +475,14 @@ export function createSaxoBroker({
       const maxOrderSize = positiveNumber(orderSetting?.MaxOrderSize) ? Math.floor(orderSetting!.MaxOrderSize) : 10_000;
       const minOrderSize = nonNegNumber(orderSetting?.MinOrderSize) ? orderSetting!.MinOrderSize : 1;
       const minCents = minOrderSize > 1 && positiveNumber(match.currentRate) ? decimalCents(minOrderSize * match.currentRate, true) : 1;
-      const recurringBlocked = blockedByRecurringDisclaimer.has(match.instrumentId);
+      const disclaimerBlocked = blockedByDisclaimer.has(match.instrumentId);
 
       out.push({
         symbol,
         instrument: saxoKey(match.instrumentId),
-        canOpen: isStock && isTradable && !recurringBlocked,
+        canOpen: isStock && isTradable && !disclaimerBlocked,
         canClose: isStock && isTradable,
-        allowOpenPosition: isStock && isTradable && !recurringBlocked,
+        allowOpenPosition: isStock && isTradable && !disclaimerBlocked,
         allowEntryOrders: isStock && isTradable,
         fractionalUnits: false,
         maxUnits: maxOrderSize,
@@ -556,16 +521,16 @@ export function createSaxoBroker({
     try {
       raw = record(await send({ ...saxoRoutes.precheckOrder(), credentials: creds, body: precheckBody }));
     } catch (error) {
-      if (error instanceof SaxoStatusError && (lowerStr(error.code) === 'pretradedisclaimers' || error.disclaimerIds.length > 0)) {
-        await handleDisclaimers(uic, accountKey, [...error.disclaimerIds], creds);
+      if (error instanceof SaxoStatusError && (lowerStr(error.code) === 'pretradedisclaimers' || error.disclaimerTokens.length > 0 || error.disclaimerContext !== null)) {
+        await handleDisclaimers(uic, accountKey, { context: error.disclaimerContext, tokens: error.disclaimerTokens }, creds);
       }
       throw error;
     }
     if (!raw) throw new NotSentError('Saxo precheck returned no readable response');
-    const preDisclaimers = Array.isArray(raw.PreTradeDisclaimers) ? raw.PreTradeDisclaimers : [];
+    const disc = extractPreTradeDisclaimers(raw);
     const errorCode = lowerStr(record(raw.ErrorInfo)?.ErrorCode);
-    if (preDisclaimers.length > 0 || errorCode === 'pretradedisclaimers') {
-      await handleDisclaimers(uic, accountKey, extractDisclaimerIds(preDisclaimers), creds);
+    if (disc.hasDisclaimers || errorCode === 'pretradedisclaimers') {
+      await handleDisclaimers(uic, accountKey, { context: disc.context, tokens: disc.tokens }, creds);
     }
     if (raw.ErrorInfo && lowerStr(raw.ErrorInfo.ErrorCode)) {
       throw new NotSentError(`Saxo precheck refused order: ${String(raw.ErrorInfo.ErrorCode)}`);
@@ -619,16 +584,16 @@ export function createSaxoBroker({
       throw new NotSentError('Invalid ExternalReference UUID');
     }
     const uic = ownUic(order.instrument);
-    if (blockedByRecurringDisclaimer.has(uic)) {
-      throw new NotSentError(`Unattended buys blocked for saxo:${uic} due to recurring pre-trade disclaimer`);
+    if (blockedByDisclaimer.has(uic)) {
+      throw new NotSentError(`Unattended buys blocked for saxo:${uic} after PreTradeDisclaimers`);
     }
     const creds = await writeCredentials();
-    const { accountKey } = await ensureAccount(creds);
-    await fetchLivePriceCheck(uic, accountKey, creds);
-    const format = await fetchFormat(uic, accountKey, creds);
+    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
+    await preWriteStep('quote freshness check', () => fetchLivePriceCheck(uic, accountKey, creds));
+    const format = await preWriteStep('instrument format lookup', () => fetchFormat(uic, accountKey, creds));
 
     // Precheck before buy placement; any PreTradeDisclaimers blocks before POST /trade/v2/orders.
-    await precheckBuy(order, uic, accountKey, format, creds);
+    await preWriteStep('precheck', () => precheckBuy(order, uic, accountKey, format, creds));
 
     const body = buildSaxoBuyOrder({
       accountKey,
@@ -658,8 +623,8 @@ export function createSaxoBroker({
       }
       return { orderId };
     } catch (error) {
-      if (error instanceof SaxoStatusError && (error.code === 'PreTradeDisclaimers' || error.disclaimerIds.length > 0)) {
-        await handleDisclaimers(uic, accountKey, [...error.disclaimerIds], creds);
+      if (error instanceof SaxoStatusError && (lowerStr(error.code) === 'pretradedisclaimers' || error.disclaimerTokens.length > 0 || error.disclaimerContext !== null)) {
+        await handleDisclaimers(uic, accountKey, { context: error.disclaimerContext, tokens: error.disclaimerTokens }, creds);
       }
       throw error;
     }
@@ -771,8 +736,12 @@ export function createSaxoBroker({
     if (closedPosId !== null) {
       const closedRaw = record(await send({ ...saxoRoutes.closedPositionsMe(accountKey), credentials: creds }));
       const closedList = Array.isArray(closedRaw?.Data) ? closedRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
-      if (closedList.some(c => parseSaxoIntId(c.ClosedPositionId ?? c.PositionId ?? c.SourceOrderId) === closedPosId || parseSaxoIntId(c.SourceOrderId) === activityOrderId)) {
-        return { state: 'filled-closed', positionId: closedPosId, ...(fill ? { fill } : {}) };
+      if (closedList.some(c => {
+        const cc = record(c.ClosedPosition) ?? c;
+        return parseSaxoIntId(cc.ClosedPositionId ?? cc.PositionId ?? c.PositionId ?? cc.OpeningPositionId) === closedPosId ||
+          parseSaxoIntId(cc.SourceOrderId ?? c.SourceOrderId) === activityOrderId;
+      })) {
+        return { state: 'filled-closed', orderId: activityOrderId, positionId: closedPosId, ...(fill ? { fill } : {}) };
       }
       return {
         state: isTerminalPartial ? 'partial-terminal' : 'filled',
@@ -811,7 +780,7 @@ export function createSaxoBroker({
       throw new NotSentError('Invalid ExternalReference UUID');
     }
     const creds = await writeCredentials();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
 
     const readPosition = async () => {
       const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
@@ -819,11 +788,16 @@ export function createSaxoBroker({
       return list.find(p => parseSaxoIntId(p.PositionId) === posId) ?? null;
     };
 
-    const initialPos = await readPosition();
+    const initialPos = await preWriteStep('position lookup', readPosition);
     if (!initialPos) throw new NotSentError(`Saxo position ${posId} is not open`);
     const initialBase = record(initialPos.PositionBase) ?? initialPos;
     if (parseSaxoIntId(initialBase.Uic) !== uic) throw new NotSentError(`Saxo position ${posId} is not saxo:${uic}`);
     const sourceOrderId = parseSaxoIntId(initialBase.SourceOrderId);
+    const positionRelatedIds = new Set<number>(
+      (Array.isArray(initialBase.RelatedOpenOrders) ? initialBase.RelatedOpenOrders : [])
+        .map(o => parseSaxoIntId(record(o)?.OrderId))
+        .filter((id): id is number => id !== null),
+    );
 
     const readRelatedWorking = async (): Promise<number[]> => {
       const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }));
@@ -836,65 +810,101 @@ export function createSaxoBroker({
         if (status && !WORKING_STATUSES.has(status)) continue;
         const relatedPos = parseSaxoIntId(ord.RelatedPositionId ?? ord.PositionId);
         const parentOrd = parseSaxoIntId(ord.ParentOrderId);
-        const ordUic = parseSaxoIntId(ord.Uic);
-        const matchesPos = relatedPos === posId || (sourceOrderId !== null && parentOrd === sourceOrderId) ||
-          (ordUic === uic && lowerStr(ord.BuySell) === 'sell' && relatedPos === null && parentOrd === null);
+        // Cancel only orders explicitly tied to this position or its opening order; never touch foreign orders.
+        const matchesPos = relatedPos === posId ||
+          (sourceOrderId !== null && parentOrd === sourceOrderId) ||
+          positionRelatedIds.has(oid);
         if (matchesPos) relatedIds.push(oid);
       }
       return relatedIds;
     };
 
-    // Cancel every working related Stop/Limit order and confirm terminal state + fills before Sell.
-    const toCancel = await readRelatedWorking();
+    // Guard both the related-order cancel and the close Sell with beforeWrite so HALT/kill stops cancel too.
+    const toCancel = await preWriteStep('working orders lookup', readRelatedWorking);
+    let protectionCancelled = false;
     if (toCancel.length > 0) {
-      await send({ ...saxoRoutes.cancelOrders(toCancel, accountKey), credentials: creds });
-      const stillWorking = await readRelatedWorking();
-      const remainingToCancel = toCancel.filter(id => stillWorking.includes(id));
-      if (remainingToCancel.length > 0) {
-        throw new NotSentError(`Related Saxo orders still working: ${remainingToCancel.join(', ')}`);
-      }
-      for (const oid of toCancel) {
-        const auditRaw = record(await send({ ...saxoRoutes.orderActivities({ accountKey, orderId: oid }), credentials: creds }));
-        const acts = (Array.isArray(auditRaw?.Data) ? auditRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [])
-          .filter(a => parseSaxoIntId(a.OrderId) === oid);
-        const terminal = acts.some(a => {
-          const s = lowerStr(a.Status);
-          return CANCELLED_STATUSES.has(s) || FILLED_STATUSES.has(s) || REJECTED_STATUSES.has(s);
+      let deleteSent = false;
+      try {
+        await send({
+          ...saxoRoutes.cancelOrders(toCancel, accountKey),
+          credentials: creds,
+          requestId: randomUUID(),
+          beforeWrite: () => {
+            beforeWrite?.();
+            deleteSent = true;
+          },
         });
-        if (!terminal) {
-          throw new NotSentError(`Related Saxo order ${oid} not confirmed terminal after cancel`);
-        }
+        protectionCancelled = true;
+      } catch (error) {
+        if (!deleteSent) throw error;
+        throw unconfirmed(`protection cancel failed after dispatch (${toCancel.join(', ')}): ${error instanceof Error ? error.message : 'failed'}`);
       }
     }
 
-    // Re-read position after confirming related orders are terminal so partial/full protective fills are accounted for.
-    const confirmedPos = await readPosition();
-    if (!confirmedPos) throw new NotSentError(`Saxo position ${posId} already closed by related order`);
-    const confirmedBase = record(confirmedPos.PositionBase) ?? confirmedPos;
-    const sellAmount = parseSaxoIntId(confirmedBase.Amount);
-    if (sellAmount === null) throw new NotSentError(`Saxo position ${posId} has non-integer Amount`);
+    let sellAmount: number;
+    try {
+      if (toCancel.length > 0) {
+        const stillWorking = await readRelatedWorking();
+        const remainingToCancel = toCancel.filter(id => stillWorking.includes(id));
+        if (remainingToCancel.length > 0) {
+          throw new Error(`related Saxo orders still working: ${remainingToCancel.join(', ')}`);
+        }
+        for (const oid of toCancel) {
+          const auditRaw = record(await send({ ...saxoRoutes.orderActivities({ accountKey, orderId: oid }), credentials: creds }));
+          const acts = (Array.isArray(auditRaw?.Data) ? auditRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [])
+            .filter(a => parseSaxoIntId(a.OrderId) === oid);
+          const terminal = acts.some(a => {
+            const s = lowerStr(a.Status);
+            return CANCELLED_STATUSES.has(s) || FILLED_STATUSES.has(s) || REJECTED_STATUSES.has(s);
+          });
+          if (!terminal) throw new Error(`related Saxo order ${oid} not confirmed terminal after cancel`);
+        }
+      }
 
-    const response = record(await send({
-      ...saxoRoutes.placeOrder(),
-      credentials: creds,
-      requestId,
-      beforeWrite,
-      body: {
-        AccountKey: accountKey,
-        Uic: uic,
-        AssetType: 'Stock',
-        BuySell: 'Sell',
-        OrderType: 'Market',
-        Amount: sellAmount,
-        OrderDuration: { DurationType: 'DayOrder' },
-        ManualOrder: false,
-        PositionId: posId,
-        ExternalReference: requestId,
-      },
-    }));
-    const orderId = parseSaxoIntId(response?.OrderId);
-    if (orderId === null) throw unconfirmed('close accepted without an integer OrderId');
-    return { orderId };
+      // Re-read position after confirming related orders are terminal so partial/full protective fills are accounted for.
+      const confirmedPos = await readPosition();
+      if (!confirmedPos) throw new NotSentError(`Saxo position ${posId} already closed by related order`);
+      const confirmedBase = record(confirmedPos.PositionBase) ?? confirmedPos;
+      const parsedAmount = parseSaxoIntId(confirmedBase.Amount);
+      if (parsedAmount === null) throw new Error(`Saxo position ${posId} has non-integer Amount`);
+      sellAmount = parsedAmount;
+    } catch (error) {
+      if (error instanceof NotSentError && error.message.includes('already closed by related order')) throw error;
+      if (protectionCancelled) {
+        throw unconfirmed(`protection cancelled (${toCancel.join(', ')}) before close Sell: ${error instanceof Error ? error.message : 'failed'}`);
+      }
+      if (error instanceof NotSentError) throw error;
+      throw new NotSentError(`Saxo close precheck failed before order write: ${error instanceof Error ? error.message : 'failed'}`);
+    }
+
+    try {
+      const response = record(await send({
+        ...saxoRoutes.placeOrder(),
+        credentials: creds,
+        requestId,
+        beforeWrite,
+        body: {
+          AccountKey: accountKey,
+          Uic: uic,
+          AssetType: 'Stock',
+          BuySell: 'Sell',
+          OrderType: 'Market',
+          Amount: sellAmount,
+          OrderDuration: { DurationType: 'DayOrder' },
+          ManualOrder: false,
+          PositionId: posId,
+          ExternalReference: requestId,
+        },
+      }));
+      const orderId = parseSaxoIntId(response?.OrderId);
+      if (orderId === null) throw unconfirmed('close accepted without an integer OrderId');
+      return { orderId };
+    } catch (error) {
+      if (protectionCancelled && error instanceof NotSentError) {
+        throw unconfirmed(`protection cancelled (${toCancel.join(', ')}) and Sell blocked (${error.message})`);
+      }
+      throw error;
+    }
   }
 
   async function lookupClose(orderId: number): Promise<CloseState> {
@@ -988,7 +998,7 @@ export function createSaxoBroker({
       throw new NotSentError('Invalid Saxo request id');
     }
     const creds = await writeCredentials();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
     await send({ ...saxoRoutes.cancelOrders([id], accountKey), credentials: creds, requestId, beforeWrite });
     return { accepted: true };
   }
@@ -1004,41 +1014,55 @@ export function createSaxoBroker({
     }
 
     const creds = await writeCredentials();
-    const { accountKey } = await ensureAccount(creds);
-    const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }));
+    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
+    const ordersRaw = await preWriteStep('working orders lookup', async () =>
+      record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds })));
     const orders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
     const related = orders.filter(o => parseSaxoIntId(o.RelatedPositionId ?? o.PositionId) === posId);
 
-    const patches: { orderId: number; price: number; uic: number }[] = [];
+    const buildPatchBody = async (ord: Record<string, any> | undefined, newPrice: number, roundDir: 'up' | 'down', kindLabel: string) => {
+      const orderId = parseSaxoIntId(ord?.OrderId);
+      const uic = parseSaxoIntId(ord?.Uic);
+      const amount = parseSaxoIntId(ord?.Amount);
+      const buySell = typeof ord?.BuySell === 'string' && ord.BuySell ? ord.BuySell : null;
+      const orderType = typeof ord?.OrderType === 'string' && ord.OrderType
+        ? ord.OrderType
+        : typeof ord?.OpenOrderType === 'string' && ord.OpenOrderType ? ord.OpenOrderType : null;
+      const duration = record(ord?.OrderDuration);
+      if (orderId === null || uic === null || amount === null || !buySell || !orderType || !duration || typeof duration.DurationType !== 'string') {
+        throw new NotSentError(`No complete working Saxo ${kindLabel} order for position ${posId}`);
+      }
+      const fmt = await preWriteStep('instrument format lookup', () => fetchFormat(uic, accountKey, creds));
+      return {
+        AccountKey: accountKey,
+        OrderId: orderId,
+        AssetType: 'Stock' as const,
+        Uic: uic,
+        Amount: amount,
+        BuySell: buySell,
+        OrderType: orderType,
+        OrderPrice: roundSaxoPrice(newPrice, fmt, roundDir),
+        OrderDuration: duration,
+        ManualOrder: false as const,
+      };
+    };
+
+    const patches: Record<string, unknown>[] = [];
     if (stops.stopLossRate !== undefined) {
       const stopOrder = related.find(o => lowerStr(o.OpenOrderType ?? o.OrderType).includes('stop'));
-      const orderId = parseSaxoIntId(stopOrder?.OrderId);
-      const uic = parseSaxoIntId(stopOrder?.Uic);
-      if (orderId === null || uic === null) throw new NotSentError(`No working Saxo stop order for position ${posId}`);
-      const fmt = await fetchFormat(uic, accountKey, creds);
-      patches.push({ orderId, price: roundSaxoPrice(stops.stopLossRate, fmt, 'down'), uic });
+      patches.push(await buildPatchBody(stopOrder, stops.stopLossRate, 'down', 'stop'));
     }
     if (stops.takeProfitRate !== undefined) {
       const limitOrder = related.find(o => lowerStr(o.OpenOrderType ?? o.OrderType) === 'limit');
-      const orderId = parseSaxoIntId(limitOrder?.OrderId);
-      const uic = parseSaxoIntId(limitOrder?.Uic);
-      if (orderId === null || uic === null) throw new NotSentError(`No working Saxo target order for position ${posId}`);
-      const fmt = await fetchFormat(uic, accountKey, creds);
-      patches.push({ orderId, price: roundSaxoPrice(stops.takeProfitRate, fmt, 'up'), uic });
+      patches.push(await buildPatchBody(limitOrder, stops.takeProfitRate, 'up', 'target'));
     }
 
-    for (const patch of patches) {
+    for (let i = 0; i < patches.length; i++) {
       await send({
         ...saxoRoutes.editOrder(),
         credentials: creds,
-        requestId,
-        body: {
-          AccountKey: accountKey,
-          OrderId: patch.orderId,
-          AssetType: 'Stock',
-          OrderPrice: patch.price,
-          ManualOrder: false,
-        },
+        requestId: i === 0 ? requestId : randomUUID(),
+        body: patches[i],
       });
     }
     return { accepted: true };
@@ -1047,9 +1071,9 @@ export function createSaxoBroker({
   async function search(symbol: string): Promise<Instrument<number>[]> {
     const creds = await vault.read();
     const { accountKey } = await ensureAccount(creds);
-    const { keyword, exchangeHint } = normalizeSymbolForSearch(symbol);
+    const keyword = normalizeSymbolForSearch(symbol);
     const raw = record(await send({
-      ...saxoRoutes.searchInstruments(keyword, { accountKey, ...(exchangeHint ? { exchangeId: exchangeHint } : {}) }),
+      ...saxoRoutes.searchInstruments(keyword, { accountKey }),
       credentials: creds,
     }));
     if (!raw || !Array.isArray(raw.Data)) throw new TypeError('Incomplete Saxo instrument search');
@@ -1060,7 +1084,7 @@ export function createSaxoBroker({
         instrumentId: parseSaxoIntId(item.Identifier ?? item.Uic)!,
         symbol,
         displayName: typeof item.Description === 'string' ? item.Description : null,
-        exchangeId: parseSaxoIntId(item.ExchangeId),
+        exchangeId: null,
         isCurrentlyTradable: typeof item.IsTradable === 'boolean' ? item.IsTradable : true,
         currentRate: positiveNumber(item.CurrentRate) ? item.CurrentRate as number : null,
       }));
@@ -1164,11 +1188,8 @@ export function createSaxoBroker({
     rates,
     candles,
     quoteCosts,
+    lookupOpenByRequestId: reconcileByExternalReference,
     reconcileByExternalReference,
-    disclaimersState: () => ({
-      blockedUics: [...blockedByRecurringDisclaimer.keys()],
-      history: [...blockedDisclaimersHistory],
-    }),
   });
 }
 
