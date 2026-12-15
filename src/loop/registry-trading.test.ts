@@ -30,6 +30,7 @@ import { DEFAULT_CONFIG_PATH, loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from '../real/config.ts';
 import { openRealStore } from '../real/store.ts';
+import type { DecisionSchedule } from '../schedule/config.ts';
 import type { TradingService } from './service.ts';
 import { createTradingService } from './service.ts';
 import { openLoopStore } from './store.ts';
@@ -68,8 +69,9 @@ interface RealDrive {
   opens: unknown[];
   setApproved(list: () => LiveStrategies): void;
   tick(): Promise<void>;
+  setNow(iso: string): void;
 }
-async function run(approved: (() => LiveStrategies) | undefined, breakout: boolean, beforeWrite?: () => void, real?: (drive: RealDrive) => Promise<void>) {
+async function run(approved: (() => LiveStrategies) | undefined, breakout: boolean, beforeWrite?: () => void, real?: (drive: RealDrive) => Promise<void>, schedule?: DecisionSchedule) {
   let approvedNow = approved;
   const stores: { close(): void }[] = [];
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-registry-'));
@@ -138,6 +140,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     plannerConfig: { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const }, loopStore, finnhub: null, edgar, jevScreener: jev,
     stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], haltFile: join(dir, 'HALT'), clock, tickIntervalMs: 60_000, reconcileIntervalMs: 60_000,
     runPlanner: runPlanner as any, approvedStrategies: () => (approvedNow ?? (() => ({ strategies: [], problem: null })))(),
+    ...(schedule ? { schedule } : {}),
     ...(realConfig && realStore ? { real: { limits: realConfig.real, store: realStore, ordersArmed: true } } : {}),
   });
   try {
@@ -146,7 +149,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     await service.flush();
     if (real) {
       nowMs = Date.parse('2026-12-07T14:45:00.000Z');
-      await real({ service, opens, setApproved: list => { approvedNow = list; }, tick: async () => { await service.tick(); await service.flush(); } });
+      await real({ service, opens, setApproved: list => { approvedNow = list; }, tick: async () => { await service.tick(); await service.flush(); }, setNow: iso => { nowMs = Date.parse(iso); } });
     } else {
       await service.tick();
       await service.flush();
@@ -301,4 +304,35 @@ test('Registry trading, Real: an approval asked for a strategy\'s buy sends that
     assert.equal(now.length, 1);
     assert.doesNotMatch(now[0].decision!, / via /);
   });
+});
+
+// The default Real schedule decides twice a day: a buy a fire decided and a person approved is resumed on that
+// approval, and its source is checked again then.
+const TWICE_DAILY: DecisionSchedule = { mode: 'cron', cron: '0 11,15 * * 1-5', timeZone: 'market' };
+test('Registry trading, Real, scheduled: a resumed approval sends only its own strategy and trial, not another trial or a plan-only buy', async t => {
+  const waiting = (d: RealDrive) => d.service.getState().real!.approvals.filter(a => a.state === 'waiting' || a.state === 'approved');
+  const resumeWith = async (replacement: (() => LiveStrategies) | undefined) => {
+    let opens = -1;
+    let decisions: string[] = [];
+    await run(signed(t, 'pilot', 'real'), true, undefined, async d => {
+      // 11:00 in New York is 16:00 in London in December; the fire's own bar has closed by 16:05.
+      d.setNow('2026-12-07T16:05:00.000Z');
+      await d.tick();
+      assert.equal(waiting(d).length, 1, 'the fire asked for one approval');
+      const [request] = waiting(d);
+      assert.match(request.decision!, new RegExp(`via ${NAMED}$`));
+      assert.deepEqual(d.service.decideApproval(request.id, request.token!, true, 'dashboard'), { ok: true });
+      if (replacement) d.setApproved(replacement);
+      d.setNow('2026-12-07T16:05:40.000Z');
+      await d.tick();
+      opens = d.opens.length;
+      decisions = waiting(d).map(a => a.decision ?? '');
+    }, TWICE_DAILY);
+    return { opens, decisions };
+  };
+  assert.equal((await resumeWith(undefined)).opens, 1);
+  const otherTrial = await resumeWith(signedReused(t));
+  assert.equal(otherTrial.opens, 0);
+  const planOnly = await resumeWith(() => ({ strategies: [], problem: null }));
+  assert.equal(planOnly.opens, 0);
 });
