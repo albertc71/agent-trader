@@ -133,8 +133,9 @@ test('Spec transport: honours X-RateLimit-Session/SessionOrders/AppDay remaining
   });
 
   const send = createSaxoTransport({ request, standInOrigin: 'http://127.0.0.1:1', clock, environment: 'sim' });
-  const firstGet = send({ ...saxoRoutes.searchInstruments('AAPL'), credentials: creds });
-  while (clock.sleeping === 0) await tick();
+  let firstDone = false;
+  const firstGet = send({ ...saxoRoutes.searchInstruments('AAPL'), credentials: creds }).finally(() => { firstDone = true; });
+  while (!firstDone && clock.sleeping === 0) await tick();
   assert.equal(sent.length, 1);
   clock.advance(4_000);
   await firstGet;
@@ -176,8 +177,9 @@ test('Spec transport: honours X-RateLimit-Session/SessionOrders/AppDay remaining
   let always429 = 0;
   const { request: r2 } = scriptedRequest(() => { always429++; return { status: 429, headers: { 'retry-after': '1' } }; });
   const send2 = createSaxoTransport({ request: r2, standInOrigin: 'http://127.0.0.1:1', clock, environment: 'sim' });
-  const failingGet = send2({ ...saxoRoutes.clientsMe(), credentials: creds }).catch(e => e);
-  while (clock.sleeping === 0) await tick();
+  let failingDone = false;
+  const failingGet = send2({ ...saxoRoutes.clientsMe(), credentials: creds }).catch(e => e).finally(() => { failingDone = true; });
+  while (!failingDone && clock.sleeping === 0) await tick();
   clock.advance(1_000);
   const err2 = await failingGet;
   assert.ok(err2 instanceof BrokerStatusError && err2.status === 429);
