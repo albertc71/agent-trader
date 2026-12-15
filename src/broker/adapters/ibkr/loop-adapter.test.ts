@@ -406,7 +406,14 @@ test('IBKR loop adapter (AGT-259): single shared paceGateway holds <= 10/s acros
     });
     standIn.managedAccounts(ACCOUNT);
     // Run multiple overlapping calls concurrently without outer pacing: createIbkrPaperLoop shares one 10/s budget internally.
-    await Promise.all([loop.broker.portfolio(), loop.broker.reconcileNow(), loop.broker.eligibility(['AAPL']), loop.broker.search('AAPL')]);
+    await Promise.all([
+      loop.broker.portfolio(),
+      loop.broker.reconcileNow(),
+      loop.broker.eligibility(['AAPL']),
+      loop.broker.eligibility(['AAPL']),
+      loop.broker.search('AAPL'),
+      loop.broker.instruments([AAPL.conId]),
+    ]);
     for (let i = 0; i < gatewayTimes.length; i += 1) {
       const in1s = gatewayTimes.filter(t => t > gatewayTimes[i] - 1_000 && t <= gatewayTimes[i]);
       assert.ok(in1s.length <= 10, `expected <= 10 gateway requests in 1s window across shared pacer, got ${in1s.length}`);
