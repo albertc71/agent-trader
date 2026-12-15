@@ -1,78 +1,55 @@
-// Intent: the approved task "let the trading loop run approved strategies and feed the promotion
-// ladder". An approved strategy trades the account only at a ladder stage that trades it (paper for Demo,
-// pilot for Real); a registry or ladder that cannot be trusted lets nothing trade; and a strategy's entry
-// signal is read at the last finished daily session, never from the session in progress. The operator
-// keys are scratch Ed25519 pairs standing in for the key store.
+// Fixture rationale: the operator keys are scratch Ed25519 pairs standing in for the key store; registries
+// and ladders are written by the lab's own signing and promotion code, and the daily bars are weekday
+// sessions of December 2026 on the NYSE calendar.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { createPrivateKey, sign } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { entrySignalNow, readLiveStrategies, strategiesFor } from './live.ts';
+import { entrySignalNow, readLiveStrategies, strategiesFor, TRADES_FROM } from './live.ts';
 import type { FinishedBar } from './live.ts';
-import { promote } from './ladder.ts';
+import type { LadderEvent, Stage } from './ladder.ts';
 import { canonical } from './registry.ts';
-import type { ApprovedEntry, OperatorKeys } from './registry.ts';
-
-const pair = () => {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  return { priv: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(), pub: publicKey.export({ type: 'spki', format: 'pem' }).toString() };
-};
-const KEYS = pair();
-const OPERATOR: OperatorKeys = { privateKeyPem: () => KEYS.priv, publicKeyPem: () => KEYS.pub };
-
-const entryOf = (strategyId: string, kind = 'breakout', chosen: Record<string, number> = { atrPeriod: 3, lookback: 5, trendPeriod: 0 }): ApprovedEntry => ({
-  strategyId, approvedAt: '2026-09-09T18:00:00.000Z', operator: 'operator', journal: { seq: 1, sha256: 'a'.repeat(64) },
-  template: { id: strategyId.split('@')[0], kind }, chosen, dataDigest: 'b'.repeat(64), costs: { venue: 'etoro' },
-});
-const A = entryOf('breakout-20@1');
-const B = entryOf('breakout-20@2');
-
-function writeRegistry(path: string, entries: ApprovedEntry[], key = KEYS.priv) {
-  const signature = sign(null, Buffer.from(canonical({ format: 1, entries }), 'utf8'), createPrivateKey(key)).toString('base64');
-  mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(path, JSON.stringify({ format: 1, entries, signature }));
-}
-
-function scratch(t: { after(fn: () => void): void }) {
-  const dir = mkdtempSync(join(tmpdir(), 'live-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return { registry: join(dir, 'registry', 'approved.json'), ladder: join(dir, 'registry', 'ladder.json') };
-}
-
-const promoteTo = (paths: { ladder: string }, registry: ApprovedEntry[], id: string, steps: number) => {
-  for (let i = 0; i < steps; i++) {
-    // Only the paper entry needs no parity evidence, so the tests place a strategy at paper at most.
-    promote({ path: paths.ladder, strategyId: id, operator: 'operator', now: new Date(`2026-10-0${i + 1}T15:00:00.000Z`), registry, days: [] }, OPERATOR);
-  }
-};
+import { A, B, climb, drop, entryOf, KEYS, pair, scratch, writeRegistry } from './test-registry.ts';
 
 test('Live strategies: Demo trades from paper and Real from pilot, and a strategy off the ladder trades neither', () => {
-  const stages = new Map([['breakout-20@1', { stage: 'paper' as const }], ['breakout-20@2', { stage: 'pilot' as const }]]);
-  assert.deepEqual(strategiesFor('demo', [A, B, entryOf('x@3')], stages).map(s => [s.entry.strategyId, s.stage]), [['breakout-20@1', 'paper'], ['breakout-20@2', 'pilot']]);
+  const stages = new Map([['breakout-20@1', { stage: 'paper' as const, trials: [A.journal.sha256] }], ['breakout-20@2', { stage: 'pilot' as const, trials: [B.journal.sha256] }]]);
+  assert.deepEqual(strategiesFor('demo', [A, B, entryOf('x@3', 'd')], stages).map(s => [s.entry.strategyId, s.stage]), [['breakout-20@1', 'paper'], ['breakout-20@2', 'pilot']]);
   assert.deepEqual(strategiesFor('real', [A, B], stages).map(s => s.entry.strategyId), ['breakout-20@2']);
   assert.deepEqual(strategiesFor('real', [A], new Map()), []);
 });
 
-test('Live strategies: a signed registry and a signed-chain ladder give the strategies at a trading stage', t => {
+test('Live strategies: a promotion names the approved trial it was signed for, and another trial under the same id gets nothing', t => {
   const paths = scratch(t);
-  writeRegistry(paths.registry, [A, B]);
-  promoteTo(paths, [A, B], 'breakout-20@1', 1);
-  const read = readLiveStrategies(paths, () => KEYS.pub, 'demo');
-  assert.equal(read.problem, null);
-  assert.deepEqual(read.strategies.map(s => [s.entry.strategyId, s.stage]), [['breakout-20@1', 'paper']]);
-  assert.deepEqual(readLiveStrategies(paths, () => KEYS.pub, 'real').strategies, []);
+  writeRegistry(paths.registry, [A]);
+  climb(paths, [A], 'breakout-20@1', 'paper');
+  assert.deepEqual(readLiveStrategies(paths, () => KEYS.pub, 'demo').strategies.map(s => s.entry.strategyId), ['breakout-20@1']);
+  // Another signed registry reusing the id for different settings and a different trial.
+  const reused = { ...A, journal: { seq: 1, sha256: 'e'.repeat(64) }, chosen: { atrPeriod: 3, lookback: 2, trendPeriod: 0 } };
+  writeRegistry(paths.registry, [reused]);
+  assert.deepEqual(readLiveStrategies(paths, () => KEYS.pub, 'demo'), { strategies: [], problem: null });
 });
 
-test('Live strategies: no registry file approves nothing and is not a problem', t => {
-  assert.deepEqual(readLiveStrategies(scratch(t), () => KEYS.pub, 'demo'), { strategies: [], problem: null });
+test('Live strategies: a promotion written without a trial digest, signed correctly, gives no permission', t => {
+  const paths = scratch(t);
+  writeRegistry(paths.registry, [A]);
+  const event: LadderEvent = { seq: 1, at: '2026-10-01T15:00:00.000Z', strategyId: 'breakout-20@1', kind: 'promote', from: 'none', to: 'paper', reason: 'approved in the signed registry',
+    evidence: null, operator: 'operator', prev: '', signature: null };
+  event.signature = sign(null, Buffer.from(canonical({ ...event, signature: null }), 'utf8'), createPrivateKey(KEYS.priv)).toString('base64');
+  mkdirSync(join(paths.ladder, '..'), { recursive: true });
+  writeFileSync(paths.ladder, JSON.stringify({ format: 1, events: [event] }));
+  assert.deepEqual(readLiveStrategies(paths, () => KEYS.pub, 'demo'), { strategies: [], problem: null });
+});
+
+test('Live strategies: no registry or ladder file approves nothing, reports nothing and never reads the key store', t => {
+  const read = readLiveStrategies(scratch(t), () => { throw new Error('the key store was read'); }, 'demo');
+  assert.deepEqual(read, { strategies: [], problem: null });
 });
 
 test('Live strategies: a registry edited after signing, signed by another key, or a ladder naming an unapproved strategy lets nothing trade', t => {
   const paths = scratch(t);
   writeRegistry(paths.registry, [A, B]);
-  promoteTo(paths, [A, B], 'breakout-20@1', 1);
+  climb(paths, [A, B], 'breakout-20@1', 'paper');
   const good = readFileSync(paths.registry, 'utf8');
 
   writeFileSync(paths.registry, good.replace('"operator":"operator"', '"operator":"mallory"'));
@@ -99,13 +76,47 @@ test('Live strategies: a registry edited after signing, signed by another key, o
   assert.match(readLiveStrategies(paths, () => { throw new Error('keyring entry lab-operator-public-key is missing'); }, 'demo').problem!, /public-key is missing/);
 });
 
-// Weekday sessions up to and including Friday 11 December 2026: nineteen flat days, then a close over
-// the highest high of the five sessions before it.
-function sessions(lastClose: number): FinishedBar[] {
+// Rule: a strategy trades an account exactly when its stage on the signed ladder is at or above that
+// account's lowest trading stage (paper for Demo, pilot for Real). Checked over every history the ladder
+// allows up to scale and one drift demotion after it - none, paper, pilot, scale, and each of those
+// lowered one stage by drift - on both accounts, through the real reader. The expected answer is typed
+// from the rule, not from TRADES_FROM. Limits: three strategies per ladder file are not combined, and
+// parity evidence is the lab's own days, not a replay.
+test('Formal live strategies (bounded, 2 accounts x 7 ladder histories = 14 cases): a strategy trades exactly when its stage reaches the account\'s trading stage', t => {
+  const histories: { name: string; stage: Stage; build: (paths: { ladder: string }) => void }[] = [
+    { name: 'off the ladder', stage: 'none', build: () => {} },
+    { name: 'paper', stage: 'paper', build: p => climb(p, [A], 'breakout-20@1', 'paper') },
+    { name: 'pilot', stage: 'pilot', build: p => climb(p, [A], 'breakout-20@1', 'pilot') },
+    { name: 'scale', stage: 'scale', build: p => climb(p, [A], 'breakout-20@1', 'scale') },
+    { name: 'scale lowered to pilot', stage: 'pilot', build: p => { climb(p, [A], 'breakout-20@1', 'scale'); drop(p, 'breakout-20@1'); } },
+    { name: 'pilot lowered to paper', stage: 'paper', build: p => { climb(p, [A], 'breakout-20@1', 'pilot'); drop(p, 'breakout-20@1'); } },
+    { name: 'paper lowered to none', stage: 'none', build: p => { climb(p, [A], 'breakout-20@1', 'paper'); drop(p, 'breakout-20@1'); } },
+  ];
+  assert.deepEqual(TRADES_FROM, { demo: 'paper', real: 'pilot' });
+  const reach = { demo: ['paper', 'pilot', 'scale'], real: ['pilot', 'scale'] };
+  let cases = 0;
+  for (const history of histories) {
+    const paths = scratch(t);
+    writeRegistry(paths.registry, [A]);
+    history.build(paths);
+    for (const account of ['demo', 'real'] as const) {
+      const read = readLiveStrategies(paths, () => KEYS.pub, account);
+      assert.equal(read.problem, null, history.name);
+      assert.deepEqual(read.strategies.map(s => s.stage), reach[account].includes(history.stage) ? [history.stage] : [], `${account} with ${history.name}`);
+      cases += 1;
+    }
+  }
+  assert.equal(cases, 14);
+});
+
+function sessions(lastClose: number, from = '2026-11-02', askedAfter = 1): FinishedBar[] {
   const bars: FinishedBar[] = [];
-  const day = new Date('2026-11-16T00:00:00Z');
+  const day = new Date(`${from}T00:00:00Z`);
   while (day.toISOString().slice(0, 10) <= '2026-12-11') {
-    if (day.getUTCDay() !== 0 && day.getUTCDay() !== 6) bars.push({ date: day.toISOString().slice(0, 10), open: 100, high: 101, low: 99, close: 100 });
+    const date = day.toISOString().slice(0, 10);
+    if (day.getUTCDay() !== 0 && day.getUTCDay() !== 6 && date !== '2026-11-26') {
+      bars.push({ date, open: 100, high: 101, low: 99, close: 100, askedAt: new Date(Date.parse(`${date}T00:00:00Z`) + (24 + askedAfter) * 3_600_000).toISOString() });
+    }
     day.setUTCDate(day.getUTCDate() + 1);
   }
   const last = bars[bars.length - 1];
@@ -116,16 +127,24 @@ function sessions(lastClose: number): FinishedBar[] {
 test('Entry signal: a close over the lookback high at the last finished session signals, and the session in progress is ignored', () => {
   assert.equal(entrySignalNow(A, 'US', sessions(105), '2026-12-14'), true);
   assert.equal(entrySignalNow(A, 'US', sessions(100), '2026-12-14'), false);
-  // Today's forming bar is left out: a breakout that exists only in it is not a signal.
-  const forming: FinishedBar = { date: '2026-12-14', open: 100, high: 130, low: 99, close: 129 };
+  const forming: FinishedBar = { date: '2026-12-14', open: 100, high: 130, low: 99, close: 129, askedAt: '2026-12-14T15:00:00.000Z' };
   assert.equal(entrySignalNow(A, 'US', [...sessions(100), forming], '2026-12-14'), false);
   assert.equal(entrySignalNow(A, 'US', [...sessions(105), forming], '2026-12-14'), true);
 });
 
-test('Entry signal: a missing session after the last bar gives no signal, even when the older bars signal', () => {
-  const gap = sessions(105).slice(0, -1);
-  assert.equal(entrySignalNow(A, 'US', gap, '2026-12-14'), false);
-  assert.equal(entrySignalNow(A, 'US', sessions(105), '2026-12-14'), true);
-  // Monday's prior session is Friday; Tuesday's is Monday, whose bar is missing.
+test('Entry signal: a version of a past day requested before it ended is not a close', () => {
+  const bars = sessions(105);
+  bars[bars.length - 1] = { ...bars[bars.length - 1], askedAt: '2026-12-11T15:30:00.000Z' };
+  assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), false);
+});
+
+test('Entry signal: a missing session gives no signal at the end, is not bridged inside the run, and a short unbroken run is not enough', () => {
+  assert.equal(entrySignalNow(A, 'US', sessions(105).slice(0, -1), '2026-12-14'), false);
   assert.equal(entrySignalNow(A, 'US', sessions(105), '2026-12-15'), false);
+  // Thanksgiving is closed, so its absence is no gap; a missing Wednesday 2 December is.
+  const holed = sessions(105).filter(bar => bar.date !== '2026-12-02');
+  assert.equal(entrySignalNow(A, 'US', holed, '2026-12-14'), false);
+  // Seven unbroken sessions after the hole are under twice the longest period (5).
+  assert.equal(entrySignalNow(A, 'US', sessions(105).filter(bar => bar.date >= '2026-12-02'), '2026-12-14'), false);
+  assert.equal(entrySignalNow(A, 'US', sessions(105).filter(bar => bar.date >= '2026-11-27'), '2026-12-14'), true);
 });

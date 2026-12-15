@@ -203,9 +203,8 @@ test('Formal verification (bounded, all 5 ratings x 4 entryConditions x 2 chartS
   assert.equal(cases, 240);
 });
 
-// Intent: the approved task "let the trading loop run approved strategies": an approved strategy's code
-// signal stands in for the plan's named chart condition, and nothing else is loosened - the plan must
-// still rate the stock a buy, and the Jev screen and news block still hold.
+// Rule: an approved strategy's code signal replaces only the code check of the plan's named chart
+// condition; the plan's rating and entry, the Jev screen and the news block still decide.
 test('Registry strategy: its signal replaces only the code check of the plan\'s chart condition; rating, entry, Jev and news still decide', () => {
   const now = new Date('2026-12-07T15:00:00.000Z');
   const jev = { screenedAt: '2026-12-07T14:58:00.000Z', entryMatch: 0.9, invalidated: 0.1 };

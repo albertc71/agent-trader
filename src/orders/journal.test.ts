@@ -1078,3 +1078,23 @@ test('an IBKR close stopped between its fill and its state is looked up again af
     journal.close();
   }
 });
+
+// Rule: a buy's attribution is saved with its intent before anything is sent, so a stop after the venue
+// accepts it, or an unknown answer, still leaves the strategy for the parity replay to read.
+test('Spec journal: an attribution given with an open is saved before the order leaves, and survives an unknown answer', async t => {
+  const path = join(tempDir(t), 'journal.sqlite');
+  const journal = openJournal(path);
+  t.after(() => journal.close());
+  let seenWhenSent: unknown = 'not sent';
+  const sends = { async open(_order: OpenOrder, requestId: string): Promise<{ orderId: number }> {
+    seenWhenSent = journal.attributionOf(requestId);
+    throw new Error('network timeout');
+  } };
+  const intent = await journal.submitOpen(sends, AAPL, { strategyId: 'breakout-20@1', planSeq: 4, entryCondition: 'pullback_to_20_avg', conviction: 0.8 });
+  assert.equal(intent.state, 'unknown');
+  const expected = { strategyId: 'breakout-20@1', planSeq: 4, entryCondition: 'pullback_to_20_avg', conviction: 0.8, exitReason: null, gitHead: null, riskConfigSha256: null, plannerConfigSha256: null };
+  assert.deepEqual(seenWhenSent, expected);
+  assert.deepEqual(journal.attributionOf(intent.id), expected);
+  // A refused open saves no attribution for an intent that was never saved.
+  await assert.rejects(journal.submitOpen(sends, { ...AAPL, instrument: 'not-a-key' as never }, { strategyId: 'x@1' }));
+});

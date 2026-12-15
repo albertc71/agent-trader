@@ -7,7 +7,7 @@ import { NotSentError } from '../broker/errors.ts';
 import { isInstrumentKey } from '../broker/adapter.ts';
 import type { BrokerAdapter, HeldOrder, InstrumentKey, OpenOrder } from '../broker/adapter.ts';
 import { intentInstrument } from '../orders/journal.ts';
-import type { Intent, Journal } from '../orders/journal.ts';
+import type { Attribution, Intent, Journal } from '../orders/journal.ts';
 import { buyBrake, HISTORY_LOOKBACK_MS, NO_HISTORY, ownCloseBrake } from './brakes.ts';
 import type { TradeHistory } from './brakes.ts';
 import { PRICE_PLACES, RATE_PLACES, UNIT_PLACES, exactDecimal, quoteCostCents, scaledDecimal, unitsForCents, unscaled } from '../money.ts';
@@ -787,7 +787,10 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // reason it returns, or a failure, blocks the buy and gives its slot and reservation back. A Real
   // engine asks the venue's costs there, and checks a person's approval.
   async function placeBuy(journal: Pick<Journal, 'openExposure' | 'submitOpen' | 'tradeHistory'>, broker: Pick<BrokerAdapter, 'open'>, proposal: Proposal, inputs: Omit<CheckInputs, 'pending' | 'history'>,
-    beforeSend?: (order: OpenOrder, costCents: number) => Promise<SendCheck>, preSendCheck?: () => boolean) {
+    beforeSend?: (order: OpenOrder, costCents: number) => Promise<SendCheck>, preSendCheck?: () => boolean,
+    // refusal names why preSendCheck refused when it is not the licensed feed's evidence; attribution is
+    // saved with the intent, before anything is sent.
+    extra: { refusal?: string; attribution?: Attribution } = {}) {
     const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account), since => journal.tradeHistory(since));
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
@@ -808,7 +811,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       if (preSendCheck) {
         let allowed = false;
         try { allowed = preSendCheck() === true; } catch { /* unreadable evidence refuses the write */ }
-        if (!allowed) throw new NotSentError('Licensed feed evidence changed before the order write');
+        if (!allowed) throw new NotSentError(extra.refusal ?? 'Licensed feed evidence changed before the order write');
         checks(); inTime();
       }
     };
@@ -819,7 +822,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         try { store.bindIntentCost(requestId, costCents, now(), approval); } catch { throw new NotSentError('The order\'s approved cost could not be saved'); }
         return broker.open(order, requestId, guardThen(guard, link));
       }),
-    }, verdict.order));
+    }, verdict.order, extra.attribution));
     return { verdict, intent };
   }
 

@@ -4,7 +4,8 @@
 // evidence the rules ask for. The weekly drift check runs unattended and can only lower a stage. Each
 // event carries the SHA-256 of the one before it, so an edited, removed or reordered event is refused
 // when the ladder is read. The trading loop reads the ladder (src/lab/live.ts): a Demo engine trades a
-// strategy from paper, a Real engine from pilot, and a demotion stops it at the next check. A pilot
+// strategy from paper, a Real engine from pilot, and a demotion that takes it below the account's stage
+// stops it at the next check. A pilot
 // promotion does not get past the Real route's own switch and caps.
 
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
@@ -47,6 +48,11 @@ export interface LadderEvent {
   to: Stage;
   reason: string;
   evidence: ParityEvidence | null;
+  // The journal digest of the approved trial a promotion was signed for (the registry entry's journal
+  // sha256). A strategy id is only template name and journal sequence, so another registry could reuse
+  // it for different settings; the loop trades a stage only when every promotion carries the digest of
+  // the entry it reads. Absent on promotions written before this field, which then never trade.
+  trial?: string;
   operator: string | null;
   // SHA-256 of the previous event's canonical JSON; empty for the first.
   prev: string;
@@ -63,9 +69,16 @@ const rank = (stage: unknown) => STAGES.indexOf(stage as Stage);
 // Each strategy's stage after replaying every event, refusing the whole ladder at the first event
 // that breaks the chain or a rule: a promotion must be signed by the operator and climb one stage, a
 // demotion must drop one.
-export function replayLadder(events: readonly LadderEvent[], publicKeyPem: string): Map<string, { stage: Stage; since: string }> {
+export interface StageAt {
+  stage: Stage;
+  since: string;
+  // The trial digest of each promotion so far, '' for one that names none.
+  trials: string[];
+}
+
+export function replayLadder(events: readonly LadderEvent[], publicKeyPem: string): Map<string, StageAt> {
   const key = createPublicKey(publicKeyPem);
-  const stages = new Map<string, { stage: Stage; since: string }>();
+  const stages = new Map<string, StageAt>();
   events.forEach((event, i) => {
     const where = `ladder event ${i + 1}`;
     if (event.seq !== i + 1) throw new LadderTamperedError(`${where} is numbered ${event.seq}: an event was removed or moved`);
@@ -80,12 +93,13 @@ export function replayLadder(events: readonly LadderEvent[], publicKeyPem: strin
     } else if (event.kind === 'demote') {
       if (rank(event.from) < 1 || rank(event.to) !== rank(event.from) - 1) throw new LadderTamperedError(`${where} moves ${event.strategyId} from ${event.from} to ${event.to}; a demotion drops one stage`);
     } else throw new LadderTamperedError(`${where} is neither a promotion nor a demotion`);
-    stages.set(event.strategyId, { stage: event.to, since: event.at });
+    const trials = stages.get(event.strategyId)?.trials ?? [];
+    stages.set(event.strategyId, { stage: event.to, since: event.at, trials: event.kind === 'promote' ? [...trials, typeof event.trial === 'string' ? event.trial : ''] : trials });
   });
   return stages;
 }
 
-export function loadLadder(path: string, publicKeyPem: string): { events: LadderEvent[]; stages: Map<string, { stage: Stage; since: string }> } {
+export function loadLadder(path: string, publicKeyPem: string): { events: LadderEvent[]; stages: Map<string, StageAt> } {
   if (!existsSync(path)) return { events: [], stages: new Map() };
   let parsed: { format?: unknown; events?: unknown };
   try { parsed = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new LadderTamperedError('registry/ladder.json is not JSON'); }
@@ -163,8 +177,9 @@ export function promote(request: PromoteRequest, keys: OperatorKeys): LadderEven
       throw new Error(`${request.strategyId} has ${evidence?.okDays ?? 0} trading days in parity tolerance at ${from} among its latest ${evidence?.observedDays ?? 0}; ${to} needs ${rules.minDays} among the latest ${rules.windowDays}`);
     }
   }
+  const approved = request.registry.find(entry => entry.strategyId === request.strategyId)!;
   const event: LadderEvent = {
-    seq: events.length + 1, at: request.now.toISOString(), strategyId: request.strategyId, kind: 'promote', from, to,
+    seq: events.length + 1, at: request.now.toISOString(), strategyId: request.strategyId, kind: 'promote', from, to, trial: approved.journal.sha256,
     reason: from === 'none' ? 'approved in the signed registry' : `${evidence!.okDays} of ${evidence!.observedDays} trading days in parity tolerance`,
     evidence, operator: request.operator, prev: events.length === 0 ? '' : eventHash(events[events.length - 1]), signature: null,
   };

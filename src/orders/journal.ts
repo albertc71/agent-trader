@@ -580,8 +580,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Saves the intent, sends it once, and records the answer. The subject names what it acts on,
   // such as instrument:etoro:1001, position:3384520391 or order:13902598.
+  // An attribution given here is saved in the same transaction as the intent, so a stop at any later
+  // point leaves the intent with its strategy for the parity replay to read.
   async function submit<T>(kind: IntentKind, subject: string, payload: T, // link saves the order number a venue chose before it sends, so a crash after the send still leaves a number to look up.
-  sendOnce: (requestId: string, saved: T, link: (orderId?: number) => void) => Promise<{ orderId?: number }>): Promise<Intent> {
+  sendOnce: (requestId: string, saved: T, link: (orderId?: number) => void) => Promise<{ orderId?: number }>, attribution?: Attribution): Promise<Intent> {
     const text = JSON.stringify(payload);
     const saved = JSON.parse(text) as T;
     const id = randomUUID();
@@ -594,6 +596,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       db.prepare('INSERT INTO intents (id, kind, subject, payload, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(id, kind, subject, text, 'saved', at, at);
       insertEvent.run(id, at, 'saved', null);
+      if (attribution) recordAttribution(id, attribution);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
 
@@ -619,11 +622,11 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Each builds its payload from named fields only; the subject and the send both read that payload.
   // An open whose instrument is not a readable key is refused unsaved: its subject would name nothing.
-  const submitOpen = (broker: Pick<BrokerAdapter, 'open'>, order: OpenOrder) => {
+  const submitOpen = (broker: Pick<BrokerAdapter, 'open'>, order: OpenOrder, attribution?: Attribution) => {
     const { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate } = order;
     if (!isInstrumentKey(instrument)) return Promise.reject(new NotSentError('The order names no instrument key'));
     return submit('open', openSubject(instrument), { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate },
-      (requestId, saved, link) => broker.open(saved, requestId, link));
+      (requestId, saved, link) => broker.open(saved, requestId, link), attribution);
   };
   const submitClose = (broker: Pick<BrokerAdapter, 'close'>, positionId: number, instrument: InstrumentKey, symbol?: string) =>
     submit('close', `position:${positionId}`, { positionId, instrument, symbol }, (requestId, saved, link) => broker.close(saved.positionId, saved.instrument, requestId, link));

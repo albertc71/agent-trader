@@ -94,6 +94,18 @@ export function boundApproval(open: Approval | null, decision: string): Approval
   return open !== null && open.kind === 'buy' && open.decision === decision ? open : null;
 }
 
+// A strategy's buy is a different decision from a plan-only buy or another strategy's, even at the same
+// schedule fire and terms, so its approval names the strategy after the schedule's decision.
+const SOURCE_MARK = ' via ';
+export const approvalSource = (decision: string, strategyId: string | null) => strategyId === null ? decision : `${decision}${SOURCE_MARK}${strategyId}`;
+
+// The open request, if it was asked for the schedule's decision `base` by a plan-only buy or by any
+// strategy. A resumed decision is admitted on this before its source is chosen; the buy then checks the
+// source with boundApproval(open, approvalSource(base, strategyId)).
+export function askedForDecision(open: Approval | null, base: string): Approval | null {
+  return open !== null && open.kind === 'buy' && open.decision !== null && (open.decision === base || open.decision.startsWith(`${base}${SOURCE_MARK}`)) ? open : null;
+}
+
 export interface RealGuardOptions {
   limits: RealLimits;
   buyTaxBps: { uk: number; us: number };

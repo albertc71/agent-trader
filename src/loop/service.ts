@@ -56,12 +56,13 @@ import type { DecisionSchedule, ScheduleReview } from '../schedule/config.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
 import { entrySignalNow } from '../lab/live.ts';
 import type { LiveStrategies } from '../lab/live.ts';
+import type { ApprovedEntry } from '../lab/registry.ts';
 import type { RealLimits } from '../real/config.ts';
-import { boundApproval, createRealGuard } from '../real/guard.ts';
+import { approvalSource, askedForDecision, boundApproval, createRealGuard } from '../real/guard.ts';
 import type { Approval, CostRecord, RealStore } from '../real/store.ts';
 
-// Enough daily bars for the longest warm-up a template takes (a 400-bar trend EMA) plus the ATR.
-const REGISTRY_DAILY_BARS = 500;
+// The most daily bars eToro serves per read, so the most history a strategy's warm-up can use.
+const REGISTRY_DAILY_BARS = 1000;
 
 export interface TradingServiceOptions {
   broker: BrokerAdapter;
@@ -102,8 +103,9 @@ export interface TradingServiceOptions {
   // ordersArmed is whether this engine may write orders at all; unarmed, every buy and close is held.
   real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean } | null;
   // The approved strategies that may trade this engine's account, read from the signed registry and the
-  // ladder at each check so a demotion stops one at once. Without it no strategy trades and the plan's
-  // own chart condition decides, as before.
+  // ladder at each check and again at the order write, so a demotion below the account's trading stage
+  // stops one at once. Without it, as in a recorded run or under the licensed feed's buy path, no
+  // strategy trades and the plan's own chart condition decides, as before.
   approvedStrategies?: () => LiveStrategies;
 }
 
@@ -921,7 +923,7 @@ export function createTradingService(options: TradingServiceOptions) {
   async function screenChartsWithJev(
     plans: { uk: SessionPlan | null; us: SessionPlan | null },
     snapshotsBySymbol: Map<string, Snapshot>,
-    registrySignals: ReadonlyMap<string, string>,
+    registrySignals: ReadonlyMap<string, unknown>,
   ) {
     if (!jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
     const now = nowDate();
@@ -1259,7 +1261,9 @@ export function createTradingService(options: TradingServiceOptions) {
         // asked for, an earlier fire or an every-check tick, resumes nothing.
         const last = loopStore.lastDecision(stock.symbol);
         const open = real && last ? real.store.openFor(now, { kind: 'buy', instrument: broker.key(instrumentId) }) : null;
-        const admitted = last ? boundApproval(open, bindDecision(last.fireAt)) : null;
+        // The approval's decision may carry the strategy it was asked for; the buy checks that again.
+        const base = last ? bindDecision(last.fireAt) : null;
+        const admitted = base ? askedForDecision(open, base) : null;
         if (last && admitted?.state === 'approved') {
           out.set(stock.symbol, { fireAt: null, decision: bindDecision(last.fireAt), approval: admitted.id, snapshot: buildSnapshot(marketStore, stock, now, decisionBarEnd(Date.parse(last.fireAt))) });
           continue;
@@ -1500,8 +1504,8 @@ export function createTradingService(options: TradingServiceOptions) {
           if (instrumentId !== null && riskEngine.buyBrakeHold(symbol, broker.key(instrumentId), since => journal.tradeHistory(since)) !== null) continue;
           screened.set(symbol, due.snapshot);
         }
-        // The approved strategies that may trade this account, read fresh each check so a demotion or a
-        // registry that stops verifying takes effect at once, and each stock's first one whose entry rule
+        // The approved strategies that may trade this account, read fresh each check so a demotion below the
+        // account's stage or a registry that stops verifying takes effect at once, and each stock's first one whose entry rule
         // holds at its last finished daily bar. A signal stands in for the code check of the plan's named
         // chart condition and tags the order, so the fill is the evidence the ladder's parity replay reads.
         const approved = options.approvedStrategies?.() ?? { strategies: [], problem: null };
@@ -1509,14 +1513,14 @@ export function createTradingService(options: TradingServiceOptions) {
           lastRegistryProblem = approved.problem;
           if (approved.problem !== null) loopStore.logEvent(at, 'registry', null, 'No approved strategy trades: the registry or ladder could not be trusted', approved.problem);
         }
-        const registrySignals = new Map<string, string>();
+        const registrySignals = new Map<string, ApprovedEntry>();
         if (approved.strategies.length > 0) {
           for (const stock of stocks) {
             const instrumentId = decided.get(stock.symbol)?.snapshot.instrumentId ?? null;
             if (instrumentId === null) continue;
             const bars = marketStore.candles(instrumentId, 'OneDay', at, REGISTRY_DAILY_BARS).map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }));
             const hit = approved.strategies.find(({ entry }) => entrySignalNow(entry, stock.market, bars, at.slice(0, 10)));
-            if (hit) registrySignals.set(stock.symbol, hit.entry.strategyId);
+            if (hit) registrySignals.set(stock.symbol, hit.entry);
           }
         }
         if (!pausedFor && !feedBlocked) await screenChartsWithJev(plans, screened, registrySignals);
@@ -1551,7 +1555,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
             const storedRate = marketStore.latestRate(instrumentId, at);
             const elig = eligibilityBySymbol.get(stock.symbol);
-            const registryStrategyId = registrySignals.get(stock.symbol) ?? null;
+            const registryStrategyId = registrySignals.get(stock.symbol)?.strategyId ?? null;
             const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
             const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
 
@@ -1614,32 +1618,46 @@ export function createTradingService(options: TradingServiceOptions) {
               // again here, an approval that ran out meanwhile could leave it to go with none once
               // another buy became the tenth order.
               const buyTarget = { kind: 'buy' as const, instrument };
+              const approvalDecision = approvalSource(due.decision, decision.strategyId);
               let selected: number | undefined = due.approval ?? undefined;
+              // A resumed approval was admitted before the strategy was chosen: if this check's source
+              // differs from the one it was asked for, it is not this buy's approval and the buy waits.
+              if (selected !== undefined && boundApproval(real!.store.openFor(now, buyTarget), approvalDecision)?.id !== selected) continue;
               if (real && realGuard!.ordersArmed && selected === undefined) {
                 const open = real.store.openFor(now, buyTarget);
-                const bound = boundApproval(open, due.decision);
+                const bound = boundApproval(open, approvalDecision);
                 if (bound?.state === 'approved') selected = bound.id;
                 else if (realGuard!.approvalsNeeded()) {
                   if (open && !bound) {
                     real.store.supersede(now, open.id);
                     loopStore.logEvent(at, 'approval', stock.symbol, `The approval request for the ${open.decision ?? 'earlier'} decision ended: a new decision replaces it`);
                   }
-                  if (!bound) requestApproval(decision.proposal, buyInputs, at, due.decision);
+                  if (!bound) requestApproval(decision.proposal, buyInputs, at, approvalDecision);
                   continue;
                 }
               }
+              // A strategy's buy is checked once more at the write, on either account: its registry entry
+              // and ladder stage are read again, so one revoked or demoted while Jev, the costs or the
+              // transport were awaited is refused instead of sent.
+              const chosen = registrySignals.get(stock.symbol) ?? null;
+              const stillEligible = chosen === null ? undefined : () => {
+                const current = options.approvedStrategies?.();
+                return current?.problem === null && current.strategies.some(item => JSON.stringify(item.entry) === JSON.stringify(chosen));
+              };
+              // The attribution is saved with the intent, before anything is sent, so a stop between the
+              // venue's acceptance and a later write cannot leave a fill the parity replay never credits.
               const placed = await riskEngine.placeBuy(journal, broker, decision.proposal, buyInputs,
-                realGuard ? (order, costCents) => realGuard.beforeSend(order, costCents, selected) : undefined);
-              checkRejections();
-              if (placed.intent) {
-                journal.recordAttribution(placed.intent.id, {
-                  strategyId: decision.strategyId ?? (plan ? `plan:${plan.mode}` : null),
-                  planSeq: stock.market === 'UK' ? planSeqs.uk : planSeqs.us,
-                  entryCondition: decision.entryCondition,
-                  conviction: decision.conviction,
-                  ...provenance,
+                realGuard ? (order, costCents) => realGuard.beforeSend(order, costCents, selected) : undefined, stillEligible, {
+                  refusal: 'The approved strategy or its ladder stage changed before the order write',
+                  attribution: {
+                    strategyId: decision.strategyId ?? (plan ? `plan:${plan.mode}` : null),
+                    planSeq: stock.market === 'UK' ? planSeqs.uk : planSeqs.us,
+                    entryCondition: decision.entryCondition,
+                    conviction: decision.conviction,
+                    ...provenance,
+                  },
                 });
-              }
+              checkRejections();
 
               loopStore.logEvent(
                 at,
