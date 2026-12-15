@@ -5,7 +5,7 @@ It serves that operator, who runs it on a Windows or Linux computer.
 Live means real money on any broker, and an engine that trades live is a Real engine: eToro's Real pilot, or an Interactive Brokers UK or Saxo UK engine.
 Demo means a broker's practice account: eToro Demo, Interactive Brokers paper or Saxo simulation. AI session plans keep running on Demo.
 Unattended means the operator is not watching each order; it does not mean the operator is absent from starting the run.
-It turns a signed strategy, an approved session plan or, on Demo, an AI session plan, together with current quotes and news, into an order that the code approves, or into a recorded refusal.
+It turns a signed strategy, an approved Codex session plan or, on Demo, an AI session plan, together with current quotes and news, into an order that the code approves, or into a recorded refusal.
 It owns exactly one thing: the path from a proposed order to a broker, and the checks it must pass first.
 
 ## Brokers and the multi-broker rule
@@ -13,7 +13,7 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 - Interactive Brokers UK and Saxo UK are the brokers for unattended live trading.
 - eToro's Demo engine and its Real pilot are kept beside them, and the Real pilot follows every live rule in this vision.
 - Webull UK is not a live broker, because its terms require each order to be checked by the user before it executes.
-- Each broker runs as its own engine, with its own account, journal, caps and config file, and its own key store entry where the broker uses a key or token. An order, position or journal entry never moves from one broker to another.
+- Each broker runs as its own engine, with its own account, data folder, journal, caps and config file, and its own key store entry where the broker uses a key or token. An order, position or journal entry never moves from one broker to another.
 - A broker joins only through a change to this vision that names it, with its terms for an unattended retail program on the operator's own account recorded, dated and linked in the terms table of `docs/operator-reference.md`. The model providers' terms this vision relies on are recorded there too.
 
 ## Live orders come only from what the operator signed, approved or typed
@@ -67,7 +67,7 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 - Broker keys and tokens are read from the system's key store (Windows Credential Manager, or the Secret Service keyring on Linux), and an environment variable never replaces a stored key. The program never stores a broker password.
 - Each broker sign-in is the operator's own. The operator signs in personally when the broker asks for it, and the program never automates the sign-in, its password or its two-factor step. IB Gateway asks for a two-factor sign-in each week.
 - Reconnecting after IB Gateway's daily restart, or renewing a session the operator opened, such as refreshing a Saxo token, is not automating a sign-in.
-- No broker value reaches a model: not market data, and not account, position, order or execution figures. The one exception, until the licensed feed switch, is that the eToro engines' planner and Jev still read snapshots built from eToro's bars and quotes.
+- No broker value reaches a model: not market data, and not account, position, order or execution figures. The one exception, until the licensed feed switch, is that the eToro engines' planner and Jev, the news and chart screening model, still read snapshots built from eToro's bars and quotes.
 - Before a broker's market data feeds the loop, the operator confirms that the broker permits automated use of that feed for this account, and that any written permission the data supplier or exchange requires for automated use is in place. Permission to use data in code is separate from clearance to send it to a model, and neither is permission to trade.
 - Licensed market data is not sent to a model until written, dataset-specific clearance is recorded for that deployment.
 - A read-only probe sends no order.
@@ -92,7 +92,7 @@ It owns exactly one thing: the path from a proposed order to a broker, and the c
 - It is multi-broker only under the multi-broker rule above.
 - It sends data only to the brokers, the market and filing sources, and the model providers the operator configured. No broker value goes to a model, apart from the eToro exception above.
 
-A change aligns when it adds a gate that can only block or shrink an order, makes an order easier to recover from the journal, narrows what leaves the computer, or makes the loop trade only signed lab results, signed strategies and approved session plans.
+A change aligns when it adds a gate that can only block or shrink an order, makes an order easier to recover from the journal, narrows what leaves the computer, or makes the loop trade only signed lab results, signed strategies and approved Codex session plans.
 
 A change should be resisted when it:
 
