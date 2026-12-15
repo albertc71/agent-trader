@@ -1,5 +1,6 @@
 import { NotSentError } from '../../errors.ts';
 import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbHistoricalBar, IbHistoricalRequest, IbOrder, IbOrderStatus, IbOrderStatusName, IbPriceIncrement, IbQuote, IbWhatIf } from './gateway.ts';
+import { assertGatewayEndpoint } from './endpoint.ts';
 import { isoExecutionTime } from './own-orders.ts';
 import { isPaperAccountId } from './paper-session.ts';
 
@@ -9,6 +10,9 @@ import { isPaperAccountId } from './paper-session.ts';
 // call here opens a socket.
 export interface IbApiLike {
   on(event: string, listener: (...args: any[]) => void): unknown;
+  // Connecting is the one step only connection.ts takes; the wrapper never calls these.
+  connect?(clientId?: number): unknown;
+  disconnect?(): unknown;
   reqManagedAccts(): unknown;
   reqAccountSummary(reqId: number, group: string, tags: string): unknown;
   cancelAccountSummary(reqId: number): unknown;
@@ -36,8 +40,7 @@ export const USED_METHODS = Object.freeze(['on', 'reqManagedAccts', 'reqAccountS
 // Gateway's paper ports: IB Gateway 4002, Trader Workstation 7497. The live ports (4001, 7496) and any
 // other host are refused before an endpoint reaches the SDK.
 export function assertPaperEndpoint(host: string, port: number): void {
-  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) throw new NotSentError('IBKR Gateway must run on this computer');
-  if (port !== 4002 && port !== 7497) throw new NotSentError('IBKR port is not a paper port');
+  assertGatewayEndpoint(host, port, { mode: 'paper' });
 }
 
 // The only place an SDK object is built: the endpoint and client id are checked first, and the object

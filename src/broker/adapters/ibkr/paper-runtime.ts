@@ -1,5 +1,7 @@
 import { createIbkrPaperEngine } from './paper-engine.ts';
 import type { IbkrPaperEngineOptions } from './paper-engine.ts';
+import type { OrderFlowMonitor } from './order-flow.ts';
+import type { SessionStatus, SessionSupervisor } from './session-supervisor.ts';
 
 export interface IbkrPaperStatus {
   environment: 'ibkr-paper';
@@ -17,16 +19,22 @@ export interface IbkrPaperStatus {
   positions: number;
   trustedExecutionsAdded: number;
   error: string | null;
+  // The Gateway session's state and, when the operator has to sign in, the words the desktop shows: 'Sign in to IB Gateway'.
+  gateway: SessionStatus | null;
+  notice: string | null;
+  // Orders sent and fills seen in the monitor's window; buys are paused above ten orders per fill.
+  orderFlow: { orders: number; fills: number; buysPaused: boolean } | null;
 }
 
 // The engine's reconcile loop: each tick confirms the connection still names the paper account, trusts the
 // executions Gateway reports of this engine's own orders, runs the order journal's reconcile round and reads the account back. It plans and buys
 // nothing; a tick that cannot be served is recorded as an error and the loop goes on.
-export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { intervalMs?: number; log?: (line: string) => void }) {
-  const engine = createIbkrPaperEngine(options);
+export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { intervalMs?: number; log?: (line: string) => void; supervisor?: SessionSupervisor }) {
+  const engine = createIbkrPaperEngine({ ...options, buyGates: [...(options.buyGates ?? []), ...(options.supervisor ? [() => options.supervisor!.buyRefusal()] : [])] });
+  options.supervisor?.bind({ reconfirm: async () => { await engine.tick(); } });
   const now = options.now ?? (() => new Date());
   const log = options.log ?? (() => {});
-  let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', readings: 'none', lastTickAt: null, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null };
+  let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', readings: 'none', lastTickAt: null, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null, gateway: null, notice: null, orderFlow: null };
   // The connection the current readings came from; once it ends they are no longer current.
   let publishedToken: number | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -54,8 +62,11 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
     engine,
     tick,
     status: (): IbkrPaperStatus => {
-      if (publishedToken !== null && !engine.session.isCurrent(publishedToken)) return { ...status, connection: 'unconfirmed', readings: 'none', cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
-      return { ...status };
+      const gateway = options.supervisor ? options.supervisor.status() : null;
+      const flow = options.orderFlow ? { ...options.orderFlow.counts(), buysPaused: options.orderFlow.buyRefusal() !== null } : null;
+      const live = { gateway, notice: gateway?.notice ?? null, orderFlow: flow };
+      if (publishedToken !== null && !engine.session.isCurrent(publishedToken)) return { ...status, ...live, connection: 'unconfirmed', readings: 'none', cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
+      return { ...status, ...live };
     },
     start() { if (!timer) timer = setInterval(() => { void tick(); }, options.intervalMs ?? 60_000); },
     async stop() { if (timer) clearInterval(timer); timer = null; await running; engine.close(); },

@@ -15,7 +15,9 @@ import { isGatewayStandIn } from './gateway-stand-in.ts';
 import { explainsAll, reconcileGateway } from './own-orders.ts';
 import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
-import { createPaperSession } from './paper-session.ts';
+import { createPaperSession, pinToConnection } from './paper-session.ts';
+import { watchOrderFlow } from './order-flow.ts';
+import type { OrderFlowMonitor } from './order-flow.ts';
 import { isFreshIbkrAsk } from './quote-freshness.ts';
 import type { IbkrAsk } from './quote-freshness.ts';
 import { ibkrContractId, ibkrKey as ibkrKeyOf } from './venue.ts';
@@ -45,6 +47,10 @@ export interface IbkrPaperEngineOptions {
   protection?: 'unverified' | 'verified';
   // Lets a check stand in for verified ask provenance. Honoured only over a stand-in gateway.
   askGate?: (ask: IbkrAsk, nowMs: number) => boolean;
+  // Extra reasons a new buy may not go out, such as the Gateway session supervisor's. Closes never ask them.
+  buyGates?: readonly (() => string | null)[];
+  // Counts this engine's orders and fills so buys pause when orders per fill run too high.
+  orderFlow?: OrderFlowMonitor;
 }
 
 // What the caller still supplies for a buy: the market signals this engine has no IBKR source for, the
@@ -73,10 +79,12 @@ export function fenceWrites(gateway: IbGateway): IbGateway {
 
 export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
   const { dataDir, clientId } = options;
-  const gateway = paceGateway(fenceWrites(options.gateway), options.clock);
+  const gateway = paceGateway(fenceWrites(options.orderFlow ? watchOrderFlow(options.gateway, options.orderFlow) : options.gateway), options.clock);
   const now = options.now ?? (() => new Date());
   // Inputs are judged before any file is created or stamped.
   const session = createPaperSession(options.account);
+  for (const gate of options.buyGates ?? []) session.addBuyGate(gate);
+  if (options.orderFlow) session.addBuyGate(options.orderFlow.buyRefusal);
   const config = loadRiskConfig(options.riskConfigPath ?? DEFAULT_CONFIG_PATH);
   mkdirSync(dataDir, { recursive: true });
   const owner = IBKR_PAPER_DEFAULTS.owner;
@@ -110,6 +118,8 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     // proposal's stock, never taken from the caller.
     async function buy(proposal: Proposal, context: IbkrBuyContext) {
       if (proposal.side !== 'buy') return refuse('IBKR paper engine only buys');
+      const holdReason = session.buyRefusal();
+      if (holdReason !== null) return refuse(holdReason);
       if (!askGate(context.ask, now().getTime()) || context.ask.sourceTimeMs === null) return refuse('IBKR ask is not verified fresh');
       const token = session.begin();
       // The write goes only through this broker view: it re-checks the buy's own connection token just before
@@ -181,12 +191,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     // intent to what the lookups now say. Returns how many intents are still unresolved.
     // Every call and its result stay inside one connection: a lookup that returns after a reconnect throws before
     // the journal can write what it says, so a stale round changes nothing.
-    const pinTo = (token: number) => Object.fromEntries(Object.entries(broker).map(([name, member]) => [name, typeof member !== 'function' ? member : async (...args: unknown[]) => {
-      if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
-      const result = await (member as (...inner: unknown[]) => unknown)(...args);
-      if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
-      return result;
-    }])) as typeof broker;
+    const pinTo = (token: number) => pinToConnection(session, broker, token);
     async function settle(pinnedToken?: number): Promise<number> {
       const token = pinnedToken ?? session.begin();
       const left = (await journal.reconcile(pinTo(token), () => session.assertCurrent(token))).length;

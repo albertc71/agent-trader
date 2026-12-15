@@ -34,7 +34,9 @@ import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker } from './paper-broker.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
-import { createPaperSession } from './paper-session.ts';
+import { createPaperSession, pinToConnection } from './paper-session.ts';
+import { watchOrderFlow } from './order-flow.ts';
+import type { OrderFlowMonitor } from './order-flow.ts';
 import type { PaperSession } from './paper-session.ts';
 import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
 
@@ -135,6 +137,8 @@ export interface IbkrPaperLoopOptions {
   readLlmKey?: (route: Route) => string | null;
   runPlanner?: typeof runSessionPlan;
   readGbpUsdRate?: () => Promise<number | null>;
+  buyGates?: readonly (() => string | null)[];
+  orderFlow?: OrderFlowMonitor;
 }
 
 const LOOP_STORES = ['orders.sqlite', 'risk.sqlite', 'lots.sqlite', 'market.sqlite', 'loop.sqlite', 'planner.sqlite', 'jev.sqlite'] as const;
@@ -146,6 +150,8 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
   const clock = options.clock ?? systemClock;
   const now = () => new Date(clock.now());
   const session = createPaperSession(options.account);
+  for (const gate of options.buyGates ?? []) session.addBuyGate(gate);
+  if (options.orderFlow) session.addBuyGate(options.orderFlow.buyRefusal);
   const riskConfig = options.riskConfig ?? loadRiskConfig(DEFAULT_CONFIG_PATH);
   const plannerConfig = options.plannerConfig ?? loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   mkdirSync(dataDir, { recursive: true });
@@ -176,7 +182,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
 
     const ledger = asLotLedger(lots);
     const broker = createIbkrLoopBroker({
-      gateway: options.gateway,
+      gateway: options.orderFlow ? watchOrderFlow(options.gateway, options.orderFlow) : options.gateway,
       session,
       ledger,
       clientId,
@@ -217,6 +223,16 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       readGbpUsdRate: options.readGbpUsdRate,
     });
 
+    // What must finish before buys resume after a reconnect: this connection's executions are trusted and every
+    // unresolved intent is looked up, never resent.
+    async function reconfirm(): Promise<void> {
+      const token = session.begin();
+      await broker.reconcileNow();
+      session.assertCurrent(token);
+      await journal.reconcile(pinToConnection(session, broker, token), () => session.assertCurrent(token));
+      session.assertCurrent(token);
+    }
+
     const close = async () => {
       await service.stop();
       while (opened.length > 0) opened.pop()!.close();
@@ -235,6 +251,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       loopStore,
       plannerStore,
       jevStore,
+      reconfirm,
       close,
     });
   } catch (error) {

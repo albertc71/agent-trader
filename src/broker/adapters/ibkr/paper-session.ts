@@ -16,6 +16,18 @@ export function createPaperSession(expectedAccount: string) {
   // epoch it began in and is refused after any await that crossed an epoch, so work begun on one
   // connection never finishes on another.
   let epoch = 0;
+  // Each gate answers a refusal reason or null. Gates only ever hold a buy back; a close never asks them.
+  const buyGates: (() => string | null)[] = [];
+  const buyRefusal = (): string | null => {
+    if (!confirmed) return 'IBKR paper account identity is not confirmed on this connection';
+    for (const gate of buyGates) {
+      let reason: string | null;
+      // A gate that cannot answer holds the buy: a failure never lets one through.
+      try { reason = gate(); } catch { reason = 'IBKR buy gate could not be read'; }
+      if (reason !== null) return reason;
+    }
+    return null;
+  };
   return Object.freeze({
     account: expectedAccount,
     onManagedAccounts(accountsList: string): void {
@@ -25,6 +37,12 @@ export function createPaperSession(expectedAccount: string) {
     },
     onDisconnect(): void { confirmed = false; epoch += 1; },
     isConfirmed: () => confirmed,
+    addBuyGate(gate: () => string | null): void { buyGates.push(gate); },
+    buyRefusal,
+    assertBuyAllowed(): void {
+      const reason = buyRefusal();
+      if (reason !== null) throw new NotSentError(reason);
+    },
     assertConfirmed(): void {
       if (!confirmed) throw new NotSentError('IBKR paper account identity is not confirmed on this connection');
     },
@@ -40,3 +58,14 @@ export function createPaperSession(expectedAccount: string) {
 }
 
 export type PaperSession = ReturnType<typeof createPaperSession>;
+
+// A copy of a broker whose every call starts and ends only while the connection the token names stands, so a
+// journal round that straddles a reconnect changes nothing.
+export function pinToConnection<T extends object>(session: PaperSession, broker: T, token: number): T {
+  return Object.fromEntries(Object.entries(broker).map(([name, member]) => [name, typeof member !== 'function' ? member : async (...args: unknown[]) => {
+    if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
+    const result = await (member as (...inner: unknown[]) => unknown)(...args);
+    if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
+    return result;
+  }])) as T;
+}
