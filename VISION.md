@@ -1,9 +1,25 @@
 # Vision
 
-`agent-trader` exists so that one operator can let AI analysts plan a day's trades on their own eToro account without an order leaving the computer unless code has checked it.
-It serves that operator, who runs it on a Windows or Linux computer against a Demo account or a capped Real account.
-It turns a plan, live quotes and news into an order that the code approves, or into a recorded refusal.
-It owns exactly one thing: the path from a proposed order to eToro, and the checks it must pass first.
+`agent-trader` exists so that one operator can let a trading loop act on their own broker accounts without an order leaving the computer unless code has checked it, and without a live order coming from anything the operator has not signed or approved.
+It serves that operator, who runs it on a Windows or Linux computer against a Demo account, a capped Real account, or a live Interactive Brokers UK or Saxo UK account.
+Unattended means the operator is not watching each order; it does not mean the operator is absent from starting the run.
+It turns a signed strategy or an approved plan, live quotes and news into an order that the code approves, or into a recorded refusal.
+It owns exactly one thing: the path from a proposed order to a broker, and the checks it must pass first.
+
+## Live brokers and the multi-broker rule
+
+- Interactive Brokers UK and Saxo UK are the live brokers for unattended trading.
+- eToro's Demo engine and its Real pilot are kept beside them.
+- Webull UK is not a live broker, because its terms require each order to be checked by the user before it executes.
+- Each broker runs as its own engine, with its own account, journal, caps, config file and key store entry. An order, position or journal entry never moves from one broker to another.
+- A broker joins only through a change to this vision that names it and records its terms for an unattended retail program on the operator's own account.
+
+## Live orders come only from what the operator signed or approved
+
+- A live order is sent only when it comes from a strategy the operator has signed, or from a Codex session plan the operator approved for that session.
+- No model output places a live order without the operator's review or signature. Anthropic's and OpenAI's usage terms do not allow a model's output to buy or sell securities without a person reviewing it.
+- Inside a signed strategy or an approved plan, code decides each order: the plan must permit it, the chart condition must hold in code, and the risk checks run in their fixed order.
+- A broker session that lapses pauses new buys until the operator signs in again. A close is never paused by it.
 
 ## Money moves only through code that can refuse it
 
@@ -19,7 +35,7 @@ It owns exactly one thing: the path from a proposed order to eToro, and the chec
 ## Real money is opt-in, capped and held until armed
 
 - The Demo account is the default, and an engine trades only the account it was started with.
-- A Real engine sends no order until it is started armed.
+- A Real engine, on eToro, Interactive Brokers UK or Saxo UK, sends no order until it is started armed.
 - Each of its first ten orders waits for the operator's approval, which the operator may waive after a clean week of Demo runs.
 - A waived approval still meets the same caps, and an approval covers only the decision that asked for it.
 - Its limits are set in its own config file, and a loader refuses any value looser than the Real caps.
@@ -32,17 +48,19 @@ It owns exactly one thing: the path from a proposed order to eToro, and the chec
 - A restart resumes from the journal, and unresolved intents are listed in the order they were saved.
 - A close or a buy that cannot be matched to its saved intent is held, never assumed.
 
-## Trading follows the exchange calendar and the broker's rules
+## Trading follows the exchange calendar and each broker's rules
 
 - Buys and closes happen only in each market's regular session, and the session is read again at the moment of the write.
 - Holidays, early closes and one-off closures come from the exchange's calendar, so a daily bar dated a closed day is not a session.
-- The churn brakes apply to Demo and Real alike, and keep the app inside the broker's ban on scalping: one order per stock an hour, no re-entry for four hours after a close, and no buys after three stop-loss exits in a day.
+- The churn brakes apply to Demo and Real alike, and keep the app inside each broker's ban on scalping: one order per stock an hour, no re-entry for four hours after a close, and no buys after three stop-loss exits in a day.
 - A change that relaxes the churn brakes on Demo is resisted.
 - A schedule that would decide a stock more often than those brakes allow is refused when it is saved.
 
-## Keys and licensed data stay where the operator put them
+## Keys, sign-ins and data stay where the operator put them
 
-- Broker keys are read from the system's key store (Windows Credential Manager, or the Secret Service keyring on Linux), and an environment variable never replaces a stored eToro key.
+- Broker keys are read from the system's key store (Windows Credential Manager, or the Secret Service keyring on Linux), and an environment variable never replaces a stored key.
+- Each broker sign-in is the operator's own. The operator signs in personally, and the program never automates the sign-in, its password or its two-factor step.
+- Broker market data never reaches a model.
 - Licensed market data is not sent to a model until written, dataset-specific clearance is recorded for that deployment.
 - A read-only probe sends no order.
 - The ops monitor can only switch HALT or FLATTEN on, and it may clear a HALT it set itself once its readings have been clean for thirty minutes; it never clears a HALT an operator set.
@@ -62,9 +80,9 @@ It owns exactly one thing: the path from a proposed order to eToro, and the chec
 - It is not a multi-user product: one data folder runs one engine at a time.
 - It is not self-updating or code-signed, and each release is built by hand.
 - It is not a place to test other people's ideas; the lab tests only the templates the repository holds.
-- It is not a simulated broker for people without an eToro account.
-- It is not a multi-broker product: eToro is the only broker until this vision changes.
-- It sends data only to the broker, the market and filing sources, and the model providers the operator configured.
+- It is not a simulated broker for people without a broker account.
+- It is multi-broker only under the multi-broker rule above.
+- It sends data only to the brokers, the market and filing sources, and the model providers the operator configured. Broker market data goes to no model.
 
-A change aligns when it adds a gate that can only block or shrink an order, makes an order easier to recover from the journal, narrows what leaves the computer, or makes the loop trade only signed lab results.
-A change should be resisted when it lets a model approve an order, lets an order of unknown outcome be sent again, turns a Real engine on without arming, lets a waived approval exceed the Real caps, runs the loop when the operator did not start it, relaxes the churn brakes on Demo, or adds a second broker.
+A change aligns when it adds a gate that can only block or shrink an order, makes an order easier to recover from the journal, narrows what leaves the computer, or makes the loop trade only signed lab results and signed or approved live strategies.
+A change should be resisted when it lets a model approve or place a live order without the operator's review or signature, lets a live order come from an unsigned strategy or an unapproved plan, automates a broker sign-in, sends broker market data to a model, lets an order of unknown outcome be sent again, turns a Real engine on without arming, lets a waived approval exceed the Real caps, runs the loop when the operator did not start it, relaxes the churn brakes on Demo, adds a broker outside the multi-broker rule, or makes Webull UK a live broker.
