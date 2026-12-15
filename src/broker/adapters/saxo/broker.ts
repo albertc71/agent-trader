@@ -404,8 +404,8 @@ export function createSaxoBroker({
         instrument: uic !== null ? saxoKey(uic) : null,
         units: typeof base.Amount === 'number' && Number.isFinite(base.Amount) ? base.Amount : null,
         openRate: positiveNumber(base.OpenPrice) ? base.OpenPrice : null,
-        stopLossRate: positiveNumber(stopOrder?.OrderPrice) ? stopOrder!.OrderPrice : positiveNumber(view?.StopLossPrice) ? view!.StopLossPrice : null,
-        takeProfitRate: positiveNumber(limitOrder?.OrderPrice) ? limitOrder!.OrderPrice : positiveNumber(view?.TakeProfitPrice) ? view!.TakeProfitPrice : null,
+        stopLossRate: positiveNumber(stopOrder?.Price ?? stopOrder?.OrderPrice) ? (stopOrder!.Price ?? stopOrder!.OrderPrice) : positiveNumber(view?.StopLossPrice) ? view!.StopLossPrice : null,
+        takeProfitRate: positiveNumber(limitOrder?.Price ?? limitOrder?.OrderPrice) ? (limitOrder!.Price ?? limitOrder!.OrderPrice) : positiveNumber(view?.TakeProfitPrice) ? view!.TakeProfitPrice : null,
       });
     }
 
@@ -1025,10 +1025,10 @@ export function createSaxoBroker({
       const uic = parseSaxoIntId(ord?.Uic);
       const amount = parseSaxoIntId(ord?.Amount);
       const buySell = typeof ord?.BuySell === 'string' && ord.BuySell ? ord.BuySell : null;
-      const orderType = typeof ord?.OrderType === 'string' && ord.OrderType
-        ? ord.OrderType
-        : typeof ord?.OpenOrderType === 'string' && ord.OpenOrderType ? ord.OpenOrderType : null;
-      const duration = record(ord?.OrderDuration);
+      const orderType = typeof ord?.OpenOrderType === 'string' && ord.OpenOrderType
+        ? ord.OpenOrderType
+        : typeof ord?.OrderType === 'string' && ord.OrderType ? ord.OrderType : null;
+      const duration = record(ord?.Duration ?? ord?.OrderDuration);
       if (orderId === null || uic === null || amount === null || !buySell || !orderType || !duration || typeof duration.DurationType !== 'string') {
         throw new NotSentError(`No complete working Saxo ${kindLabel} order for position ${posId}`);
       }

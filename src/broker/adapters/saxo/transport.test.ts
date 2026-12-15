@@ -118,16 +118,45 @@ test('Spec transport: honours X-RateLimit-Session/SessionOrders/AppDay remaining
   const { request, sent } = scriptedRequest((entry): Answer => {
     if (entry.method === 'GET' && entry.url.pathname.endsWith('/ref/v1/instruments')) {
       return ++getCount === 1
-        ? { status: 429, headers: { 'retry-after': '4' }, body: '{}' }
-        : { status: 200, headers: { 'x-ratelimit-session-remaining': '0', 'x-ratelimit-session-reset': '10' }, body: '{"Data":[]}' };
+        ? {
+            status: 429,
+            headers: {
+              'x-ratelimit-session-remaining': '0',
+              'x-ratelimit-session-reset': '4',
+              'x-ratelimit-appday-remaining': '9999997',
+              'x-ratelimit-appday-reset': '82119',
+            },
+            body: '{}',
+          }
+        : {
+            status: 200,
+            headers: {
+              'x-ratelimit-session-remaining': '0',
+              'x-ratelimit-session-reset': '10',
+              'x-ratelimit-appday-remaining': '9999996',
+              'x-ratelimit-appday-reset': '82115',
+            },
+            body: '{"Data":[]}',
+          };
     }
     if (entry.method === 'GET' && entry.url.pathname.endsWith('/ref/v1/instruments/details/211/Stock')) {
       return { status: 200, headers: { 'x-ratelimit-appday-remaining': '0', 'x-ratelimit-appday-reset': '5' }, body: '{"Uic":211}' };
     }
     if (entry.method === 'POST') {
       return ++postCount === 1
-        ? { status: 429, headers: { 'retry-after': '3', 'x-ratelimit-sessionorders-remaining': '0', 'x-ratelimit-sessionorders-reset': '3' }, body: '{}' }
-        : { status: 201, headers: { 'x-ratelimit-sessionorders-remaining': '0', 'x-ratelimit-sessionorders-reset': '2' }, body: '{"OrderId":"2"}' };
+        ? {
+            status: 429,
+            headers: {
+              'x-ratelimit-sessionorders-remaining': '0',
+              'x-ratelimit-sessionorders-reset': '3',
+              'x-ratelimit-session-remaining': '50',
+              'x-ratelimit-session-reset': '60',
+              'x-ratelimit-appday-remaining': '9999998',
+              'x-ratelimit-appday-reset': '82119',
+            },
+            body: '{}',
+          }
+        : { status: 201, headers: { 'x-ratelimit-sessionorders-remaining': '0', 'x-ratelimit-sessionorders-reset': '1' }, body: '{"OrderId":"2"}' };
     }
     return { status: 200, body: '{"Data":[]}' };
   });
@@ -137,7 +166,11 @@ test('Spec transport: honours X-RateLimit-Session/SessionOrders/AppDay remaining
   const firstGet = send({ ...saxoRoutes.searchInstruments('AAPL'), credentials: creds }).finally(() => { firstDone = true; });
   while (!firstDone && clock.sleeping === 0) await tick();
   assert.equal(sent.length, 1);
-  clock.advance(4_000);
+  // Waits 4 s for Session-Reset, NOT 82,119 s for AppDay-Reset since AppDay-Remaining > 0.
+  clock.advance(3_999);
+  await tick(); await tick();
+  assert.equal(sent.length, 1);
+  clock.advance(1);
   await firstGet;
   assert.equal(sent.length, 2);
 
@@ -152,28 +185,38 @@ test('Spec transport: honours X-RateLimit-Session/SessionOrders/AppDay remaining
   await nextRef;
   assert.equal(sent.length, 3);
 
-  // AppDay=0 paused all groups for 5 s
+  // AppDay=0 pauses all groups for 5 s
   const afterAppDay = send({ ...saxoRoutes.positionsMe('acct-1'), credentials: creds });
   await tick(); await tick();
   assert.equal(sent.length, 3);
-  clock.advance(5_000);
+  clock.advance(4_999);
+  await tick(); await tick();
+  assert.equal(sent.length, 3);
+  clock.advance(1);
   await afterAppDay;
   assert.equal(sent.length, 4);
 
-  // Order write NEVER retries on 429, and X-RateLimit-SessionOrders-Reset=3 holds the next order write for 3 s
+  // Order write NEVER retries on 429; SessionOrders-Reset=3 holds next order write > 1s,
+  // while non-exhausted Session/AppDay on the same 429 never pause reads in the trade group.
   const writeErr = await send({ ...saxoRoutes.placeOrder(), credentials: creds, requestId, body: {} }).catch(e => e);
   assert.ok(writeErr instanceof BrokerStatusError);
   assert.equal(writeErr.status, 429);
   assert.equal(sent.filter(s => s.method === 'POST').length, 1);
 
+  await send({ ...saxoRoutes.infoPrices([211]), credentials: creds });
+  assert.equal(sent.filter(s => s.url.pathname.endsWith('/trade/v1/infoprices/list')).length, 1);
+
   const heldOrder = send({ ...saxoRoutes.placeOrder(), credentials: creds, requestId, body: {} });
   await tick(); await tick();
   assert.equal(sent.filter(s => s.method === 'POST').length, 1);
-  clock.advance(3_000);
+  clock.advance(2_999);
+  await tick(); await tick();
+  assert.equal(sent.filter(s => s.method === 'POST').length, 1);
+  clock.advance(1);
   await heldOrder;
   assert.equal(sent.filter(s => s.method === 'POST').length, 2);
 
-  // GET never retries more than once even if 429 persists
+  // GET honours Retry-After and never retries more than once even if 429 persists
   let always429 = 0;
   const { request: r2 } = scriptedRequest(() => { always429++; return { status: 429, headers: { 'retry-after': '1' } }; });
   const send2 = createSaxoTransport({ request: r2, standInOrigin: 'http://127.0.0.1:1', clock, environment: 'sim' });

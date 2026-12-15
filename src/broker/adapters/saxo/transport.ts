@@ -229,16 +229,24 @@ export function createSaxoTransport({
     if (statusCode === 429) {
       const hasRetryAfter = headers['retry-after'] !== undefined;
       const retryMs = hasRetryAfter ? retryAfterMs(headers['retry-after'], now) : null;
-      const effectiveGroupWait = retryMs ?? appDayReset ?? sessionReset ?? MINUTE_MS;
-      if (orderWrite && sessionOrdersReset !== null && !hasRetryAfter) {
-        limiter.pauseOrders(sessionOrdersReset);
-        if (sessionRem === 0 || sessionReset !== null) limiter.pauseGroup(group, sessionReset ?? MINUTE_MS);
-      } else {
-        limiter.pauseGroup(group, effectiveGroupWait);
-        if (orderWrite) limiter.pauseOrders(sessionOrdersReset ?? Math.min(effectiveGroupWait, retryMs ?? SECOND_MS));
+      const exhaustedAppDay = appDayRem === 0 ? appDayReset : null;
+      const exhaustedSession = sessionRem === 0 ? sessionReset : null;
+      const exhaustedOrder = orderWrite && sessionOrdersRem === 0 ? sessionOrdersReset : null;
+      // Pause a dimension only when that dimension's Remaining quota is 0 (or retry-after was sent).
+      const effectiveGroupWait = retryMs ?? exhaustedAppDay ?? exhaustedSession;
+      if (effectiveGroupWait !== null && effectiveGroupWait > 0) {
+        if (exhaustedAppDay !== null && exhaustedAppDay >= effectiveGroupWait) limiter.pauseAll(exhaustedAppDay);
+        else limiter.pauseGroup(group, effectiveGroupWait);
+      } else if (!orderWrite && retryMs === null && exhaustedOrder === null && exhaustedSession === null && exhaustedAppDay === null) {
+        limiter.pauseGroup(group, MINUTE_MS);
       }
-      if (appDayRem === 0 && appDayReset !== null) limiter.pauseAll(appDayReset);
-      return retryMs ?? sessionOrdersReset ?? sessionReset ?? appDayReset ?? MINUTE_MS;
+      if (orderWrite) {
+        const orderWait = exhaustedOrder !== null && retryMs !== null
+          ? Math.max(exhaustedOrder, retryMs)
+          : exhaustedOrder ?? retryMs ?? (sessionOrdersRem === null ? sessionOrdersReset : null) ?? SECOND_MS;
+        limiter.pauseOrders(orderWait);
+      }
+      return retryMs ?? exhaustedOrder ?? exhaustedSession ?? exhaustedAppDay ?? MINUTE_MS;
     }
     return null;
   }

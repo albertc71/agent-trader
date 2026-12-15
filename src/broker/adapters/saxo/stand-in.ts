@@ -195,17 +195,17 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
         const limitOrder = nested.find(o => o.OrderType === 'Limit');
         const relatedOpenOrders = nested.map((child, idx) => ({
           OrderId: childIds[idx],
+          AccountKey: accountKey,
+          AssetType: 'Stock',
           OpenOrderType: child.OrderType,
-          OrderType: child.OrderType,
-          OrderPrice: child.OrderPrice,
+          Price: child.OrderPrice,
           Amount: child.Amount,
           Uic: uic,
           BuySell: child.BuySell,
           ManualOrder: child.ManualOrder,
-          OrderDuration: child.OrderDuration,
+          Duration: child.OrderDuration,
           ExternalReference: child.ExternalReference,
           RelatedPositionId: positionId,
-          ParentOrderId: orderId,
           Status: 'Working',
         }));
         for (const rel of relatedOpenOrders) state.openOrders.push(rel);
@@ -241,11 +241,13 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
         state.openOrders.push({
           OrderId: orderId,
           AccountKey: accountKey,
+          AssetType: 'Stock',
           Uic: uic,
           BuySell: 'Buy',
-          OrderType: body.OrderType,
+          OpenOrderType: body.OrderType,
           Amount: amount,
-          OrderPrice: price,
+          Price: price,
+          Duration: body.OrderDuration,
           Status: 'Working',
           ExternalReference: extRef,
         });
@@ -355,7 +357,7 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
       if (recorded.method === 'GET' && (path === '/port/v1/balances/me' || path === '/port/v1/balances')) {
         const holds = state.openOrders
           .filter(o => o.BuySell === 'Buy' && o.Status === 'Working')
-          .reduce((sum, o) => sum + (o.Amount * (o.OrderPrice ?? 0)), 0);
+          .reduce((sum, o) => sum + (o.Amount * (o.Price ?? o.OrderPrice ?? 0)), 0);
         sendJson(res, 200, {
           CashBalance: state.cashBalance,
           CashAvailableForTrading: Math.max(0, state.cashBalance - holds),
@@ -518,7 +520,7 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
         }
         const order = state.openOrders.find(o => o.OrderId === Number(reqBody.OrderId));
         if (!order) { sendJson(res, 404, { ErrorInfo: { ErrorCode: 'OrderNotFound' } }, true); return; }
-        order.OrderPrice = reqBody.OrderPrice;
+        order.Price = reqBody.OrderPrice;
         sendJson(res, 200, { OrderId: String(order.OrderId) }, true);
         return;
       }

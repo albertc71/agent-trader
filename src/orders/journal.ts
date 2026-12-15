@@ -217,7 +217,8 @@ function toIntent(row: Record<string, any>): Intent {
 }
 
 // Why an intent cannot be settled by lookup, or null when a lookup can still settle it. Only these
-// may be resolved by a person.
+// may be resolved by a person. For Saxo, an open without an order number is still looked up by
+// ExternalReference on reconcile and is left to a person here only while that lookup has not settled it.
 export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: 'ibkr-recorded' | 'saxo-sim'): string | null {
   if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) return 'unknown with no order number to look up';
   if (intent.kind === 'close' && intent.state === 'terminal-partial') {
@@ -630,10 +631,9 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     submit('edit', `position-stops:${positionId}`, { positionId, symbol, stopLossRate: stops.stopLossRate, takeProfitRate: stops.takeProfitRate },
       async (requestId, saved) => { await broker.editStops(saved.positionId, { stopLossRate: saved.stopLossRate, takeProfitRate: saved.takeProfitRate }, requestId); return {}; });
 
-  // Settles each unresolved intent by lookup. It never sends an order. An unknown open or close
-  // without an order number cannot be looked up, and a terminal-partial close is not looked up
-  // again (the lookup that reports it is the one that saves its fill, when the adapter returns one: the
-  // IBKR adapter's fill is saved before the state, eToro's returns none); both stay unresolved and keep
+  // Settles each unresolved intent by lookup. It never sends an order. For Saxo, an unknown open
+  // without an order number is looked up via lookupOpenByRequestId by its ExternalReference; other
+  // unknown opens/closes without an order number and terminal-partial closes stay unresolved and keep
   // their stock or position locked until a person checks them at the venue and releases them with
   // operatorResolve.
   async function reconcile(broker: Lookups, guard?: () => void): Promise<Intent[]> {
