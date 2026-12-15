@@ -12,6 +12,7 @@ export interface IbApiLike {
   reqManagedAccts(): unknown;
   reqAccountSummary(reqId: number, group: string, tags: string): unknown;
   cancelAccountSummary(reqId: number): unknown;
+  reqAccountUpdates(subscribe: boolean, acctCode: string): unknown;
   reqPositions(): unknown;
   cancelPositions(): unknown;
   reqAllOpenOrders(): unknown;
@@ -29,8 +30,8 @@ export interface IbApiLike {
 
 // Every event the wrapper listens to and every method it calls, so a check can hold the list against the
 // SDK's own surface and see when the two drift apart.
-export const LISTENED_EVENTS = Object.freeze(['nextValidId', 'managedAccounts', 'disconnected', 'orderStatus', 'commissionReport', 'accountSummary', 'accountSummaryEnd', 'position', 'positionEnd', 'openOrder', 'openOrderEnd', 'completedOrder', 'completedOrdersEnd', 'execDetails', 'execDetailsEnd', 'contractDetails', 'contractDetailsEnd', 'marketRule', 'tickPrice', 'tickString', 'tickSnapshotEnd', 'marketDataType', 'historicalData', 'error']);
-export const USED_METHODS = Object.freeze(['on', 'reqManagedAccts', 'reqAccountSummary', 'cancelAccountSummary', 'reqPositions', 'cancelPositions', 'reqAllOpenOrders', 'reqCompletedOrders', 'reqExecutions', 'reqContractDetails', 'reqMarketRule', 'reqMktData', 'cancelMktData', 'reqHistoricalData', 'cancelHistoricalData', 'placeOrder', 'cancelOrder']);
+export const LISTENED_EVENTS = Object.freeze(['nextValidId', 'managedAccounts', 'disconnected', 'orderStatus', 'commissionReport', 'accountSummary', 'accountSummaryEnd', 'updateAccountValue', 'accountDownloadEnd', 'position', 'positionEnd', 'openOrder', 'openOrderEnd', 'completedOrder', 'completedOrdersEnd', 'execDetails', 'execDetailsEnd', 'contractDetails', 'contractDetailsEnd', 'marketRule', 'tickPrice', 'tickSnapshotEnd', 'marketDataType', 'historicalData', 'error']);
+export const USED_METHODS = Object.freeze(['on', 'reqManagedAccts', 'reqAccountSummary', 'cancelAccountSummary', 'reqAccountUpdates', 'reqPositions', 'cancelPositions', 'reqAllOpenOrders', 'reqCompletedOrders', 'reqExecutions', 'reqContractDetails', 'reqMarketRule', 'reqMktData', 'cancelMktData', 'reqHistoricalData', 'cancelHistoricalData', 'placeOrder', 'cancelOrder']);
 
 // Gateway's paper ports: IB Gateway 4002, Trader Workstation 7497. The live ports (4001, 7496) and any
 // other host are refused before an endpoint reaches the SDK.
@@ -188,6 +189,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     if (typeof row.contract.secType === 'string' && row.contract.secType) out.secType = row.contract.secType;
     if (typeof row.contract.primaryExch === 'string' && row.contract.primaryExch && row.contract.primaryExch !== out.exchange) out.primaryExch = row.contract.primaryExch;
     if (typeof row.longName === 'string' && row.longName) out.longName = row.longName;
+    if (typeof row.priceMagnifier === 'number' && Number.isFinite(row.priceMagnifier) && row.priceMagnifier > 0) out.priceMagnifier = row.priceMagnifier;
     if (typeof row.orderTypes === 'string' && row.orderTypes) out.orderTypes = row.orderTypes;
     if (typeof row.minSize === 'number' && Number.isFinite(row.minSize)) out.minSize = row.minSize;
     if (typeof row.sizeIncrement === 'number' && Number.isFinite(row.sizeIncrement)) out.sizeIncrement = row.sizeIncrement;
@@ -262,6 +264,20 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
         }, [], [id]);
         return rows.filter(row => row.account === mine).map(({ tag, value, currency }) => ({ tag, value, currency }));
       } finally { if (asked === epoch) api.cancelAccountSummary(id); }
+    },
+    async accountValues() {
+      const mine = account();
+      const asked = epoch;
+      return serial('accountUpdates', async () => {
+        try {
+          return await gather<IbAccountRow>(() => api.reqAccountUpdates(true, mine), (event, args, sink) => {
+            if (event === 'updateAccountValue' && String(args[3]) === mine) {
+              sink.push({ tag: String(args[0]), value: String(args[1]), currency: String(args[2]) });
+            }
+            return event === 'accountDownloadEnd' && String(args[0]) === mine;
+          });
+        } finally { if (asked === epoch) api.reqAccountUpdates(false, mine); }
+      });
     },
     async positions() {
       const mine = account();
@@ -350,10 +366,14 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     async quote(conId): Promise<IbQuote> {
       account();
       const asked = epoch;
+      const rows = await details({ conId });
+      if (rows.length !== 1) throw new Error('IBKR gave no single contract for the quote');
+      if (asked !== epoch) throw new NotSentError('IBKR connection changed during the request');
+      const mktContract = apiContract(contractOf(rows[0]));
       const id = ++reqId;
       const quote: IbQuote = { conId, ask: null, bid: null, last: null, marketDataType: null, tickType: null, sourceTimeMs: null };
       try {
-        await gather<never>(() => api.reqMktData(id, { conId, exchange: 'SMART' }, '', true, false), (event, args) => {
+        await gather<never>(() => api.reqMktData(id, mktContract, '', true, false), (event, args) => {
           if (event === 'tickPrice' && args[0] === id) {
             const price = Number(args[2]);
             if (args[1] === 2 || args[1] === 67) { quote.ask = price > 0 ? price : null; quote.tickType = Number(args[1]); }

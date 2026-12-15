@@ -14,6 +14,7 @@ export interface IbContract {
   secType?: string;
   primaryExch?: string;
   longName?: string;
+  priceMagnifier?: number;
   orderTypes?: string;
   minSize?: number | null;
   sizeIncrement?: number | null;
@@ -122,6 +123,7 @@ export interface IbGateway {
   nextOrderId(): Promise<number>;
   managedAccounts(): Promise<string>;
   accountSummary(tags: readonly string[]): Promise<IbAccountRow[]>;
+  accountValues(): Promise<IbAccountRow[]>;
   positions(): Promise<{ account: string; conId: number; pos: number; avgCost: number }[]>;
   // Orders of every API client on the account, so an order this app lost track of still shows.
   openOrderStatuses(): Promise<IbOrderStatus[]>;

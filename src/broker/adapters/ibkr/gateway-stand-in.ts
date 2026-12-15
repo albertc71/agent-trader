@@ -8,6 +8,8 @@ import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbHistoricalBar,
 // run has shown what IBKR accepts.
 const STAND_IN = Symbol('ibkr-gateway-stand-in');
 export const isGatewayStandIn = (gateway: unknown): boolean => typeof gateway === 'object' && gateway !== null && (gateway as Record<symbol, unknown>)[STAND_IN] === true;
+export const preserveStandIn = <T extends object>(source: unknown, target: T): T =>
+  isGatewayStandIn(source) ? Object.assign(target, { [STAND_IN]: true }) : target;
 
 // An offline Gateway for checks: it answers what a test scripts, records every call, and opens no socket.
 // What it cannot show is how a real Gateway orders, rejects or delays these answers.
@@ -18,6 +20,7 @@ export function createGatewayStandIn(script: {
   completed?: IbOrderStatus[];
   executions?: IbExecution[];
   summary?: IbAccountRow[];
+  accountValues?: IbAccountRow[];
   positions?: Awaited<ReturnType<IbGateway['positions']>>;
   // Marks by contract id, as a market-data snapshot would give them; a contract with none answers empty.
   quotes?: Record<number, IbQuote>;
@@ -63,6 +66,7 @@ export function createGatewayStandIn(script: {
     async nextOrderId() { const id = state.nextId; state.nextId += 3; return note('nextOrderId', id); },
     async managedAccounts() { return note('managedAccounts', ''); },
     async accountSummary() { return note('accountSummary', script.summary ?? []); },
+    async accountValues() { return note('accountValues', script.accountValues ?? []); },
     async positions() { return note('positions', [...(script.positions ?? [])]); },
     async openOrderStatuses() { return note('openOrderStatuses', state.statuses.map(item => ({ ...item }))); },
     async completedOrders() { return note('completedOrders', state.completed.map(item => ({ ...item }))); },

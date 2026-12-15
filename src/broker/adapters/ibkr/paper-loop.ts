@@ -28,9 +28,9 @@ import type { WatchedStock } from '../../../watchlist.ts';
 import type { Clock } from '../../budget.ts';
 import { systemClock } from '../../budget.ts';
 import type { IbGateway } from './gateway.ts';
-import { bindOwnOrders, reconcileOwn, validatedExecutions } from './own-orders.ts';
+import { reconcileGateway } from './own-orders.ts';
 import type { LotLedger } from './own-orders.ts';
-import { createIbkrPacing } from './pacing.ts';
+import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker } from './paper-broker.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
@@ -53,28 +53,12 @@ export type IbkrLoopBroker = PaperBroker & { reconcileNow(): Promise<void> };
 // Wraps createPaperIbkrBroker with execution reconciliation on reads and writes so service.ts drives IBKR
 // through BrokerAdapter without calling internal LotLedger reconciliation helpers itself.
 export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBroker {
-  const gateway = fenceWrites(options.gateway);
+  const gateway = paceGateway(fenceWrites(options.gateway), options.clock);
   const { session, ledger, clientId, baseCurrency, protection, clock } = options;
-  const pacing = createIbkrPacing(clock);
   const inner = createPaperIbkrBroker({ gateway, session, ledger, clientId, baseCurrency, protection, clock });
 
   async function reconcileNow(): Promise<void> {
-    const token = session.begin();
-    const paced = async <T>(call: () => Promise<T>): Promise<T> => {
-      session.assertCurrent(token);
-      return pacing.run(async () => {
-        session.assertCurrent(token);
-        const value = await call();
-        session.assertCurrent(token);
-        return value;
-      });
-    };
-    const open = await paced(() => gateway.openOrderStatuses());
-    const completed = await paced(() => gateway.completedOrders());
-    const executions = await paced(() => gateway.executions().then(validatedExecutions));
-    session.assertCurrent(token);
-    bindOwnOrders(ledger, [...open, ...completed], executions);
-    reconcileOwn(session.account, executions, ledger);
+    await reconcileGateway(gateway, session, ledger);
   }
 
   return Object.freeze({

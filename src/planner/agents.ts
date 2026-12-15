@@ -342,9 +342,6 @@ async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'u
 
 async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, market: 'uk' | 'us'): Promise<AgentCaller> {
   const { config } = options;
-  if (options.venue === 'ibkr' && !options.licensedFeed) {
-    throw new FeedClearanceError('IBKR data stays code-only without a licensed feed');
-  }
   if (options.licensedFeed && (mode === 'claude-cli' || options.sendApi)) {
     throw new FeedClearanceError('Licensed feed data cannot use this model route');
   }

@@ -25,6 +25,7 @@ function fakeApi(patch: Partial<IbApiLike> = {}, details: Record<string, unknown
       bus.emit('accountSummary', id, 'DU7654321', 'TotalCashValue', '1', 'USD');
       bus.emit('accountSummary', id, ACCOUNT, 'TotalCashValue', '99500.25', 'USD'); bus.emit('accountSummaryEnd', id); }); },
     cancelAccountSummary: () => { sent.push('cancelAccountSummary'); },
+    reqAccountUpdates: (sub, acct) => { sent.push(`reqAccountUpdates ${sub} ${acct}`); if (sub) later(() => { bus.emit('updateAccountValue', 'TradingType-S', 'STKNOPT', 'USD', ACCOUNT); bus.emit('accountDownloadEnd', ACCOUNT); }); },
     reqPositions: () => { sent.push('reqPositions'); later(() => { bus.emit('position', ACCOUNT, { conId: 265598 }, 4, 238.5); bus.emit('position', 'DU7654321', { conId: 1 }, 9, 1); bus.emit('positionEnd'); }); },
     cancelPositions: () => { sent.push('cancelPositions'); },
     reqAllOpenOrders: () => { sent.push('reqAllOpenOrders'); later(() => { bus.emit('openOrderEnd'); }); },
@@ -400,14 +401,15 @@ test('Approved offline paper plan: two different commission reports, or one unre
   assert.ok(Number.isNaN(await run([{ commission: undefined as unknown as number, currency: 'USD' }]) as number));
 });
 
-test('IBKR loop adapter (AGT-259): SDK wrapper parses contract search (.L/GBPUSD), level-1 last tick, openOrder prices, and historicalData sentinel', async () => {
+test('IBKR loop adapter (AGT-259): SDK wrapper parses contract search (.L/GBPUSD), accountValues, level-1 last tick + CASH routing, openOrder prices, and historicalData sentinel', async () => {
   let bus!: EventEmitter;
   const queries: Record<string, unknown>[] = [];
+  const mktContracts: Record<string, unknown>[] = [];
   const t = await ready({
     reqContractDetails: (id, query) => {
       queries.push(query);
       queueMicrotask(() => {
-        if (query.secType === 'CASH') {
+        if (query.secType === 'CASH' || query.conId === 12087792) {
           bus.emit('contractDetails', id, {
             contract: { conId: 12087792, symbol: 'GBP', secType: 'CASH', currency: 'USD', exchange: 'IDEALPRO' },
             longName: 'British pound',
@@ -419,6 +421,7 @@ test('IBKR loop adapter (AGT-259): SDK wrapper parses contract search (.L/GBPUSD
           bus.emit('contractDetails', id, {
             contract: { conId: 39341214, symbol: 'SHEL', secType: 'STK', currency: 'GBP', exchange: 'SMART', primaryExch: 'LSE' },
             longName: 'SHELL PLC',
+            priceMagnifier: 100,
             orderTypes: 'LMT,STP,MKT',
             minSize: 1,
             sizeIncrement: 1,
@@ -426,17 +429,28 @@ test('IBKR loop adapter (AGT-259): SDK wrapper parses contract search (.L/GBPUSD
             validExchanges: 'SMART,LSE',
             marketRuleIds: '26,26',
           });
+        } else {
+          bus.emit('contractDetails', id, {
+            contract: { conId: 265598, symbol: 'AAPL', secType: 'STK', currency: 'USD', exchange: 'SMART', primaryExch: 'NASDAQ' },
+            longName: 'Apple Inc',
+            orderTypes: 'LMT,STP,MKT',
+            validExchanges: 'SMART,NASDAQ',
+            marketRuleIds: '26,26',
+          });
         }
         bus.emit('contractDetailsEnd', id);
       });
     },
-    reqMktData: (id) => queueMicrotask(() => {
-      bus.emit('marketDataType', id, 1);
-      bus.emit('tickPrice', id, 1, 238.48, {});
-      bus.emit('tickPrice', id, 2, 238.50, {});
-      bus.emit('tickPrice', id, 4, 238.49, {});
-      bus.emit('tickSnapshotEnd', id);
-    }),
+    reqMktData: (id, mktContract) => {
+      mktContracts.push(mktContract);
+      queueMicrotask(() => {
+        bus.emit('marketDataType', id, 1);
+        bus.emit('tickPrice', id, 1, 238.48, {});
+        bus.emit('tickPrice', id, 2, 238.50, {});
+        bus.emit('tickPrice', id, 4, 238.49, {});
+        bus.emit('tickSnapshotEnd', id);
+      });
+    },
     reqAllOpenOrders: () => queueMicrotask(() => {
       bus.emit('orderStatus', 101, 'PreSubmitted', 0, 4, 0, 7101, 100, 0, 3, '', 0);
       bus.emit('openOrder', 101, { conId: 265598 }, { clientId: 3, account: ACCOUNT, action: 'SELL', permId: 7101, auxPrice: 233.74, lmtPrice: 1.7976931348623157e308 }, {});
@@ -458,9 +472,16 @@ test('IBKR loop adapter (AGT-259): SDK wrapper parses contract search (.L/GBPUSD
   assert.deepEqual(queries[1], { symbol: 'SHEL', secType: 'STK', currency: 'GBP', exchange: 'SMART', primaryExch: 'LSE' });
   assert.deepEqual(uk[0].ineligibilityReasons, ['No LSE permission']);
   assert.equal(uk[0].longName, 'SHELL PLC');
+  assert.equal(uk[0].priceMagnifier, 100);
+
+  const acctVals = await t.gateway.accountValues();
+  assert.deepEqual(acctVals, [{ tag: 'TradingType-S', value: 'STKNOPT', currency: 'USD' }]);
 
   const q = await t.gateway.quote(265598);
   assert.deepEqual({ ask: q.ask, bid: q.bid, last: q.last, marketDataType: q.marketDataType, tickType: q.tickType }, { ask: 238.5, bid: 238.48, last: 238.49, marketDataType: 1, tickType: 2 });
+  await t.gateway.quote(12087792);
+  assert.equal(mktContracts[1].exchange, 'IDEALPRO');
+  assert.equal(mktContracts[1].secType, 'CASH');
 
   const open = await t.gateway.openOrderStatuses();
   assert.equal(open[0].auxPrice, 233.74);

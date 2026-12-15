@@ -65,6 +65,7 @@ export function replayApi(script: ReplayScript): new (options: { host: string; p
     reqManagedAccts() { this.answer('reqManagedAccts'); }
     reqAccountSummary(reqId: number) { this.answer('reqAccountSummary', reqId); }
     cancelAccountSummary() {}
+    reqAccountUpdates() {}
     reqPositions() { this.answer('reqPositions'); }
     cancelPositions() {}
     reqAllOpenOrders() { this.answer('reqAllOpenOrders'); }

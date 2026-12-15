@@ -23,7 +23,11 @@ const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART'
 
 function engineIn(t: { after(fn: () => void): void }, script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified') {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-engine-'));
-  const standIn = createGatewayStandIn({ contracts: [AAPL], ...script });
+  const standIn = createGatewayStandIn({
+    contracts: [AAPL],
+    accountValues: [{ tag: 'TradingType-S', value: 'STKNOPT', currency: '' }],
+    ...script,
+  });
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, engine, ...standIn };
