@@ -6,7 +6,7 @@ The connection, backoff, restart, silent-port, wrong-account and link-loss behav
 ## The connection
 
 - The socket opens only on this computer (`127.0.0.1`, `localhost` or `::1`).
-- A paper engine uses the paper ports, 4002 (IB Gateway) and 7497 (Trader Workstation). The live ports, 4001 and 7496, are open only to a live engine that was started armed. The live engine itself is a later part, so the factory refuses live mode for now.
+- A paper engine uses the paper ports, 4002 (IB Gateway) and 7497 (Trader Workstation). The live ports, 4001 and 7496, are open only to a live engine that was started armed. The [live engine](ibkr-live-engine.md) runs only over the stand-in so far, so the factory refuses live mode for now.
 - Each attempt that fails is retried after 1 s, then 2 s, 4 s and so on up to 60 s.
 - Gateway restarts itself every day at the time you set in its configuration. The session notices the drop, keeps retrying, and carries on by itself when Gateway is back and names the account again.
 - Once the account is named, nothing is bought until the session has been **reconfirmed**: the engine reads this connection's executions and looks up every order whose outcome is unknown by the order number it was sent under, which is saved with the order before it is dispatched. An order that only IBKR's completed list shows settles only when the journal had already bound its permanent id; without that binding it stays held and is never sent again. An unknown order is looked up, never sent again, and a lookup that cannot be read keeps buys refused. A reconfirmation that fails drops the connection and starts again on a new one with backoff.

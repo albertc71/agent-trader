@@ -3,6 +3,7 @@ import { engineOrderSupport } from '../broker/adapter.ts';
 import type { BrokerAdapter, Eligibility, InstrumentKey, Portfolio } from '../broker/adapter.ts';
 import { systemClock } from '../broker/budget.ts';
 import type { Clock } from '../broker/budget.ts';
+import { NotSentError } from '../broker/errors.ts';
 import { isLicensedJevScreener } from '../jev/client.ts';
 import type { JevScreener } from '../jev/client.ts';
 import { DEFAULT_CHART_MAX_AGE_MS, placeEarlyExitThroughRiskEngine } from '../jev/store.ts';
@@ -60,6 +61,7 @@ import { attributedStrategy, canonical } from '../lab/registry.ts';
 import type { ApprovedEntry } from '../lab/registry.ts';
 import type { RealLimits } from '../real/config.ts';
 import { approvalSource, askedForDecision, boundApproval, createRealGuard } from '../real/guard.ts';
+import type { GuardVenue } from '../real/guard.ts';
 import type { Approval, CostRecord, RealStore } from '../real/store.ts';
 
 // The most daily bars eToro serves per read, so the most history a strategy's warm-up can use.
@@ -104,7 +106,7 @@ export interface TradingServiceOptions {
   // ordersArmed is whether this engine may write orders at all; unarmed, every buy and close is held.
   // etoroModelPermission is eToro's written permission to send its values to a model. Nothing records
   // one, so the runtime never sets it, and no signed strategy is screened or bought on a Real engine.
-  real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean; etoroModelPermission?: boolean } | null;
+  real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean; etoroModelPermission?: boolean; venue?: GuardVenue } | null;
   // The approved strategies that may trade this engine's account, read from the signed registry and the
   // ladder at each check and again at the order write, so a demotion below the account's trading stage
   // stops one at once. Without it, as in a recorded run or under the licensed feed's buy path, no
@@ -127,6 +129,8 @@ export function chartQuestion(planned: PlannedStock, signal?: Signal | null): st
 
 export interface RealDashboard {
   ordersArmed: boolean;
+  // The broker whose costs and rejections the Real panel names.
+  venueName: string;
   approvalsLeft: number;
   approvals: (Approval & { token: string | null })[];
   recentApprovals: Approval[];
@@ -328,9 +332,11 @@ export function createTradingService(options: TradingServiceOptions) {
     // Real writes are held, and a run of rejections stops the next one, at the write itself.
     writeHold: real ? () => realGuard!.heldReason() : undefined,
     buyHold: real ? () => realGuard!.lossHold() : undefined,
+    beforeLossRead: real ? () => markAtWrite() : undefined,
   });
 
-  const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed }) : null;
+  const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed, venue: real.venue }) : null;
+  const venueName = real?.venue?.name ?? 'eToro';
   // Approval tokens live only in this process and on the dashboard page; the store keeps their hashes.
   const approvalTokens = new Map<number, string>();
   const spendCap = createSpendCap({
@@ -489,14 +495,17 @@ export function createTradingService(options: TradingServiceOptions) {
       } catch { /* handled below via valuationComplete */ }
     }
 
+    const markMaxAgeMs = real?.venue?.markMaxAgeMs;
     const unpricedIds = portfolio.positions
       .map(p => broker.native(p.instrument))
-      .filter((id): id is number => id !== null && marketStore.latestRate(id, at) === null);
+      .filter((id): id is number => id !== null && (markMaxAgeMs !== undefined || marketStore.latestRate(id, at) === null));
     const fallbackPrices = new Map<number, number>();
     if (unpricedIds.length > 0) {
       try {
         const rates = await broker.rates(unpricedIds);
         for (const r of rates) {
+          const age = nowDate().getTime() - Date.parse(r.date ?? '');
+          if (markMaxAgeMs !== undefined && !(age >= 0 && age <= markMaxAgeMs)) continue;
           const p = r.lastExecution ?? (r.ask > 0 && r.bid > 0 ? (r.ask + r.bid) / 2 : null);
           if (typeof p === 'number' && Number.isFinite(p) && p > 0) fallbackPrices.set(r.instrumentId, p);
         }
@@ -512,7 +521,7 @@ export function createTradingService(options: TradingServiceOptions) {
       const isUk = symbol.toUpperCase().endsWith('.L');
       const isUs = stock?.market === 'US' || (!isUnknownSymbol && !symbol.includes('.'));
       const unitRate = isUnknownSymbol ? null : isUk ? usdPerQuoteUnitFor({ market: 'UK' }, gbpUsd) : isUs ? 1 : null;
-      const storedRate = nativeId ? marketStore.latestRate(nativeId, at) : null;
+      const storedRate = nativeId && markMaxAgeMs === undefined ? marketStore.latestRate(nativeId, at) : null;
       const currentPrice = storedRate
         ? observe(storedRate).price
         : (nativeId ? fallbackPrices.get(nativeId) ?? null : null);
@@ -610,7 +619,35 @@ export function createTradingService(options: TradingServiceOptions) {
     // A book that has lost all of its starting money is marked at one cent, a fall the drawdown halt
     // closes on; the risk engine refuses an equity of zero or below, which would stop the tick and
     // its forced closes with it.
-    return Math.max(1, real.limits.maxOpenCents + realized + open);
+    const equity = Math.max(1, real.limits.maxOpenCents + realized + open);
+    checkedValue = { positions, units: unitsOf, equityCents: equity };
+    return equity;
+  }
+
+  // The loss rules run on the book as valued at the check. A venue that reads the held lots' prices again for a
+  // write has them marked as a new reading first, so a fall since the check pauses or halts that buy. Only the
+  // same lots at the same sizes are a price move; any other difference needs a fresh check.
+  let checkedValue: { positions: HeldPosition[]; units: Map<number, number | null>; equityCents: number } | null = null;
+  function markAtWrite() {
+    const marks = real?.venue?.heldAtWrite?.();
+    if (!marks) return;
+    const byId = new Map(marks.map(mark => [mark.positionId, mark]));
+    const same = (position: HeldPosition) => {
+      const mark = byId.get(position.positionId);
+      return mark !== undefined && mark.instrument === position.instrument && Math.abs(mark.units - (checkedValue!.units.get(position.positionId) ?? NaN)) <= UNITS_TOLERANCE;
+    };
+    if (!checkedValue || !lastAccount || marks.length !== checkedValue.positions.length || byId.size !== marks.length || !checkedValue.positions.every(same)) {
+      throw new NotSentError('The lots held changed since the loss check; the buy needs a fresh check');
+    }
+    const { positions } = checkedValue;
+    const equityCents = Math.max(1, positions.reduce((sum, item) => sum + byId.get(item.positionId)!.valueCents - item.valueCents, checkedValue.equityCents));
+    const at = nowIso();
+    riskEngine.markEquity({ at, equityCents, cashCents: 0, heldOrders: [], positions });
+    // The dashboard shows the reading the rules just ran on, beside any pause or halt it caused.
+    lastAccount = { ...lastAccount, at, equityCents, positions: lastAccount.positions.map(item => {
+      const mark = byId.get(item.positionId);
+      return mark ? { ...item, currentPrice: mark.price, valueCents: mark.valueCents } : item;
+    }) };
   }
 
   function readyForPlan(market: 'uk' | 'us', catchUp: boolean, at: Date) {
@@ -991,7 +1028,7 @@ export function createTradingService(options: TradingServiceOptions) {
     try {
       const streak = realGuard!.streak();
       if (streak >= real.limits.rejectionsToHalt && !riskEngine.killSwitch().on) {
-        setKillSwitch(true, `${streak} orders rejected by eToro in a row`);
+        setKillSwitch(true, `${streak} orders rejected by ${venueName} in a row`);
       }
     } catch (error) {
       // A count that cannot be read cannot show the account is fine, so the switch goes on.
@@ -1058,6 +1095,7 @@ export function createTradingService(options: TradingServiceOptions) {
     const at = nowDate();
     return {
       ordersArmed: real.ordersArmed,
+      venueName,
       approvalsLeft: Math.max(0, real.limits.approvalsRequired - realGuard!.sentOrders()),
       approvals: real.store.pending(at).map(approval => ({ ...approval, token: approval.state === 'waiting' ? approvalTokens.get(approval.id) ?? null : null })),
       recentApprovals: real.store.recent(),
@@ -1333,7 +1371,7 @@ export function createTradingService(options: TradingServiceOptions) {
           const equity = bookEquityCents(account.positions, new Map(portfolio.positions.map(item => [item.positionId, item.units])));
           if (equity === null) {
             valuationComplete = false;
-            valuationGaps.push("the book's filled cost or a closed trade's result is not recorded, or eToro's positions and the journal's fills disagree");
+            valuationGaps.push(`the book's filled cost or a closed trade's result is not recorded, or ${venueName}'s positions and the journal's fills disagree`);
             lastAccount = lastValued;
           } else {
             account.equityCents = equity;

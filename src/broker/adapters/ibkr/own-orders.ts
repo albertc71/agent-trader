@@ -47,7 +47,7 @@ export function statusMatches(status: IbOrderStatus, intent: OwnIntent, boundPer
 // The rows that bear on one own order: every row with its client and order number, and every row carrying
 // the permanent id the journal bound to it. A same-number row of another client with another permanent id
 // bears on nothing here; a row that claims this order's identity but disagrees on any field is a conflict.
-function relatedRows(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent) {
+export function relatedRows(ledger: LotLedger, statuses: readonly IbOrderStatus[], intent: OwnIntent) {
   const bound = ledger.bindings().find(item => item.clientId === intent.clientId && item.orderId === intent.orderId);
   const own = statuses.filter(item => !item.completed && item.orderId === intent.orderId && item.clientId === intent.clientId);
   // Before the first binding the candidate permanent id is the one the order's own row names; another pair

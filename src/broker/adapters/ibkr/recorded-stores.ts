@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../../../sqlite.ts';
-import { claimOpenStore } from '../../../environment.ts';
+import { claimOpenStore, type IbkrOwner } from '../../../environment.ts';
 import { executionIdentity, projectRecordedLots, sameEconomics } from './execution-reconciliation.ts';
 import type { RecordedExecution, RecordedOrderBinding } from './execution-reconciliation.ts';
 import type { LotLedger } from './own-orders.ts';
@@ -37,16 +37,16 @@ export interface UnprotectedLot {
 const parse = <T>(row: { json: string }) => JSON.parse(row.json) as T;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-// The journal's lot ledger for the offline IBKR engine: order bindings, own order intents, the one sale
-// reserved per lot and the executions already trusted. Opening claims or accepts only an ibkr-recorded
+// The journal's lot ledger for the offline IBKR engines: order bindings, own order intents, the one sale
+// reserved per lot and the executions already trusted. Opening claims or accepts only its own engine's
 // stamp, in the same write that creates the tables.
-export function openRecordedJournal(path: string) {
+export function openRecordedJournal(path: string, owner: IbkrOwner = 'ibkr-recorded') {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
     try {
-      claimOpenStore(db, path, 'ibkr-recorded');
+      claimOpenStore(db, path, owner);
       db.exec(`CREATE TABLE IF NOT EXISTS recorded_lot_bindings (client_id INTEGER NOT NULL, order_id INTEGER NOT NULL, perm_id INTEGER NOT NULL UNIQUE, binding TEXT NOT NULL, PRIMARY KEY (client_id, order_id));
         CREATE TABLE IF NOT EXISTS recorded_trusted_executions (exec_id TEXT PRIMARY KEY, execution TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS recorded_order_intents (client_id INTEGER NOT NULL, order_id INTEGER NOT NULL, intent TEXT NOT NULL, PRIMARY KEY (client_id, order_id));

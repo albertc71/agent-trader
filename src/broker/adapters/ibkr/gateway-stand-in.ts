@@ -1,6 +1,6 @@
 import { NotSentError } from '../../errors.ts';
 import { executionIdentity, sameEconomics } from './execution-reconciliation.ts';
-import { toRecorded } from './own-orders.ts';
+import { toRecorded, validatedExecutions } from './own-orders.ts';
 import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbHistoricalBar, IbHistoricalRequest, IbOrder, IbOrderStatus, IbPriceIncrement, IbQuote, IbSide, IbWhatIf } from './gateway.ts';
 
 // Marks a Gateway that answers from a script and opens no socket. Only such a gateway may be given
@@ -65,9 +65,9 @@ export function createGatewayStandIn(script: {
   const gateway: IbGateway = {
     async nextOrderId() { const id = state.nextId; state.nextId += 3; return note('nextOrderId', id); },
     async managedAccounts() { return note('managedAccounts', ''); },
-    async accountSummary() { return note('accountSummary', script.summary ?? []); },
+    async accountSummary() { return note('accountSummary', (script.summary ?? []).map(row => ({ ...row }))); },
     async accountValues() { return note('accountValues', script.accountValues ?? []); },
-    async positions() { return note('positions', [...(script.positions ?? [])]); },
+    async positions() { return note('positions', (script.positions ?? []).map(row => ({ ...row }))); },
     async openOrderStatuses() { return note('openOrderStatuses', state.statuses.map(item => ({ ...item }))); },
     async completedOrders() { return note('completedOrders', state.completed.map(item => ({ ...item }))); },
     async executions() { return note('executions', state.executions.map(item => ({ ...item }))); },
@@ -93,6 +93,10 @@ export function createGatewayStandIn(script: {
       // different row under the same id, or a new one, is a refusal and never a replacement.
       if (expect && 'lot' in expect) {
         const stale = (why: string): never => { calls.push('place-refused'); throw new NotSentError(`The lot changed after the sale was sized: ${why}`); };
+        if (expect.holding) {
+          const rows = (script.positions ?? []).filter(item => item.account === expect.holding!.account && item.conId === expect.holding!.conId);
+          if (rows.length !== 1 || !(rows[0].pos >= expect.holding.units)) stale('the account no longer holds the shares');
+        }
         for (const order of expect.lot.orders) {
           const rows = namedRows(order);
           if (rows.length === 0 || rows.some(row => !isTheOrder(row, order) || row.filled !== order.filled)) stale('an order of the lot reports another identity or fill');
@@ -109,6 +113,29 @@ export function createGatewayStandIn(script: {
         }
         const left = expect.lot.executions.reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
         if (left !== expect.lot.units) stale('the lot holds other units');
+      }
+      if (expect && 'buy' in expect) {
+        const { account, cash, orders: checked, executions, holdings } = expect.buy;
+        const moving = (rows: readonly IbOrderStatus[]) => JSON.stringify(rows.filter(row => row.filled > 0 || (!row.completed && row.action !== 'SELL' && !ended.includes(row.status))));
+        // The same executions and no other, by the sale's own identity and economics; an exact repeat is one row.
+        const unchanged = () => {
+          const known = new Map(executions.map(item => [item.execId, item]));
+          let listed: ReturnType<typeof toRecorded>[];
+          try { listed = validatedExecutions(state.executions).map(toRecorded); } catch { return false; }
+          return listed.length === known.size && listed.every(seen => {
+            const item = known.get(seen.execId);
+            return item !== undefined && executionIdentity(item) === executionIdentity(seen) && sameEconomics(item, seen);
+          });
+        };
+        const moved = holdings.some(({ conId, pos }) => {
+          const rows = (script.positions ?? []).filter(item => item.account === account && item.conId === conId);
+          return rows.length > 1 || (rows[0]?.pos ?? 0) !== pos;
+        });
+        if (JSON.stringify((script.summary ?? []).filter(row => row.tag !== 'NetLiquidation')) !== JSON.stringify(cash) || moving([...state.statuses, ...state.completed]) !== moving(checked) ||
+            !unchanged() || moved) {
+          calls.push('place-refused');
+          throw new NotSentError('The account\'s cash, orders, fills or holdings changed after the buy was checked');
+        }
       }
       if (expect && 'editOrders' in expect) {
         for (const target of expect.editOrders) {

@@ -1,10 +1,11 @@
-// Runs the shared trading loop on top of IBKR's paper broker and recorded lot journal. Auto-reconciles
+// Runs the shared trading loop on top of IBKR's broker adapter and recorded lot journal. Auto-reconciles
 // Gateway executions on loop reads so the loop sees confirmed lots and protective fills without skipping
-// execution validation, and isolates IBKR stores in data-ibkr under the ibkr-recorded owner.
+// execution validation. The paper engine keeps its stores in data-ibkr under the ibkr-recorded owner; the
+// live engine (live-loop.ts) runs the same loop with its own session, stores and Real limits.
 
 import { mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { claimStores, storeOwner } from '../../../environment.ts';
+import { claimStores, storeOwner, type IbkrOwner } from '../../../environment.ts';
 import type { JevScreener } from '../../../jev/client.ts';
 import { openJevStore } from '../../../jev/store.ts';
 import { acquireEngineLock } from '../../../loop/engine-lock.ts';
@@ -32,6 +33,7 @@ import { reconcileGateway } from './own-orders.ts';
 import type { LotLedger } from './own-orders.ts';
 import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker } from './paper-broker.ts';
+import { NotSentError } from '../../errors.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
 import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
@@ -53,6 +55,9 @@ export interface IbkrLoopBrokerOptions {
   clock?: Clock;
   // Hears the lots recorded as having no working stop or target after every read and close that can change that record.
   onUnprotected?: (lots: UnprotectedLot[]) => void;
+  venueAccount?: 'paper' | 'real';
+  isa?: boolean;
+  quoteMaxAgeMs?: number;
 }
 
 export type IbkrLoopBroker = PaperBroker & { reconcileNow(): Promise<void> };
@@ -62,7 +67,7 @@ export type IbkrLoopBroker = PaperBroker & { reconcileNow(): Promise<void> };
 export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBroker {
   const gateway = paceGateway(fenceWrites(options.gateway), options.clock);
   const { session, ledger, clientId, baseCurrency, protection, clock } = options;
-  const inner = createPaperIbkrBroker({ gateway, session, ledger, clientId, baseCurrency, protection, clock });
+  const inner = createPaperIbkrBroker({ gateway, session, ledger, clientId, baseCurrency, protection, clock, venueAccount: options.venueAccount, isa: options.isa, quoteMaxAgeMs: options.quoteMaxAgeMs });
 
   async function reconcileNow(): Promise<void> {
     await reconcileGateway(gateway, session, ledger);
@@ -77,6 +82,10 @@ export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBr
       try { options.onUnprotected?.(inner.unprotected()); } catch {}
     }
   }
+  // Ahead of a write nothing has been sent yet, so a failed read is a refusal, never an unknown order.
+  const reconcileBeforeWrite = () => reconcileNow().catch((error: unknown) => {
+    throw error instanceof NotSentError ? error : new NotSentError(error instanceof Error ? error.message : 'IBKR could not be read');
+  });
 
   return Object.freeze({
     venue: inner.venue,
@@ -101,7 +110,7 @@ export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBr
       return inner.lookupOpen(expected);
     },
     close: (...args: Parameters<PaperBroker['close']>) => reported(async () => {
-      await reconcileNow();
+      await reconcileBeforeWrite();
       return inner.close(...args);
     }),
     async lookupClose(orderId: number) {
@@ -114,7 +123,7 @@ export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBr
     },
     cancel: inner.cancel,
     async editStops(...args: Parameters<PaperBroker['editStops']>) {
-      await reconcileNow();
+      await reconcileBeforeWrite();
       return inner.editStops(...args);
     },
     search: inner.search,
@@ -160,21 +169,38 @@ export interface IbkrPaperLoopOptions {
 
 const LOOP_STORES = ['orders.sqlite', 'risk.sqlite', 'lots.sqlite', 'market.sqlite', 'loop.sqlite', 'planner.sqlite', 'jev.sqlite'] as const;
 
+// What sets the paper and live engines apart over one shared loop.
+export interface IbkrLoopEngine {
+  owner: IbkrOwner;
+  session: PaperSession;
+  // Stores this engine keeps beside the loop's own, stamped with the same owner.
+  stores?: readonly string[];
+  // The broker the trading service sees, built over the loop broker. It opens any store of its own with keep.
+  serve?: (parts: { broker: IbkrLoopBroker; keep: <T extends { close(): void }>(item: T) => T; path: (name: string) => string }) => {
+    broker: IbkrLoopBroker;
+    real?: TradingServiceOptions['real'];
+  };
+  broker?: Pick<IbkrLoopBrokerOptions, 'venueAccount' | 'isa' | 'quoteMaxAgeMs'>;
+}
+
 export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
+  return createIbkrLoop(options, { owner: IBKR_PAPER_DEFAULTS.owner, session: createPaperSession(options.account) });
+}
+
+export function createIbkrLoop(options: IbkrPaperLoopOptions, engine: IbkrLoopEngine) {
   const { dataDir, clientId } = options;
+  const { owner, session } = engine;
   const baseCurrency = options.baseCurrency ?? 'USD';
-  if (baseCurrency !== 'USD') throw new Error('IBKR paper cash is read in US dollars only');
+  if (baseCurrency !== (engine.broker?.isa ? 'GBP' : 'USD')) throw new Error(engine.broker?.isa ? 'An IBKR ISA account holds pounds' : 'IBKR cash is read in US dollars only');
   const clock = options.clock ?? systemClock;
   const now = () => new Date(clock.now());
-  const session = createPaperSession(options.account);
   for (const gate of options.buyGates ?? []) session.addBuyGate(gate);
   const orderFlow = options.orderFlow ?? createOrderFlowMonitor();
   session.addBuyGate(orderFlow.buyRefusal);
   const riskConfig = options.riskConfig ?? loadRiskConfig(DEFAULT_CONFIG_PATH);
   const plannerConfig = options.plannerConfig ?? loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   mkdirSync(dataDir, { recursive: true });
-  const owner = IBKR_PAPER_DEFAULTS.owner;
-  const paths = LOOP_STORES.map(name => join(dataDir, name));
+  const paths = [...LOOP_STORES, ...(engine.stores ?? [])].map(name => join(dataDir, name));
   const lock = acquireEngineLock(dataDir);
   const opened: { close(): void }[] = [{ close: () => lock.release() }];
 
@@ -192,7 +218,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
     const [ordersPath, riskPath, lotsPath, marketPath, loopPath, plannerPath, jevPath] = paths;
     const journal = openJournal(ordersPath, now, { owner, recoverOwnBook: true }); opened.push(journal);
     const riskStore = openRiskStore(riskPath, owner); opened.push(riskStore);
-    const lots = openRecordedJournal(lotsPath); opened.push(lots);
+    const lots = openRecordedJournal(lotsPath, owner); opened.push(lots);
     orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(options.account, clientId), recordedFills(lots, options.account, clientId));
     const marketStore = openMarketStore(marketPath, owner); opened.push(marketStore);
     const loopStore = openLoopStore(loopPath, owner); opened.push(loopStore);
@@ -225,10 +251,14 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       protection: options.protection,
       clock,
       onUnprotected: alertUnprotected,
+      ...engine.broker,
     });
+    const served = engine.serve?.({ broker, keep: item => { opened.push(item); return item; }, path: name => join(dataDir, name) })
+      ?? { broker };
 
     const service = createTradingService({
-      broker,
+      broker: served.broker,
+      real: served.real,
       journal,
       riskStore,
       riskConfig,
@@ -263,9 +293,9 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
     // unresolved intent is looked up, never resent.
     async function reconfirm(): Promise<void> {
       const token = session.begin();
-      await broker.reconcileNow();
+      await served.broker.reconcileNow();
       session.assertCurrent(token);
-      await settleByLookup(session, journal, broker, token);
+      await settleByLookup(session, journal, served.broker, token);
     }
     const hold = options.supervisor ? holdSessionTo(session, options.supervisor, reconfirm) : null;
 
@@ -278,7 +308,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
     return Object.freeze({
       owner,
       service,
-      broker,
+      broker: served.broker,
       session,
       orderFlow,
       ledger,

@@ -372,9 +372,11 @@ export interface EngineOptions {
   // Why no buy may be written now, read again immediately before each buy's write after the saved
   // loss state; closes do not read it, so an exit is never held by it.
   buyHold?: () => string | null;
+  // Marks the account again just before a buy's write reads the loss state.
+  beforeLossRead?: () => void;
 }
 
-export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, inHours = () => true, real = null, sessionOpen, writeHold, buyHold }: EngineOptions) {
+export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, inHours = () => true, real = null, sessionOpen, writeHold, buyHold, beforeLossRead }: EngineOptions) {
   const hoursOpen = (symbol: unknown, at: Date) => typeof symbol === 'string' && inHours(symbol, at);
 
   // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
@@ -474,6 +476,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       sameDay(approved.day);
       const age = now().getTime() - approved.quoteAt;
       if (!(age < config.quoteMaxAgeSeconds * 1000)) throw new NotSentError(`Quote is ${Math.floor(age / 1000)} s old at the write`);
+      try { beforeLossRead?.(); } catch (error) { throw error instanceof NotSentError ? error : new NotSentError('The account could not be marked again; the buy needs a fresh check'); }
       let loss: LossState;
       try { loss = store.lossState(); } catch { throw new NotSentError('Saved loss state cannot be read'); }
       if (loss.halted) throw new NotSentError(`Halted after a ${config.drawdownHaltPct}% drawdown until restarted`);

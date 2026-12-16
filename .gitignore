@@ -1,6 +1,8 @@
 node_modules/
 data/
 data-real/
+data-ibkr/
+data-ibkr-real/
 *.sqlite
 *.sqlite-*
 .research-worktree

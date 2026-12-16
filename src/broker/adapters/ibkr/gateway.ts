@@ -47,11 +47,19 @@ export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitte
 // What the caller corroborated about the lot it sized a sale to: each order's full identity and fill count, and the
 // validated executions (full rows, trusted ones Gateway no longer lists included) behind the units.
 export interface IbPlaceExpectation {
+  // What the account must still report of the stock when the sale is dispatched: one holding of at least units.
+  holding?: { account: string; conId: number; units: number };
   lot: {
     orders: readonly { clientId: number; orderId: number; permId: number; filled: number; conId: number; account: string; action: IbSide }[];
     executions: readonly RecordedExecution[];
     units: number;
   };
+}
+// What the account reported when the live engine checked a buy: its cash rows, its order rows, its executions and
+// the shares of the stock bought and of each stock its book holds. A working buy, a fill, an execution or one of
+// those holdings that differs or contradicts itself at the dispatch refuses the buy.
+export interface IbBuyExpectation {
+  buy: { account: string; cash: readonly IbAccountRow[]; orders: readonly IbOrderStatus[]; executions: readonly RecordedExecution[]; holdings: readonly { conId: number; pos: number }[] };
 }
 export interface IbEditExpectation {
   editOrders: readonly { clientId: number; orderId: number; permId: number; conId: number; account: string; action: IbSide; totalQuantity: number }[];
@@ -139,7 +147,7 @@ export interface IbGateway {
   // Sends the orders in one placement; the last must carry transmit true. A sale of a lot names, in expect, the
   // orders of that lot and the units the caller sized it to, so the gateway refuses it at the moment of
   // dispatch if the lot has changed since the caller read it.
-  place(contract: IbContract, orders: readonly IbOrder[], expect?: IbPlaceExpectation | IbEditExpectation): Promise<void>;
+  place(contract: IbContract, orders: readonly IbOrder[], expect?: IbPlaceExpectation | IbBuyExpectation | IbEditExpectation): Promise<void>;
   whatIf(contract: IbContract, order: IbOrder): Promise<IbWhatIf>;
   // Gateway cancels only an order the named API client placed, so the client travels with the number.
   // The expectation is the identity the caller corroborated; the gateway refuses the cancel at dispatch if the

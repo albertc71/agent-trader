@@ -22,6 +22,7 @@
     "ibkr:offline": "node scripts/ibkr-offline.ts",
     "ibkr:sdk-read": "node scripts/ibkr-sdk-read.ts",
     "ibkr:paper": "node scripts/ibkr-paper.ts",
+    "ibkr:live": "node scripts/ibkr-live.ts",
     "probe:universe": "node scripts/universe-probe.ts",
     "risk": "node scripts/risk.ts",
     "orders": "node scripts/orders.ts",

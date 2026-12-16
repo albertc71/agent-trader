@@ -1,7 +1,7 @@
 import { candidates, historyIndex } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
-import { initializeLegacyStore } from '../environment.ts';
+import { initializeLegacyStore, isIbkrOwner, type IsolatedOwner } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, BrokerUnconfirmedError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
@@ -224,10 +224,10 @@ function toIntent(row: Record<string, any>): Intent {
 // Why an intent cannot be settled by lookup, or null when a lookup can still settle it. Only these
 // may be resolved by a person. For Saxo, an open without an order number is still looked up by
 // ExternalReference on reconcile and is left to a person here only while that lookup has not settled it.
-export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: 'ibkr-recorded' | 'saxo-sim'): string | null {
+export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: IsolatedOwner): string | null {
   if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) return 'unknown with no order number to look up';
   if (intent.kind === 'close' && intent.state === 'terminal-partial') {
-    if (owner === 'ibkr-recorded') return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person';
+    if (isIbkrOwner(owner)) return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person';
     if (owner === 'saxo-sim') return 'close ended part-filled; its fill is saved and Saxo is not asked again, so the unsold rest is left to a person';
     return 'close ended part-filled; eToro is not asked again';
   }
@@ -240,7 +240,7 @@ type OpenedFill = { price: number; units: number; conversion_rate: number; fees_
 // whose saved intents may be mid-send and must not be turned unknown. recoverOwnBook: a Real
 // engine's loss limits need the cost even while a position is held, and value closes recorded before
 // that cost arrived. Demo needs the opening units once closed to time the last part of the exit.
-export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: 'ibkr-recorded' | 'saxo-sim' } = {}) {
+export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: IsolatedOwner } = {}) {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
@@ -505,7 +505,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     const at = Date.parse(closedAt);
     // The IBKR engine's history lists only exits the app did not send, so no sale of its own can be counted twice,
     // and its protection can fill before the app's sale; only a time that cannot be read is refused.
-    if (options.owner === 'ibkr-recorded') return Number.isFinite(at);
+    if (isIbkrOwner(options.owner)) return Number.isFinite(at);
     const own = (ownCloseTimes.all(positionId) as { executed_at: string }[]).map(row => Date.parse(row.executed_at));
     return Number.isFinite(at) && own.every(time => Number.isFinite(time) && at > time);
   }
@@ -733,7 +733,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           } else if (result.state === 'filled') {
             // The IBKR adapter's close is settled by this one lookup, so its fill goes in first: a stop between the two
             // writes leaves the close unresolved and the next round saves the same fill again, which is ignored.
-            const savedFirst = options.owner === 'ibkr-recorded' && !!result.fill;
+            const savedFirst = isIbkrOwner(options.owner) && !!result.fill;
             if (savedFirst) writeFill(intent, result.positionId, result.fill!);
             write(intent.id, result.remainingUnits === 0 ? 'closed' : 'partial', { positionId: result.positionId, detail: null, lookup: true });
             if (result.fill && !savedFirst) writeFill(get(intent.id)!, result.positionId, result.fill);
