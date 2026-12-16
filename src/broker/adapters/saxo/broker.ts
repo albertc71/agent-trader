@@ -907,8 +907,8 @@ export function createSaxoBroker({
       if (orderId === null) throw unconfirmed('close accepted without an integer OrderId');
       return { orderId };
     } catch (error) {
-      if (protectionCancelled && error instanceof NotSentError) {
-        throw unconfirmed(`protection cancelled (${toCancel.join(', ')}) and Sell blocked (${error.message})`);
+      if (protectionCancelled && !(error instanceof BrokerUnconfirmedError)) {
+        throw unconfirmed(`protection cancelled (${toCancel.join(', ')}) and Sell refused (${error instanceof Error ? error.message : 'failed'})`);
       }
       throw error;
     }
@@ -1075,7 +1075,7 @@ export function createSaxoBroker({
       } catch (error) {
         // Once one PATCH was accepted the edit is half done, so a refusal of the next leg must not read as
         // "nothing sent": the journal settles it against the working orders instead.
-        if (i > 0 && error instanceof NotSentError) throw unconfirmed(`stop edit partly applied: ${error.message}`);
+        if (i > 0 && !(error instanceof BrokerUnconfirmedError)) throw unconfirmed(`stop edit partly applied: ${error instanceof Error ? error.message : 'failed'}`);
         throw error;
       }
     }
@@ -1134,14 +1134,16 @@ export function createSaxoBroker({
       const uic = item ? parseSaxoIntId(item.Uic) : null;
       const quote = item ? record(item.Quote) : null;
       const priceDetails = item ? record(item.PriceInfoDetails) : null;
-      if (!item || uic === null || !quote || !positiveNumber(quote.Ask) || !positiveNumber(quote.Bid)) continue;
+      if (!item || uic === null || !quote) continue;
 
-      // Reject delayed quotes on LIVE buys/quotes so delayed prices never enter live decisions.
+      // Reject delayed quotes on LIVE buys/quotes so delayed prices never enter live decisions. The
+      // delay is read before prices are checked, so a delayed quote without a usable bid or ask still reports.
       const delayed = quote.DelayedByMinutes ?? item.DelayedByMinutes;
       if (environment === 'live' && (typeof delayed !== 'number' || !Number.isFinite(delayed) || delayed > 0)) {
         onDelayedQuote?.(uic, typeof delayed === 'number' && Number.isFinite(delayed) ? delayed : null);
         continue;
       }
+      if (!positiveNumber(quote.Ask) || !positiveNumber(quote.Bid)) continue;
 
       const rawTime = item.LastUpdated ?? quote.PriceTime ?? quote.Time;
       const date = rawTime === undefined || rawTime === null ? null : typeof rawTime === 'string' ? rawTime : '';

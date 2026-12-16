@@ -142,7 +142,8 @@ export function createSaxoSession(options: SaxoSessionOptions) {
 
   // Adopts another writer's newer record (the sign-in command, another engine) instead of acting on a stale copy.
   function syncFromStore(): boolean {
-    const stored = readSaxoSession(Entry, environment);
+    let stored: SaxoStoredSession | null;
+    try { stored = readSaxoSession(Entry, environment); } catch { return false; }
     if ((stored?.revision ?? 0) === (rec?.revision ?? 0)) return false;
     load(stored);
     scheduleRefresh();
@@ -174,7 +175,7 @@ export function createSaxoSession(options: SaxoSessionOptions) {
   function raisePause(reason: SaxoPauseReason) {
     if (pause) {
       // A later, stricter denial replaces a milder pause, and any denial during a re-sign-in voids it:
-      // the alert is not repeated, but the stop and the fresh sign-in requirement stay.
+      // an upgrade raises the alert again, a repeat does not, and the stop and the fresh sign-in requirement stay.
       const upgrade = stopsTraffic(reason) && !stopsTraffic(pause.reason);
       if (!upgrade && !rec?.signInPending) return;
       if (upgrade) pause = { reason, at: clock.now() };
@@ -367,6 +368,10 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     if (pause && stopsTraffic(pause.reason) && !(readOnly && inRecovery())) {
       throw new NotSentError(`Saxo traffic stopped (${pause.reason}); sign in again`);
     }
+    if (clock.now() >= rec.refreshExpiresAt) {
+      raisePause('refresh-expired');
+      throw new NotSentError('Saxo refresh token expired');
+    }
     if (clock.now() >= rec.accessExpiresAt) throw new NotSentError('Saxo access token expired');
     if (readOnly) return;
     if (status() !== 'active') throw new NotSentError('Saxo order writes are refused until the session is signed in and confirmed');
@@ -380,8 +385,9 @@ export function createSaxoSession(options: SaxoSessionOptions) {
   // then, and any denial pauses the session.
   function guardSend(send: SaxoSend): SaxoSend {
     return async (input: SaxoSendInput) => {
+      assertDispatchable(input);
+      // The caller's own beforeWrite runs once, at dispatch, after any rate-limit wait.
       const gate = () => { assertDispatchable(input); input.beforeWrite?.(); };
-      gate();
       try {
         return await send({ ...input, beforeWrite: gate });
       } catch (error) {
@@ -465,6 +471,9 @@ export function createSaxoSession(options: SaxoSessionOptions) {
   }
 
   async function confirm(): Promise<Confirmation> {
+    syncFromStore();
+    // A grant that was being spent is never confirmed; only a new sign-in replaces it.
+    if (rec?.rotating) return { ok: false, reason: 'a refresh was interrupted; sign in again' };
     const started = generation;
     const account = await verifyAccount();
     if (!account.ok) return account;
@@ -491,7 +500,7 @@ export function createSaxoSession(options: SaxoSessionOptions) {
 
   // Timer entry: pause when the refresh token has run out, refresh once the proactive point has passed.
   async function maintain(): Promise<void> {
-    syncFromStore();
+    try { syncFromStore(); } catch { /* the in-memory record stands */ }
     weeklyNotice();
     if (!rec || pause) return;
     if (clock.now() >= rec.refreshExpiresAt) { raisePause('refresh-expired'); return; }

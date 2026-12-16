@@ -213,9 +213,18 @@ function credentialValues(appKey: string | null, session: SaxoStoredSession | nu
   return [appKey, session?.accessToken, session?.refreshToken, session?.codeVerifier].filter((v): v is string => typeof v === 'string' && v !== '');
 }
 
+// A session entry that no longer parses still holds readable token fields; they count as the peer's values.
+function rawCredentialValues(Entry: EntryConstructor, environment: SaxoEnvironmentName): string[] {
+  try {
+    const parsed = JSON.parse(new Entry(SERVICE, SAXO_ENTRIES[environment].session).getPassword() ?? 'null');
+    if (!parsed || typeof parsed !== 'object') return [];
+    return ['accessToken', 'refreshToken', 'codeVerifier'].map(k => (parsed as Record<string, unknown>)[k]).filter((v): v is string => typeof v === 'string' && v !== '');
+  } catch { return []; }
+}
+
 function refuseOverlap(Entry: EntryConstructor, environment: SaxoEnvironmentName, candidate: { appKey?: string; session?: SaxoStoredSession }): void {
   const there = other(environment);
-  const theirs = new Set(credentialValues(readEntry(Entry, SAXO_ENTRIES[there].appKey), readSaxoSession(Entry, there)));
+  const theirs = new Set([...credentialValues(readEntry(Entry, SAXO_ENTRIES[there].appKey), readSaxoSession(Entry, there)), ...rawCredentialValues(Entry, there)]);
   const ours = credentialValues(
     candidate.appKey ?? readEntry(Entry, SAXO_ENTRIES[environment].appKey),
     candidate.session ?? readSaxoSession(Entry, environment),

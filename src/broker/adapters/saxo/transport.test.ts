@@ -257,7 +257,7 @@ test('Spec transport: 409, 408, 5xx, timeouts, and error PreTradeDisclaimers ext
   );
 });
 
-// Intent: AGT-265 session pause needs a 401 or an Akamai block to be recognised even when the body never
+// Intent: Saxo session pause needs a 401 or an Akamai block to be recognised even when the body never
 // arrives whole, and an ordinary Saxo permission error in JSON must not read as an edge block.
 test('Spec transport: a 401 or Akamai 403 is recognised from its headers when the body stalls or is too large, and a JSON 403 is not an edge block', async () => {
   const call = (answer: Answer, deadlineMs = 30) => {

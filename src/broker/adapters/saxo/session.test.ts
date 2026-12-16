@@ -1,4 +1,4 @@
-// Intent: AGT-265 part saxo-session. A PKCE sign-in against a local OAuth stand-in, exact expiry
+// Intent: Saxo session. A PKCE sign-in against a local OAuth stand-in, exact expiry
 // times from every token response, a single-flight proactive refresh with rotation, and a pause that
 // refuses every buy and close and never loops on the token endpoint.
 import test from 'node:test';
@@ -292,11 +292,23 @@ test('Pause: a key store that cannot keep the rotated tokens pauses instead of t
   const h = await harness(t, { failWrites: () => fail });
   await h.signInAndConfirm();
   h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  // The rotation marker is written before the grant is spent; the write that stores the new tokens fails.
+  let release!: () => void;
+  h.oauth.replyNext({ status: 201, body: { access_token: 'a2', refresh_token: 'r2', expires_in: 1200, refresh_token_expires_in: 2400 }, gate: new Promise<void>(resolve => { release = resolve; }) });
+  const reading = h.session.vault.read();
+  await until(() => h.refreshRequests().length === 1);
   fail = true;
-  await assert.rejects(h.session.vault.read(), /locked/);
+  release();
+  await assert.rejects(reading, /locked/);
+  assert.equal(h.refreshRequests().length, 1, 'the grant was spent once');
   assert.equal(h.session.pauseReason(), 'persist-failed');
   assert.equal(h.alerts.length, 1);
   await assertRefused(h);
+  fail = false;
+  const restarted = createSaxoSession({ environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
+  await restarted.maintain();
+  await restarted.vault.read().catch(() => undefined);
+  assert.equal(h.refreshRequests().length, 1, 'the spent grant is never sent again');
 });
 
 const DENIALS: [string, { status: number; body: unknown; headers?: Record<string, string> }, string][] = [
@@ -486,7 +498,7 @@ test('Alerts: the file notifier writes the desktop alert and clears it, and a fi
   assert.equal(existsSync(join(dir, 'live.json')), true);
 });
 
-// ---- Interleavings, restarts and recovery (review round 1) ----
+// ---- Interleavings, restarts and recovery ----
 
 test('Dropped connection: a token request that is cut off pauses with one attempt and is never retried', async t => {
   const h = await harness(t);
@@ -642,7 +654,7 @@ test('Recovery: after an auth loss the confirmation reads the journal through th
   assert.deepEqual(await h.session.confirm(), { ok: true });
   assert.ok(h.saxo.state.requests.length > seen, 'the journal was read with the new credentials');
   assert.equal(h.session.status(), 'active');
-  await assert.rejects(h.broker.portfolio().then(() => { throw new Error('read allowed after recovery was not needed'); }).catch(e => { if (e instanceof Error && /allowed/.test(e.message)) throw e; throw new NotSentError('ok'); }), NotSentError).catch(() => undefined);
+  assert.ok(await h.broker.portfolio(), 'reads work again with the confirmed credentials');
 });
 
 test('Denials: a stricter denial replaces a milder pause, and any denial during re-sign-in voids it', async t => {
@@ -838,4 +850,34 @@ test('Pause: a read after a milder pause, with the access token due, sends no to
   h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
   await h.session.vault.read();
   assert.equal(h.refreshRequests().length, 0);
+});
+
+test('Dispatch: the caller\'s beforeWrite runs once per dispatch, and a GET after the refresh token expired pauses', async t => {
+  const h = await harness(t, { expiresIn: 1200, refreshExpiresIn: 600 });
+  await h.signInAndConfirm();
+  let calls = 0;
+  await h.session.guardSend(h.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: await h.session.vault.read(), beforeWrite: () => { calls++; } });
+  assert.equal(calls, 1);
+  h.clock.advance(601_000);
+  await assert.rejects(h.session.guardSend(h.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: { accessToken: 'x' } }), NotSentError);
+  assert.equal(h.session.pauseReason(), 'refresh-expired');
+});
+
+test('Confirm: a record found mid-rotation is never confirmed, even with a fresh sign-in pending', async t => {
+  const h = await harness(t);
+  await h.session.signIn();
+  await h.drive();
+  const record = readSaxoSession(h.Entry, 'sim')!;
+  h.store.set('agent-trader/saxo-sim-session', JSON.stringify({ ...record, rotating: true, revision: record.revision + 1 }));
+  const result = await h.session.confirm();
+  assert.equal(result.ok, false);
+  assert.equal(h.session.status() === 'active', false);
+});
+
+test('Keys: a LIVE key is refused when the SIM session entry no longer parses but still holds a matching token', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  const record = readSaxoSession(h.Entry, 'sim')!;
+  h.store.set('agent-trader/saxo-sim-session', JSON.stringify({ accessToken: record.accessToken, broken: true }));
+  assert.throws(() => storeSaxoAppKey(h.Entry, 'live', record.accessToken), /equals a SIM one/);
 });

@@ -396,9 +396,9 @@ test('Spec saxo broker: pre-write failures throw NotSentError, while 409/408/5xx
   );
 });
 
-// Intent: AGT-265 session guard - a refusal of the second stop-edit PATCH after the first was accepted
+// Intent: Saxo session guard - a refusal of the second stop-edit PATCH after the first was accepted
 // leaves the edit half done, so the journal must be told the outcome is unconfirmed, not "not sent".
-test('Spec saxo broker: a refused second stop-edit PATCH after an accepted first is unconfirmed, not not-sent', async t => {
+for (const refusal of ['not-sent', 'status'] as const) test(`Spec saxo broker: a ${refusal} refusal of the second stop-edit PATCH after an accepted first is unconfirmed`, async t => {
   const standIn = createSaxoStandIn();
   const origin = await standIn.start();
   t.after(() => standIn.close());
@@ -406,7 +406,7 @@ test('Spec saxo broker: a refused second stop-edit PATCH after an accepted first
   let patches = 0;
   const broker = createSaxoBroker({
     send: input => {
-      if (input.method === 'PATCH' && ++patches === 2) throw new NotSentError('session paused');
+      if (input.method === 'PATCH' && ++patches === 2) throw (refusal === 'status' ? new BrokerStatusError(401, null, 'Saxo') : new NotSentError('session paused'));
       return transport(input);
     },
     vault,
@@ -421,7 +421,7 @@ test('Spec saxo broker: a refused second stop-edit PATCH after an accepted first
   assert.equal(standIn.state.requests.filter(r => r.method === 'PATCH').length, 1);
 });
 
-// Intent: AGT-265 session pause on a delayed LIVE quote must also fire when polling rates, not only on a buy.
+// Intent: Saxo session pause on a delayed LIVE quote must also fire when polling rates, not only on a buy.
 test('Spec saxo broker: a delayed LIVE quote seen by rates reports once per quote and SIM stays silent', async t => {
   const standIn = createSaxoStandIn({ quotes: { 211: { ask: 40, bid: 39.95, lastTraded: 40, delayedByMinutes: 15 } } });
   const origin = await standIn.start();
@@ -437,4 +437,15 @@ test('Spec saxo broker: a delayed LIVE quote seen by rates reports once per quot
     await broker.rates([211]);
   }
   assert.deepEqual(seen, [{ env: 'live', uic: 211, minutes: 15 }]);
+});
+
+// Intent: a delayed LIVE quote reports even when its bid or ask is unusable.
+test('Spec saxo broker: a delayed LIVE quote with a zero bid still reports the delay', async t => {
+  const standIn = createSaxoStandIn({ quotes: { 211: { ask: 40, bid: 0, lastTraded: 40, delayedByMinutes: 15 } } });
+  const origin = await standIn.start();
+  t.after(() => standIn.close());
+  const seen: number[] = [];
+  const broker = createSaxoBroker({ send: createSaxoTransport({ standInOrigin: origin, environment: 'live' }), vault, environment: 'live', onDelayedQuote: uic => seen.push(uic) });
+  assert.deepEqual(await broker.rates([211]), []);
+  assert.deepEqual(seen, [211]);
 });

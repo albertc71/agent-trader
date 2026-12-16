@@ -32,7 +32,7 @@ export function createFileNotifier({ file, notify = defaultNotify }: {
   notify?: Notify;
 }): SaxoSessionNotifier {
   // The two channels are independent: a file that cannot be written must not hide the notification, and
-  // the other way round. Their failures are swallowed because a pause stands without either.
+  // the other way round. A notification failure is swallowed here; a file failure reaches the session, which keeps the pause without the alert.
   function tell(body: string) {
     try { notify({ title: SIGN_IN_TITLE, body }, () => undefined); } catch { /* the alert file still carries it */ }
   }
