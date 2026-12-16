@@ -99,43 +99,49 @@ test('Demo split close: orders list and the buy refusal explain a missing openin
   }
 });
 
-// The chosen Demo rule when a sale has no conversion rate: a whole-position row must be
-// later than the recorded filled answer, not merely later than order submission or execution.
-test('Demo split close: only a whole exit after the unreadable sale record can end the hold (bounded)', async t => {
-  const { engine, clock } = engineFor(t, { now: new Date('2026-12-04T02:06:00Z') });
-  const cases = journalCases(t, { now: () => clock.now });
-  await cases.seedBuy();
-  const sold = { ...recordedHistoryTrade, units: 0.12, netProfit: -0.09, investment: 28.37, initialInvestment: 28.37 };
-  const whole = (closeTimestamp: string) => ({ ...recordedHistoryTrade, closeTimestamp });
-  const recorded = '2026-12-04T14:31:05.111Z';
-  for (const reply of [
-    { name: 'separate rows', rows: [sold, remainder], accepted: false },
-    { name: 'whole at sale, then remainder', rows: [recordedHistoryTrade, remainder], accepted: false },
-    { name: 'just before the filled answer', rows: [whole('2026-12-04T14:31:05.110Z')], accepted: false },
-    { name: 'simultaneous with the answer', rows: [whole(recorded)], accepted: false },
-    { name: 'one millisecond after the answer', rows: [whole(finalAt)], accepted: true },
-  ]) {
-    const journal = cases.start();
-    const { state, lookups } = splitSale(0.12, 0);
-    clock.now = new Date('2026-12-04T02:21:00Z');
-    await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, AAPL_BUY.instrument);
-    state.closed = true;
-    clock.now = new Date(recorded);
-    await journal.reconcile(lookups);
-    const reopened = cases.restart();
-    state.history = reply.rows;
-    clock.now = new Date(unlock - 1);
-    await reopened.reconcile(lookups);
-    const held = () => engine.buyBrakeHold('AAPL', AAPL_BUY.instrument, reopened.tradeHistory) !== null;
-    assert.ok(held(), reply.name);
-    clock.now = new Date(unlock);
-    assert.equal(held(), !reply.accepted, reply.name);
-    // A refused row must not take the venue slot and prevent a later match.
-    state.history = [whole(finalAt)];
-    await reopened.reconcile(lookups);
-    assert.equal(held(), false, reply.name);
-  }
-});
+// Demo's cutoff is the first recorded sale answer, not the order submission, a later
+// lookup that found no units left, or a person's release of a part-filled order.
+for (const path of ['closed', 'partial then closed', 'terminal-partial', 'released terminal-partial']) {
+  test(`Demo split close: only a whole exit after the first unreadable sale answer can end the hold (${path}, bounded)`, async t => {
+    const { engine, clock } = engineFor(t, { now: new Date('2026-12-04T02:06:00Z') });
+    const cases = journalCases(t, { now: () => clock.now });
+    await cases.seedBuy();
+    const sold = { ...recordedHistoryTrade, units: 0.12, netProfit: -0.09, investment: 28.37, initialInvestment: 28.37 };
+    const whole = (closeTimestamp: string) => ({ ...recordedHistoryTrade, closeTimestamp });
+    const recorded = '2026-12-04T14:31:05.111Z';
+    for (const reply of [
+      { name: 'separate rows', rows: [sold, remainder], accepted: false },
+      { name: 'whole at sale, then remainder', rows: [recordedHistoryTrade, remainder], accepted: false },
+      { name: 'just before the filled answer', rows: [whole('2026-12-04T14:31:05.110Z')], accepted: false },
+      { name: 'simultaneous with the answer', rows: [whole(recorded)], accepted: false },
+      { name: 'one millisecond after the answer', rows: [whole(finalAt)], accepted: true },
+    ]) {
+      const journal = cases.start();
+      const { state, lookups } = splitSale(0.12, 0);
+      if (path.endsWith('terminal-partial')) lookups.lookupClose = async id => parseCloseLookup({ orderID: RECORDED_CLOSE_ORDER_ID, statusID: 9, positions: [] }, id);
+      clock.now = new Date('2026-12-04T02:21:00Z');
+      const sale = await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, AAPL_BUY.instrument);
+      state.closed = path === 'closed';
+      clock.now = new Date(recorded);
+      await journal.reconcile(lookups);
+      const reopened = cases.restart();
+      clock.now = new Date('2026-12-04T15:00:00Z');
+      if (path === 'released terminal-partial') reopened.operatorResolve(sale.id, 'ops', 'eToro shows the other 0.13 units closed');
+      state.closed = true;
+      state.history = reply.rows;
+      clock.now = new Date(unlock - 1);
+      await reopened.reconcile(lookups);
+      const held = () => engine.buyBrakeHold('AAPL', AAPL_BUY.instrument, reopened.tradeHistory) !== null;
+      assert.ok(held(), reply.name);
+      clock.now = new Date(unlock);
+      assert.equal(held(), !reply.accepted, reply.name);
+      // A refused row must not take the venue slot and prevent a later match.
+      state.history = [whole(finalAt)];
+      await reopened.reconcile(lookups);
+      assert.equal(held(), false, reply.name);
+    }
+  });
+}
 
 // The same cutoff applies on reopening a journal that already saved a whole row at the
 // sale time. The own-book reader still accepts that row, as earlier Demo builds did.

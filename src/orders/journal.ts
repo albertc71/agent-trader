@@ -480,13 +480,14 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         > (SELECT SUM(units) FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id) + ${UNITS_ROUNDOFF}` : ''})
     AND NOT EXISTS (SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id
       AND (c.state = 'saved' OR (c.order_id IS NOT NULL AND c.state IN (${CLOSE_SETTLES_BY_LOOKUP.map(() => '?').join(',')}))))`;
-  // An unreadable sale has no execution time in fills. Its filled answer settles the intent
-  // as closed, so updated_at is the latest the sale could have happened. Use the same cutoff
-  // for new Demo matches and for history an earlier build already saved, without rewriting it.
+  // The first answer reporting a sale bounds its execution even without a priced fill.
+  // A later lookup can change partial to closed, and a release can replace terminal-partial.
+  // Neither moves the cutoff for a new Demo match or a row saved by an earlier build.
   const afterUnpricedSales = (at: '?' | 'v.closed_at') => `NOT EXISTS (
-    SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id AND c.state = 'closed'
+    SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id
       AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = c.id)
-      AND (julianday(${at}) > julianday(c.updated_at)) IS NOT TRUE)`;
+      AND (SELECT (julianday(${at}) > julianday(e.at)) IS NOT TRUE FROM intent_events e
+        WHERE e.intent_id = c.id AND e.state IN ('partial', 'closed', 'terminal-partial') ORDER BY e.seq LIMIT 1))`;
   const awaitingAll = db.prepare(`${AWAITING} ORDER BY o.created_at, o.id`);
   const awaitingOne = db.prepare(`${AWAITING} AND o.position_id = ? ${demo ? `AND ${afterUnpricedSales('?')}` : ''} LIMIT 1`);
   function awaitingCloseRecord(): Intent[] {
