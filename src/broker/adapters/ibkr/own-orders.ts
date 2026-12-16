@@ -15,6 +15,7 @@ export interface LotLedger {
   reserveSale(lotId: string): void;
   markSale(lotId: string, intent: OwnIntent): void;
   releaseSale(lotId: string): void;
+  releaseEndedSale(lotId: string, sale: Pick<OwnIntent, 'clientId' | 'orderId'>): void;
   dropIntents(intents: readonly OwnIntent[]): void;
   appendTrusted(account: string, seen: readonly RecordedExecution[], own: readonly RecordedExecution[]): number;
   unprotected(): UnprotectedLot[];

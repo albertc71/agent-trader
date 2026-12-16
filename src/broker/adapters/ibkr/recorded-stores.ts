@@ -105,6 +105,12 @@ export function openRecordedJournal(path: string) {
       if (row?.order_id != null) db.prepare('DELETE FROM recorded_order_intents WHERE client_id = ? AND order_id = ?').run(row.client_id, row.order_id);
       db.prepare('DELETE FROM recorded_sales WHERE lot_id = ?').run(lotId);
     }),
+    // A sale IBKR ended with nothing filled frees its lot. Only the reservation that names this very sale goes, so a
+    // lookup of an older sale can never free the reservation a later close holds. The sale's intent stays: IBKR knows
+    // the order, and its rows must still be explained as this engine's own.
+    releaseEndedSale: (lotId: string, sale: Pick<OwnIntent, 'clientId' | 'orderId'>) => {
+      db.prepare('DELETE FROM recorded_sales WHERE lot_id = ? AND client_id = ? AND order_id = ?').run(lotId, sale.clientId, sale.orderId);
+    },
     // Trusts executions Gateway reported once they are consistent with every earlier trusted one. Reading,
     // checking and writing share one write lock, so two engines cannot each trust a half of a correction.
     // seen is everything Gateway reported, the whole set the projection must replay; own is the part that
@@ -164,6 +170,6 @@ export type RecordedJournal = ReturnType<typeof openRecordedJournal>;
 
 export const asLotLedger = (lots: RecordedJournal): LotLedger => ({
   bindings: lots.bindings, trustedExecutions: lots.trustedExecutions, bind: lots.addBinding, intents: lots.intents, addIntents: lots.addIntents,
-  reserveSale: lots.reserveSale, markSale: lots.markSale, releaseSale: lots.releaseSale, dropIntents: lots.dropIntents, appendTrusted: lots.appendTrustedExecutions,
+  reserveSale: lots.reserveSale, markSale: lots.markSale, releaseSale: lots.releaseSale, releaseEndedSale: lots.releaseEndedSale, dropIntents: lots.dropIntents, appendTrusted: lots.appendTrustedExecutions,
   unprotected: lots.unprotected, markUnprotected: lots.markUnprotected, clearUnprotected: lots.clearUnprotected,
 });
