@@ -134,3 +134,102 @@ export const copyTypesafeKey = (Entry: EntryConstructor, raw: string | undefined
   copyKey(Entry, raw, 'TYPESAFE_API_KEY', TYPESAFE_ENTRY, 'TypeSafe');
 export const copyAnthropicKey = (Entry: EntryConstructor, raw: string | undefined) =>
   copyKey(Entry, raw, 'ANTHROPIC_API_KEY', ANTHROPIC_ENTRY, 'Anthropic API');
+
+// Saxo UK OpenAPI: one PKCE application key (its AppKey, sent as client_id) and one session record per
+// environment, each in its own key store entry under this app's service. SIM and LIVE never share
+// an entry. The session record holds the tokens, their expiry times and the code_verifier that the
+// refresh grant must send again; no Saxo password is ever stored and no environment variable is read
+// at run time. Saxo applications and tokens are issued per environment, so a LIVE value equal to a SIM
+// one means a SIM credential sits in a LIVE slot.
+export const SAXO_ENTRIES = Object.freeze({
+  sim: Object.freeze({ appKey: 'saxo-sim-app-key', session: 'saxo-sim-session' }),
+  live: Object.freeze({ appKey: 'saxo-live-app-key', session: 'saxo-live-session' }),
+});
+export type SaxoEnvironmentName = keyof typeof SAXO_ENTRIES;
+
+export interface SaxoStoredSession {
+  version: 1;
+  accessToken: string;
+  refreshToken: string;
+  codeVerifier: string;
+  // Epoch milliseconds computed from the expires_in and refresh_token_expires_in of the newest token response.
+  issuedAt: number;
+  expiresInSeconds: number;
+  refreshExpiresInSeconds: number;
+  accessExpiresAt: number;
+  refreshExpiresAt: number;
+  accountKey: string | null;
+  // When the signed-in account, its sub-type and the order journal were last confirmed; null until then.
+  confirmedAt: number | null;
+  // Why trading is paused; persisted so a restart cannot lift a pause by itself.
+  pause: { reason: string; at: number } | null;
+  // True from a browser sign-in until the account and journal are confirmed; kept in the store so a
+  // restart between the two steps does not need a second sign-in, while a pause clears it.
+  signInPending: boolean;
+  lastWeeklyNoticeOn: string | null;
+}
+
+const epoch = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const seconds = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+
+export function parseSaxoSession(raw: string | null): SaxoStoredSession | null {
+  if (!usable(raw)) return null;
+  let value: any;
+  try { value = JSON.parse(raw); } catch { return null; }
+  if (!value || typeof value !== 'object' || value.version !== 1) return null;
+  const ok = usable(value.accessToken) && usable(value.refreshToken) && usable(value.codeVerifier) &&
+    epoch(value.issuedAt) && seconds(value.expiresInSeconds) && seconds(value.refreshExpiresInSeconds) &&
+    epoch(value.accessExpiresAt) && epoch(value.refreshExpiresAt) &&
+    (value.accountKey === null || usable(value.accountKey)) &&
+    (value.confirmedAt === null || epoch(value.confirmedAt)) &&
+    (value.pause === null || (value.pause && typeof value.pause.reason === 'string' && epoch(value.pause.at))) &&
+    typeof value.signInPending === 'boolean' &&
+    (value.lastWeeklyNoticeOn === null || typeof value.lastWeeklyNoticeOn === 'string');
+  return ok ? value as SaxoStoredSession : null;
+}
+
+export function readSaxoAppKey(Entry: EntryConstructor, environment: SaxoEnvironmentName): string {
+  const name = SAXO_ENTRIES[environment].appKey;
+  const value = new Entry(SERVICE, name).getPassword();
+  if (!usable(value)) throw new Error(`${KEY_STORE} entry ${name} is missing`);
+  return value;
+}
+
+export function storeSaxoAppKey(Entry: EntryConstructor, environment: SaxoEnvironmentName, key: string): string {
+  if (environment === 'live') {
+    const sim = new Entry(SERVICE, SAXO_ENTRIES.sim.appKey).getPassword();
+    if (usable(sim) && sim === key) throw new Error('The Saxo LIVE app key equals the SIM app key; store the LIVE application\'s own key');
+  }
+  return storeKey(Entry, SAXO_ENTRIES[environment].appKey, `Saxo ${environment.toUpperCase()} app`, key);
+}
+
+export function readSaxoSession(Entry: EntryConstructor, environment: SaxoEnvironmentName): SaxoStoredSession | null {
+  return parseSaxoSession(new Entry(SERVICE, SAXO_ENTRIES[environment].session).getPassword());
+}
+
+// Writes the record and reads it back, so a key store that dropped or altered the write is noticed
+// before a rotated refresh token (single use) is relied on only in memory.
+export function writeSaxoSession(Entry: EntryConstructor, environment: SaxoEnvironmentName, session: SaxoStoredSession): void {
+  const entry = new Entry(SERVICE, SAXO_ENTRIES[environment].session);
+  const text = JSON.stringify(session);
+  if (environment === 'live') refuseSimTokens(Entry, session);
+  entry.setPassword(text);
+  if (entry.getPassword() !== text) throw new Error(`${KEY_STORE} did not keep the Saxo ${environment.toUpperCase()} session`);
+}
+
+function refuseSimTokens(Entry: EntryConstructor, live: SaxoStoredSession): void {
+  const sim = readSaxoSession(Entry, 'sim');
+  if (!sim) return;
+  if (live.accessToken === sim.accessToken || live.refreshToken === sim.refreshToken || live.codeVerifier === sim.codeVerifier) {
+    throw new Error('A Saxo LIVE token or code_verifier equals a SIM one; sign in to LIVE with the LIVE application');
+  }
+}
+
+// A LIVE session starts only with its own app key and no key, token or code_verifier equal to a SIM one.
+export function checkSaxoLiveSeparate(Entry: EntryConstructor): void {
+  const live = readSaxoAppKey(Entry, 'live');
+  const simKey = new Entry(SERVICE, SAXO_ENTRIES.sim.appKey).getPassword();
+  if (usable(simKey) && simKey === live) throw new Error('The Saxo LIVE app key equals the SIM app key; store the LIVE application\'s own key');
+  const session = readSaxoSession(Entry, 'live');
+  if (session) refuseSimTokens(Entry, session);
+}

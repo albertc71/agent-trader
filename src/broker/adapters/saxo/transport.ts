@@ -40,17 +40,42 @@ export interface SaxoSendInput {
 
 export type SaxoSend = (input: SaxoSendInput) => Promise<unknown>;
 
+// Why Saxo or the edge in front of it refused a request, beyond the bare status: each one means
+// the session cannot go on trading until a person signs in again or fixes the app's rights.
+export type SaxoDenial = 'unauthorized' | 'session-reset' | 'read-only' | 'akamai';
+
+// 403 from the Akamai edge is an HTML or plain-text page, not Saxo's JSON ErrorInfo; its answer
+// carries Akamai's server header or an Access Denied reference. Matching only the shape keeps a
+// real Saxo permission 403 (JSON) from being read as an IP block.
+export function classifyDenial(status: number, text: string, headers: IncomingHttpHeaders): SaxoDenial | null {
+  const edge = `${headerFirst(headers.server) ?? ''} ${headerFirst(headers['x-akamai-request-id']) ?? ''}`;
+  if (status === 403 && /not\s*enabled\s*for\s*trading|NotEnabledForTrading/i.test(text)) return 'read-only';
+  if (status === 401 || status === 403) {
+    if (/session[\s_-]*reset|SessionReset/i.test(text)) return 'session-reset';
+  }
+  if (status === 403) {
+    const trimmed = text.trimStart();
+    const json = trimmed.startsWith('{') || trimmed.startsWith('[');
+    if (/akamai/i.test(edge) || (!json && /access denied|reference\s*#|akamai/i.test(text))) return 'akamai';
+  }
+  if (status === 401) return 'unauthorized';
+  return null;
+}
+
 export class SaxoStatusError extends BrokerStatusError {
   readonly disclaimerContext: string | null;
   readonly disclaimerTokens: readonly string[];
+  readonly denial: SaxoDenial | null;
   constructor(
     status: number,
     retryAfter: number | null,
     code: unknown = null,
     disclaimerContext: string | null = null,
     disclaimerTokens: readonly string[] = [],
+    denial: SaxoDenial | null = null,
   ) {
     super(status, retryAfter, 'Saxo', code);
+    this.denial = denial;
     this.disclaimerContext = disclaimerContext;
     this.disclaimerTokens = Object.freeze([...disclaimerTokens]);
   }
@@ -291,7 +316,7 @@ export function createSaxoTransport({
             }
             if (status! < 200 || status! >= 300) {
               const parsed = parseErrorPayload(text);
-              finish(new SaxoStatusError(status!, status === 429 ? rateWait : null, parsed.code, parsed.disclaimerContext, parsed.disclaimerTokens));
+              finish(new SaxoStatusError(status!, status === 429 ? rateWait : null, parsed.code, parsed.disclaimerContext, parsed.disclaimerTokens, classifyDenial(status!, text, res.headers)));
               return;
             }
             if (text.trim() === '') {

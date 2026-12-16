@@ -58,6 +58,8 @@ export interface SaxoBrokerOptions {
   accountKey?: string;
   clientKey?: string;
   now?: () => number;
+  // Called when LIVE returns a delayed quote, which the session treats as a lost market-data entitlement.
+  onDelayedQuote?: (uic: number, delayedByMinutes: number | null) => void;
 }
 
 const PRICE_SCALE = 10;
@@ -268,6 +270,7 @@ export function createSaxoBroker({
   accountKey: initialAccountKey,
   clientKey: initialClientKey,
   now = Date.now,
+  onDelayedQuote,
 }: SaxoBrokerOptions) {
   let cachedAccountKey: string | null = initialAccountKey ?? null;
   let cachedClientKey: string | null = initialClientKey ?? null;
@@ -275,7 +278,10 @@ export function createSaxoBroker({
   const blockedByDisclaimer = new Set<number>();
 
   async function writeCredentials(): Promise<SaxoCredentials> {
-    try { return await vault.write(); } catch { throw new NotSentError('Saxo write credentials unavailable'); }
+    try { return await vault.write(); } catch (error) {
+      // A session refusal names its own state (paused, unconfirmed) so the journal shows why.
+      throw error instanceof NotSentError ? error : new NotSentError('Saxo write credentials unavailable');
+    }
   }
 
   // Every failure before the first order write is guaranteed not sent, so the journal records refused rather than stuck unknown.
@@ -366,6 +372,7 @@ export function createSaxoBroker({
     const quote = record(match.Quote);
     const delayed = quote?.DelayedByMinutes ?? match.DelayedByMinutes;
     if (typeof delayed !== 'number' || !Number.isFinite(delayed) || delayed > 0) {
+      onDelayedQuote?.(uic, typeof delayed === 'number' && Number.isFinite(delayed) ? delayed : null);
       throw new NotSentError(`Live buy rejected: Saxo quote for saxo:${uic} is delayed (${String(delayed)} min)`);
     }
   }
