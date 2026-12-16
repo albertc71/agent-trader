@@ -111,11 +111,12 @@ function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedS
 // while it was forming, as when the poller stopped at Friday noon and Monday's snapshot is built before
 // the next daily read, holds a partial close and range. It is kept out of the prior day, the averages
 // and the ATR, and so are the days before it, so no older session stands in for it: those values come
-// from the finished days after it, which are none until a read finds it finished. Today's bar, the
-// session in progress, is kept whenever it was read.
+// only from the finished days after it, and with none, as on that Monday, they are unknown until a read
+// finds it finished. A request time that cannot be read counts as forming. Today's bar, the session in
+// progress, is kept whenever it was read.
 function finishedHistory(daily: StoredCandle[], market: WatchedStock['market'], now: Date): StoredCandle[] {
   const today = localTime(now, REGULAR_SESSION[market].zone).date;
-  const forming = daily.filter(bar => bar.fromDate.slice(0, 10) < today && Date.parse(bar.askedAt) < Date.parse(bar.fromDate) + DAY_MS);
+  const forming = daily.filter(bar => bar.fromDate.slice(0, 10) < today && !(Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS));
   if (forming.length === 0) return daily;
   const newest = Math.max(...forming.map(bar => Date.parse(bar.fromDate)));
   return daily.filter(bar => Date.parse(bar.fromDate) > newest);
