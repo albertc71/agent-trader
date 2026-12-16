@@ -374,16 +374,19 @@ test('Spec saxo-live coexistence: eToro Real, IBKR Live, and Saxo Live defaults 
     `Live broker lock ports must be distinct (real=${REAL_LOCK_PORT}, ibkr=${IBKR_LIVE_DEFAULTS.lockPort}, saxo=${SAXO_LIVE_LOCK_PORT})`,
   );
 
-  const realLock = await acquireMachineLock(REAL_LOCK_PORT, 'eToro Real');
+  const [realTestPort, ibkrTestPort, saxoTestPort] = await Promise.all([freePort(), freePort(), freePort()]);
+  assert.equal(new Set([realTestPort, ibkrTestPort, saxoTestPort]).size, 3);
+
+  const realLock = await acquireMachineLock(realTestPort, 'eToro Real');
   t.after(() => realLock.release());
-  const ibkrLock = await acquireMachineLock(IBKR_LIVE_DEFAULTS.lockPort, 'IBKR Live');
+  const ibkrLock = await acquireMachineLock(ibkrTestPort, 'IBKR Live');
   t.after(() => ibkrLock.release());
-  const saxoLock = await acquireMachineLock(SAXO_LIVE_LOCK_PORT, 'Saxo Live');
+  const saxoLock = await acquireMachineLock(saxoTestPort, 'Saxo Live');
   t.after(() => saxoLock.release());
 
-  await assert.rejects(() => acquireMachineLock(REAL_LOCK_PORT, 'eToro Real'), EngineLockedError);
-  await assert.rejects(() => acquireMachineLock(IBKR_LIVE_DEFAULTS.lockPort, 'IBKR Live'), EngineLockedError);
-  await assert.rejects(() => acquireMachineLock(SAXO_LIVE_LOCK_PORT, 'Saxo Live'), EngineLockedError);
+  await assert.rejects(() => acquireMachineLock(realTestPort, 'eToro Real'), EngineLockedError);
+  await assert.rejects(() => acquireMachineLock(ibkrTestPort, 'IBKR Live'), EngineLockedError);
+  await assert.rejects(() => acquireMachineLock(saxoTestPort, 'Saxo Live'), EngineLockedError);
 });
 
 test('Spec saxo-live arming & Real caps: holds all order writes unless started armed, enforces $50 cap, first-10 approval, 5-rejection halt, and fails closed when cash is missing', async t => {
