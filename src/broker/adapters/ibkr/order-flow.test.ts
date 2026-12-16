@@ -38,20 +38,40 @@ test('old orders and fills age out of the window', () => {
   assert.deepEqual(monitor.counts(), { orders: 0, fills: 0 });
 });
 
-test('the gateway counts what it accepted, what failed unclearly, and each fill once; a refusal before the write is no order', async () => {
-  const standIn = createGatewayStandIn({ contracts: [AAPL], executions: [fill(1), fill(2)] });
-  const monitor = createOrderFlowMonitor();
-  const watched = watchOrderFlow(standIn.gateway, monitor);
-  await watched.place(AAPL, [order(100), order(101), order(102)]);
+const at = (iso: string) => Date.parse(iso);
+
+test('the gateway counts what it accepted, what failed unclearly, and each fill of its own orders once; a refusal before the write is no order', async () => {
+  // Fills 100 and 101 are this client's placed orders; 102 belongs to another client, 555 was never placed here,
+  // and 103 filled two days before the window.
+  const old = { ...fill(103), at: '2026-12-07T15:00:01Z' };
+  const standIn = createGatewayStandIn({ contracts: [AAPL], executions: [fill(100), fill(101), { ...fill(102), clientId: 9 }, fill(555), old] });
+  const monitor = createOrderFlowMonitor({ now: () => at('2026-12-09T16:00:00Z') });
+  const watched = watchOrderFlow(standIn.gateway, monitor, 3);
+  await watched.place(AAPL, [order(100), order(101), order(102), order(103)]);
   await watched.cancel(100, 3);
-  assert.deepEqual(monitor.counts(), { orders: 4, fills: 0 });
+  assert.deepEqual(monitor.counts(), { orders: 5, fills: 0 });
   await watched.executions();
   await watched.executions();
-  assert.deepEqual(monitor.counts(), { orders: 4, fills: 2 });
-  const refusing = watchOrderFlow(createGatewayStandIn({ contracts: [AAPL], placeFails: new NotSentError('off') }).gateway, monitor);
+  assert.deepEqual(monitor.counts(), { orders: 5, fills: 2 });
+  const refusing = watchOrderFlow(createGatewayStandIn({ contracts: [AAPL], placeFails: new NotSentError('off') }).gateway, monitor, 3);
   await assert.rejects(() => refusing.place(AAPL, [order(1)]), /off/);
-  assert.equal(monitor.counts().orders, 4);
-  const unclear = watchOrderFlow(createGatewayStandIn({ contracts: [AAPL], placeFails: new Error('socket reset') }).gateway, monitor);
+  assert.equal(monitor.counts().orders, 5);
+  const unclear = watchOrderFlow(createGatewayStandIn({ contracts: [AAPL], placeFails: new Error('socket reset') }).gateway, monitor, 3);
   await assert.rejects(() => unclear.place(AAPL, [order(1)]), /socket reset/);
-  assert.equal(monitor.counts().orders, 5, 'an unclear failure may have left the order at Gateway');
+  assert.equal(monitor.counts().orders, 6, 'an unclear failure may have left the order at Gateway');
+});
+
+test('a fill ages out of the window with the time of the execution, not the time it was read', () => {
+  let now = at('2026-12-09T16:00:00Z');
+  const monitor = createOrderFlowMonitor({ now: () => now, windowMs: 3_600_000 });
+  monitor.recordFill('late', at('2026-12-09T15:30:00Z'));
+  monitor.recordFill('stale', at('2026-12-09T14:00:00Z'));
+  assert.equal(monitor.counts().fills, 1, 'an execution older than the window is never counted');
+  now = at('2026-12-09T16:31:00Z');
+  assert.equal(monitor.counts().fills, 0, 'the counted one ages out an hour after it happened');
+});
+
+test('a ceiling above ten or one that is not a number is refused', () => {
+  for (const pauseAbove of [11, 20, Number.NaN, Infinity, 0, -1]) assert.throws(() => createOrderFlowMonitor({ pauseAbove }), /ceiling/);
+  assert.doesNotThrow(() => createOrderFlowMonitor({ pauseAbove: 5 }));
 });

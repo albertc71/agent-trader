@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createGatewayConnection } from './connection.ts';
 import type { IbApiConstructor } from './connection.ts';
 import type { SessionState } from './session-supervisor.ts';
@@ -10,8 +13,25 @@ import { createTwsStandInServer } from './tws-stand-in-server.ts';
 // re-authentication, and test against a stand-in TCP server replaying documented TWS frames. The client below is
 // the real @stoqey/ib SDK over a real loopback socket; only Gateway itself is scripted.
 const ACCOUNT = 'DU1234567';
-const sdk = await import('@stoqey/ib');
-const Api = sdk.IBApi as unknown as IbApiConstructor;
+// The SDK's configuration module reads a .env file from the working folder and IB* variables at load, so it
+// is loaded from an empty folder with those variables removed, then the working folder and variables return.
+const sdk = await (async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'ibkr-sdk-load-'));
+  const cwd = process.cwd();
+  const saved = Object.entries(process.env).filter(([name]) => /^(IB|TWS)/i.test(name));
+  for (const [name] of saved) delete process.env[name];
+  process.chdir(folder);
+  try { return await import('@stoqey/ib'); } finally {
+    process.chdir(cwd);
+    for (const [name, value] of saved) process.env[name] = value;
+    rmSync(folder, { recursive: true, force: true });
+  }
+})();
+// The connection is made for a paper port, as the engine does; the stand-in listens on an ordinary loopback
+// port, so the SDK object is pointed there when it is built. Production code has no such redirect.
+let standInPort = 0;
+class RedirectedApi extends sdk.IBApi { constructor(options: { host: string; port: number; clientId: number }) { super({ ...options, port: standInPort }); } }
+const Api = RedirectedApi as unknown as IbApiConstructor;
 
 async function until(check: () => boolean, what: string, limitMs = 8000) {
   const end = Date.now() + limitMs;
@@ -31,7 +51,8 @@ async function freePort(): Promise<number> {
 
 function connect(t: { after(fn: () => unknown): void }, port: number, extra: Partial<Parameters<typeof createGatewayConnection>[1]> = {}) {
   const states: SessionState[] = [];
-  const connection = createGatewayConnection(Api, { port, mode: { mode: 'paper' }, clientId: 7, account: ACCOUNT, standInPort: true, baseDelayMs: 20, maxDelayMs: 80, handshakeTimeoutMs: 400, reconfirm: async () => {}, ...extra });
+  standInPort = port;
+  const connection = createGatewayConnection(Api, { port: 4002, mode: { mode: 'paper' }, clientId: 7, account: ACCOUNT, baseDelayMs: 20, maxDelayMs: 80, handshakeTimeoutMs: 400, reconfirm: async () => {}, ...extra });
   connection.supervisor.onChange(() => { const state = connection.supervisor.status().state; if (states.at(-1) !== state) states.push(state); });
   t.after(() => connection.supervisor.stop());
   return { ...connection, states };
@@ -141,4 +162,26 @@ test('the engine status carries the notice and the order-to-fill count while a r
   assert.equal(status.notice, 'Sign in to IB Gateway');
   assert.equal(status.gateway?.state, 'sign-in-required');
   assert.deepEqual(status.orderFlow, { orders: 0, fills: 0, buysPaused: false });
+});
+
+test('a read that stalls during reconfirmation drops the connection, and buys resume only after a clean tick on a new one', async t => {
+  const { mkdtempSync: makeDir, rmSync: removeDir } = await import('node:fs');
+  const { createIbkrPaperRuntime } = await import('./paper-runtime.ts');
+  const server = createTwsStandInServer({ account: ACCOUNT });
+  const port = await server.listen();
+  t.after(() => server.stop());
+  // Gateway answers everything but the open-orders read, as a stalled one does.
+  server.mute(['16']);
+  const { gateway, supervisor } = connect(t, port, { timeoutMs: 150, reconfirm: undefined });
+  const dir = makeDir(join(tmpdir(), 'ibkr-gateway-stall-'));
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway, account: ACCOUNT, clientId: 7, baseCurrency: 'USD', supervisor });
+  t.after(async () => { await runtime.stop(); removeDir(dir, { recursive: true, force: true }); });
+  supervisor.start();
+  await until(() => server.received.filter(fields => fields[0] === '71').length >= 2, 'a second connection after the stalled read');
+  assert.notEqual(supervisor.status().state, 'ready');
+  assert.ok(supervisor.buyRefusal());
+  server.mute([]);
+  await until(() => supervisor.status().state === 'ready', 'ready once the read is answered');
+  assert.equal(supervisor.buyRefusal(), null);
+  assert.deepEqual([runtime.status().readings, runtime.status().connection, runtime.status().error], ['current', 'confirmed', null]);
 });

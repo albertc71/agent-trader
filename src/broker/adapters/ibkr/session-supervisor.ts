@@ -19,7 +19,12 @@ export const systemScheduler: Scheduler = {
   after: (ms, fn) => { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); },
 };
 
-export interface SessionTransport { connect(): void; disconnect(): void }
+export interface SessionTransport {
+  connect(): void;
+  disconnect(): void;
+  // Asks Gateway to name its accounts again on the connection that stands.
+  requestAccounts?(): void;
+}
 
 export interface SupervisorOptions {
   transport: SessionTransport;
@@ -61,12 +66,17 @@ export function createSessionSupervisor(options: SupervisorOptions) {
   const handshakeTimeout = options.handshakeTimeoutMs ?? 15_000;
   const weeklyDay = options.weeklyDay ?? 1;
   const log = options.log ?? (() => {});
-  let reconfirm = options.reconfirm ?? (async () => {});
+  // Until an engine binds its own reconfirmation there is nothing that could settle unknown orders, so the
+  // default fails and the session never reaches ready by itself.
+  let reconfirm = options.reconfirm ?? (async () => { throw new Error('No reconfirmation is bound to this session'); });
   let state: SessionState = 'stopped';
   let reason: SignInReason | null = null;
   let attempts = 0;
   let outageSince: number | null = null;
   let everReady = false;
+  // The operator has been asked to sign in and buys have not yet resumed; the notice stays until they do.
+  let signInPending = false;
+  const linkLostListeners: (() => void)[] = [];
   // True from the moment connect is called until the connection is lost or the supervisor stops.
   let live = false;
   let linkLost = false;
@@ -84,6 +94,7 @@ export function createSessionSupervisor(options: SupervisorOptions) {
 
   function enterSignIn(why: SignInReason) {
     reason = why;
+    signInPending = true;
     setState('sign-in-required');
     changed();
   }
@@ -119,7 +130,7 @@ export function createSessionSupervisor(options: SupervisorOptions) {
   }
 
   // The connection is gone, or never came: every route here leaves buys refused and a retry scheduled.
-  function lose(kind: 'refused' | 'dropped' | 'timeout' | 'wrong-account') {
+  function lose(kind: 'refused' | 'dropped' | 'timeout' | 'wrong-account' | 'reconfirm') {
     if (!live) return;
     live = false;
     epoch += 1;
@@ -141,14 +152,15 @@ export function createSessionSupervisor(options: SupervisorOptions) {
     } catch (error) {
       if (mine !== epoch || !live) return;
       log(`IB Gateway reconfirmation failed: ${error instanceof Error ? error.message : 'unreadable'}`);
-      cancelRetry = clear(cancelRetry);
-      cancelRetry = scheduler.after(delayFor(attempts++), () => { cancelRetry = null; if (mine === epoch && live && !linkLost) void confirmAndReady(); });
+      // A read that failed may have left the connection's reply stream out of step, so the next try starts on a new connection.
+      lose('reconfirm');
       return;
     }
     if (mine !== epoch || !live || linkLost) return;
     everReady = true;
     outageSince = null;
     reason = null;
+    signInPending = false;
     attempts = 0;
     cancelDeadline = clear(cancelDeadline);
     setState('ready');
@@ -156,7 +168,7 @@ export function createSessionSupervisor(options: SupervisorOptions) {
 
   return Object.freeze({
     bind(next: { reconfirm: () => Promise<void> }) { reconfirm = next.reconfirm; },
-    start() { if (state === 'stopped') { state = 'connecting'; outageSince = null; startOutage(); attempt(); changed(); } },
+    start() { if (state === 'stopped') { state = 'connecting'; signInPending = false; outageSince = null; startOutage(); attempt(); changed(); } },
     stop() {
       live = false; epoch += 1; state = 'stopped';
       cancelRetry = clear(cancelRetry); cancelHandshake = clear(cancelHandshake); cancelDeadline = clear(cancelDeadline);
@@ -167,7 +179,7 @@ export function createSessionSupervisor(options: SupervisorOptions) {
     onConnectFailed() { lose('refused'); },
     onDisconnected() { lose('dropped'); },
     onManagedAccounts(list: string) {
-      if (!live) return;
+      if (!live || linkLost) return;
       const accounts = String(list).split(',').map(item => item.trim()).filter(Boolean);
       if (accounts.length !== 1 || accounts[0] !== options.expectedAccount) { lose('wrong-account'); return; }
       cancelHandshake = clear(cancelHandshake);
@@ -179,23 +191,29 @@ export function createSessionSupervisor(options: SupervisorOptions) {
       if (!live) return;
       if (LINK_LOST.has(code)) {
         linkLost = true; epoch += 1;
+        for (const item of linkLostListeners) item();
         startOutage();
         if (state !== 'sign-in-required') setState('restarting');
       } else if (LINK_RESTORED.has(code) && linkLost) {
+        // The link is back but the account is not yet known to be the same one: Gateway names it again, and only
+        // that answer starts the reconfirmation.
         linkLost = false; epoch += 1;
-        void confirmAndReady();
+        if (state !== 'sign-in-required') setState('confirming');
+        try { options.transport.requestAccounts?.(); } catch { lose('dropped'); }
       } else if (code === 1300) lose('dropped');
     },
     // Why a new buy may not go out now, or null when the session is confirmed and reconfirmed.
     buyRefusal(): string | null {
       if (state === 'ready') return null;
-      if (state === 'sign-in-required') return SIGN_IN_NOTICE;
+      if (signInPending) return SIGN_IN_NOTICE;
       return `IB Gateway session is not confirmed (${state})`;
     },
     status(): SessionStatus {
-      return { state, notice: state === 'sign-in-required' ? SIGN_IN_NOTICE : null, reason: state === 'sign-in-required' ? reason : null, outageSince: outageSince === null ? null : new Date(outageSince).toISOString(), attempts };
+      return { state, notice: signInPending ? SIGN_IN_NOTICE : null, reason: signInPending ? reason : null, outageSince: outageSince === null ? null : new Date(outageSince).toISOString(), attempts };
     },
     onChange(listener: () => void) { listeners.push(listener); },
+    // Called when Gateway says its link to IBKR's servers dropped: the account named earlier no longer stands.
+    onLinkLost(listener: () => void) { linkLostListeners.push(listener); },
   });
 }
 

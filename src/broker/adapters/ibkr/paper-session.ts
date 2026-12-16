@@ -1,4 +1,5 @@
 import { NotSentError } from '../../errors.ts';
+import type { SessionSupervisor } from './session-supervisor.ts';
 
 // IBKR paper account ids start with DU; live ids start with U. Documentation names only this prefix, so
 // the check refuses everything else rather than trying to recognize live accounts.
@@ -60,12 +61,34 @@ export function createPaperSession(expectedAccount: string) {
 export type PaperSession = ReturnType<typeof createPaperSession>;
 
 // A copy of a broker whose every call starts and ends only while the connection the token names stands, so a
-// journal round that straddles a reconnect changes nothing.
-export function pinToConnection<T extends object>(session: PaperSession, broker: T, token: number): T {
+// journal round that straddles a reconnect changes nothing. The journal records a lookup that threw as a detail
+// and carries on, so every error a call raises is also pushed to failures for the caller to refuse the round.
+export function pinToConnection<T extends object>(session: PaperSession, broker: T, token: number, failures: unknown[] = []): T {
   return Object.fromEntries(Object.entries(broker).map(([name, member]) => [name, typeof member !== 'function' ? member : async (...args: unknown[]) => {
-    if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
-    const result = await (member as (...inner: unknown[]) => unknown)(...args);
-    if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
-    return result;
+    try {
+      if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
+      const result = await (member as (...inner: unknown[]) => unknown)(...args);
+      if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
+      return result;
+    } catch (error) { failures.push(error); throw error; }
   }])) as T;
+}
+
+// Settles every unresolved intent by lookup over one connection, and fails when any lookup could not be read:
+// a round that read nothing must not pass for a reconfirmed account.
+export async function settleByLookup(session: PaperSession, journal: { reconcile(broker: never, guard?: () => void): Promise<unknown[]> }, broker: object, token: number): Promise<number> {
+  const failures: unknown[] = [];
+  const left = await journal.reconcile(pinToConnection(session, broker, token, failures) as never, () => session.assertCurrent(token));
+  session.assertCurrent(token);
+  if (failures.length > 0) throw failures[0] instanceof Error ? failures[0] : new Error('IBKR lookup failed');
+  return left.length;
+}
+
+// Puts the engine's session under a supervisor: its refusal holds every buy, a lost link to IBKR's servers
+// revokes the confirmation (the account must be named again before anything trades), and the supervisor
+// ends an outage only through this engine's own reconfirmation.
+export function holdSessionTo(session: PaperSession, supervisor: SessionSupervisor, reconfirm: () => Promise<void>): void {
+  session.addBuyGate(() => supervisor.buyRefusal());
+  supervisor.onLinkLost(() => session.onDisconnect());
+  supervisor.bind({ reconfirm });
 }

@@ -694,7 +694,9 @@ test('Formal rule 3 (bounded sequence check, depth <= 3): an order of unknown ou
           if (!closeSettled) {
             await assert.rejects(() => closeLoop.journal.submitClose(closeLoop.broker, opened.orderId!, ibkrKey(AAPL.conId), 'AAPL'), /already covers/);
           } else {
-            await assert.rejects(() => closeLoop.journal.submitClose(closeLoop.broker, opened.orderId!, ibkrKey(AAPL.conId), 'AAPL'));
+            // The lost close kept its order number, so the lookup settled it; a further close is a recorded refusal, never a resend.
+            const again = await closeLoop.journal.submitClose(closeLoop.broker, opened.orderId!, ibkrKey(AAPL.conId), 'AAPL');
+            assert.deepEqual([again.state, again.detail], ['refused', 'The lot has nothing left to sell']);
           }
         } else if (op === 'deliverConfirm' && !closeConfirmed) {
           closeConfirmed = true;

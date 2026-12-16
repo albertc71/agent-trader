@@ -30,8 +30,9 @@ export interface IbkrPaperStatus {
 // executions Gateway reports of this engine's own orders, runs the order journal's reconcile round and reads the account back. It plans and buys
 // nothing; a tick that cannot be served is recorded as an error and the loop goes on.
 export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { intervalMs?: number; log?: (line: string) => void; supervisor?: SessionSupervisor }) {
-  const engine = createIbkrPaperEngine({ ...options, buyGates: [...(options.buyGates ?? []), ...(options.supervisor ? [() => options.supervisor!.buyRefusal()] : [])] });
-  options.supervisor?.bind({ reconfirm: async () => { await engine.tick(); } });
+  // The engine puts its session under the supervisor; the runtime then binds its own reconfirmation over the
+  // engine's, so the status it publishes comes from the same fresh tick that ends the outage.
+  const engine = createIbkrPaperEngine(options);
   const now = options.now ?? (() => new Date());
   const log = options.log ?? (() => {});
   let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', readings: 'none', lastTickAt: null, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null, gateway: null, notice: null, orderFlow: null };
@@ -58,17 +59,40 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
   // One tick at a time: a slow tick is not started again by the next interval.
   const tick = (): Promise<void> => running ??= runTick().finally(() => { running = null; });
 
+  // Buys resume only after a fresh tick of this runtime read the account clean: a tick that failed, or that ran
+  // while the connection was unconfirmed, ends the attempt.
+  let stopped = false;
+  let reconfirming: Promise<void> | null = null;
+  const reconfirm = (): Promise<void> => {
+    const run = (async () => {
+      if (stopped) throw new Error('The IBKR paper runtime has stopped');
+      await running?.catch(() => {});
+      await tick();
+      if (status.error !== null || status.readings !== 'current') throw new Error(status.error ?? 'IBKR readings are not current');
+    })();
+    reconfirming = run;
+    return run;
+  };
+  options.supervisor?.bind({ reconfirm });
+
   return Object.freeze({
     engine,
     tick,
     status: (): IbkrPaperStatus => {
       const gateway = options.supervisor ? options.supervisor.status() : null;
-      const flow = options.orderFlow ? { ...options.orderFlow.counts(), buysPaused: options.orderFlow.buyRefusal() !== null } : null;
+      const flow = { ...engine.orderFlow.counts(), buysPaused: engine.orderFlow.buyRefusal() !== null };
       const live = { gateway, notice: gateway?.notice ?? null, orderFlow: flow };
       if (publishedToken !== null && !engine.session.isCurrent(publishedToken)) return { ...status, ...live, connection: 'unconfirmed', readings: 'none', cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
       return { ...status, ...live };
     },
     start() { if (!timer) timer = setInterval(() => { void tick(); }, options.intervalMs ?? 60_000); },
-    async stop() { if (timer) clearInterval(timer); timer = null; await running; engine.close(); },
+    async stop() {
+      stopped = true;
+      if (timer) clearInterval(timer);
+      timer = null;
+      await running?.catch(() => {});
+      await reconfirming?.catch(() => {});
+      engine.close();
+    },
   });
 }

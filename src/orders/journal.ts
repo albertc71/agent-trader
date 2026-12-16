@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
-import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
+import { BrokerStatusError, BrokerUnconfirmedError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
 import type { BrokerAdapter, ClosedPosition, Fill, InstrumentKey, OpenOrder, VenueExit } from '../broker/adapter.ts';
 import type { CloseRecord, TradeHistory } from '../risk/brakes.ts';
@@ -603,7 +603,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
       if (error instanceof NotSentError) update(id, 'refused', { detail: error.message });
       else if (error instanceof BrokerStatusError) {
         update(id, refusedBeforeExecution(error) ? 'refused' : 'unknown', { detail: error.diagnostic });
-      } else update(id, 'unknown', { detail: error instanceof Error ? error.message : 'Unknown failure' });
+      } else update(id, 'unknown', { detail: error instanceof Error ? error.message : 'Unknown failure', orderId: error instanceof BrokerUnconfirmedError && error.orderId !== null ? error.orderId : undefined });
       return get(id)!;
     }
     // Kept apart from the send's error handling: a failure to record an accepted order must not be

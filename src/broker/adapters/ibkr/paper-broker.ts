@@ -194,7 +194,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     } catch (error) {
       // Refused before anything left: the intents describe orders that were never sent, so they go.
       if (!prePassed || error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
-      throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
+      throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR', parentId);
     }
     return { orderId: parentId };
   }
@@ -336,7 +336,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         );
       } catch (error) {
         if (!prePassed || error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
-        throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
+        throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR', orderId);
       }
       return { orderId };
     } finally {

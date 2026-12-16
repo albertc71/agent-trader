@@ -34,8 +34,9 @@ import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker } from './paper-broker.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
-import { createPaperSession, pinToConnection } from './paper-session.ts';
-import { watchOrderFlow } from './order-flow.ts';
+import { createPaperSession, holdSessionTo, settleByLookup } from './paper-session.ts';
+import { createOrderFlowMonitor, watchOrderFlow } from './order-flow.ts';
+import type { SessionSupervisor } from './session-supervisor.ts';
 import type { OrderFlowMonitor } from './order-flow.ts';
 import type { PaperSession } from './paper-session.ts';
 import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
@@ -139,6 +140,7 @@ export interface IbkrPaperLoopOptions {
   readGbpUsdRate?: () => Promise<number | null>;
   buyGates?: readonly (() => string | null)[];
   orderFlow?: OrderFlowMonitor;
+  supervisor?: SessionSupervisor;
 }
 
 const LOOP_STORES = ['orders.sqlite', 'risk.sqlite', 'lots.sqlite', 'market.sqlite', 'loop.sqlite', 'planner.sqlite', 'jev.sqlite'] as const;
@@ -151,7 +153,8 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
   const now = () => new Date(clock.now());
   const session = createPaperSession(options.account);
   for (const gate of options.buyGates ?? []) session.addBuyGate(gate);
-  if (options.orderFlow) session.addBuyGate(options.orderFlow.buyRefusal);
+  const orderFlow = options.orderFlow ?? createOrderFlowMonitor();
+  session.addBuyGate(orderFlow.buyRefusal);
   const riskConfig = options.riskConfig ?? loadRiskConfig(DEFAULT_CONFIG_PATH);
   const plannerConfig = options.plannerConfig ?? loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   mkdirSync(dataDir, { recursive: true });
@@ -182,7 +185,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
 
     const ledger = asLotLedger(lots);
     const broker = createIbkrLoopBroker({
-      gateway: options.orderFlow ? watchOrderFlow(options.gateway, options.orderFlow) : options.gateway,
+      gateway: watchOrderFlow(options.gateway, orderFlow, clientId),
       session,
       ledger,
       clientId,
@@ -229,9 +232,9 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       const token = session.begin();
       await broker.reconcileNow();
       session.assertCurrent(token);
-      await journal.reconcile(pinToConnection(session, broker, token), () => session.assertCurrent(token));
-      session.assertCurrent(token);
+      await settleByLookup(session, journal, broker, token);
     }
+    if (options.supervisor) holdSessionTo(session, options.supervisor, reconfirm);
 
     const close = async () => {
       await service.stop();
@@ -243,6 +246,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       service,
       broker,
       session,
+      orderFlow,
       ledger,
       lots,
       journal,

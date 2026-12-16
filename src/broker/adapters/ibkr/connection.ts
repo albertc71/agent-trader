@@ -1,5 +1,5 @@
 import { NotSentError } from '../../errors.ts';
-import { assertGatewayEndpoint, LIVE_PORTS, PAPER_PORTS } from './endpoint.ts';
+import { assertGatewayEndpoint } from './endpoint.ts';
 import type { GatewayMode } from './endpoint.ts';
 import { createSessionSupervisor } from './session-supervisor.ts';
 import type { SupervisorOptions } from './session-supervisor.ts';
@@ -16,9 +16,6 @@ export interface GatewayConnectionOptions extends Pick<SupervisorOptions, 'sched
   clientId: number;
   account: string;
   timeoutMs?: number;
-  // Lets a check point the socket at a stand-in server on an ordinary loopback port. It never opens a real
-  // Gateway port, and only a paper engine may use it.
-  standInPort?: boolean;
 }
 
 // The only place a socket to Gateway is opened. The endpoint is validated before the SDK object exists; the
@@ -26,13 +23,7 @@ export interface GatewayConnectionOptions extends Pick<SupervisorOptions, 'sched
 // reconfirmed. No credential is read or sent: Gateway's sign-in, two-factor step included, is the operator's.
 export function createGatewayConnection(Api: IbApiConstructor, options: GatewayConnectionOptions) {
   const host = options.host ?? '127.0.0.1';
-  if (options.standInPort) {
-    if (options.mode.mode !== 'paper') throw new NotSentError('A stand-in port is for a paper engine only');
-    assertGatewayEndpoint(host, PAPER_PORTS[0], options.mode);
-    if ([...PAPER_PORTS, ...LIVE_PORTS].includes(options.port) || !Number.isInteger(options.port) || options.port < 1 || options.port > 65535) throw new NotSentError('A stand-in port must not be one of IBKR\'s own ports');
-  } else {
-    assertGatewayEndpoint(host, options.port, options.mode);
-  }
+  assertGatewayEndpoint(host, options.port, options.mode);
   if (options.mode.mode === 'live') throw new NotSentError('The live engine is not built yet; only the endpoint rule for it exists');
   if (!Number.isSafeInteger(options.clientId) || options.clientId < 0) throw new NotSentError('IBKR client id is not valid');
   const api = new Api({ host, port: options.port, clientId: options.clientId });
@@ -41,7 +32,7 @@ export function createGatewayConnection(Api: IbApiConstructor, options: GatewayC
   const disconnect = api.disconnect?.bind(api);
   if (!connect || !disconnect) throw new NotSentError('The IBKR SDK object cannot connect');
   const supervisor = createSessionSupervisor({
-    transport: { connect: () => { connect(options.clientId); }, disconnect: () => { disconnect(); } },
+    transport: { connect: () => { connect(options.clientId); }, disconnect: () => { disconnect(); }, requestAccounts: () => gateway.handshake() },
     expectedAccount: options.account,
     scheduler: options.scheduler, reconfirm: options.reconfirm, baseDelayMs: options.baseDelayMs, maxDelayMs: options.maxDelayMs,
     restartGraceMs: options.restartGraceMs, handshakeTimeoutMs: options.handshakeTimeoutMs, weeklyDay: options.weeklyDay, log: options.log,

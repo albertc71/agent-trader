@@ -14,6 +14,7 @@ export type GatewayMode = { mode: 'paper' } | { mode: 'live'; armed: boolean };
 // The live ports are open only to an engine that was started armed, as the vision requires for any Real engine.
 export function assertGatewayEndpoint(host: string, port: number, mode: GatewayMode): void {
   if (!LOOPBACK.includes(host)) throw new NotSentError('IBKR Gateway must run on this computer');
+  if (mode.mode !== 'paper' && mode.mode !== 'live') throw new NotSentError('IBKR Gateway mode must be paper or live');
   if (mode.mode === 'paper') {
     if (!PAPER_PORTS.includes(port)) throw new NotSentError('IBKR port is not a paper port');
     return;

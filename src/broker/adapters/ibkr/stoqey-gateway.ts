@@ -6,8 +6,8 @@ import { isPaperAccountId } from './paper-session.ts';
 
 // The part of @stoqey/ib's IBApi this file calls and listens to, as documented for the TWS API. Typing
 // the dependency narrowly keeps the pinned package's own typings out of the rest of the engine and lets a
-// recorded event stream drive the same code a live Gateway would. Connecting is left out on purpose: no
-// call here opens a socket.
+// recorded event stream drive the same code a live Gateway would. connect and disconnect are optional here: only
+// connection.ts calls them, so this file never opens a socket on its own.
 export interface IbApiLike {
   on(event: string, listener: (...args: any[]) => void): unknown;
   // Connecting is the one step only connection.ts takes; the wrapper never calls these.
@@ -44,7 +44,7 @@ export function assertPaperEndpoint(host: string, port: number): void {
 }
 
 // The only place an SDK object is built: the endpoint and client id are checked first, and the object
-// comes back unconnected. The connect call is a separate step this file does not take.
+// comes back unconnected. Connecting is a separate step this file does not take; connection.ts is the one place that does.
 export function createPaperGatewayClient(Api: new (options: { host: string; port: number; clientId: number }) => IbApiLike, options: { host: string; port: number; clientId: number; account: string; timeoutMs?: number }) {
   assertPaperEndpoint(options.host, options.port);
   if (!Number.isSafeInteger(options.clientId) || options.clientId < 0) throw new NotSentError('IBKR client id is not valid');

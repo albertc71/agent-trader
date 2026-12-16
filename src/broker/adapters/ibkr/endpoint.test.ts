@@ -44,11 +44,11 @@ test('the connection factory refuses a bad endpoint before an SDK object exists'
   assert.equal(NeverBuilt.built, before);
 });
 
-test('the stand-in port seam never opens an IBKR port and never serves a live engine', () => {
-  for (const port of [4001, 4002, 7496, 7497, 0, 70000, 1.5]) assert.throws(() => createGatewayConnection(NeverBuilt, { ...base, port, mode: { mode: 'paper' }, standInPort: true }), /stand-in port must not/);
-  assert.throws(() => createGatewayConnection(NeverBuilt, { ...base, port: 51234, mode: { mode: 'live', armed: true }, standInPort: true }), /paper engine only/);
-  assert.throws(() => createGatewayConnection(NeverBuilt, { ...base, host: '10.0.0.9', port: 51234, mode: { mode: 'paper' }, standInPort: true }), /on this computer/);
-  assert.doesNotThrow(() => createGatewayConnection(NeverBuilt, { ...base, port: 51234, mode: { mode: 'paper' }, standInPort: true }));
+test('a mode that is neither paper nor live reaches no port, whatever else it carries', () => {
+  for (const port of [4001, 4002, 7496, 7497]) {
+    assert.throws(() => assertGatewayEndpoint('127.0.0.1', port, { mode: 'demo', armed: true } as never), /paper or live/);
+    assert.throws(() => assertGatewayEndpoint('127.0.0.1', port, {} as never), /paper or live/);
+  }
 });
 
 test('an armed live engine is refused for now: the live engine is a later part', () => {

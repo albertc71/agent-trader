@@ -25,6 +25,7 @@ export function createTwsStandInServer(options: TwsStandInOptions) {
   const serverVersion = options.serverVersion ?? 176;
   let silent = options.silent ?? false;
   let account = options.account;
+  const muted = new Set<string>();
   const sockets = new Set<net.Socket>();
   // The messages clients sent after the greeting, as their NUL-split fields.
   const received: string[][] = [];
@@ -62,10 +63,22 @@ export function createTwsStandInServer(options: TwsStandInOptions) {
         received.push(fields);
         if (silent) continue;
         // startApi (71) is answered with the next order id and the managed accounts; reqManagedAccts (17)
-        // with the accounts again; reqAllOpenOrders (16) with an empty list.
+        // with the accounts again. The reads an engine tick makes are answered as an empty account holding
+        // 10,000 USD: reqAllOpenOrders (16) -> openOrderEnd (53); reqExecutions (7) -> execDetailsEnd (55);
+        // reqCompletedOrders (99) -> completedOrdersEnd (102); reqPositions (61) -> positionEnd (62);
+        // reqAccountSummary (62) -> accountSummary (63) rows and accountSummaryEnd (64); reqAccountUpdates (6)
+        // -> accountDownloadEnd (54). A muted request id is read and left unanswered, as a stalled Gateway does.
+        if (muted.has(fields[0])) continue;
         if (fields[0] === '71') announce(socket);
         else if (fields[0] === '17') send(socket, '15', '1', account);
         else if (fields[0] === '16') send(socket, '53', '1');
+        else if (fields[0] === '7') send(socket, '55', '1', fields[2]);
+        else if (fields[0] === '99') send(socket, '102');
+        else if (fields[0] === '61') send(socket, '62', '1');
+        else if (fields[0] === '62') {
+          for (const tag of ['TotalCashValue', 'NetLiquidation']) send(socket, '63', '1', fields[2], account, tag, '10000.00', 'USD');
+          send(socket, '64', '1', fields[2]);
+        } else if (fields[0] === '6' && fields[2] === '1') send(socket, '54', '1', account);
       }
     });
   }
@@ -87,6 +100,8 @@ export function createTwsStandInServer(options: TwsStandInOptions) {
     },
     dropClients(): void { for (const socket of [...sockets]) socket.destroy(); },
     setSilent(value: boolean): void { silent = value; },
+    // Request message ids that are read and never answered; an empty list answers everything again.
+    mute(ids: readonly string[]): void { muted.clear(); for (const id of ids) muted.add(id); },
     setAccount(next: string): void { account = next; },
     clients: () => sockets.size,
     // An API error message: code and text as Gateway words them, for the request id (-1 when none).

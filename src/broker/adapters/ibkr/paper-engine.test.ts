@@ -230,7 +230,7 @@ test('Approved offline paper plan: a real connection stays read-only, cannot be 
   assert.throws(() => createIbkrPaperEngine({ dataDir: join(dir, 'a'), gateway: real, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified' }), /only a stand-in gateway/);
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'b'), gateway: real, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW });
   assert.equal(engine.standIn, null);
-  assert.deepEqual(Object.keys(engine).sort(), ['buy', 'close', 'readAccount', 'reconcile', 'session', 'settle', 'spend', 'standIn', 'tick']);
+  assert.deepEqual(Object.keys(engine).sort(), ['buy', 'close', 'orderFlow', 'readAccount', 'reconcile', 'session', 'settle', 'spend', 'standIn', 'tick']);
   engine.close();
 });
 
