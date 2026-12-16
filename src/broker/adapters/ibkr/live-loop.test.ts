@@ -14,6 +14,7 @@ import { storeOwner } from '../../../environment.ts';
 import { createDashboardServer } from '../../../loop/dashboard.ts';
 import { createIbkrLiveLoop, IBKR_LIVE_DEFAULTS } from './live-loop.ts';
 import { ACCOUNT, approveAll, ATT, CLIENT, FORD, FORD_KEY, fillLastBracket, fillLastSale, GBPUSD, GM, KO, live, money, ownLot, permitBuy, setup, US_OPEN, VOD } from './live-test-engine.ts';
+import type { IbExecution } from './gateway.ts';
 import { createIbkrPaperLoop } from './paper-loop.ts';
 import { createOrderFlowMonitor } from './order-flow.ts';
 import type { Setup, Stand } from './live-test-engine.ts';
@@ -640,6 +641,29 @@ test('day loss at the write: a stop that fills during the wait for the next orde
     stop = (await ownLot(stand, engine)).stop.orderId;
     await assert.rejects(() => engine.broker.open(order({}, ATT), 'stopped'), /changed after the buy was checked/, name);
     assert.equal(stand.standIn.placed.length, 1, name);
+    await engine.close();
+  }
+});
+
+test('day loss at the write: a fill whose execution changes or is contradicted during that wait refuses the buy, and a repeat does not', async t => {
+  // IBKR repeats one execution id whole when nothing changed; another fee or price under it leaves the lot's cost unreadable.
+  const reads: [string, boolean, (rows: IbExecution[]) => void][] = [
+    ['an exact repeat', true, rows => { rows.push({ ...rows[0] }); }],
+    ['another fee', false, rows => { rows[0].commission = 0.5; }],
+    ['a second row with another price', false, rows => { rows.push({ ...rows[0], price: 11 }); }],
+  ];
+  for (const [name, sent, change] of reads) {
+    const stand = await setup(t);
+    const next = stand.standIn.gateway.nextOrderId.bind(stand.standIn.gateway);
+    let owned = false;
+    stand.standIn.gateway.nextOrderId = async () => { if (owned) change(stand.standIn.state.executions); return next(); };
+    const engine = await stand.start();
+    await ownLot(stand, engine);
+    owned = true;
+    const buy = () => engine.broker.open(order({}, ATT), 'reread');
+    if (sent) await buy();
+    else await assert.rejects(buy, /changed after the buy was checked/, name);
+    assert.equal(stand.standIn.placed.length, sent ? 2 : 1, name);
     await engine.close();
   }
 });

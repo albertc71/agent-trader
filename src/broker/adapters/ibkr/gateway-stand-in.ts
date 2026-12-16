@@ -1,6 +1,6 @@
 import { NotSentError } from '../../errors.ts';
 import { executionIdentity, sameEconomics } from './execution-reconciliation.ts';
-import { toRecorded } from './own-orders.ts';
+import { toRecorded, validatedExecutions } from './own-orders.ts';
 import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbHistoricalBar, IbHistoricalRequest, IbOrder, IbOrderStatus, IbPriceIncrement, IbQuote, IbSide, IbWhatIf } from './gateway.ts';
 
 // Marks a Gateway that answers from a script and opens no socket. Only such a gateway may be given
@@ -115,15 +115,24 @@ export function createGatewayStandIn(script: {
         if (left !== expect.lot.units) stale('the lot holds other units');
       }
       if (expect && 'buy' in expect) {
-        const { account, cash, orders: checked, executionIds, holdings } = expect.buy;
+        const { account, cash, orders: checked, executions, holdings } = expect.buy;
         const moving = (rows: readonly IbOrderStatus[]) => JSON.stringify(rows.filter(row => row.filled > 0 || (!row.completed && row.action !== 'SELL' && !ended.includes(row.status))));
-        const listed = new Set(state.executions.map(item => item.execId));
+        // The same executions and no other, by the sale's own identity and economics; an exact repeat is one row.
+        const unchanged = () => {
+          const known = new Map(executions.map(item => [item.execId, item]));
+          let listed: ReturnType<typeof toRecorded>[];
+          try { listed = validatedExecutions(state.executions).map(toRecorded); } catch { return false; }
+          return listed.length === known.size && listed.every(seen => {
+            const item = known.get(seen.execId);
+            return item !== undefined && executionIdentity(item) === executionIdentity(seen) && sameEconomics(item, seen);
+          });
+        };
         const moved = holdings.some(({ conId, pos }) => {
           const rows = (script.positions ?? []).filter(item => item.account === account && item.conId === conId);
           return rows.length > 1 || (rows[0]?.pos ?? 0) !== pos;
         });
         if (JSON.stringify((script.summary ?? []).filter(row => row.tag !== 'NetLiquidation')) !== JSON.stringify(cash) || moving([...state.statuses, ...state.completed]) !== moving(checked) ||
-            listed.size !== new Set(executionIds).size || !executionIds.every(id => listed.has(id)) || moved) {
+            !unchanged() || moved) {
           calls.push('place-refused');
           throw new NotSentError('The account\'s cash, orders, fills or holdings changed after the buy was checked');
         }

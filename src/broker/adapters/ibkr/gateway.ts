@@ -55,11 +55,11 @@ export interface IbPlaceExpectation {
     units: number;
   };
 }
-// What the account reported when the live engine checked a buy: its cash rows, its order rows, its execution ids
-// and the shares of the stock bought and of each stock its book holds. A working buy, a fill, an execution or one
-// of those holdings that differs at the dispatch refuses the buy.
+// What the account reported when the live engine checked a buy: its cash rows, its order rows, its executions and
+// the shares of the stock bought and of each stock its book holds. A working buy, a fill, an execution or one of
+// those holdings that differs or contradicts itself at the dispatch refuses the buy.
 export interface IbBuyExpectation {
-  buy: { account: string; cash: readonly IbAccountRow[]; orders: readonly IbOrderStatus[]; executionIds: readonly string[]; holdings: readonly { conId: number; pos: number }[] };
+  buy: { account: string; cash: readonly IbAccountRow[]; orders: readonly IbOrderStatus[]; executions: readonly RecordedExecution[]; holdings: readonly { conId: number; pos: number }[] };
 }
 export interface IbEditExpectation {
   editOrders: readonly { clientId: number; orderId: number; permId: number; conId: number; account: string; action: IbSide; totalQuantity: number }[];

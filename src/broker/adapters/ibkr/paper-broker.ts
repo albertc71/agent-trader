@@ -8,7 +8,7 @@ import { paceGateway, withPreSend } from './pacing.ts';
 import { IBKR, IBKR_CAPABILITIES, IBKR_COSTS, ibkrContractId, ibkrKey } from './venue.ts';
 import { projectRecordedLots } from './execution-reconciliation.ts';
 import type { RecordedExecution } from './execution-reconciliation.ts';
-import { bindOwnOrders, checkAgainstTrusted, prepareBindings, isoExecutionTime, ownIntent, reconcileOwn, relatedRows, statusOf, TERMINAL, validatedExecutions } from './own-orders.ts';
+import { bindOwnOrders, checkAgainstTrusted, prepareBindings, isoExecutionTime, ownIntent, reconcileOwn, relatedRows, statusOf, TERMINAL, toRecorded, validatedExecutions } from './own-orders.ts';
 import type { LotLedger } from './own-orders.ts';
 import type { OwnIntent, ProtectiveLeg, UnprotectedLot } from './recorded-stores.ts';
 import type { PaperSession } from './paper-session.ts';
@@ -81,9 +81,9 @@ export interface PaperReading {
   positions: Portfolio['positions'];
   venuePositions: { account: string; conId: number; pos: number; avgCost: number }[];
   working: IbOrderStatus[];
-  // Every order row and execution id this reading rests on.
+  // Every order row and execution this reading rests on.
   statuses: IbOrderStatus[];
-  executionIds: string[];
+  executions: RecordedExecution[];
   // Net liquidation in US dollars from the same account read as the cash, or null when it is not readable.
   equityDollars: number | null;
   // Live engine only. Why the buying power cannot be read, or why IBKR does not corroborate every own lot: either
@@ -236,7 +236,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: notionalCents(order.units, limit) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
     r.ledger.addIntents(intents);
     // The stock bought and every stock the book holds, as the buy was checked.
-    const expectation: IbBuyExpectation | undefined = funds && { buy: { account: session.account, cash: funds.cashRows, orders: funds.statuses, executionIds: funds.executionIds,
+    const expectation: IbBuyExpectation | undefined = funds && { buy: { account: session.account, cash: funds.cashRows, orders: funds.statuses, executions: funds.executions,
       holdings: [...new Set([contract.conId, ...funds.positions.map(item => ibkrContractId(item.instrument)!)])]
         .map(conId => ({ conId, pos: funds.venuePositions.find(item => item.conId === conId)?.pos ?? 0 })) } };
     // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
@@ -937,7 +937,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     r.check();
     return { cashCents: cashError !== null ? 0 : Math.max(0, Math.floor(money.cashDollars * 100 + 1e-6) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed),
       equityDollars: money.equityDollars, cashError, shortfall, cashAsOfMs: money.cashAsOfMs, cashRows: money.cashRows,
-      statuses, executionIds: executions.map(item => item.execId) };
+      statuses, executions: validatedExecutions(executions).map(toRecorded) };
   }
 
   return Object.freeze({
