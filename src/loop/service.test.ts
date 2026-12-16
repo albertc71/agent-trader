@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -678,25 +679,33 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
   const child = spawn(process.execPath, ['scripts/start.ts', '--port', '0', '--data', dataDir, '--fixtures', fxPath, '--max-order-cents', '1000'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  // Taken at the spawn, so the cleanup below also sees an exit that came first, such as an engine whose keyring
+  // binding fails to load: a listener added after that exit never fires, and node:test then holds the whole run open.
+  const exited = once(child, 'exit');
+  // 'close', not 'exit': it comes once both output pipes have ended, so the output then holds the last lines, such as
+  // the watchdog's line saying the engine exited before it was ready. It never rejects, so a passing run that does
+  // not wait for it leaves no unhandled rejection.
+  const closed = new Promise<string>(resolve => child.once('close', (code, signal) => resolve(String(code ?? signal))));
+  let out = '';
+  child.stdout.on('data', chunk => { out += chunk.toString(); });
+  child.stderr.on('data', chunk => { out += chunk.toString(); });
 
+  let failure: { error: unknown } | null = null;
   try {
     const url = await new Promise<string>((resolve, reject) => {
-      let out = '';
       // A start takes 3 to 6 s alone on a Windows PC and over 8 s while npm test runs other files beside it,
       // before printing anything; the wait only bounds a start that hangs.
-      const timer = setTimeout(() => reject(new Error(`Timed out waiting for dashboard URL. Output: ${out}`)), 30_000);
-      child.stdout.on('data', chunk => {
-        out += chunk.toString();
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for dashboard URL')), 30_000);
+      child.stdout.on('data', () => {
         const match = out.match(/http:\/\/127\.0\.0\.1:\d+/);
         if (match) {
           clearTimeout(timer);
           resolve(match[0]);
         }
       });
-      child.stderr.on('data', chunk => { out += chunk.toString(); });
-      child.on('exit', code => {
+      void closed.then(code => {
         clearTimeout(timer);
-        reject(new Error(`Child exited early with ${code}. Output: ${out}`));
+        reject(new Error(`Child exited early with ${code}`));
       });
     });
 
@@ -705,9 +714,23 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
     const state = await res.json() as any;
     assert.equal(state.status.running, true);
     assert.equal(state.account.equityCents, 1_000_000);
+  } catch (error) {
+    failure = { error };
   } finally {
     child.kill('SIGTERM');
-    await new Promise<void>(resolve => child.once('exit', () => resolve()));
+    await exited;
+    if (failure) {
+      // A child that stops while the state is read fails the fetch before its last lines arrive. The wait for them
+      // is bounded: an engine that outlived its watchdog would hold the pipes open, and the run must still end.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([closed, new Promise(resolve => { timer = setTimeout(resolve, 1_000); })]);
+      clearTimeout(timer);
+    }
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  if (failure) {
+    // A refused fetch does not say why the child stopped; its output does.
+    const { error } = failure;
+    throw new Error(`${error instanceof Error ? error.message : String(error)}. Output: ${out}`, { cause: error });
   }
 });
