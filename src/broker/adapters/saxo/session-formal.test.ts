@@ -22,8 +22,8 @@ import type { SaxoSession } from './session.ts';
 import { createSaxoStandIn } from './stand-in.ts';
 import { createSaxoTransport } from './transport.ts';
 import { NotSentError } from '../../errors.ts';
-import { SERVICE } from '../../../keystore.ts';
-import { storeSaxoAppKey } from '../../../secrets.ts';
+import { readSaxoSession, storeSaxoAppKey } from '../../../secrets.ts';
+import type { SaxoSessionGuard } from './session-guard.ts';
 import type { SaxoVault } from './broker.ts';
 
 const ORDER = { symbol: 'AAPL', instrument: 'saxo:211' as const, units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 };
@@ -60,6 +60,11 @@ async function world(t: import('node:test').TestContext) {
 
 type World = Awaited<ReturnType<typeof world>>;
 
+function memoryGuard(): SaxoSessionGuard {
+  let marker: string | null = null;
+  return { exclusive: fn => fn(), markPaused: reason => { marker = reason; }, pausedReason: () => marker, clearPaused: () => { marker = null; } };
+}
+
 // A broken variant swaps in a vault that ignores the session state and drops the transport guard.
 function fresh(w: World, brokenVault?: (session: SaxoSession) => SaxoVault) {
   const store = new Map<string, string>();
@@ -80,7 +85,8 @@ function fresh(w: World, brokenVault?: (session: SaxoSession) => SaxoVault) {
   let drive: Promise<unknown> = Promise.resolve();
   const session = createSaxoSession({
     environment: 'sim', Entry, accountKey: 'acct-1', accountSubType: 'UKISA', send: transport, oauthOrigin: w.oauthOrigin, clock,
-    reconcile: async () => { if (w.ctl.journalFails) throw new Error('journal'); },
+    guard: memoryGuard(),
+    reconcile: async () => !w.ctl.journalFails,
     schedule: () => () => undefined,
     present: url => {
       drive = (async () => {
@@ -98,7 +104,7 @@ function fresh(w: World, brokenVault?: (session: SaxoSession) => SaxoVault) {
     vault: { read: async () => ({ accessToken: 'raw' }), write: async () => ({ accessToken: 'raw' }) },
     environment: 'sim', accountKey: 'acct-1',
   });
-  return { session, broker, raw, transport, drive: () => drive, store, SERVICE };
+  return { session, broker, raw, transport, drive: () => drive, Entry };
 }
 
 const DENIALS = {
@@ -146,7 +152,7 @@ async function apply(w: World, s: ReturnType<typeof fresh>, m: Model, event: Eve
     }
     case 'deny401': case 'denyReadOnly': case 'denyAkamai': {
       ctl.deny = DENIALS[event];
-      await s.session.guardSend(s.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: { accessToken: 'probe' } }).catch(() => undefined);
+      await s.session.guardSend(s.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: { accessToken: readSaxoSession(s.Entry, 'sim')?.accessToken ?? 'none' } }).catch(() => undefined);
       ctl.deny = null;
       // Sent only when a record exists, no stop is in force and the access token is alive.
       if (m.tokens && m.pause !== 'stop' && m.ageMs < ACCESS_MS) pauseWith(m, event === 'denyReadOnly' ? 'mild' : 'stop');

@@ -641,7 +641,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // unknown opens/closes without an order number and terminal-partial closes stay unresolved and keep
   // their stock or position locked until a person checks them at the venue and releases them with
   // operatorResolve.
-  async function reconcile(broker: Lookups, guard?: () => void): Promise<Intent[]> {
+  // onFailure is told of every lookup that failed, which the returned list alone does not show.
+  async function reconcile(broker: Lookups, guard?: () => void, onFailure?: () => void): Promise<Intent[]> {
     // A caller that pins the round to one connection passes its check here: it runs before every write below,
     // the failure path included, so a round that outlived its connection stops instead of recording a lookup.
     const checked = guard ?? (() => {});
@@ -697,7 +698,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           else write(intent.id, intent.state, { detail: null, lookup: true });
         }
       } catch (error) {
-        checked();
+        checked(); onFailure?.();
         write(intent.id, intent.state, { detail: `Lookup failed: ${error instanceof Error ? error.message : 'unknown'}`, lookup: true });
       }
     }
@@ -719,7 +720,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           write(intent.id, 'filled-closed', { positionId: result.positionId, detail: null, lookup: true });
           if (result.fill) writeFill(get(intent.id)!, result.positionId, result.fill);
         }
-      } catch { checked(); /* it stays filled, and stays counted, until a later round */ }
+      } catch { checked(); onFailure?.(); /* it stays filled, and stays counted, until a later round */ }
     }
     // An own buy found closed before its opening fill was readable keeps being looked up until the
     // fill is recorded; then any close of it recorded meanwhile is valued.
@@ -728,7 +729,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         try {
           const result = await lookupOwnOpen(broker, intent.orderId!, intent.payload as Record<string, any>);
           if (result.state === 'filled-closed' && result.fill && result.positionId === intent.positionId) writeFill(intent, result.positionId, result.fill);
-        } catch { checked(); /* it keeps its unknown cost until a later round */ }
+        } catch { checked(); onFailure?.(); /* it keeps its unknown cost until a later round */ }
       }
       checked(); valueClosesFromSavedFills();
     }
@@ -741,7 +742,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         const waiting = new Set(awaiting.map(intent => intent.positionId));
         const listed = (await broker.closedPositions(historySince(awaiting))).filter(closed => waiting.has(closed.positionId));
         for (const closed of options.recoverOwnBook ? oneClosePerPosition(listed) : listed) writeClose(closed);
-      } catch { checked(); /* the positions keep waiting, and orders list names them, until a later round reads the history */ }
+      } catch { checked(); onFailure?.(); /* the positions keep waiting, and orders list names them, until a later round reads the history */ }
     }
     return unresolved();
   }

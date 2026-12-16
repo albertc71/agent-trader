@@ -36,6 +36,8 @@ export interface SaxoSendInput {
   credentials: SaxoCredentials;
   requestId?: string;
   beforeWrite?: () => void;
+  // Called as soon as the response headers show a denial, before its body arrives.
+  onDenial?: (denial: SaxoDenial) => void;
 }
 
 export type SaxoSend = (input: SaxoSendInput) => Promise<unknown>;
@@ -279,7 +281,7 @@ export function createSaxoTransport({
     return null;
   }
 
-  function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, group: SaxoServiceGroup, orderWrite: boolean): Promise<unknown> {
+  function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, group: SaxoServiceGroup, orderWrite: boolean, onDenial?: (denial: SaxoDenial) => void): Promise<unknown> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let headerDenial: SaxoDenial | null = null;
@@ -304,7 +306,12 @@ export function createSaxoTransport({
       try {
         req = requester(url, { method, headers }, res => {
           const status = res.statusCode;
-          if (Number.isInteger(status) && (status === 401 || status === 403)) { headerStatus = status!; headerDenial = classifyDenial(status!, null, res.headers); }
+          if (Number.isInteger(status) && (status === 401 || status === 403)) {
+            headerStatus = status!;
+            headerDenial = classifyDenial(status!, null, res.headers);
+            // Told at once, so other requests stop without waiting for this body.
+            if (headerDenial) onDenial?.(headerDenial);
+          }
           const rateWait = Number.isInteger(status) ? applyRateLimitHeaders(res.headers, group, orderWrite, status!) : null;
           const chunks: Buffer[] = [];
           let size = 0;
@@ -340,7 +347,7 @@ export function createSaxoTransport({
             }
           });
         });
-        req.on('error', () => finish(unconfirmed('connection failed')));
+        req.on('error', () => finish(incomplete('connection failed')));
         req.end(payload);
       } catch {
         finish(unconfirmed('request could not start'));
@@ -348,7 +355,7 @@ export function createSaxoTransport({
     });
   }
 
-  return async function send({ method, path, query, body, credentials, requestId = randomUUID(), beforeWrite }: SaxoSendInput): Promise<unknown> {
+  return async function send({ method, path, query, body, credentials, requestId = randomUUID(), beforeWrite, onDenial }: SaxoSendInput): Promise<unknown> {
     const match = matchRoute({ method, path, query }, environment);
     if (!match) throw new NotSentError(`Saxo route not allowed: ${method} ${path}`);
     if (match.orderWrite) {
@@ -380,7 +387,7 @@ export function createSaxoTransport({
       noteRequestStart(at);
       onRequestStart?.({ method, path: url.pathname, attempt: attempt + 1, at });
       try {
-        return await once(url, method, headers, payload, match.group, match.orderWrite);
+        return await once(url, method, headers, payload, match.group, match.orderWrite, onDenial);
       } catch (error) {
         if (method === 'GET' && attempt === 0 && error instanceof BrokerStatusError && error.status === 429) {
           continue;

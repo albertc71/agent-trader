@@ -3,6 +3,8 @@
 // 120 req/min per service group, X-RateLimit-* and 429 waits, GET retries <=1, writes never retry.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { AddressInfo } from 'node:net';
+import { createServer } from 'node:http';
 import { setImmediate as tick } from 'node:timers/promises';
 import { createSaxoTransport, rateLimitResetMs, SAXO_REAL_WRITES_ENABLED, SaxoStatusError } from './transport.ts';
 import { saxoRoutes } from './routes.ts';
@@ -282,4 +284,19 @@ test('Spec transport: a 401 or Akamai 403 is recognised from its headers when th
   // The Akamai request id's value is not searched for the word.
   const plain403 = await call({ status: 403, body: 'nope', headers: { 'content-type': 'text/plain', 'x-request-id': 'akamai' } });
   assert.equal((plain403 as SaxoStatusError).denial, null);
+});
+
+// Intent: the stop must not wait for the body of a refusal.
+test('Spec saxo transport: a 401 is signalled from the headers while its body is still open', async t => {
+  let finish!: () => void;
+  const server = createServer((_req, res) => { res.writeHead(401, { 'content-type': 'application/json' }); res.flushHeaders(); finish = () => res.end('{}'); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const send = createSaxoTransport({ standInOrigin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, environment: 'sim' });
+  let signalled!: (value: string) => void;
+  const denial = new Promise<string>(resolve => { signalled = resolve; });
+  const call = send({ method: 'GET', path: '/port/v1/balances/me', credentials: { accessToken: 'x' }, onDenial: signalled });
+  assert.equal(await denial, 'unauthorized');
+  finish();
+  await assert.rejects(call);
 });
