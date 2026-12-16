@@ -129,7 +129,7 @@ function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number
 }
 
 export interface IbkrLiveLoopOptions extends Pick<IbkrPaperLoopOptions, 'dataDir' | 'gateway' | 'account' | 'clientId' | 'clock' | 'stocks' | 'tickIntervalMs' | 'reconcileIntervalMs' |
-  'refreshMetadataIntervalMs' | 'schedule' | 'maxOrderCents' | 'buyGates' | 'orderFlow' | 'supervisor' | 'readGbpUsdRate' | 'additionalHaltFiles'> {
+  'refreshMetadataIntervalMs' | 'schedule' | 'maxOrderCents' | 'buyGates' | 'orderFlow' | 'supervisor' | 'readGbpUsdRate' | 'additionalHaltFiles' | 'runLivePlanner' | 'plannerConfig' | 'llmConfig'> {
   // Without it the engine places, changes and cancels nothing.
   armRealOrders?: boolean;
   // A UK ISA: cash in pounds, only what has settled, and no margin.
@@ -137,6 +137,7 @@ export interface IbkrLiveLoopOptions extends Pick<IbkrPaperLoopOptions, 'dataDir
   riskConfigPath?: string;
   signedStrategies?: TradingServiceOptions['signedStrategies'];
   plannerConfigPath?: string;
+  liveBuySource?: NonNullable<TradingServiceOptions['real']>['liveBuySource'];
   // The port that holds the one-live-IBKR-engine lock; only a test names another.
   machineLockPort?: number;
 }
@@ -164,10 +165,14 @@ export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
   const { risk, real } = deepFreeze(loadRealRiskConfig(options.riskConfigPath ?? IBKR_LIVE_DEFAULTS.riskConfigPath));
   const quoteMaxAgeMs = risk.quoteMaxAgeSeconds * 1000;
   const schedule = options.schedule ?? loadScheduleConfig(DEFAULT_REAL_SCHEDULE_CONFIG_PATH);
-  const plannerConfig = { ...loadPlannerConfig(options.plannerConfigPath ?? DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const };
+  const liveBuySource = options.liveBuySource ?? 'signed-strategy';
+  const plannerConfig = liveBuySource === 'approved-plan' ? options.plannerConfig ?? loadPlannerConfig(options.plannerConfigPath ?? DEFAULT_PLANNER_CONFIG_PATH)
+    : { ...loadPlannerConfig(options.plannerConfigPath ?? DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const };
   const loop: IbkrPaperLoopOptions = {
     dataDir, gateway: armed ? options.gateway : holdWrites(options.gateway), account, clientId,
     baseCurrency: isa ? 'GBP' : 'USD', protection: 'verified', clock: options.clock, riskConfig: risk, plannerConfig, schedule,
+    llmConfig: liveBuySource === 'approved-plan' ? options.llmConfig : undefined,
+    runLivePlanner: liveBuySource === 'approved-plan' ? options.runLivePlanner : undefined,
     stocks: options.stocks, tickIntervalMs: options.tickIntervalMs, reconcileIntervalMs: options.reconcileIntervalMs,
     refreshMetadataIntervalMs: options.refreshMetadataIntervalMs, maxOrderCents: options.maxOrderCents, buyGates: options.buyGates,
     orderFlow: options.orderFlow, supervisor: options.supervisor, additionalHaltFiles: options.additionalHaltFiles, readGbpUsdRate: options.readGbpUsdRate,
@@ -196,7 +201,7 @@ export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
       return {
         signedStrategies,
         broker: dollarsOnly(broker, clock, quoteMaxAgeMs, real.maxOpenCents, judge, marks => { atWrite = marks; }),
-        real: { limits: real, store, ordersArmed: armed, liveBuySource: 'approved-plan', venue: Object.freeze({ ...IBKR_GUARD_VENUE, markMaxAgeMs: quoteMaxAgeMs, heldAtWrite: () => atWrite }) },
+        real: { limits: real, store, ordersArmed: armed, liveBuySource, venue: Object.freeze({ ...IBKR_GUARD_VENUE, markMaxAgeMs: quoteMaxAgeMs, heldAtWrite: () => atWrite }) },
       };
     },
   };
