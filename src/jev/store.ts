@@ -205,8 +205,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
     }));
   }
 
-  // Returns null if no chart screen exists or the latest one is older than maxAgeMs, so a
-  // trading loop cannot buy on a stale entry_match after Jev calls fail.
+  // Gate 5 rejects a check at the age limit itself. Returning it here would skip the refresh.
   function latestChartScreen(
     symbol: string,
     now: Date,
@@ -223,7 +222,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
     const screenedMs = Date.parse(row.screened_at);
     if (!Number.isFinite(screenedMs)) return null;
     const ageMs = now.getTime() - screenedMs;
-    if (ageMs > maxAgeMs || ageMs < -FUTURE_SLACK_MS) return null;
+    if (ageMs >= maxAgeMs || ageMs < -FUTURE_SLACK_MS) return null;
     return {
       screenedAt: row.screened_at,
       entryMatch: row.entry_match,
