@@ -209,27 +209,26 @@ const readEntry = (Entry: EntryConstructor, name: string) => {
 // Every secret an environment holds, in any slot: its app key, tokens and code_verifier. SIM and LIVE
 // values are issued separately, so one value found in both environments, in any slots, means a
 // credential sits in the wrong environment (a SIM refresh token used as the LIVE client_id, say).
-function credentialValues(appKey: string | null, session: SaxoStoredSession | null): string[] {
-  return [appKey, session?.accessToken, session?.refreshToken, session?.codeVerifier].filter((v): v is string => typeof v === 'string' && v !== '');
-}
-
-// A session entry that no longer parses still holds readable token fields; they count as the peer's values.
-function rawCredentialValues(Entry: EntryConstructor, environment: SaxoEnvironmentName): string[] {
-  try {
-    const parsed = JSON.parse(new Entry(SERVICE, SAXO_ENTRIES[environment].session).getPassword() ?? 'null');
-    if (!parsed || typeof parsed !== 'object') return [];
-    return ['accessToken', 'refreshToken', 'codeVerifier'].map(k => (parsed as Record<string, unknown>)[k]).filter((v): v is string => typeof v === 'string' && v !== '');
-  } catch { return []; }
+// The token fields are read whatever else the entry holds; an entry that cannot be read at all leaves
+// the comparison undecided, and that refuses.
+function credentialValues(Entry: EntryConstructor, environment: SaxoEnvironmentName, candidate: { appKey?: string; session?: SaxoStoredSession } = {}): string[] {
+  const appKey = candidate.appKey ?? readEntry(Entry, SAXO_ENTRIES[environment].appKey);
+  let session: unknown = candidate.session ?? null;
+  const text = candidate.session ? null : new Entry(SERVICE, SAXO_ENTRIES[environment].session).getPassword();
+  if (usable(text)) {
+    try { session = JSON.parse(text); } catch { session = undefined; }
+    if (!session || typeof session !== 'object') {
+      throw new Error(`The Saxo ${environment.toUpperCase()} session entry cannot be read, so it cannot be told apart from the other environment's; delete it and sign in again`);
+    }
+  }
+  const fields = (session ?? {}) as Record<string, unknown>;
+  return [appKey, fields.accessToken, fields.refreshToken, fields.codeVerifier].filter((v): v is string => typeof v === 'string' && v !== '');
 }
 
 function refuseOverlap(Entry: EntryConstructor, environment: SaxoEnvironmentName, candidate: { appKey?: string; session?: SaxoStoredSession }): void {
   const there = other(environment);
-  const theirs = new Set([...credentialValues(readEntry(Entry, SAXO_ENTRIES[there].appKey), readSaxoSession(Entry, there)), ...rawCredentialValues(Entry, there)]);
-  const ours = credentialValues(
-    candidate.appKey ?? readEntry(Entry, SAXO_ENTRIES[environment].appKey),
-    candidate.session ?? readSaxoSession(Entry, environment),
-  );
-  if (ours.some(value => theirs.has(value))) {
+  const theirs = new Set(credentialValues(Entry, there));
+  if (credentialValues(Entry, environment, candidate).some(value => theirs.has(value))) {
     throw new Error(`A Saxo ${environment.toUpperCase()} credential equals a ${there.toUpperCase()} one; store each application's own key and sign in to each environment separately`);
   }
 }

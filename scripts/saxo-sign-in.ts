@@ -19,16 +19,16 @@ if ((environment !== 'sim' && environment !== 'live') || !accountKey) {
   process.exit(1);
 }
 const dataDir = environment === 'sim' ? SAXO_SIM_DEFAULTS.dataDir : 'data-saxo-live';
-const session = createSaxoSession({
-  environment,
-  Entry,
-  accountKey,
-  ...(accountSubType ? { accountSubType } : {}),
-  send: createSaxoTransport({ environment }),
-  notifier: createFileNotifier({ file: env => join(dataDir.startsWith('/') ? dataDir : join(process.cwd(), dataDir), `saxo-${env}-alert.json`) }),
-  present: url => console.log(`Open this address in your browser and sign in to Saxo:\n${url}`),
-});
 try {
+  const session = createSaxoSession({
+    environment,
+    Entry,
+    accountKey,
+    ...(accountSubType ? { accountSubType } : {}),
+    send: createSaxoTransport({ environment }),
+    notifier: createFileNotifier({ file: env => join(dataDir.startsWith('/') ? dataDir : join(process.cwd(), dataDir), `saxo-${env}-alert.json`) }),
+    present: url => console.log(`Open this address in your browser and sign in to Saxo:\n${url}`),
+  });
   await session.signIn();
   const account = await session.verifyAccount();
   if (!account.ok) {

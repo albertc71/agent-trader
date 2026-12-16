@@ -8,6 +8,7 @@
 // at once: no token request is made again, every buy and close is refused, resting stops stay at Saxo,
 // and the person is told to sign in. Only a new sign-in and confirmation lift it.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import type { Clock } from '../../budget.ts';
 import { systemClock } from '../../budget.ts';
 import { NotSentError } from '../../errors.ts';
@@ -53,7 +54,8 @@ export interface SaxoSessionOptions {
   // Order-journal reconciliation that must finish before trading resumes. It answers true only when every
   // lookup of the round succeeded (the journal's reconcile reports each failed one); confirm() fails
   // without that. Its reads go through the guarded transport, which lets them pass while it runs.
-  reconcile?: () => Promise<boolean>;
+  // stillCurrent throws once this round no longer speaks for the sign-in: pass it as the journal's write guard.
+  reconcile?: (stillCurrent: () => void) => Promise<boolean>;
   // Cross-process lock and pause marker; files under the operator's home by default.
   guard?: SaxoSessionGuard;
   notifier?: SaxoSessionNotifier;
@@ -114,10 +116,8 @@ export function createSaxoSession(options: SaxoSessionOptions) {
   if (options.oauthOrigin !== undefined && !isLoopback(options.oauthOrigin)) throw new TypeError('The Saxo OAuth origin override must be a loopback address');
   const origin = options.oauthOrigin ?? SAXO_AUTH_ORIGIN[environment];
   const guard = options.guard ?? createFileSessionGuard(environment);
-  const identity = `${accountKey}|${accountSubType ?? ''}|${clientKey ?? ''}`;
+  const identity = JSON.stringify([accountKey, accountSubType ?? null, clientKey ?? null]);
 
-  // A LIVE session never starts beside a SIM key, token or code_verifier of the same value.
-  if (environment === 'live') checkSaxoLiveSeparate(Entry);
   const appKey = () => readSaxoAppKey(Entry, environment);
 
   let rec: SaxoStoredSession | null = null;
@@ -131,12 +131,14 @@ export function createSaxoSession(options: SaxoSessionOptions) {
   let stopped = false;
   // Set for the calls made by one confirmation's journal reconciliation, and no others: their reads pass
   // although the old pause still stops traffic, and any failed one fails that confirmation.
-  const recovery = new AsyncLocalStorage<{ failed: boolean }>();
+  const recovery = new AsyncLocalStorage<{ failed: boolean; done: boolean; signIn: string }>();
   let confirming: Promise<Confirmation> | null = null;
   let signInAttempt = 0;
   let noticeDay: string | null = null;
 
   const refreshDueAt = (r: SaxoStoredSession) => r.issuedAt + r.expiresInSeconds * 1000 * REFRESH_FRACTION;
+
+  const signInOf = (r: SaxoStoredSession | null) => r ? createHash('sha256').update(r.codeVerifier).digest('hex').slice(0, 16) : '';
 
   function load(stored: SaxoStoredSession | null) {
     rec = stored;
@@ -144,27 +146,45 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     // A record found mid-rotation may have spent its refresh token without storing the successor.
     pause = stored?.pause ? { reason: stored.pause.reason as SaxoPauseReason, at: stored.pause.at }
       : stored?.rotating ? { reason: 'persist-failed', at: stored.issuedAt } : null;
-    // A pause the key store could not record still holds until a confirmation succeeds.
-    const marked = guard.pausedReason();
-    if (!pause && marked !== null) pause = { reason: marked as SaxoPauseReason, at: clock.now() };
     generation++;
+    applySharedStop();
   }
-  load(readSaxoSession(Entry, environment));
+
+  // A stop the key store could not record lives in the shared marker, which another process may write
+  // without changing the record: it is read on every authority check, not only when the record changes.
+  function applySharedStop() {
+    const stop = guard.stop();
+    if (!stop) return;
+    if (!pause) {
+      pause = { reason: stop.reason as SaxoPauseReason, at: clock.now() };
+      generation++;
+    }
+    // The sign-in the stop denied can never be confirmed; a later one can.
+    if (rec?.signInPending && stop.signIn === signInOf(rec)) {
+      rec = { ...rec, signInPending: false };
+      generation++;
+    }
+  }
 
   // Adopts another writer's newer record (the sign-in command, another engine) instead of acting on a stale copy.
   function syncFromStore(): boolean {
     let stored: SaxoStoredSession | null;
     // An unreadable key store stops trading: the stored session can no longer be checked.
     try { stored = readSaxoSession(Entry, environment); } catch { raisePause('persist-failed'); return false; }
-    if ((stored?.revision ?? 0) === (rec?.revision ?? 0)) return false;
+    if ((stored?.revision ?? 0) === (rec?.revision ?? 0)) {
+      applySharedStop();
+      return false;
+    }
     load(stored);
     scheduleRefresh();
     return true;
   }
 
   // Compare and write as one step across processes, so two writers never both act on the same revision
-  // (and so never both spend one refresh token).
-  function persist(next: SaxoStoredSession) {
+  // (and so never both spend one refresh token). A confirmation also lifts the shared stop, under the
+  // same lock and only after the confirmed record is stored: the marker is set first, so a write, a
+  // read-back or a removal that fails leaves trading off.
+  function persist(next: SaxoStoredSession, confirming = false) {
     guard.exclusive(() => {
       const stored = readSaxoSession(Entry, environment);
       if ((stored?.revision ?? 0) !== (rec?.revision ?? 0)) {
@@ -173,23 +193,49 @@ export function createSaxoSession(options: SaxoSessionOptions) {
         throw new SupersededError('Saxo session was changed by another process');
       }
       const written = { ...next, revision: (rec?.revision ?? 0) + 1 };
+      const own = { reason: 'persist-failed', signIn: signInOf(next) };
+      if (confirming) {
+        if (guard.stop()?.signIn === own.signIn) throw new SupersededError('Saxo trading was stopped during confirmation');
+        guard.markPaused(own);
+      }
       writeSaxoSession(Entry, environment, written);
       rec = written;
+      if (confirming) guard.clearPaused(own);
     });
   }
 
-  // Stores a pause; when the key store cannot, the marker keeps it across restarts.
-  function persistPause(next: SaxoStoredSession) {
-    try { persist(next); } catch {
-      rec = next;
-      try { guard.markPaused(next.pause?.reason ?? 'persist-failed'); } catch { /* the pause holds in this process */ }
+  // Stores a pause; when the key store cannot, the marker keeps it across restarts and processes. When
+  // another process wrote first, a stop about an older sign-in is dropped in favour of the newer one,
+  // unless it is an Akamai block, which is against this computer. Answers whether the pause applies here.
+  function persistPause(next: SaxoStoredSession): boolean {
+    let wanted = next;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { persist(wanted); return true; } catch (error) {
+        if (!(error instanceof SupersededError)) break;
+        if (!rec || (signInOf(rec) !== signInOf(next) && next.pause?.reason !== 'akamai')) return false;
+        wanted = { ...rec, confirmedAt: null, confirmedIdentity: null, signInPending: false, pause: next.pause };
+      }
     }
+    rec = wanted;
+    try { guard.markPaused({ reason: wanted.pause?.reason ?? 'persist-failed', signIn: signInOf(wanted) }); } catch { /* the pause holds in this process */ }
+    return true;
+  }
+
+  // A store that cannot be read refuses the start, with the alert: an inaccessible entry is never taken
+  // as absent. A LIVE session also never starts beside a SIM key, token or code_verifier of the same value.
+  try {
+    if (environment === 'live') checkSaxoLiveSeparate(Entry);
+    load(readSaxoSession(Entry, environment));
+  } catch (error) {
+    try { options.notifier?.alert({ environment, title: SIGN_IN_TITLE, reason: 'persist-failed', at: clock.now() }); } catch { /* the refusal stands */ }
+    throw error;
   }
 
   function status(): SaxoSessionStatus {
+    applySharedStop();
     if (pause) return 'paused';
     if (!rec) return 'signed-out';
-    if (rec.confirmedAt === null || rec.confirmedIdentity !== identity) return 'unconfirmed';
+    if (rec.confirmedAt === null || rec.confirmedIdentity !== identity || rec.accountKey !== accountKey) return 'unconfirmed';
     // The refresh token's own deadline: past it the session cannot be renewed, whatever the access token has left.
     return clock.now() >= rec.refreshExpiresAt ? 'expired' : 'active';
   }
@@ -201,19 +247,17 @@ export function createSaxoSession(options: SaxoSessionOptions) {
       // A later, stricter denial replaces a milder pause, and any denial during a re-sign-in voids it:
       // an upgrade raises the alert again, a repeat does not, and the stop and the fresh sign-in requirement stay.
       const upgrade = stopsTraffic(reason) && !stopsTraffic(pause.reason);
-      // The 401's headers arrive before the body that names a session reset.
-      if (pause.reason === 'unauthorized' && reason === 'session-reset') {
+      // The 401's headers arrive before the body that names a session reset. A reset met by a fresh
+      // sign-in is a new denial and voids it below.
+      if (pause.reason === 'unauthorized' && reason === 'session-reset' && !rec?.signInPending) {
         pause = { ...pause, reason };
         if (rec) persistPause({ ...rec, pause });
         return;
       }
       if (!upgrade && !rec?.signInPending) return;
-      if (upgrade) pause = { reason, at: clock.now() };
+      if (upgrade || reason === 'session-reset') pause = { reason, at: clock.now() };
       generation++;
-      if (rec) {
-        const voided = { ...rec, signInPending: false, pause };
-        persistPause(voided);
-      }
+      if (rec && !persistPause({ ...rec, signInPending: false, pause })) return;
       if (upgrade) { try { options.notifier?.alert({ environment, title: SIGN_IN_TITLE, reason, at: pause!.at }); } catch { /* the pause stands without the alert */ } }
       return;
     }
@@ -224,7 +268,8 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     cancelRefreshTimer = null;
     if (rec) {
       const paused = { ...rec, confirmedAt: null, confirmedIdentity: null, signInPending: false, pause: marked };
-      persistPause(paused);
+      // A newer sign-in stored by another process replaces the one this stop is about.
+      if (!persistPause(paused)) return;
       // Another writer's record may have been adopted while saving; this pause still holds here.
       pause = marked;
     }
@@ -310,6 +355,7 @@ export function createSaxoSession(options: SaxoSessionOptions) {
       const current = rec;
       if (pause) throw new Error(`Saxo session paused: ${pause.reason}`);
       if (!current) throw new Error('Saxo session unavailable: sign in first');
+      if (current.rotating) throw new Error('Saxo refresh token may already be spent; sign in again');
       if (clock.now() >= current.refreshExpiresAt) {
         raisePause('refresh-expired');
         throw new Error('Saxo refresh token expired');
@@ -330,6 +376,7 @@ export function createSaxoSession(options: SaxoSessionOptions) {
           code_verifier: current.codeVerifier,
         });
       } catch (error) {
+        syncFromStore();
         if (generation !== started) throw new SupersededError();
         raisePause(error instanceof TokenError ? error.reason : 'refresh-failed');
         throw error;
@@ -347,7 +394,10 @@ export function createSaxoSession(options: SaxoSessionOptions) {
   }
 
   // Whether this call belongs to a running confirmation and may use the fresh sign-in despite the old pause.
-  const inRecovery = () => !!recovery.getStore() && !!rec?.signInPending;
+  const inRecovery = () => {
+    const run = recovery.getStore();
+    return !!run && !run.done && !!rec?.signInPending && signInOf(rec) === run.signIn;
+  };
 
   async function accessToken(): Promise<string> {
     syncFromStore();
@@ -406,6 +456,9 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     }
     if (clock.now() >= rec.accessExpiresAt) throw new NotSentError('Saxo access token expired');
     if (input.credentials.accessToken !== rec.accessToken) throw new NotSentError('Saxo credentials were replaced while the request waited');
+    if (recovery.getStore() && (!inRecovery() || (input.query?.AccountKey !== undefined && input.query.AccountKey !== accountKey))) {
+      throw new NotSentError('Saxo recovery read does not belong to the sign-in and account being confirmed');
+    }
     if (readOnly) return;
     if (status() !== 'active') throw new NotSentError('Saxo order writes are refused until the session is signed in and confirmed');
     if (isOrderWrite(input) || input.path === '/trade/v2/orders/precheck') {
@@ -505,9 +558,19 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     const replaced = () => { syncFromStore(); return rec?.codeVerifier !== signedIn; };
     const overtaken: Confirmation = { ok: false, reason: 'the session changed during confirmation; sign in again' };
     const credentials: SaxoCredentials = { accessToken: rec.accessToken };
+    // These reads pass the old pause, but not a new stop, an expiry or a replaced sign-in, checked at
+    // each dispatch and retry.
+    const startedAt = generation;
+    const check = () => {
+      syncFromStore();
+      if (generation !== startedAt || !rec || rec.accessToken !== credentials.accessToken || clock.now() >= Math.min(rec.accessExpiresAt, rec.refreshExpiresAt)) {
+        throw new NotSentError('Saxo session changed or expired during confirmation');
+      }
+    };
+    const read = (input: SaxoSendInput) => rawSend({ ...input, beforeWrite: check, onDenial: reason => { if (!replaced()) raisePause(reason); } });
     try {
-      const client = record(await rawSend({ ...saxoRoutes.clientsMe(), credentials }));
-      const accounts = record(await rawSend({ ...saxoRoutes.accountsMe(), credentials }));
+      const client = record(await read({ ...saxoRoutes.clientsMe(), credentials }));
+      const accounts = record(await read({ ...saxoRoutes.accountsMe(), credentials }));
       const list = Array.isArray(accounts?.Data) ? accounts.Data.map(record).filter((a): a is Record<string, any> => !!a) : [];
       const signedInClient = typeof client?.ClientKey === 'string' ? client.ClientKey : null;
       const match = list.find(a => a.AccountKey === accountKey && a.Active !== false);
@@ -523,6 +586,8 @@ export function createSaxoSession(options: SaxoSessionOptions) {
       observe(error);
       return { ok: false, reason: 'account confirmation failed' };
     }
+    syncFromStore();
+    if (replaced() || generation !== startedAt) return overtaken;
     return { ok: true };
   }
 
@@ -540,26 +605,34 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     if (!account.ok) return account;
     if (generation !== started) return { ok: false, reason: 'the session changed during confirmation; sign in again' };
     if (!reconcile) return { ok: false, reason: 'order journal reconciliation failed' };
-    const run = { failed: false };
+    const run = { failed: false, done: false, signIn: signInOf(rec) };
+    const stillCurrent = () => {
+      syncFromStore();
+      if (run.done || generation !== started || signInOf(rec) !== run.signIn) throw new SupersededError();
+    };
     let reconciled = false;
-    try { reconciled = await recovery.run(run, reconcile) === true; } catch { /* reported below */ }
+    try { reconciled = await recovery.run(run, () => reconcile(stillCurrent)) === true; } catch { /* reported below */ } finally { run.done = true; }
     if (!reconciled || run.failed) return { ok: false, reason: 'order journal reconciliation failed' };
     syncFromStore();
     if (generation !== started || !rec?.signInPending) return { ok: false, reason: 'the session changed during confirmation; sign in again' };
     // Reconciliation takes time: both deadlines are checked again before anything is published.
     if (clock.now() >= rec.refreshExpiresAt) raisePause('refresh-expired');
     if (clock.now() >= Math.min(rec.accessExpiresAt, rec.refreshExpiresAt)) return { ok: false, reason: 'the signed-in access token has expired; sign in again' };
-    // Confirmation is published only once it is durably stored; otherwise the marker keeps trading off,
-    // even if the write landed and only its read-back failed.
+    // A grant being spent right now would be confirmed with a token that is about to be replaced.
+    if (rec.rotating) return { ok: false, reason: 'a refresh was under way; confirm again' };
+    // Confirmation is published only once it is durably stored and the shared stop lifted.
     try {
-      persist({ ...rec, accountKey, confirmedIdentity: identity, confirmedAt: clock.now(), pause: null, signInPending: false });
-      guard.clearPaused();
-    } catch {
-      try { guard.markPaused('persist-failed'); } catch { /* the stored record was not confirmed */ }
+      persist({ ...rec, accountKey, confirmedIdentity: identity, confirmedAt: clock.now(), pause: null, signInPending: false }, true);
+    } catch (error) {
+      if (error instanceof SupersededError) return { ok: false, reason: 'the session changed during confirmation; sign in again' };
+      pause ??= { reason: 'persist-failed', at: clock.now() };
+      generation++;
       return { ok: false, reason: 'the confirmed session could not be stored' };
     }
     pause = null;
     generation++;
+    applySharedStop();
+    if (pause) return { ok: false, reason: 'trading was stopped during confirmation; sign in again' };
     try { options.notifier?.clear(environment); } catch { /* nothing to clear */ }
     scheduleRefresh();
     return { ok: true };

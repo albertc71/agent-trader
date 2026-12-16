@@ -16,7 +16,7 @@ import type { SaxoSessionAlert, SaxoSessionNotifier } from './session-alert.ts';
 import { createFileSessionGuard } from './session-guard.ts';
 import { openJournal } from '../../../orders/journal.ts';
 import { BrokerUnconfirmedError } from '../../errors.ts';
-import type { SaxoSessionGuard } from './session-guard.ts';
+import type { SaxoSessionGuard, SaxoStop } from './session-guard.ts';
 import { createFileNotifier } from './session-alert.ts';
 import { createSaxoStandIn } from './stand-in.ts';
 import type { SaxoStandInOptions } from './stand-in.ts';
@@ -34,8 +34,8 @@ const MONDAY = new Date(2026, 11, 14, 12, 0, 0).getTime();
 const TUESDAY = new Date(2026, 11, 15, 12, 0, 0).getTime();
 
 function memoryGuard(): SaxoSessionGuard {
-  let marker: string | null = null;
-  return { exclusive: fn => fn(), markPaused: reason => { marker = reason; }, pausedReason: () => marker, clearPaused: () => { marker = null; } };
+  let marker: SaxoStop | null = null;
+  return { exclusive: fn => fn(), markPaused: stop => { marker = stop; }, stop: () => marker, clearPaused: stop => { if (marker?.signIn === stop.signIn && marker.reason === stop.reason) marker = null; } };
 }
 
 function memoryEntries(failWrites: () => boolean = () => false) {
@@ -717,7 +717,7 @@ test('Sign-in failures: a rejected code exchange or an unstorable session pauses
   await refused.drive();
   failing = true;
   assert.deepEqual(await refused.session.confirm(), { ok: false, reason: 'the confirmed session could not be stored' });
-  assert.equal(refused.session.status(), 'unconfirmed');
+  assert.equal(refused.session.status(), 'paused');
   await assertRefused(refused);
 });
 
@@ -915,10 +915,10 @@ test('Ownership: two sessions holding the same revision spend the refresh token 
   const two = createFileSessionGuard('sim', dir);
   one.exclusive(() => assert.throws(() => two.exclusive(() => undefined), /locked by another process/));
   assert.equal(two.exclusive(() => 'free again'), 'free again');
-  one.markPaused('unauthorized');
-  assert.equal(two.pausedReason(), 'unauthorized');
-  two.clearPaused();
-  assert.equal(one.pausedReason(), null);
+  one.markPaused({ reason: 'unauthorized', signIn: 's' });
+  assert.equal(two.stop()?.reason, 'unauthorized');
+  two.clearPaused({ reason: 'unauthorized', signIn: 's' });
+  assert.equal(one.stop(), null);
 });
 
 test('Stale sign-in: an exchange overtaken by a later sign-in publishes nothing and raises no pause', async t => {
@@ -1026,4 +1026,228 @@ test('Deadlines: a confirmation that outlives the refresh token publishes nothin
   const g = await harness(t);
   await g.signInAndConfirm();
   await assert.rejects(g.session.guardSend(g.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: { accessToken: 'someone-else' } }), /replaced/);
+});
+
+const gated = () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  return { gate, release };
+};
+const TOKENS = { access_token: 'next-access', refresh_token: 'next-refresh', expires_in: 1200, refresh_token_expires_in: 2400 };
+
+test('Rotation: a confirmation running while a refresh starts never publishes the rotating record or resends the grant', async t => {
+  const h = await harness(t);
+  await freshSignIn(h);
+  const reconciling = gated();
+  let started = false;
+  h.hooks.reconcile = () => { started = true; return reconciling.gate; };
+  const confirming = h.session.confirm();
+  await until(() => started);
+  const token = gated();
+  h.oauth.replyNext({ status: 201, body: TOKENS, gate: token.gate });
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  const reading = h.session.vault.read();
+  await until(() => h.refreshRequests().length === 1);
+  reconciling.release();
+  assert.deepEqual(await confirming, { ok: false, reason: 'a refresh was under way; confirm again' });
+  token.release();
+  await reading;
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.accessToken, 'next-access', 'the successor was kept');
+  await h.session.vault.read();
+  assert.equal(h.refreshRequests().length, 1);
+});
+
+test('Shared stop: a pause only the marker could keep stops a running peer and denies the pending sign-in', async t => {
+  let failing = false;
+  const h = await harness(t, { failWrites: () => failing });
+  await h.signInAndConfirm();
+  const peer = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
+  assert.equal(peer.status(), 'active');
+  failing = true;
+  h.session.reportDelayedQuote();
+  failing = false;
+  await assert.rejects(peer.vault.write(), NotSentError);
+  assert.equal(peer.status(), 'paused');
+
+  await freshSignIn(h);
+  failing = true;
+  h.session.reportDelayedQuote();
+  failing = false;
+  const restarted = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock, reconcile: async () => true });
+  assert.deepEqual(await restarted.confirm(), { ok: false, reason: 'a fresh browser sign-in is required first' });
+});
+
+test('Storage: a confirmation whose write landed but could not be read back stays off, also after a restart, until a new sign-in', async t => {
+  const h = await harness(t);
+  await freshSignIn(h);
+  const proto = h.Entry.prototype;
+  const { setPassword, getPassword } = proto;
+  let broken = false;
+  proto.setPassword = function (value: string) { setPassword.call(this, value); broken = JSON.parse(value).confirmedAt !== null; };
+  proto.getPassword = function () { if (broken) { broken = false; return null; } return getPassword.call(this); };
+  t.after(() => Object.assign(proto, { setPassword, getPassword }));
+  assert.deepEqual(await h.session.confirm(), { ok: false, reason: 'the confirmed session could not be stored' });
+  Object.assign(proto, { setPassword, getPassword });
+  assert.notEqual(readSaxoSession(h.Entry, 'sim')!.confirmedAt, null, 'the write did land');
+  assert.equal(h.session.status(), 'paused');
+  const restarted = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
+  assert.equal(restarted.status(), 'paused');
+  await assert.rejects(restarted.vault.write(), NotSentError);
+  await freshSignIn(h);
+  assert.deepEqual(await h.session.confirm(), { ok: true });
+});
+
+test('Storage: a confirmation whose stop cannot be lifted reports failure and stays off', async t => {
+  const h = await harness(t);
+  await freshSignIn(h);
+  h.guard.clearPaused = () => { throw new Error('read-only folder'); };
+  assert.equal((await h.session.confirm()).ok, false);
+  assert.equal(h.session.status(), 'paused');
+});
+
+test('Replaced sign-in: a failed refresh that another process\'s new sign-in overtook leaves that sign-in usable', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  const token = gated();
+  h.oauth.replyNext({ status: 400, body: { error: 'invalid_grant' }, gate: token.gate });
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  const reading = h.session.vault.read();
+  reading.catch(() => undefined);
+  await until(() => h.refreshRequests().length === 1);
+  const command = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock, present: h.present });
+  await command.signIn();
+  await h.drive();
+  token.release();
+  await assert.rejects(reading);
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.signInPending, true);
+  assert.deepEqual(await h.session.confirm(), { ok: true });
+});
+
+test('Account reads: a 401 during verification pauses from its headers, and a session reset on a fresh sign-in requires another one', async t => {
+  const flags = { deny: false };
+  const h = await harness(t, { saxo: { onRequest: req => (flags.deny && req.path === '/port/v1/clients/me'
+    ? { status: 401, body: { ErrorInfo: { ErrorCode: 'SessionReset' } } } : null) } });
+  await freshSignIn(h);
+  h.session.reportDelayedQuote();
+  flags.deny = true;
+  await freshSignIn(h);
+  assert.equal((await h.session.confirm()).ok, false);
+  assert.equal(h.session.pauseReason(), 'session-reset');
+  flags.deny = false;
+  assert.deepEqual(await h.session.confirm(), { ok: false, reason: 'a fresh browser sign-in is required first' });
+  assert.equal(h.saxo.state.requests.filter(r => r.path === '/port/v1/accounts/me').length, 0, 'no second read follows the denial');
+
+  const g = await harness(t, { saxo: { onRequest: req => (flags.deny && req.path === '/port/v1/clients/me' ? { status: 401, body: { ErrorInfo: { ErrorCode: 'SessionReset' } } } : null) } });
+  await g.signInAndConfirm();
+  await g.session.guardSend(g.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: await g.session.vault.read() });
+  g.clock.advance(3_000_000);
+  await g.session.vault.read().catch(() => undefined);
+  await freshSignIn(g);
+  flags.deny = true;
+  await g.session.confirm();
+  flags.deny = false;
+  assert.deepEqual(await g.session.confirm(), { ok: false, reason: 'a fresh browser sign-in is required first' });
+});
+
+test('Recovery: a round overtaken by a new sign-in can neither read nor write the journal, and cannot read another account', async t => {
+  const h = await harness(t);
+  await freshSignIn(h);
+  const round = gated();
+  const seen: string[] = [];
+  const session = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock, present: h.present,
+    reconcile: async stillCurrent => {
+      const read = async (accountKey: string) => session.guardSend(h.transport)({ method: 'GET', path: '/port/v1/balances/me', query: { AccountKey: accountKey }, credentials: await session.vault.read() });
+      await assert.rejects(read('another-account'), /does not belong/);
+      seen.push('other account refused');
+      await round.gate;
+      await assert.rejects(read('acct-1'), /does not belong/);
+      assert.throws(stillCurrent);
+      seen.push('overtaken refused');
+      return true;
+    } });
+  await session.signIn();
+  await h.drive();
+  const confirming = session.confirm();
+  await until(() => seen.length === 1);
+  await freshSignIn(h);
+  round.release();
+  assert.equal((await confirming).ok, false);
+  assert.deepEqual(seen, ['other account refused', 'overtaken refused']);
+});
+
+test('Identity: keys containing the separator do not let one account\'s confirmation authorise another', async t => {
+  const h = await harness(t, { accountKey: 'a|Normal', accountSubType: 'Normal', session: { clientKey: undefined } });
+  assert.deepEqual(await h.signInAndConfirm(), { ok: true });
+  const other = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'a', accountSubType: 'Normal|Normal', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
+  assert.equal(other.status(), 'unconfirmed');
+});
+
+test('Startup: an unreadable key store refuses the start with the alert', async t => {
+  const h = await harness(t);
+  const read = h.Entry.prototype.getPassword;
+  h.Entry.prototype.getPassword = () => { throw new Error('keyring locked'); };
+  t.after(() => { h.Entry.prototype.getPassword = read; });
+  assert.throws(() => createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, notifier: h.notifier }), /keyring locked/);
+  assert.equal(h.alerts.length, 1);
+});
+
+test('Keys: a damaged session entry on either side cannot hide a shared token, and unparseable text refuses', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  const token = readSaxoSession(h.Entry, 'sim')!.accessToken;
+  storeSaxoAppKey(h.Entry, 'live', 'live-app-key');
+  h.store.set('agent-trader/saxo-live-session', JSON.stringify({ accessToken: token }));
+  assert.throws(() => checkSaxoLiveSeparate(h.Entry), /equals a SIM one/);
+  h.store.set('agent-trader/saxo-live-session', '{not json');
+  assert.throws(() => checkSaxoLiveSeparate(h.Entry), /cannot be read/);
+});
+
+// Saxo refuses another request with 401 while these wait their turn: that pause stops all traffic.
+const revoking = () => {
+  const flags = { busy: false, revoked: false };
+  const onRequest = (req: { path: string }) => {
+    if (flags.revoked && req.path === '/ref/v1/exchanges') return { status: 401, body: {} };
+    return flags.busy && req.path === '/port/v1/balances/me' ? { status: 429, body: {}, headers: { 'retry-after': '5' } } : null;
+  };
+  return { flags, saxo: { onRequest } };
+};
+
+test('Queue: a GET retry waiting out a 429 when the session is refused never leaves', async t => {
+  const { flags, saxo } = revoking();
+  const h = await harness(t, { saxo });
+  await h.signInAndConfirm();
+  const send = h.session.guardSend(h.transport);
+  const credentials = await h.session.vault.read();
+  const sent = () => h.saxo.state.requests.filter(r => r.path === '/port/v1/balances/me').length;
+  flags.busy = true;
+  const retried = send({ method: 'GET', path: '/port/v1/balances/me', query: { AccountKey: 'acct-1' }, credentials });
+  retried.catch(() => undefined);
+  await until(() => h.clock.sleeping > 0);
+  assert.equal(sent(), 1);
+  flags.busy = false;
+  flags.revoked = true;
+  await assert.rejects(send({ method: 'GET', path: '/ref/v1/exchanges', credentials }));
+  h.clock.advance(6_000);
+  await assert.rejects(retried, NotSentError);
+  assert.equal(sent(), 1);
+});
+
+test('Queue: a protective DELETE waiting for the order window when the session is refused never leaves', async t => {
+  const { flags, saxo } = revoking();
+  const h = await harness(t, { saxo });
+  await h.signInAndConfirm();
+  const send = h.session.guardSend(h.transport);
+  const credentials = await h.session.vault.read();
+  const sent = () => h.saxo.state.requests.filter(r => r.method === 'DELETE').length;
+  await h.broker.open(ORDER, uuid());
+  let called = 0;
+  const removal = send({ method: 'DELETE', path: '/trade/v2/orders/1', query: { AccountKey: 'acct-1' }, credentials, beforeWrite: () => { called++; } });
+  removal.catch(() => undefined);
+  await until(() => h.clock.sleeping > 0);
+  flags.revoked = true;
+  await assert.rejects(send({ method: 'GET', path: '/ref/v1/exchanges', credentials }));
+  h.clock.advance(2_000);
+  await assert.rejects(removal, NotSentError);
+  assert.equal(sent(), 0);
+  assert.equal(called, 0);
 });

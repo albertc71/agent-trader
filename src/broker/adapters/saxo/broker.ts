@@ -70,6 +70,14 @@ const record = (value: unknown): Record<string, any> | null => value && typeof v
 const isoTime = (value: unknown): string | null => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(Date.parse(value)).toISOString() : null;
 const unconfirmed = (reason: string) => new BrokerUnconfirmedError(reason, 'Saxo');
 
+// A list answer without its Data array is a failed lookup, never an empty list: an empty list would let
+// reconciliation conclude that a position or order is gone.
+function listRows(answer: unknown): any[] {
+  const data = answer && typeof answer === 'object' ? (answer as { Data?: unknown }).Data : undefined;
+  if (!Array.isArray(data)) throw new TypeError('Incomplete Saxo list answer');
+  return data;
+}
+
 // Rejects fractional, zero, negative, or non-numeric Saxo order/position ids.
 export function parseSaxoIntId(value: unknown): number | null {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -390,7 +398,7 @@ export function createSaxoBroker({
     if (typeof available !== 'number' || !Number.isFinite(available)) throw new TypeError('Incomplete Saxo balances');
     const cashCents = decimalCents(Math.max(0, available));
 
-    const posRows = Array.isArray(record(positionsRaw)?.Data) ? record(positionsRaw)!.Data : [];
+    const posRows = listRows(positionsRaw);
     const positions: Portfolio['positions'] = [];
     const seenPosIds = new Set<number>();
     for (const raw of posRows) {
@@ -416,7 +424,7 @@ export function createSaxoBroker({
       });
     }
 
-    const orderRows = Array.isArray(record(ordersRaw)?.Data) ? record(ordersRaw)!.Data : [];
+    const orderRows = listRows(ordersRaw);
     const heldOrders: HeldOrder[] = [];
     for (const raw of orderRows) {
       const row = record(raw);
@@ -672,7 +680,7 @@ export function createSaxoBroker({
       ...saxoRoutes.ordersMe({ accountKey, ...(query.orderId !== undefined ? { orderId: query.orderId } : {}) }),
       credentials: creds,
     }));
-    const openOrders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const openOrders = listRows(ordersRaw).map(record).filter((r): r is Record<string, any> => !!r);
     const working = openOrders.find(row =>
       (query.orderId !== undefined && parseSaxoIntId(row.OrderId) === query.orderId) ||
       (query.externalReference !== undefined && row.ExternalReference === query.externalReference)
@@ -694,7 +702,7 @@ export function createSaxoBroker({
       }),
       credentials: creds,
     }));
-    const activities = (Array.isArray(auditRaw?.Data) ? auditRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [])
+    const activities = (listRows(auditRaw).map(record).filter((r): r is Record<string, any> => !!r))
       .filter(a =>
         (query.orderId !== undefined && parseSaxoIntId(a.OrderId) === query.orderId) ||
         (query.externalReference !== undefined && a.ExternalReference === query.externalReference)
@@ -722,7 +730,7 @@ export function createSaxoBroker({
     }
 
     const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-    const openPositions = Array.isArray(positionsRaw?.Data) ? positionsRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const openPositions = listRows(positionsRaw).map(record).filter((r): r is Record<string, any> => !!r);
     const matchedOpenPos = openPositions.find(pos => {
       const base = record(pos.PositionBase) ?? pos;
       return parseSaxoIntId(base.SourceOrderId) === activityOrderId ||
@@ -742,7 +750,7 @@ export function createSaxoBroker({
     const closedPosId = activities.map(a => parseSaxoIntId(a.PositionId ?? a.RelatedPositionId)).find((id): id is number => id !== null) ?? null;
     if (closedPosId !== null) {
       const closedRaw = record(await send({ ...saxoRoutes.closedPositionsMe(accountKey), credentials: creds }));
-      const closedList = Array.isArray(closedRaw?.Data) ? closedRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+      const closedList = listRows(closedRaw).map(record).filter((r): r is Record<string, any> => !!r);
       if (closedList.some(c => {
         const cc = record(c.ClosedPosition) ?? c;
         return parseSaxoIntId(cc.ClosedPositionId ?? cc.PositionId ?? c.PositionId ?? cc.OpeningPositionId) === closedPosId ||
@@ -791,7 +799,7 @@ export function createSaxoBroker({
 
     const readPosition = async () => {
       const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-      const list = Array.isArray(positionsRaw?.Data) ? positionsRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+      const list = listRows(positionsRaw).map(record).filter((r): r is Record<string, any> => !!r);
       return list.find(p => parseSaxoIntId(p.PositionId) === posId) ?? null;
     };
 
@@ -808,7 +816,7 @@ export function createSaxoBroker({
 
     const readRelatedWorking = async (): Promise<number[]> => {
       const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }));
-      const orders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+      const orders = listRows(ordersRaw).map(record).filter((r): r is Record<string, any> => !!r);
       const relatedIds: number[] = [];
       for (const ord of orders) {
         const oid = parseSaxoIntId(ord.OrderId);
@@ -858,7 +866,7 @@ export function createSaxoBroker({
         }
         for (const oid of toCancel) {
           const auditRaw = record(await send({ ...saxoRoutes.orderActivities({ accountKey, orderId: oid }), credentials: creds }));
-          const acts = (Array.isArray(auditRaw?.Data) ? auditRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [])
+          const acts = (listRows(auditRaw).map(record).filter((r): r is Record<string, any> => !!r))
             .filter(a => parseSaxoIntId(a.OrderId) === oid);
           const terminal = acts.some(a => {
             const s = lowerStr(a.Status);
@@ -920,7 +928,7 @@ export function createSaxoBroker({
     const creds = await vault.read();
     const { accountKey } = await ensureAccount(creds);
     const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey, orderId: id }), credentials: creds }));
-    const openOrders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const openOrders = listRows(ordersRaw).map(record).filter((r): r is Record<string, any> => !!r);
     const working = openOrders.find(o => parseSaxoIntId(o.OrderId) === id);
     if (working) {
       const filled = nonNegNumber(working.FilledAmount) ? working.FilledAmount as number : 0;
@@ -928,7 +936,7 @@ export function createSaxoBroker({
     }
 
     const auditRaw = record(await send({ ...saxoRoutes.orderActivities({ accountKey, orderId: id }), credentials: creds }));
-    const activities = (Array.isArray(auditRaw?.Data) ? auditRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [])
+    const activities = (listRows(auditRaw).map(record).filter((r): r is Record<string, any> => !!r))
       .filter(a => parseSaxoIntId(a.OrderId) === id);
     if (activities.length === 0) return { state: 'unknown' };
 
@@ -947,7 +955,7 @@ export function createSaxoBroker({
     const positionId = activities.map(a => parseSaxoIntId(a.PositionId ?? a.RelatedPositionId)).find((pid): pid is number => pid !== null) ?? null;
     if (positionId === null) return { state: 'unknown' };
     const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-    const openPositions = Array.isArray(positionsRaw?.Data) ? positionsRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const openPositions = listRows(positionsRaw).map(record).filter((r): r is Record<string, any> => !!r);
     const remains = openPositions.some(p => parseSaxoIntId(p.PositionId) === positionId);
     return {
       state: 'filled',
@@ -1024,7 +1032,7 @@ export function createSaxoBroker({
     const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
     const ordersRaw = await preWriteStep('working orders lookup', async () =>
       record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds })));
-    const orders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const orders = listRows(ordersRaw).map(record).filter((r): r is Record<string, any> => !!r);
     const related = orders.filter(o => parseSaxoIntId(o.RelatedPositionId ?? o.PositionId) === posId);
 
     const buildPatchBody = async (ord: Record<string, any> | undefined, newPrice: number, roundDir: 'up' | 'down', kindLabel: string) => {
@@ -1134,16 +1142,17 @@ export function createSaxoBroker({
       const uic = item ? parseSaxoIntId(item.Uic) : null;
       const quote = item ? record(item.Quote) : null;
       const priceDetails = item ? record(item.PriceInfoDetails) : null;
-      if (!item || uic === null || !quote) continue;
+      if (!item || uic === null) continue;
 
-      // Reject delayed quotes on LIVE buys/quotes so delayed prices never enter live decisions. The
-      // delay is read before prices are checked, so a delayed quote without a usable bid or ask still reports.
-      const delayed = quote.DelayedByMinutes ?? item.DelayedByMinutes;
-      if (environment === 'live' && (typeof delayed !== 'number' || !Number.isFinite(delayed) || delayed > 0)) {
-        onDelayedQuote?.(uic, typeof delayed === 'number' && Number.isFinite(delayed) ? delayed : null);
+      // Reject delayed quotes on LIVE buys/quotes so delayed prices never enter live decisions. A stated
+      // delay is reported whatever else the item lacks, so it is read before the quote and its prices.
+      const delayed = quote?.DelayedByMinutes ?? item.DelayedByMinutes;
+      const known = typeof delayed === 'number' && Number.isFinite(delayed);
+      if (environment === 'live' && (known ? delayed > 0 : !!quote)) {
+        onDelayedQuote?.(uic, known ? delayed : null);
         continue;
       }
-      if (!positiveNumber(quote.Ask) || !positiveNumber(quote.Bid)) continue;
+      if (!quote || !positiveNumber(quote.Ask) || !positiveNumber(quote.Bid)) continue;
 
       const rawTime = item.LastUpdated ?? quote.PriceTime ?? quote.Time;
       const date = rawTime === undefined || rawTime === null ? null : typeof rawTime === 'string' ? rawTime : '';

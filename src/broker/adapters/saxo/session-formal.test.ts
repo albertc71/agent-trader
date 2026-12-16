@@ -23,7 +23,7 @@ import { createSaxoStandIn } from './stand-in.ts';
 import { createSaxoTransport } from './transport.ts';
 import { NotSentError } from '../../errors.ts';
 import { readSaxoSession, storeSaxoAppKey } from '../../../secrets.ts';
-import type { SaxoSessionGuard } from './session-guard.ts';
+import type { SaxoSessionGuard, SaxoStop } from './session-guard.ts';
 import type { SaxoVault } from './broker.ts';
 
 const ORDER = { symbol: 'AAPL', instrument: 'saxo:211' as const, units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 };
@@ -61,8 +61,8 @@ async function world(t: import('node:test').TestContext) {
 type World = Awaited<ReturnType<typeof world>>;
 
 function memoryGuard(): SaxoSessionGuard {
-  let marker: string | null = null;
-  return { exclusive: fn => fn(), markPaused: reason => { marker = reason; }, pausedReason: () => marker, clearPaused: () => { marker = null; } };
+  let marker: SaxoStop | null = null;
+  return { exclusive: fn => fn(), markPaused: stop => { marker = stop; }, stop: () => marker, clearPaused: stop => { if (marker?.signIn === stop.signIn && marker.reason === stop.reason) marker = null; } };
 }
 
 // A broken variant swaps in a vault that ignores the session state and drops the transport guard.
