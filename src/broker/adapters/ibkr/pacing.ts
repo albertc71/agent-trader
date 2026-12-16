@@ -14,6 +14,10 @@ import { preserveStandIn } from './gateway-stand-in.ts';
 export const IBKR_MAX_REQUESTS_PER_SECOND = 10;
 export const IBKR_MAX_HISTORICAL_PER_2S = 5;
 export const IBKR_MAX_HISTORICAL_PER_10M = 60;
+// Node's timers run on a monotonic millisecond clock while the pacer reads Date.now, so a real 1 ms wait
+// can return before Date.now moves (about 3 in 1000 on a Linux computer). Such a wait is waited again;
+// a clock that stays put across this many waits in a row is taken as frozen and the request is refused.
+export const IBKR_PACING_MAX_STILL_WAITS = 3;
 
 interface PacingWindow {
   limit: number;
@@ -44,6 +48,7 @@ export function createIbkrPacing(clock: Clock = systemClock): IbkrPacing {
 
   function acquire(windows: readonly PacingWindow[]): Promise<void> {
     const turn = queue.then(async () => {
+      let stillWaits = 0;
       for (;;) {
         const now = clock.now();
         let wait = 0;
@@ -57,10 +62,11 @@ export function createIbkrPacing(clock: Clock = systemClock): IbkrPacing {
           for (const win of windows) win.started.push(now);
           return;
         }
-        const before = now;
         await clock.sleep(wait);
-        if (clock.now() <= before) {
-          throw new NotSentError('IBKR request budget wait failed to advance clock');
+        if (clock.now() > now) {
+          stillWaits = 0;
+        } else if (++stillWaits >= IBKR_PACING_MAX_STILL_WAITS) {
+          throw new NotSentError(`IBKR request budget wait failed to advance clock across ${IBKR_PACING_MAX_STILL_WAITS} waits`);
         }
       }
     });
