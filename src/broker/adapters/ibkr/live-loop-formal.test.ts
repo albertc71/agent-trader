@@ -7,6 +7,7 @@ import { createRealGuard } from '../../../real/guard.ts';
 import type { Intent, IntentState } from '../../../orders/journal.ts';
 import { IBKR_GUARD_VENUE } from './live-loop.ts';
 import { ATT, FORD, FORD_KEY, live, ownLot, permitBuy, setup } from './live-test-engine.ts';
+import { notionalCents } from './paper-broker.ts';
 import { ibkrKey } from './venue.ts';
 
 // A small seeded generator (mulberry32), so every run draws the same cases.
@@ -142,5 +143,11 @@ test('rule: only an order IBKR answered counts toward the first ten, for every j
         assert.equal(guard.approvalsNeeded(), !counts, `${state} with order ${orderId}`);
       }
     }
+  }
+});
+
+test('rule: a limit order is worth its whole cents, for every cent price and share count up to US$50', () => {
+  for (let price = 1; price <= 5000; price++) {
+    for (let units = 1; units * price <= 5000; units++) assert.equal(notionalCents(units, price / 100), units * price, `${units} x ${price}`);
   }
 });

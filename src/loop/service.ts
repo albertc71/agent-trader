@@ -331,6 +331,7 @@ export function createTradingService(options: TradingServiceOptions) {
     // Real writes are held, and a run of rejections stops the next one, at the write itself.
     writeHold: real ? () => realGuard!.heldReason() : undefined,
     buyHold: real ? () => realGuard!.lossHold() : undefined,
+    beforeLossRead: real ? () => markAtWrite() : undefined,
   });
 
   const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed, venue: real.venue }) : null;
@@ -617,7 +618,20 @@ export function createTradingService(options: TradingServiceOptions) {
     // A book that has lost all of its starting money is marked at one cent, a fall the drawdown halt
     // closes on; the risk engine refuses an equity of zero or below, which would stop the tick and
     // its forced closes with it.
-    return Math.max(1, real.limits.maxOpenCents + realized + open);
+    const equity = Math.max(1, real.limits.maxOpenCents + realized + open);
+    checkedValue = { positions, equityCents: equity };
+    return equity;
+  }
+
+  // The loss rules run on the book as valued at the check. A venue that reads the held lots' prices again for a
+  // write has them marked as a new reading first, so a fall since the check pauses or halts that buy.
+  let checkedValue: { positions: HeldPosition[]; equityCents: number } | null = null;
+  function markAtWrite() {
+    const values = real?.venue?.heldAtWrite?.();
+    if (!values || !checkedValue) return;
+    const { positions } = checkedValue;
+    const equityCents = Math.max(1, positions.reduce((sum, item) => sum + (values.get(item.positionId) ?? item.valueCents) - item.valueCents, checkedValue.equityCents));
+    riskEngine.markEquity({ at: nowIso(), equityCents, cashCents: 0, heldOrders: [], positions });
   }
 
   function readyForPlan(market: 'uk' | 'us', catchUp: boolean, at: Date) {

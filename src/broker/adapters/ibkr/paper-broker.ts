@@ -2,13 +2,13 @@ import { NotSentError, BrokerUnconfirmedError } from '../../errors.ts';
 import { systemClock } from '../../budget.ts';
 import type { Clock } from '../../budget.ts';
 import type { BrokerAdapter, Candle, CandleInterval, CandleReply, CloseState, CostQuote, Eligibility, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate, VenueCapabilities } from '../../adapter.ts';
-import type { IbContract, IbEditExpectation, IbExecution, IbGateway, IbHistoricalRequest, IbOrder, IbOrderStatus, IbPlaceExpectation, IbPriceIncrement, IbQuote } from './gateway.ts';
+import type { IbBuyExpectation, IbContract, IbEditExpectation, IbExecution, IbGateway, IbHistoricalRequest, IbOrder, IbOrderStatus, IbPlaceExpectation, IbPriceIncrement, IbQuote } from './gateway.ts';
 import { isGatewayStandIn } from './gateway-stand-in.ts';
 import { paceGateway, withPreSend } from './pacing.ts';
 import { IBKR, IBKR_CAPABILITIES, IBKR_COSTS, ibkrContractId, ibkrKey } from './venue.ts';
 import { projectRecordedLots } from './execution-reconciliation.ts';
 import type { RecordedExecution } from './execution-reconciliation.ts';
-import { bindOwnOrders, checkAgainstTrusted, prepareBindings, isoExecutionTime, ownIntent, reconcileOwn, statusOf, TERMINAL, validatedExecutions } from './own-orders.ts';
+import { bindOwnOrders, checkAgainstTrusted, prepareBindings, isoExecutionTime, ownIntent, reconcileOwn, relatedRows, statusOf, TERMINAL, validatedExecutions } from './own-orders.ts';
 import type { LotLedger } from './own-orders.ts';
 import type { OwnIntent, ProtectiveLeg, UnprotectedLot } from './recorded-stores.ts';
 import type { PaperSession } from './paper-session.ts';
@@ -36,6 +36,10 @@ export interface PaperBrokerOptions {
 
 // The live engine's costs, with the source time of the oldest quote they rest on.
 export type DatedCostQuote = CostQuote & { asOfMs: number };
+
+// A limit order's value in whole cents, the one figure saved, matched and reserved for it. The allowance keeps a
+// binary fraction such as 8.05 x 4 from counting as a cent more.
+export const notionalCents = (units: number, limit: number): number => Math.ceil(units * limit * 100 - 1e-6);
 
 // IBKR sets no minimum order value, so one whole share is the floor; the per-order share cap is this engine's own.
 export const MAX_UNITS_PER_ORDER = 10_000;
@@ -86,10 +90,18 @@ export interface PaperReading {
   // The source time of the oldest quote the cash left rests on (the ISA's pound rate and each working buy's), or
   // null when none was needed.
   cashAsOfMs: number | null;
+  // The cash rows the buying power was read from, which a live buy is held to at dispatch.
+  cashRows: IbBuyExpectation['buy']['cash'];
 }
 
-// unprotected answers from the lot ledger alone, with no Gateway call, so it still answers while the connection is down.
-export type PaperBroker = BrokerAdapter & { reading(): Promise<PaperReading>; unprotected(): UnprotectedLot[] };
+// funds, on the live engine, is the reading a buy was checked against: it is refused at dispatch if the cash,
+// the working buys or the holding of its stock have changed since. unprotected answers from the lot ledger alone,
+// with no Gateway call, so it still answers while the connection is down.
+export type PaperBroker = Omit<BrokerAdapter, 'open'> & {
+  open(order: OpenOrder, requestId: string, beforeWrite?: (orderId?: number) => void, funds?: PaperReading): ReturnType<BrokerAdapter['open']>;
+  reading(): Promise<PaperReading>;
+  unprotected(): UnprotectedLot[];
+};
 
 export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker {
   const { session, ledger, clientId, baseCurrency } = options;
@@ -192,7 +204,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     return { executions, trusted, lots: projectRecordedLots(session.account, ledger.bindings(), trusted, trusted) };
   }
 
-  async function open(order: OpenOrder, requestId: string, beforeWrite?: (orderId?: number) => void) {
+  async function open(order: OpenOrder, requestId: string, beforeWrite?: (orderId?: number) => void, funds?: PaperReading) {
     refuseUnverified();
     // A buy needs a confirmed, reconfirmed session; the check runs again at the write so a hold that begins
     // while the request is being prepared still stops it. Closes never come through here.
@@ -218,12 +230,14 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     // The intents are durable before anything is written, so a restart still knows these orders are ours.
     const lotId = `lot-${parentId}`;
     const intent = (orderId: number, role: OwnIntent['role'], side: OwnIntent['side']): OwnIntent => ({ clientId, orderId, role, lotId, account: session.account, contractId: contract.conId, side, units: order.units });
-    const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: Math.ceil(limit * order.units * 100) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
+    const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: notionalCents(order.units, limit) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
     r.ledger.addIntents(intents);
+    const expectation: IbBuyExpectation | undefined = funds && { buy: { account: session.account, conId: contract.conId, cash: funds.cashRows,
+      working: funds.working, held: funds.venuePositions.find(item => item.conId === contract.conId)?.pos ?? 0 } };
     // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
     let prePassed = false;
     try {
-      await withPreSend(() => { beforeWrite?.(parentId); r.check(); session.assertBuyAllowed(); prePassed = true; }, () => gateway.place(contract, orders), () => { beforeWrite?.(); r.check(); });
+      await withPreSend(() => { beforeWrite?.(parentId); r.check(); session.assertBuyAllowed(); prePassed = true; }, () => gateway.place(contract, orders, expectation), () => { beforeWrite?.(); r.check(); });
     } catch (error) {
       // Refused before anything left: the intents describe orders that were never sent, so they go.
       if (!prePassed || error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
@@ -676,6 +690,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       if (q.tickType !== null && q.tickType >= 66) continue;
       if (q.ask === null || !Number.isFinite(q.ask) || !(q.ask > 0)) continue;
       if (q.bid === null || !Number.isFinite(q.bid) || !(q.bid > 0)) continue;
+      // Held stocks are valued by these, so another contract's answer or a crossed market is no price.
+      if (q.conId !== id || q.ask < q.bid) continue;
       const lastExecution = q.last !== undefined && q.last !== null && Number.isFinite(q.last) && q.last > 0 ? q.last : null;
       const date = q.sourceTimeMs !== null && Number.isFinite(q.sourceTimeMs) ? new Date(q.sourceTimeMs).toISOString() : null;
       out.push({ instrumentId: id, ask: q.ask, bid: q.bid, lastExecution, date });
@@ -757,12 +773,15 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     return found.length === 1 && found[0].value.trim() !== '' ? Number(found[0].value) : NaN;
   };
 
+  // Net liquidation moves with every price, so only the cash itself is compared at dispatch.
+  const cashRowsOf = (rows: IbBuyExpectation['buy']['cash']) => rows.filter(row => row.tag !== 'NetLiquidation');
+
   async function dollarMoney(r: Request) {
     if (baseCurrency !== 'USD') throw new Error('IBKR cash is read in US dollars only');
     const rows = await r.g.accountSummary(['TotalCashValue', 'NetLiquidation']);
     const cash = figure(rows, 'TotalCashValue', 'USD'), net = figure(rows, 'NetLiquidation', 'USD');
     if (!Number.isFinite(cash) || cash < 0) throw new Error('IBKR cash is not readable');
-    return { cashDollars: cash, equityDollars: Number.isFinite(net) ? net : null, cashAsOfMs: null };
+    return { cashDollars: cash, equityDollars: Number.isFinite(net) ? net : null, cashAsOfMs: null, cashRows: cashRowsOf(rows) };
   }
 
   // Pounds are turned into dollars at the live bid, the fewer dollars of the two sides. Sale proceeds that have
@@ -772,7 +791,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const total = figure(rows, 'TotalCashValue', 'GBP'), settled = figure(rows, 'SettledCash', 'GBP'), net = figure(rows, 'NetLiquidation', 'GBP');
     if (!Number.isFinite(total) || total < 0 || !Number.isFinite(settled) || settled < 0) throw new Error('IBKR cash is not readable');
     const { bid, asOfMs } = await sterlingRate(r);
-    return { cashDollars: Math.min(total, settled) * bid, equityDollars: Number.isFinite(net) ? net * bid : null, cashAsOfMs: asOfMs };
+    return { cashDollars: Math.min(total, settled) * bid, equityDollars: Number.isFinite(net) ? net * bid : null, cashAsOfMs: asOfMs, cashRows: cashRowsOf(rows) };
   }
 
   async function sterlingRate(r: Request): Promise<{ bid: number; ask: number; asOfMs: number }> {
@@ -831,7 +850,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
 
   async function reading(): Promise<PaperReading> {
     const r = begin();
-    let money: { cashDollars: number; equityDollars: number | null; cashAsOfMs: number | null } = { cashDollars: 0, equityDollars: null, cashAsOfMs: null };
+    let money: Awaited<ReturnType<typeof dollarMoney | typeof sterlingMoney>> = { cashDollars: 0, equityDollars: null, cashAsOfMs: null, cashRows: [] };
     let cashError: string | null = null;
     // On the live engine unreadable buying power holds buys and nothing else: the holdings below are still
     // read, so an exit does not wait for the cash or the pound rate.
@@ -861,8 +880,10 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         };
         for (const item of ownBuys) {
           const row = statusOf(ledger, statuses, item);
-          // The cash reserved rests on what this engine saved, so a row reporting another size or limit is not explained.
-          if (row && (row.filled + row.remaining !== item.units || row.lmtPrice === undefined || Math.round(row.lmtPrice * item.units * 100) !== item.limitCents)) {
+          // The cash reserved rests on what this engine saved, so any report of the order with another size or limit
+          // is not explained.
+          if (relatedRows(ledger, statuses, item).related.some(report => !report.completed &&
+              (report.filled + report.remaining !== item.units || report.lmtPrice === undefined || notionalCents(item.units, report.lmtPrice) !== item.limitCents))) {
             throw new Error('A working buy of this engine reports another size or limit at IBKR, so the cash it takes is unknown');
           }
           heldOrders.push({ orderId: item.orderId, cents: await commit(item.contractId, row?.remaining ?? item.units, item.limitCents! / 100 / item.units) });
@@ -901,7 +922,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     keepProtectionRecord(r, statuses, lots, countsBefore);
     r.check();
     return { cashCents: cashError !== null ? 0 : Math.max(0, Math.floor(money.cashDollars * 100 + 1e-6) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed),
-      equityDollars: money.equityDollars, cashError, shortfall, cashAsOfMs: money.cashAsOfMs };
+      equityDollars: money.equityDollars, cashError, shortfall, cashAsOfMs: money.cashAsOfMs, cashRows: money.cashRows };
   }
 
   return Object.freeze({

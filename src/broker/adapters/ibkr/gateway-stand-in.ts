@@ -65,9 +65,9 @@ export function createGatewayStandIn(script: {
   const gateway: IbGateway = {
     async nextOrderId() { const id = state.nextId; state.nextId += 3; return note('nextOrderId', id); },
     async managedAccounts() { return note('managedAccounts', ''); },
-    async accountSummary() { return note('accountSummary', script.summary ?? []); },
+    async accountSummary() { return note('accountSummary', (script.summary ?? []).map(row => ({ ...row }))); },
     async accountValues() { return note('accountValues', script.accountValues ?? []); },
-    async positions() { return note('positions', [...(script.positions ?? [])]); },
+    async positions() { return note('positions', (script.positions ?? []).map(row => ({ ...row }))); },
     async openOrderStatuses() { return note('openOrderStatuses', state.statuses.map(item => ({ ...item }))); },
     async completedOrders() { return note('completedOrders', state.completed.map(item => ({ ...item }))); },
     async executions() { return note('executions', state.executions.map(item => ({ ...item }))); },
@@ -113,6 +113,16 @@ export function createGatewayStandIn(script: {
         }
         const left = expect.lot.executions.reduce((sum, item) => sum + (item.side === 'BOT' ? item.shares : -item.shares), 0);
         if (left !== expect.lot.units) stale('the lot holds other units');
+      }
+      if (expect && 'buy' in expect) {
+        const { account, conId, cash, working, held } = expect.buy;
+        const buying = (rows: readonly IbOrderStatus[]) => JSON.stringify(rows.filter(row => !row.completed && row.action !== 'SELL' && !ended.includes(row.status)));
+        const holdings = (script.positions ?? []).filter(item => item.account === account && item.conId === conId);
+        if (JSON.stringify((script.summary ?? []).filter(row => row.tag !== 'NetLiquidation')) !== JSON.stringify(cash) || buying(state.statuses) !== buying(working) ||
+            holdings.length > 1 || (holdings[0]?.pos ?? 0) !== held) {
+          calls.push('place-refused');
+          throw new NotSentError('The account\'s cash, working buys or holding changed after the buy was checked');
+        }
       }
       if (expect && 'editOrders' in expect) {
         for (const target of expect.editOrders) {

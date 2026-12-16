@@ -55,6 +55,11 @@ export interface IbPlaceExpectation {
     units: number;
   };
 }
+// What the account reported when the live engine checked a buy: its cash rows, its working orders and the
+// shares of the stock it held. A change to any of them by the dispatch refuses the buy.
+export interface IbBuyExpectation {
+  buy: { account: string; conId: number; cash: readonly IbAccountRow[]; working: readonly IbOrderStatus[]; held: number };
+}
 export interface IbEditExpectation {
   editOrders: readonly { clientId: number; orderId: number; permId: number; conId: number; account: string; action: IbSide; totalQuantity: number }[];
 }
@@ -141,7 +146,7 @@ export interface IbGateway {
   // Sends the orders in one placement; the last must carry transmit true. A sale of a lot names, in expect, the
   // orders of that lot and the units the caller sized it to, so the gateway refuses it at the moment of
   // dispatch if the lot has changed since the caller read it.
-  place(contract: IbContract, orders: readonly IbOrder[], expect?: IbPlaceExpectation | IbEditExpectation): Promise<void>;
+  place(contract: IbContract, orders: readonly IbOrder[], expect?: IbPlaceExpectation | IbBuyExpectation | IbEditExpectation): Promise<void>;
   whatIf(contract: IbContract, order: IbOrder): Promise<IbWhatIf>;
   // Gateway cancels only an order the named API client placed, so the client travels with the number.
   // The expectation is the identity the caller corroborated; the gateway refuses the cancel at dispatch if the

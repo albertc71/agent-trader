@@ -30,6 +30,8 @@ export interface GuardVenue {
   // When set, a held stock is valued only at a quote whose source time is this recent; without one the book
   // is not valued, which holds buys and no exit.
   markMaxAgeMs?: number;
+  // What each held lot is worth in cents at the quotes the venue's adapter read for the write now being made.
+  heldAtWrite?: () => ReadonlyMap<number, number> | null;
 }
 
 // Turns eToro's quoted charges for a buy costing costCents into whole basis points of that cost,

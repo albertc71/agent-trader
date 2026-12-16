@@ -345,13 +345,14 @@ test('cash already promised: the charges of a working buy of its own, and a buy 
 });
 
 test('cash already promised: a working buy of its own that IBKR reports at another price or size holds buys', async t => {
-  for (const changed of [{ lmtPrice: 12.25 }, { remaining: 5 }]) {
+  // One report, or two of the same order of which only one agrees, in either order.
+  for (const reports of [[{ lmtPrice: 12.25 }], [{ remaining: 5 }], [{}, { lmtPrice: 12.25 }], [{ lmtPrice: 12.25 }, {}]]) {
     const stand = await setup(t);
     const engine = await stand.start();
     await engine.broker.open(order(), 'first');
     const [parent] = stand.standIn.placed[0].orders;
-    stand.standIn.state.statuses.push({ orderId: parent.orderId, permId: 7000 + parent.orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT, action: 'BUY', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, lmtPrice: 12, ...changed });
-    await assert.rejects(() => engine.broker.open(order({}, ATT), 'second'), /another size or limit/, JSON.stringify(changed));
+    for (const changed of reports) stand.standIn.state.statuses.push({ orderId: parent.orderId, permId: 7000 + parent.orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT, action: 'BUY', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, lmtPrice: 12, ...changed });
+    await assert.rejects(() => engine.broker.open(order({}, ATT), 'second'), /another size or limit/, JSON.stringify(reports));
     assert.equal(stand.standIn.placed.length, 1);
     await engine.close();
   }
@@ -485,6 +486,12 @@ test('held marks: a held stock with no current quote leaves the book unvalued, a
   // Four shares now worth US$252, over the cap whatever the guard marked them at.
   stand.quotes[FORD.conId] = { ...live(FORD.conId, 63, 63.01), sourceTimeMs: stand.clock.nowMs };
   await assert.rejects(() => engine.broker.open(order({}, ATT), 'moved'), /over its US\$250\.00 open cap/);
+  // Another contract's answer, or a crossed market, is no price for the held stock.
+  for (const wrong of [live(KO.conId, 11.99, 12), live(FORD.conId, 12.5, 12)]) {
+    stand.quotes[FORD.conId] = { ...wrong, sourceTimeMs: stand.clock.nowMs };
+    assert.deepEqual(await engine.broker.rates([FORD.conId]), []);
+    await assert.rejects(() => engine.broker.open(order({}, ATT), 'wrong-quote'), /no current price/);
+  }
   assert.equal(stand.standIn.placed.length, 1);
 });
 
@@ -539,4 +546,81 @@ test('its own limits: with the two files apart, the engine follows config/risk-i
   await engine.service.tick();
   // US$25 buys two shares at US$12; eToro's US$50 would buy four.
   assert.deepEqual(engine.service.getState().real!.approvals.map(item => item.units), [2]);
+});
+
+test('day loss at the write: a fall read after the buy was judged holds it by the loss rules before it is sent', async t => {
+  // Four F bought at US$12 fall while IBKR is asked the costs of a buy of T: about US$10, US$14 and US$25 down of the US$250 book.
+  for (const [bid, sent, paused, halted] of [[9.5, true, false, false], [8.5, false, false, false], [5.7, false, true, true]] as const) {
+    const stand = await setup(t);
+    let falling = false;
+    const whatIf = stand.standIn.gateway.whatIf;
+    stand.standIn.gateway.whatIf = (contract, asked) => {
+      if (falling) stand.quotes[FORD.conId] = { ...live(FORD.conId, bid, bid + 0.01), sourceTimeMs: stand.clock.nowMs };
+      return whatIf(contract, asked);
+    };
+    const engine = await stand.start();
+    await ownLot(stand, engine);
+    stand.clock.nowMs += 60_000;
+    await permitBuy(stand, engine, 'T');
+    await engine.service.tick();
+    approveAll(engine);
+    stand.clock.nowMs += 1_000;
+    falling = true;
+    await engine.service.tick();
+    assert.equal(stand.standIn.placed.length, sent ? 2 : 1, `bid ${bid}`);
+    const account = engine.service.getState().account;
+    assert.deepEqual([account.dayPaused, account.drawdownHalted], [paused, halted], `bid ${bid}`);
+    await engine.close();
+  }
+});
+
+test('own positions only: a stock the account is short, or reports twice, is not bought, and others are', async t => {
+  for (const rows of [[-4], [2, 2]]) {
+    const stand = await setup(t);
+    const engine = await stand.start();
+    stand.positions.push(...rows.map(pos => ({ account: ACCOUNT, conId: ATT.conId, pos, avgCost: 12 })));
+    await assert.rejects(() => engine.broker.open(order({}, ATT), 'short'), /short this stock or reports it twice/, `${rows}`);
+    assert.equal(stand.standIn.placed.length, 0);
+    await engine.broker.open(order({}, GM), 'other');
+    assert.equal(stand.standIn.placed.length, 1);
+    await engine.close();
+  }
+});
+
+test('cash already promised: cash, a working buy or a holding that changes during the wait for the buy refuses it at dispatch', async t => {
+  const changes: [string, (stand: Stand) => void][] = [
+    ['a buy by hand', stand => { stand.standIn.state.statuses.push(byHand({ lmtPrice: 12 })); }],
+    ['less cash', stand => { stand.summary.find(row => row.tag === 'TotalCashValue')!.value = '50'; }],
+    ['a short', stand => { stand.positions.push({ account: ACCOUNT, conId: FORD.conId, pos: -4, avgCost: 12 }); }],
+  ];
+  for (const [name, change] of changes) {
+    const stand = await setup(t);
+    const next = stand.standIn.gateway.nextOrderId.bind(stand.standIn.gateway);
+    stand.standIn.gateway.nextOrderId = async () => { change(stand); return next(); };
+    const engine = await stand.start();
+    await assert.rejects(() => engine.broker.open(order(), 'changed'), /changed after the buy was checked/, name);
+    assert.equal(stand.standIn.placed.length, 0, name);
+    await engine.close();
+  }
+});
+
+test('cash already promised: an unchanged working buy at a price with no exact binary cents holds no buy', async t => {
+  // 8.05 x 4 is a hair over 3,220 cents in binary.
+  const stand = await setup(t, { commission: 0.02, quotes: { [FORD.conId]: live(FORD.conId, 8.04, 8.05) } });
+  const engine = await stand.start();
+  await engine.broker.open({ ...order(), limitRate: 8.05, stopLossRate: 7.9, takeProfitRate: 8.37 }, 'first');
+  const [parent] = stand.standIn.placed[0].orders;
+  stand.standIn.state.statuses.push({ orderId: parent.orderId, permId: 7000 + parent.orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT, action: 'BUY', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, lmtPrice: 8.05 });
+  await engine.broker.open(order({}, ATT), 'second');
+  assert.equal(stand.standIn.placed.length, 2);
+});
+
+test('one account and mode a folder: options changed while the engine starts do not change whose folder it is', async t => {
+  const stand = await setup(t);
+  const options = { ...stand.loopOptions };
+  const starting = createIbkrLiveLoop(options);
+  options.account = 'U7654321';
+  options.clientId = CLIENT + 1;
+  await (await starting).close();
+  await (await stand.start()).close();
 });
