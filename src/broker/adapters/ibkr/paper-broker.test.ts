@@ -27,6 +27,9 @@ const status = (patch: Partial<IbOrderStatus>): IbOrderStatus => ({ orderId: 100
 // A completed order is known by permanent id alone: the pinned decoder reads no order or client id for it.
 const completedRow = (patch: Partial<IbOrderStatus>): IbOrderStatus => { const { clientId: _client, ...rest } = status(patch); return { ...rest, orderId: 0, completed: true }; };
 
+// Request pacing runs on this clock, so no wait depends on real timers.
+const pacedClock = () => { let paced = 0; return { now: () => paced, sleep: async (ms: number) => { paced += ms; } }; };
+
 function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified', baseCurrency = 'USD', path = ':memory:', wrap: (ledger: LotLedger) => LotLedger = ledger => ledger) {
   const standIn = createGatewayStandIn({ contracts: [AAPL, VOD], ...script });
   const session = createPaperSession(ACCOUNT);
@@ -34,7 +37,7 @@ function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protecti
   standIn.gateway.onDisconnect(() => session.onDisconnect());
   const lots = openRecordedJournal(path);
   const ledger = asLotLedger(lots);
-  const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger: wrap(ledger), clientId: 3, baseCurrency, protection });
+  const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger: wrap(ledger), clientId: 3, baseCurrency, protection, clock: pacedClock() });
   // What an engine reconcile does: bind the orders Gateway has named, then trust what it reports of them.
   const reconcile = () => { bindOwnOrders(ledger, standIn.state.statuses, standIn.state.executions); return reconcileOwn(ACCOUNT, standIn.state.executions, ledger); };
   return { ...standIn, session, ledger, lots, broker, reconcile };
@@ -214,7 +217,7 @@ test('Approved offline paper plan: a sale takes only the asked lot of a shared c
   await assert.rejects(() => t.broker.close(999, order.instrument, 'c'), /owns no such lot/);
   assert.deepEqual(t.ledger.bindings().map(item => [item.orderId, item.side, item.lotId]).filter(item => Number(item[0]) < 103), [[100, 'BOT', 'lot-100'], [101, 'SLD', 'lot-100'], [102, 'SLD', 'lot-100']]);
   const sale = await t.broker.close(100, order.instrument, 'c');
-  assert.deepEqual(t.cancelled, [101, 102]);
+  assert.deepEqual(t.cancelled, [102, 101], 'the target is cancelled before the stop');
   const last = t.placed[t.placed.length - 1].orders[0];
   assert.deepEqual([last.action, last.orderType, last.totalQuantity], ['SELL', 'MKT', 4]);
   await assert.rejects(() => t.broker.close(100, order.instrument, 'c2'), /already open/);
@@ -720,12 +723,15 @@ test('Approved offline paper plan: a protective order replaced after the first c
   t = await heldLot({ afterCall: call => {
     if (call !== 'cancel') return;
     // Another order now carries the second child's number, under another permanent id.
-    t.state.statuses = t.state.statuses.map(item => item.orderId === 102 ? { ...item, permId: 9102 } : item);
+    t.state.statuses = t.state.statuses.map(item => item.orderId === 101 ? { ...item, permId: 9101 } : item);
   } });
   await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), error => error instanceof NotSentError && /not the one that was checked/.test(error.message));
-  assert.deepEqual(t.cancelled, [101], 'only the first child was cancelled');
-  assert.equal(t.state.statuses.find(item => item.orderId === 102)!.status, 'Submitted', 'the replacement is untouched');
+  assert.deepEqual(t.cancelled, [102], 'only the first child, the target, was cancelled');
+  assert.equal(t.state.statuses.find(item => item.orderId === 101)!.status, 'Submitted', 'the replacement is untouched');
   assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 0);
+  // The target is gone and no sale went out, so the lot is recorded as unprotected.
+  assert.deepEqual(t.broker.unprotected().map(item => [item.lotId, item.positionId]), [['lot-100', 100]]);
+  assert.match(t.broker.unprotected()[0].reason, /sent no sale: .*not the one that was checked/);
 });
 
 // an answer read before a reconnect is not written after it, even when the reconnect lands after the last read check.

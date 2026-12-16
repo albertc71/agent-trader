@@ -14,10 +14,13 @@ const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART'
 const script = fileURLToPath(new URL('../../../../scripts/ibkr-paper.ts', import.meta.url));
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 
+// Request pacing runs on this clock, so no wait depends on real timers.
+const pacedClock = () => { let paced = 0; return { now: () => paced, sleep: async (ms: number) => { paced += ms; } }; };
+
 function runtimeIn(t: { after(fn: () => void): void }, scriptInput: Parameters<typeof createGatewayStandIn>[0] = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-runtime-'));
   const standIn = createGatewayStandIn({ contracts: [AAPL], summary: [{ tag: 'TotalCashValue', value: '1000.00', currency: 'USD' }], ...scriptInput });
-  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW });
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, clock: pacedClock() });
   t.after(async () => { await runtime.stop(); rmSync(dir, { recursive: true, force: true }); });
   return { runtime, ...standIn };
 }
@@ -35,7 +38,11 @@ test('Approved offline paper plan: the reconcile loop reads nothing until the pa
     { execId: '0000e0d5.65a12399.01.01', orderId: 9, permId: 9, clientId: 7, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 1, price: 1, at: '2026-12-09T15:00:01Z', commission: 0, commissionCurrency: 'USD' },
   ];
   await runtime.tick();
-  assert.deepEqual({ ...runtime.status(), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 100_000, heldOrders: 0, unresolvedIntents: 0, positions: 1, trustedExecutionsAdded: 1, error: null, gateway: null, notice: null, orderFlow: { orders: 0, fills: 0, buysPaused: false } });
+  // The lot was bought with no stop or target saved for it, so the status lists it as unprotected.
+  const { unprotected: [lot, ...others], ...rest } = runtime.status();
+  assert.deepEqual({ ...rest, lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 100_000, heldOrders: 0, unresolvedIntents: 0, positions: 1, trustedExecutionsAdded: 1, error: null, gateway: null, notice: null, orderFlow: { orders: 0, fills: 0, buysPaused: false } });
+  assert.deepEqual([{ ...lot, since: null }, others], [{ lotId: 'lot-100', positionId: 100, contractId: 265598, missing: ['stop', 'target'], since: null, reason: 'IBKR shows no working stop or target for it' }, []]);
+  assert.ok(Number.isFinite(Date.parse(lot.since)));
   disconnect();
   // Before any further tick, the old connection's figures are no longer served as current.
   assert.deepEqual([runtime.status().connection, runtime.status().readings, runtime.status().cashCents, runtime.status().positions], ['unconfirmed', 'none', null, 0]);
@@ -72,7 +79,7 @@ test('Approved offline paper plan: the start script runs only against a stand-in
   assert.equal(existsSync(join(dir, 'a')), false);
   const once = spawnSync('node', [script, '--stand-in', '--once', '--account', ACCOUNT, '--script', input, '--data', join(dir, 'b')], { cwd: root, encoding: 'utf8', env });
   assert.equal(once.status, 0, once.stderr);
-  assert.deepEqual({ ...JSON.parse(once.stdout), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 250_050, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null, gateway: null, notice: null, orderFlow: { orders: 0, fills: 0, buysPaused: false } });
+  assert.deepEqual({ ...JSON.parse(once.stdout), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 250_050, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null, gateway: null, notice: null, orderFlow: { orders: 0, fills: 0, buysPaused: false }, unprotected: [] });
   // A one-shot run whose tick fails exits non-zero, and no script means the documented synthetic account.
   const empty = join(dir, 'empty.json');
   writeFileSync(empty, JSON.stringify({ summary: [] }));

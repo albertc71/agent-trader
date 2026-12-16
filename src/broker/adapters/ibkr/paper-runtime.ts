@@ -1,6 +1,7 @@
 import { createIbkrPaperEngine } from './paper-engine.ts';
 import type { IbkrPaperEngineOptions } from './paper-engine.ts';
 import type { OrderFlowMonitor } from './order-flow.ts';
+import type { UnprotectedLot } from './recorded-stores.ts';
 import type { SessionStatus, SessionSupervisor } from './session-supervisor.ts';
 
 export interface IbkrPaperStatus {
@@ -24,6 +25,9 @@ export interface IbkrPaperStatus {
   notice: string | null;
   // Orders sent and fills seen in the monitor's window; buys are paused above ten orders per fill.
   orderFlow: { orders: number; fills: number; buysPaused: boolean } | null;
+  // Lots with units left and no working stop or target, such as one whose close cancelled them and then could not
+  // send its sale. Read from the lot journal, so they show while the connection is down too.
+  unprotected: UnprotectedLot[];
 }
 
 // The engine's reconcile loop: each tick confirms the connection still names the paper account, trusts the
@@ -35,11 +39,28 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
   const engine = createIbkrPaperEngine(options);
   const now = options.now ?? (() => new Date());
   const log = options.log ?? (() => {});
-  let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', readings: 'none', lastTickAt: null, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null, gateway: null, notice: null, orderFlow: null };
+  let status: IbkrPaperStatus = { environment: 'ibkr-paper', orders: 'refused', account: options.account, connection: 'unconfirmed', readings: 'none', lastTickAt: null, cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null, gateway: null, notice: null, orderFlow: null, unprotected: [] };
   // The connection the current readings came from; once it ends they are no longer current.
   let publishedToken: number | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let running: Promise<void> | null = null;
+  // Once the engine's lot journal is closed, the status answers with the list read just before it closed.
+  let lastUnprotected: UnprotectedLot[] = [];
+  let journalClosed = false;
+  const unprotectedNow = (): UnprotectedLot[] => journalClosed ? lastUnprotected : (lastUnprotected = engine.unprotected());
+  // Each lot is logged once when it is first seen unprotected, and again when its record names a further missing leg
+  // or was cleared and made anew.
+  const logged = new Set<string>();
+  const logKey = (lot: UnprotectedLot) => `${lot.lotId} ${lot.missing.join(' ')}`;
+  function logUnprotected(): void {
+    const found = unprotectedNow();
+    const keys = new Set(found.map(logKey));
+    for (const key of [...logged]) if (!keys.has(key)) logged.delete(key);
+    for (const lot of found.filter(item => !logged.has(logKey(item)))) {
+      log(`IBKR position ${lot.positionId} has no working ${lot.missing.join(' or ')}: ${lot.reason}`);
+      logged.add(logKey(lot));
+    }
+  }
 
   async function runTick(): Promise<void> {
     const at = now().toISOString();
@@ -57,7 +78,7 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
   }
 
   // One tick at a time: a slow tick is not started again by the next interval.
-  const tick = (): Promise<void> => running ??= runTick().finally(() => { running = null; });
+  const tick = (): Promise<void> => running ??= runTick().finally(() => { running = null; logUnprotected(); });
 
   // Buys resume only after a fresh tick of this runtime read the account clean: a tick that failed, or that ran
   // while the connection was unconfirmed, ends the attempt.
@@ -81,7 +102,7 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
     status: (): IbkrPaperStatus => {
       const gateway = options.supervisor ? options.supervisor.status() : null;
       const flow = { ...engine.orderFlow.counts(), buysPaused: engine.orderFlow.buyRefusal() !== null };
-      const live = { gateway, notice: gateway?.notice ?? null, orderFlow: flow };
+      const live = { gateway, notice: gateway?.notice ?? null, orderFlow: flow, unprotected: unprotectedNow() };
       if (!engine.session.isConfirmed() || (publishedToken !== null && !engine.session.isCurrent(publishedToken))) return { ...status, ...live, connection: 'unconfirmed', readings: 'none', cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
       return { ...status, ...live };
     },
@@ -92,8 +113,13 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
       timer = null;
       await running?.catch(() => {});
       await reconfirming?.catch(() => {});
-      // Closing the engine also stops its supervisor, which would otherwise keep calling a stopped runtime.
-      await engine.close();
+      try {
+        unprotectedNow();
+      } finally {
+        journalClosed = true;
+        // Closing the engine also stops its supervisor, which would otherwise keep calling a stopped runtime.
+        await engine.close();
+      }
     },
   });
 }

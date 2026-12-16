@@ -40,6 +40,8 @@ import type { SessionSupervisor } from './session-supervisor.ts';
 import type { OrderFlowMonitor } from './order-flow.ts';
 import type { PaperSession } from './paper-session.ts';
 import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
+import type { UnprotectedLot } from './recorded-stores.ts';
+import { ibkrKey } from './venue.ts';
 
 export interface IbkrLoopBrokerOptions {
   gateway: IbGateway;
@@ -49,6 +51,8 @@ export interface IbkrLoopBrokerOptions {
   baseCurrency: string;
   protection?: 'unverified' | 'verified';
   clock?: Clock;
+  // Hears the lots recorded as having no working stop or target after every read and close that can change that record.
+  onUnprotected?: (lots: UnprotectedLot[]) => void;
 }
 
 export type IbkrLoopBroker = PaperBroker & { reconcileNow(): Promise<void> };
@@ -64,6 +68,16 @@ export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBr
     await reconcileGateway(gateway, session, ledger);
   }
 
+  // Runs after the call whether it answered or failed: a close that failed is the one most likely to have left a lot
+  // unprotected. A listener that fails changes nothing the call answered.
+  async function reported<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } finally {
+      try { options.onUnprotected?.(inner.unprotected()); } catch {}
+    }
+  }
+
   return Object.freeze({
     venue: inner.venue,
     capabilities: inner.capabilities,
@@ -71,24 +85,25 @@ export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBr
     key: inner.key,
     native: inner.native,
     reconcileNow,
-    async portfolio() {
+    unprotected: inner.unprotected,
+    portfolio: () => reported(async () => {
       await reconcileNow();
       return inner.portfolio();
-    },
-    async reading() {
+    }),
+    reading: () => reported(async () => {
       await reconcileNow();
       return inner.reading();
-    },
+    }),
     eligibility: inner.eligibility,
     open: inner.open,
     async lookupOpen(expected: Parameters<PaperBroker['lookupOpen']>[0]) {
       await reconcileNow();
       return inner.lookupOpen(expected);
     },
-    async close(...args: Parameters<PaperBroker['close']>) {
+    close: (...args: Parameters<PaperBroker['close']>) => reported(async () => {
       await reconcileNow();
       return inner.close(...args);
-    },
+    }),
     async lookupClose(orderId: number) {
       await reconcileNow();
       return inner.lookupClose(orderId);
@@ -185,6 +200,22 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
     const jevStore = openJevStore(jevPath, undefined, owner); opened.push(jevStore);
 
     const ledger = creditFills(asLotLedger(lots), orderFlow, clientId);
+    // Each lot newly recorded as unprotected is logged once as a loop error, which the activity view and status line
+    // show; a lot whose record names a further missing leg, or is cleared and later made again, is logged again. A
+    // restart logs the lots still recorded.
+    const alerted = new Set<string>();
+    const alertKey = (lot: UnprotectedLot) => `${lot.lotId} ${lot.missing.join(' ')}`;
+    const alertUnprotected = (found: UnprotectedLot[]) => {
+      const keys = new Set(found.map(alertKey));
+      for (const key of [...alerted]) if (!keys.has(key)) alerted.delete(key);
+      for (const lot of found) {
+        if (alerted.has(alertKey(lot))) continue;
+        const symbol = journal.savedSymbol(lot.positionId, ibkrKey(lot.contractId));
+        loopStore.logEvent(now().toISOString(), 'error', typeof symbol === 'string' ? symbol : null,
+          `IBKR position ${lot.positionId} has no working ${lot.missing.join(' or ')}`, `${lot.reason} (since ${lot.since})`);
+        alerted.add(alertKey(lot));
+      }
+    };
     const broker = createIbkrLoopBroker({
       gateway: watchOrderFlow(options.supervisor ? superviseReads(options.gateway, options.supervisor) : options.gateway, orderFlow),
       session,
@@ -193,6 +224,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       baseCurrency,
       protection: options.protection,
       clock,
+      onUnprotected: alertUnprotected,
     });
 
     const service = createTradingService({

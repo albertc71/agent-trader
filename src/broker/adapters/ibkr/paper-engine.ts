@@ -222,6 +222,8 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
 
     return Object.freeze({
       session, orderFlow, buy, reconcile, settle, tick, readAccount, spend,
+      // The lots recorded as having no working stop or target, read from the lot journal with no Gateway call.
+      unprotected: () => broker.unprotected(),
       // Simulated writes and the engine's raw parts exist only over a stand-in gateway, for checks.
       standIn: isGatewayStandIn(options.gateway) ? Object.freeze({ broker, risk, journal, riskStore, lots, config }) : null,
       // Stops the supervisor, and closes the stores only once a reconfirmation it started has finished.

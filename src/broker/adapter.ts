@@ -244,6 +244,8 @@ export function engineOrderSupport(capabilities: VenueCapabilities): string | nu
 // beforeWrite, when given, runs immediately before the order is written to the venue; a
 // NotSentError it throws stops the order with nothing sent. A venue that numbers the order before it sends it
 // passes that number, so the caller can save the link between its request and the order before anything leaves.
+// A close that must first cancel the position's resting stop and target runs it, with no number, before each
+// of those cancels too, so a close the caller would refuse removes no protection.
 export interface BrokerAdapter<Native = number> {
   readonly venue: VenueId;
   readonly capabilities: VenueCapabilities;

@@ -2,7 +2,7 @@ import type { IbExecution, IbGateway, IbOrderStatus } from './gateway.ts';
 import type { PaperSession } from './paper-session.ts';
 import type { RecordedExecution, RecordedOrderBinding } from './execution-reconciliation.ts';
 import { projectRecordedLots } from './execution-reconciliation.ts';
-import type { OwnIntent } from './recorded-stores.ts';
+import type { OwnIntent, UnprotectedLot } from './recorded-stores.ts';
 
 // The journal's side of lot ownership. A contract id names an instrument, not a lot, so a sale is sized
 // only from a lot the journal bound to an order this app sent.
@@ -17,6 +17,9 @@ export interface LotLedger {
   releaseSale(lotId: string): void;
   dropIntents(intents: readonly OwnIntent[]): void;
   appendTrusted(account: string, seen: readonly RecordedExecution[], own: readonly RecordedExecution[]): number;
+  unprotected(): UnprotectedLot[];
+  markUnprotected(lot: UnprotectedLot): void;
+  clearUnprotected(lotId: string): void;
 }
 
 export const toRecorded = (execution: IbExecution): RecordedExecution => ({
