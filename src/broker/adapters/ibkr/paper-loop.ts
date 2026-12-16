@@ -35,7 +35,7 @@ import { createPaperIbkrBroker } from './paper-broker.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
 import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
-import { createOrderFlowMonitor, watchOrderFlow } from './order-flow.ts';
+import { createOrderFlowMonitor, watchOrderFlow, creditFills } from './order-flow.ts';
 import type { SessionSupervisor } from './session-supervisor.ts';
 import type { OrderFlowMonitor } from './order-flow.ts';
 import type { PaperSession } from './paper-session.ts';
@@ -184,9 +184,9 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
     const plannerStore = openPlannerStore(plannerPath, undefined, undefined, owner); opened.push(plannerStore);
     const jevStore = openJevStore(jevPath, undefined, owner); opened.push(jevStore);
 
-    const ledger = asLotLedger(lots);
+    const ledger = creditFills(asLotLedger(lots), orderFlow, clientId);
     const broker = createIbkrLoopBroker({
-      gateway: watchOrderFlow(options.supervisor ? superviseReads(options.gateway, options.supervisor) : options.gateway, orderFlow, clientId),
+      gateway: watchOrderFlow(options.supervisor ? superviseReads(options.gateway, options.supervisor) : options.gateway, orderFlow),
       session,
       ledger,
       clientId,

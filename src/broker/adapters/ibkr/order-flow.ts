@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { NotSentError } from '../../errors.ts';
 import { preserveStandIn } from './gateway-stand-in.ts';
-import type { IbExecution, IbGateway } from './gateway.ts';
-import { validatedExecutions } from './own-orders.ts';
+import type { IbGateway } from './gateway.ts';
+import { isoExecutionTime } from './own-orders.ts';
+import type { LotLedger } from './own-orders.ts';
 
 // IBKR expects an account's orders (placed, changed and cancelled) to run at about 20 or fewer per fill; this
 // app pauses buys at 10, well before that.
@@ -26,55 +27,78 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
   if (!Number.isFinite(pauseAbove) || pauseAbove <= 0 || pauseAbove > PAUSE_BUYS_ABOVE_ORDERS_PER_FILL) throw new Error(`The order-to-fill ceiling must be above 0 and at most ${PAUSE_BUYS_ABOVE_ORDERS_PER_FILL}`);
   const orders: number[] = [];
   const fills = new Map<string, number>();
-  // The numbers of the orders placed here, with when: a fill is credited only to one of them.
-  const placed = new Map<number, number>();
+  // The numbers of the orders placed here, with when, one entry per dispatch: a fill is credited only to one of
+  // them, and taking back a refused change leaves the entry of the placement it changed.
+  const placed: [number, number][] = [];
+  // Buys wait until this time, whatever fills arrive, after a saved window could not be read.
+  let heldUntil = 0;
   let file: string | null = null;
+  let unsaved = false;
   const prune = () => {
     const edge = now() - windowMs;
     while (orders.length > 0 && orders[0] <= edge) orders.shift();
     for (const [id, at] of fills) if (at <= edge) fills.delete(id);
-    for (const [id, at] of placed) if (at <= edge) placed.delete(id);
+    for (let i = placed.length - 1; i >= 0; i--) if (placed[i][1] <= edge) placed.splice(i, 1);
   };
   // Written whole and renamed into place, so a stop mid-write leaves the previous window.
+  // A failed write never stops a close, a cancel or a reconciliation: it is remembered, and holds buys until a
+  // later write succeeds.
   const save = () => {
     if (file === null) return;
     prune();
-    writeFileSync(`${file}.tmp`, JSON.stringify({ orders, fills: [...fills], placed: [...placed] }));
-    renameSync(`${file}.tmp`, file);
+    try {
+      writeFileSync(`${file}.tmp`, JSON.stringify({ orders, fills: [...fills], placed, heldUntil }));
+      renameSync(`${file}.tmp`, file);
+      unsaved = false;
+    } catch { unsaved = true; }
   };
+  const isSaved = (): boolean => { if (unsaved) save(); return !unsaved; };
   const ratio = (): number => { prune(); return orders.length / Math.max(1, fills.size); };
   return Object.freeze({
     // Keeps the window in this file and takes up what an earlier run left there, so a restart does not lift a pause.
     persistTo(path: string): void {
-      let saved: { orders: number[]; fills: [string, number][]; placed: [number, number][] } | null = null;
+      let saved: { orders: number[]; fills: [string, number][]; placed: [number, number][]; heldUntil: number } | null = null;
       if (existsSync(path)) {
         try {
           saved = JSON.parse(readFileSync(path, 'utf8'));
-          if (!saved!.orders.every(Number.isFinite) || !saved!.fills.every(([, at]) => Number.isFinite(at)) || !saved!.placed.every(([, at]) => Number.isFinite(at))) throw new Error('not a window');
+          if (!saved!.orders.every(Number.isFinite) || !saved!.fills.every(([, at]) => Number.isFinite(at)) || !saved!.placed.every(([, at]) => Number.isFinite(at)) || !Number.isFinite(saved!.heldUntil)) throw new Error('not a window');
         } catch {
           // An unreadable window may have held a pause: buys wait out a whole window, and exits still run.
-          saved = { orders: Array.from({ length: Math.floor(pauseAbove) + 1 }, now), fills: [], placed: [] };
+          saved = { orders: [], fills: [], placed: [], heldUntil: now() + windowMs };
         }
       }
       if (saved) {
         orders.push(...saved.orders);
         orders.sort((a, b) => a - b);
         for (const [id, at] of saved.fills) fills.set(id, at);
-        for (const [id, at] of saved.placed) placed.set(id, at);
+        placed.push(...saved.placed);
+        heldUntil = saved.heldUntil;
       }
       file = path;
       save();
     },
-    notePlaced(orderIds: readonly number[]): void { const at = now(); for (const id of orderIds) placed.set(id, at); save(); },
-    wasPlaced: (orderId: number): boolean => placed.has(orderId),
-    recordOrders(count: number): void { const at = now(); for (let i = 0; i < count; i++) orders.push(at); save(); },
-    // Takes back messages that were counted at dispatch and proved never to have left.
-    releaseOrders(count: number): void { orders.splice(Math.max(0, orders.length - count), count); save(); },
+    wasPlaced: (orderId: number): boolean => placed.some(([id]) => id === orderId),
+    // Counts messages at dispatch. The answer takes back exactly this dispatch, for one proved never to have left.
+    recordOrders(count: number, placedIds: readonly number[] = []): () => void {
+      const at = now();
+      for (let i = 0; i < count; i++) orders.push(at);
+      for (const id of placedIds) placed.push([id, at]);
+      save();
+      return () => {
+        for (let i = 0; i < count; i++) { const found = orders.indexOf(at); if (found >= 0) orders.splice(found, 1); }
+        for (const id of placedIds) { const found = placed.findIndex(item => item[0] === id && item[1] === at); if (found >= 0) placed.splice(found, 1); }
+        save();
+      };
+    },
+    // Whether the window a restart would read holds what was counted; a failed write is tried again here.
+    isSaved,
     // A fill counts from the time the execution happened, so one older than the window is pruned at the next read.
     recordFill(execId: string, atMs: number): void { if (!Number.isFinite(atMs) || fills.has(execId)) return; fills.set(execId, atMs); save(); },
     ratio,
     counts: () => { prune(); return { orders: orders.length, fills: fills.size }; },
     buyRefusal: (): string | null => {
+      if (now() < heldUntil) return 'IBKR order-to-fill window could not be read; buys are paused until it has passed';
+      if (!isSaved()) return 'IBKR order-to-fill window cannot be saved; buys are paused';
       const value = ratio();
       return value > pauseAbove ? `IBKR order-to-fill ratio is ${value.toFixed(1)}, above ${pauseAbove}; buys are paused` : null;
     },
@@ -83,32 +107,39 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
 
 export type OrderFlowMonitor = ReturnType<typeof createOrderFlowMonitor>;
 
-// Counts a placement's orders once the gateway accepted the write, a cancel the same way, and each execution a
-// read reports. A write that was refused before it left is not an order message and is not counted.
-export function watchOrderFlow(gateway: IbGateway, monitor: OrderFlowMonitor, clientId: number): IbGateway {
-  // Fills count only for orders this client placed through here: another client's executions on the account
-  // say nothing about this client's order flow.
-  // Messages are counted when they are dispatched, before the reply, so a fifth bracket cannot slip through while
-  // earlier ones still wait for their acknowledgement. Only a refusal that proves nothing left gives them back.
-  const counted = async (count: number, send: () => Promise<void>) => {
-    monitor.recordOrders(count);
-    try { await send(); } catch (error) { if (error instanceof NotSentError) monitor.releaseOrders(count); throw error; }
+// Counts a placement's orders and a cancel as they are dispatched. A write that was refused before it left is not
+// an order message and is not counted.
+export function watchOrderFlow(gateway: IbGateway, monitor: OrderFlowMonitor): IbGateway {
+  // Messages are counted before the reply, so a fifth bracket cannot slip through while earlier ones still wait for
+  // their acknowledgement. Only a refusal that proves nothing left gives them back.
+  const counted = async (release: () => void, send: () => Promise<void>) => {
+    try { await send(); } catch (error) { if (error instanceof NotSentError) release(); throw error; }
   };
   return preserveStandIn(gateway, {
     ...gateway,
-    async place(contract, orders, expect) { monitor.notePlaced(orders.map(item => item.orderId)); await counted(orders.length, () => gateway.place(contract, orders, expect)); },
-    async cancel(orderId, clientId2, expect) { await counted(1, () => gateway.cancel(orderId, clientId2, expect)); },
-    async executions() {
-      const rows = await gateway.executions();
-      // A fill counts only when the answer is internally consistent and the execution is usable: a conflicting or
-      // unreadable report credits nothing, and an unreadable time is never replaced by the time of the read.
-      let valid: IbExecution[] = [];
-      try { valid = validatedExecutions(rows); } catch { valid = []; }
-      for (const row of valid) {
-        const at = Date.parse(row.at);
-        if (row.clientId === clientId && monitor.wasPlaced(row.orderId) && Number.isFinite(at) && row.shares > 0 && row.price > 0) monitor.recordFill(row.execId, at);
-      }
-      return rows;
+    async place(contract, orders, expect) {
+      const release = monitor.recordOrders(orders.length, orders.map(item => item.orderId));
+      // A buy a restart would forget is not sent. Sales and stop changes still go.
+      if (orders[0]?.action === 'BUY' && !monitor.isSaved()) { release(); throw new NotSentError('IBKR order-to-fill window cannot be saved; the buy was not sent'); }
+      await counted(release, () => gateway.place(contract, orders, expect));
     },
+    async cancel(orderId, clientId, expect) { await counted(monitor.recordOrders(1), () => gateway.cancel(orderId, clientId, expect)); },
   });
+}
+
+// Credits a fill only once the ledger has accepted it as this client's own execution, after its checks of identity
+// and size: a report the ledger refuses says nothing about this client's order flow.
+export function creditFills(ledger: LotLedger, monitor: OrderFlowMonitor, clientId: number): LotLedger {
+  return {
+    ...ledger,
+    appendTrusted(account, seen, own) {
+      const added = ledger.appendTrusted(account, seen, own);
+      const reported = new Set(seen.map(item => item.execId));
+      for (const item of ledger.trustedExecutions()) {
+        const at = Date.parse(isoExecutionTime(item.at ?? '') ?? '');
+        if (reported.has(item.execId) && item.clientId === clientId && monitor.wasPlaced(item.orderId) && Number.isFinite(at) && item.shares > 0 && item.price !== undefined && item.price > 0) monitor.recordFill(item.execId, at);
+      }
+      return added;
+    },
+  };
 }

@@ -92,9 +92,8 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
       timer = null;
       await running?.catch(() => {});
       await reconfirming?.catch(() => {});
-      // The supervisor would otherwise keep reconnecting and calling a stopped runtime.
-      options.supervisor?.stop();
-      engine.close();
+      // Closing the engine also stops its supervisor, which would otherwise keep calling a stopped runtime.
+      await engine.close();
     },
   });
 }

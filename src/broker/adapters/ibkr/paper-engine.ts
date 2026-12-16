@@ -16,7 +16,7 @@ import { explainsAll, reconcileGateway } from './own-orders.ts';
 import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
 import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
-import { createOrderFlowMonitor, watchOrderFlow } from './order-flow.ts';
+import { createOrderFlowMonitor, watchOrderFlow, creditFills } from './order-flow.ts';
 import type { SessionSupervisor } from './session-supervisor.ts';
 import type { OrderFlowMonitor } from './order-flow.ts';
 import { isFreshIbkrAsk } from './quote-freshness.ts';
@@ -85,7 +85,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
   const { dataDir, clientId } = options;
   const orderFlow = options.orderFlow ?? createOrderFlowMonitor();
   const supervised = options.supervisor ? superviseReads(options.gateway, options.supervisor) : options.gateway;
-  const gateway = paceGateway(fenceWrites(watchOrderFlow(supervised, orderFlow, clientId)), options.clock);
+  const gateway = paceGateway(fenceWrites(watchOrderFlow(supervised, orderFlow)), options.clock);
   const now = options.now ?? (() => new Date());
   // Inputs are judged before any file is created or stamped.
   const session = createPaperSession(options.account);
@@ -114,7 +114,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     const lots = openRecordedJournal(paths[2]); opened.push(lots);
     const risk = createRiskEngine({ config, store: riskStore, haltFile: join(dataDir, 'HALT'), now });
     const spend = createSpendCap({ config, store: riskStore, now });
-    const ledger = asLotLedger(lots);
+    const ledger = creditFills(asLotLedger(lots), orderFlow, clientId);
     const broker = createPaperIbkrBroker({ gateway, session, clientId, baseCurrency: options.baseCurrency, protection: options.protection, ledger, clock: options.clock });
 
     const askGate = isGatewayStandIn(options.gateway) && options.askGate ? options.askGate : isFreshIbkrAsk;
@@ -224,8 +224,13 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       session, orderFlow, buy, reconcile, settle, tick, readAccount, spend,
       // Simulated writes and the engine's raw parts exist only over a stand-in gateway, for checks.
       standIn: isGatewayStandIn(options.gateway) ? Object.freeze({ broker, risk, journal, riskStore, lots, config }) : null,
-      // Stops the supervisor calling in before the stores close; a caller that must wait for work already started drains it first.
-      close: () => { void hold?.detach(); for (const item of opened.splice(0).reverse()) item.close(); },
+      // Stops the supervisor, and closes the stores only once a reconfirmation it started has finished.
+      close(): Promise<void> {
+        const release = () => { for (const item of opened.splice(0).reverse()) item.close(); };
+        const drained = hold?.detach() ?? null;
+        if (drained === null) release();
+        return drained === null ? Promise.resolve() : drained.then(release);
+      },
     });
   } catch (error) {
     for (const item of [...opened].reverse()) item.close();

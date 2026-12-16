@@ -76,7 +76,7 @@ export function createSessionSupervisor(options: SupervisorOptions) {
   let everReady = false;
   // The operator has been asked to sign in and buys have not yet resumed; the notice stays until they do.
   let signInPending = false;
-  const linkLostListeners: (() => void)[] = [];
+  const revokedListeners: (() => void)[] = [];
   // True from the moment connect is called until the connection is lost or the supervisor stops.
   let live = false;
   let linkLost = false;
@@ -125,6 +125,8 @@ export function createSessionSupervisor(options: SupervisorOptions) {
     cancelHandshake = scheduler.after(handshakeTimeout, () => { cancelHandshake = null; if (live && (state === 'connecting' || state === 'restarting' || state === 'sign-in-required' || state === 'confirming')) lose('timeout'); });
   }
 
+  function revoke() { for (const item of revokedListeners) item(); }
+
   function attempt() {
     if (state === 'stopped') return;
     live = true;
@@ -140,6 +142,7 @@ export function createSessionSupervisor(options: SupervisorOptions) {
     if (!live) return;
     live = false;
     epoch += 1;
+    revoke();
     cancelHandshake = clear(cancelHandshake);
     try { options.transport.disconnect(); } catch { /* a socket that is already gone has nothing to close */ }
     startOutage();
@@ -176,7 +179,9 @@ export function createSessionSupervisor(options: SupervisorOptions) {
     bind(next: { reconfirm: () => Promise<void> }) { reconfirm = next.reconfirm; },
     start() { if (state === 'stopped') { state = 'connecting'; signInPending = false; outageSince = null; startOutage(); attempt(); changed(); } },
     stop() {
+      if (state === 'stopped') return;
       live = false; epoch += 1; state = 'stopped';
+      revoke();
       cancelRetry = clear(cancelRetry); cancelHandshake = clear(cancelHandshake); cancelDeadline = clear(cancelDeadline);
       try { options.transport.disconnect(); } catch { /* already closed */ }
       changed();
@@ -197,7 +202,7 @@ export function createSessionSupervisor(options: SupervisorOptions) {
       if (!live) return;
       if (LINK_LOST.has(code)) {
         linkLost = true; epoch += 1;
-        for (const item of linkLostListeners) item();
+        revoke();
         startOutage();
         if (state !== 'sign-in-required') setState('restarting');
       } else if (LINK_RESTORED.has(code) && linkLost) {
@@ -219,9 +224,11 @@ export function createSessionSupervisor(options: SupervisorOptions) {
       return { state, notice: signInPending ? SIGN_IN_NOTICE : null, reason: signInPending ? reason : null, outageSince: outageSince === null ? null : new Date(outageSince).toISOString(), attempts };
     },
     onChange(listener: () => void) { listeners.push(listener); },
-    // Called when Gateway says its link to IBKR's servers dropped: the account named earlier no longer stands.
-    onLinkLost(listener: () => void) { linkLostListeners.push(listener); },
-    isLinkLost: () => linkLost,
+    // Called as soon as the account named earlier no longer stands: the link to IBKR's servers dropped, or the
+    // connection is being given up or stopped, whether or not the socket has said so yet.
+    onRevoked(listener: () => void) { revokedListeners.push(listener); },
+    // An account list means something only during a live attempt whose link to IBKR's servers stands.
+    acceptsAccounts: () => live && !linkLost,
     // A read that timed out leaves its kind refused until the connection ends, so the connection is dropped and
     // made again with backoff wherever the failure was met, not only during reconfirmation.
     reportReadFailure() { lose('dropped'); },

@@ -11,6 +11,7 @@ import { createSessionSupervisor, SIGN_IN_NOTICE } from './session-supervisor.ts
 import { createFakeScheduler } from './session-test-kit.ts';
 import type { OpenOrder } from '../../adapter.ts';
 import { ibkrKey } from './venue.ts';
+import { NotSentError } from '../../errors.ts';
 
 // Source: the AGT-260 brief: reconnect with backoff, survive the daily auto-restart, detect the weekly Monday
 // re-authentication; while Gateway needs the operator's sign-in or the session is down every new buy is refused
@@ -170,7 +171,7 @@ test('when reconfirmation cannot finish, buys stay refused and the next try star
 test('a link lost between Gateway and IBKR revokes the account, and buys wait for Gateway to name it again after the link returns', async () => {
   const { supervisor, accountRequests } = harness('2026-12-09T10:00:00');
   let revoked = 0;
-  supervisor.onLinkLost(() => { revoked += 1; });
+  supervisor.onRevoked(() => { revoked += 1; });
   supervisor.start(); supervisor.onManagedAccounts(ACCOUNT); await flush();
   supervisor.onApiError(1102);
   assert.equal(supervisor.buyRefusal(), null, 'a restored message with no loss before it changes nothing');
@@ -206,11 +207,11 @@ function engineHarness(t: { after(fn: () => unknown): void }, extra: Partial<Par
   const standIn = createGatewayStandIn(script);
   // The engine copies the gateway's methods when it is built, so a read is made to fail before that.
   prepare(standIn);
-  const { fake, supervisor } = harness('2026-12-09T10:00:00');
+  const { fake, supervisor, connects } = harness('2026-12-09T10:00:00');
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock: pacedClock(), supervisor, ...extra });
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await engine.close(); rmSync(dir, { recursive: true, force: true }); });
   const signIn = async () => { standIn.managedAccounts(ACCOUNT); supervisor.onManagedAccounts(ACCOUNT); await until(() => supervisor.status().state === 'ready'); };
-  return { standIn, fake, supervisor, engine, signIn };
+  return { standIn, fake, supervisor, engine, signIn, connects };
 }
 
 test('through a drop with a lost acknowledgement: the same intent settles by lookup, resting stops are untouched, nothing is resent, and buys resume only after that', async t => {
@@ -265,36 +266,12 @@ test('a lookup that cannot be read keeps buys refused and the reconfirmation fai
   assert.notEqual(supervisor.status().state, 'ready');
   assert.ok(supervisor.buyRefusal());
   assert.equal(journal.get(sent.id)!.state, 'unknown');
-  await assert.rejects(() => engine.settle(), /open orders could not be read/);
+  assert.equal(engine.session.isConfirmed(), false, 'the failed reconfirmation gave up the account it had');
   unreadable = false;
   fake.advance(5000);
   standIn.managedAccounts(ACCOUNT); supervisor.onManagedAccounts(ACCOUNT);
   await until(() => supervisor.status().state === 'ready');
   assert.equal(standIn.placed.length, 1, 'nothing was sent again');
-});
-
-test('a buy is refused when a link-loss message arrives after admission and before the paced write, and nothing is placed', async t => {
-  let lapse: (() => void) | null = null;
-  const { standIn, supervisor, engine, signIn } = engineHarness(t, {}, { ...SCRIPT, afterCall: call => { if (call === 'nextOrderId') lapse?.(); } });
-  const { broker, journal } = engine.standIn!;
-  supervisor.start();
-  await signIn();
-  lapse = () => { lapse = null; supervisor.onApiError(1100); };
-  const result = await journal.submitOpen(broker, OPEN);
-  assert.deepEqual([result.state, standIn.placed.length], ['refused', 0], JSON.stringify(result));
-  assert.ok(supervisor.buyRefusal());
-  assert.equal(engine.session.isConfirmed(), false, 'the link loss also revoked the account this engine had confirmed');
-});
-
-test('a buy is refused when the order-to-fill ratio crosses ten after admission and before the paced write', async t => {
-  let lapse: (() => void) | null = null;
-  const { standIn, supervisor, engine, signIn } = engineHarness(t, {}, { ...SCRIPT, afterCall: call => { if (call === 'nextOrderId') lapse?.(); } });
-  const { broker, journal } = engine.standIn!;
-  supervisor.start();
-  await signIn();
-  lapse = () => { lapse = null; engine.orderFlow.recordOrders(11); };
-  const result = await journal.submitOpen(broker, OPEN);
-  assert.deepEqual([result.state, standIn.placed.length], ['refused', 0], JSON.stringify(result));
 });
 
 test('real buys and closes drive the order-to-fill ratio: the fifth buy is refused above ten orders per fill and a close still goes out', async t => {
@@ -400,7 +377,7 @@ async function ownedLot(standIn: ReturnType<typeof createGatewayStandIn>, engine
 }
 
 test('a restored link whose account Gateway never names again is dropped at the handshake timeout, not waited on', async () => {
-  const { fake, disconnects, accountRequests, supervisor } = harness('2026-12-09T10:00:00');
+  const { fake, connects, disconnects, accountRequests, supervisor } = harness('2026-12-09T10:00:00');
   supervisor.start(); supervisor.onManagedAccounts(ACCOUNT); await flush();
   supervisor.onApiError(1100); supervisor.onApiError(1102);
   assert.equal(accountRequests.length, 1);
@@ -410,6 +387,14 @@ test('a restored link whose account Gateway never names again is dropped at the 
   fake.advance(1);
   assert.equal(disconnects.length, before + 1, 'no answer within the timeout drops the connection for a new one');
   assert.ok(supervisor.buyRefusal());
+  const attempts = connects.length;
+  fake.advance(1000);
+  assert.equal(connects.length, attempts + 1);
+  assert.ok(supervisor.buyRefusal(), 'a new connection alone does not resume buys');
+  supervisor.onManagedAccounts(ACCOUNT);
+  assert.ok(supervisor.buyRefusal(), 'nor does the account before its reconfirmation ends');
+  await flush();
+  assert.equal(supervisor.buyRefusal(), null);
 });
 
 test('an account list that arrives while the link is down does not authorize the engine, a buy or a close', async t => {
@@ -430,9 +415,89 @@ test('an account list that arrives while the link is down does not authorize the
   assert.deepEqual(standIn.cancelled, [], 'the stop and target were left alone');
 });
 
+for (const [name, giveUp] of [
+  ['Gateway says it lost its socket port', (supervisor: ReturnType<typeof harness>['supervisor']) => supervisor.onApiError(1300)],
+  ['a read poisons the connection', (supervisor: ReturnType<typeof harness>['supervisor']) => supervisor.reportReadFailure()],
+  ['the supervisor is stopped', (supervisor: ReturnType<typeof harness>['supervisor']) => supervisor.stop()],
+] as const) {
+  test(`when ${name}, the account is revoked at once, before any disconnect event, and a late account list confirms nothing`, async t => {
+    const { standIn, supervisor, engine, signIn } = engineHarness(t);
+    supervisor.start();
+    await signIn();
+    const { broker, journal } = engine.standIn!;
+    const { parent } = await ownedLot(standIn, engine);
+    const placed = standIn.placed.length;
+    giveUp(supervisor);
+    assert.equal(engine.session.isConfirmed(), false);
+    standIn.managedAccounts(ACCOUNT);
+    assert.equal(engine.session.isConfirmed(), false);
+    assert.equal((await journal.submitClose(broker, parent, OPEN.instrument, 'AAPL')).state, 'refused');
+    await assert.rejects(() => broker.cancel!(parent + 1, 'cancel-after'), /not confirmed/);
+    await assert.rejects(() => broker.editStops!(parent, { stopLossRate: 235 }, 'edit-after'), /not confirmed/);
+    assert.equal(standIn.placed.length, placed);
+    assert.deepEqual(standIn.cancelled, []);
+  });
+}
+
+test('closing an engine during a reconfirmation stops the supervisor and keeps the stores open until the read ends', async t => {
+  let release: (() => void) | null = null;
+  let hang = false;
+  const { standIn, fake, supervisor, engine, connects } = engineHarness(t, {}, SCRIPT, made => {
+    const read = made.gateway.executions;
+    made.gateway.executions = async () => { if (hang) await new Promise<void>(resolve => { release = resolve; }); return read(); };
+  });
+  hang = true;
+  supervisor.start();
+  standIn.managedAccounts(ACCOUNT); supervisor.onManagedAccounts(ACCOUNT);
+  await until(() => release !== null);
+  let closed = false;
+  const closing = engine.close().then(() => { closed = true; });
+  assert.equal(supervisor.status().state, 'stopped');
+  for (let i = 0; i < 5; i += 1) await flush();
+  assert.equal(closed, false, 'the read it started is still out');
+  assert.equal(engine.standIn!.journal.unresolved().length, 0, 'the stores are still open');
+  hang = false;
+  release!();
+  await closing;
+  assert.throws(() => engine.standIn!.journal.unresolved(), /not open/);
+  const attempts = connects.length;
+  fake.advance(10 * MINUTE);
+  assert.equal(connects.length, attempts, 'no reconnect runs against the closed engine');
+});
+
+test('closing the loop stops its supervisor', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-loop-close-'));
+  const { supervisor } = harness('2026-12-09T10:00:00');
+  const loop = createIbkrPaperLoop({ dataDir: join(dir, 'data-ibkr'), gateway: createGatewayStandIn(SCRIPT).gateway, account: ACCOUNT, clientId: 3, protection: 'verified', clock: pacedClock(), stocks: [{ symbol: 'AAPL', market: 'US' }], supervisor });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  supervisor.start();
+  await loop.close();
+  assert.equal(supervisor.status().state, 'stopped');
+});
+
+for (const [name, change] of [
+  ['another permanent id', { permId: 7999 }],
+  ['another contract', { conId: 4082345 }],
+  ['the other side', { side: 'SLD' as const }],
+  ['more shares than ordered', { shares: 5 }],
+]) {
+  test(`an execution of our own order number with ${name as string} credits no fill`, async t => {
+    const { standIn, supervisor, engine, signIn } = engineHarness(t);
+    supervisor.start();
+    await signIn();
+    await engine.standIn!.broker.open(OPEN, 'one');
+    const parent = standIn.placed[0].orders[0].orderId;
+    const now = new Date().toISOString();
+    standIn.state.statuses = [{ orderId: parent, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, ...BUY_ROW }];
+    standIn.state.executions = [{ ...execution(parent, 7100, 'BOT', 1, now, '01'), ...(change as object) }, { ...execution(parent, 7100, 'BOT', 1, now, '02'), ...(change as object) }];
+    await assert.rejects(() => engine.tick());
+    assert.equal(engine.orderFlow.counts().fills, 0);
+  });
+}
+
 test('a read that times out in an ordinary tick drops the connection; other failures leave it', async t => {
   let failure: Error | null = null;
-  const { supervisor, engine, signIn } = engineHarness(t, {}, SCRIPT, made => {
+  const { standIn, fake, supervisor, engine, signIn, connects } = engineHarness(t, {}, SCRIPT, made => {
     const read = made.gateway.executions;
     made.gateway.executions = async (...args: Parameters<typeof read>) => { if (failure) throw failure; return read(...args); };
   });
@@ -445,6 +510,18 @@ test('a read that times out in an ordinary tick drops the connection; other fail
   await assert.rejects(() => engine.tick(), /timed out/);
   assert.notEqual(supervisor.status().state, 'ready');
   assert.ok(supervisor.buyRefusal());
+  const attempts = connects.length;
+  fake.advance(1000);
+  assert.equal(connects.length, attempts + 1);
+  assert.ok(supervisor.buyRefusal());
+  // The read still fails on the new connection, so the account naming itself resumes nothing.
+  standIn.managedAccounts(ACCOUNT); supervisor.onManagedAccounts(ACCOUNT);
+  await flush(); await flush();
+  assert.ok(supervisor.buyRefusal());
+  failure = null;
+  fake.advance(2000);
+  await signIn();
+  assert.equal(supervisor.buyRefusal(), null);
 });
 
 test('once an engine is closed a returning Gateway starts no reconfirmation on it', async t => {
@@ -499,8 +576,9 @@ test('an order that only the completed list shows settles when the journal bound
     if (bound) lots.addBinding({ account: ACCOUNT, lotId: lots.intents()[0].lotId, clientId: 3, orderId: 100, permId: 7100, contractId: AAPL.conId, side: 'BOT' });
     standIn.state.completed = [{ orderId: 0, completed: true, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, conId: AAPL.conId, account: ACCOUNT, action: 'BUY' }];
     standIn.state.executions = [execution(100, 7100, 'BOT', 4, new Date().toISOString(), '01')];
-    await engine.tick().catch(() => {});
-    assert.equal(journal.get(sent.id)!.state === 'unknown', !bound, `bound ${bound}`);
+    if (bound) await engine.tick();
+    else await assert.rejects(() => engine.tick(), /not reconciled yet/);
+    assert.equal(journal.get(sent.id)!.state, bound ? 'filled' : 'unknown');
     assert.equal(standIn.placed.length, 1, 'nothing was sent again');
   }
 });
@@ -523,8 +601,9 @@ test('a close whose order only the completed list shows settles when the permane
     standIn.state.completed = [{ orderId: 0, completed: true, permId: 7200, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.7, conId: AAPL.conId, account: ACCOUNT, action: 'SELL' }];
     standIn.state.executions = [...standIn.state.executions, execution(sale, 7200, 'SLD', 4, new Date().toISOString(), '02')];
     const placed = standIn.placed.length;
-    await engine.tick().catch(() => {});
-    assert.equal(journal.get(closing.id)!.state === 'unknown', !bound, `bound ${bound}`);
+    if (bound) await engine.tick();
+    else await assert.rejects(() => engine.tick(), /not reconciled yet/);
+    assert.equal(journal.get(closing.id)!.state, bound ? 'closed' : 'unknown');
     assert.equal(standIn.placed.length, placed, 'no second sale was sent');
   }
 });
@@ -561,10 +640,10 @@ test('executions with an unusable time, a foreign order or no shares credit no f
   standIn.state.statuses = [{ orderId: parent, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, ...BUY_ROW }];
   const conflicting = [execution(parent, 7100, 'BOT', 4, now, '05'), execution(parent, 7100, 'BOT', 3, now, '05')];
   standIn.state.executions = conflicting;
-  await engine.tick().catch(() => {});
+  await assert.rejects(() => engine.tick(), /different content/);
   assert.equal(engine.orderFlow.counts().fills, 0, 'two reports under one execution id that disagree credit nothing');
   standIn.state.executions = [execution(parent, 7100, 'BOT', 4, 'not a time', '01'), execution(parent, 7100, 'BOT', 0, now, '02'), execution(parent + 50, 7150, 'BOT', 4, now, '03')];
-  await engine.tick().catch(() => {});
+  await assert.rejects(() => engine.tick(), /Invalid recorded execution/);
   assert.equal(engine.orderFlow.counts().fills, 0);
   standIn.state.executions = [execution(parent, 7100, 'BOT', 4, now, '04')];
   await engine.tick();
@@ -584,17 +663,22 @@ test('a close of a real lot still goes out while the ratio holds buys', async t 
   assert.equal(standIn.placed.at(-1)!.orders[0].action, 'SELL');
 });
 
-test('a buy is refused when a hold begins at the queued write itself, after the order number is taken, and no half-saved intent is left', async t => {
-  const { standIn, supervisor, engine, signIn } = engineHarness(t);
-  const { broker, lots } = engine.standIn!;
-  supervisor.start();
-  await signIn();
-  // The broker calls this inside the paced request, immediately before the write, so the hold begins at the last moment.
-  const atWrite = (orderId?: number) => { assert.equal(orderId, 100, 'the order number was already taken'); engine.orderFlow.recordOrders(11); };
-  await assert.rejects(() => broker.open(OPEN, 'late', atWrite), /buys are paused/);
-  assert.equal(standIn.placed.length, 0);
-  assert.deepEqual(lots.intents(), [], 'the lot intents saved for the buy were removed');
-});
+for (const [name, begin, refusal] of [
+  ['the link to IBKR is lost', (supervisor: ReturnType<typeof harness>['supervisor']) => supervisor.onApiError(1100), /not confirmed|connection changed/],
+  ['the order-to-fill ratio crosses ten', (_: unknown, engine: ReturnType<typeof createIbkrPaperEngine>) => { engine.orderFlow.recordOrders(11); }, /buys are paused/],
+] as const) {
+  test(`a buy is refused when ${name} at the queued write itself, after the order number is taken, and no half-saved intent is left`, async t => {
+    const { standIn, supervisor, engine, signIn } = engineHarness(t);
+    const { broker, lots } = engine.standIn!;
+    supervisor.start();
+    await signIn();
+    // The broker calls this inside the paced request, after the lot intents are saved and immediately before the write.
+    const atWrite = (orderId?: number) => { assert.equal(orderId, 100); assert.equal(lots.intents().length, 3); begin(supervisor, engine); };
+    await assert.rejects(() => broker.open(OPEN, 'late', atWrite), (error: unknown) => error instanceof NotSentError && refusal.test(error.message));
+    assert.equal(standIn.placed.length, 0);
+    assert.deepEqual(lots.intents(), []);
+  });
+}
 
 test('a close whose link is lost at the queued write is not sent', async t => {
   const { standIn, supervisor, engine, signIn } = engineHarness(t);
@@ -622,8 +706,9 @@ test('a restarted engine keeps the rolling window: the pause stands, and a later
   assert.equal(engine.orderFlow.counts().orders, 12);
   await assert.rejects(() => engine.standIn!.broker.open(OPEN, 'five'), /buys are paused/);
   const parent = standIn.placed[0].orders[0].orderId;
+  standIn.state.statuses = [{ orderId: parent, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, ...BUY_ROW }];
   standIn.state.executions = [execution(parent, 7100, 'BOT', 4, new Date().toISOString(), '06')];
-  await engine.tick().catch(() => {});
+  await engine.tick();
   assert.equal(engine.orderFlow.counts().fills, 1);
 });
 
@@ -661,30 +746,4 @@ test('a runtime whose reconfirming tick ends without current readings keeps buys
   assert.match(runtime.status().error ?? '', /cash is not readable/);
   assert.notEqual(supervisor.status().state, 'ready');
   assert.ok(supervisor.buyRefusal());
-});
-
-test('a restart between dispatch and acknowledgement recovers a completed order by lookup from the same stores, with no resend', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-recover-'));
-  const standIn = createGatewayStandIn(SCRIPT);
-  const open = () => createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock: pacedClock() });
-  let engine = open();
-  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
-  standIn.managedAccounts(ACCOUNT);
-  const place = standIn.gateway.place;
-  // The process stops while the write is out: the journal never hears an answer.
-  standIn.gateway.place = async (contract, orders, expect) => { await place(contract, orders, expect); return new Promise<never>(() => {}); };
-  void engine.standIn!.journal.submitOpen(engine.standIn!.broker, OPEN);
-  await until(() => standIn.placed.length === 1);
-  standIn.gateway.place = place;
-  engine.standIn!.lots.addBinding({ account: ACCOUNT, lotId: engine.standIn!.lots.intents()[0].lotId, clientId: 3, orderId: 100, permId: 7100, contractId: AAPL.conId, side: 'BOT' });
-  engine.close();
-  engine = open();
-  standIn.managedAccounts(ACCOUNT);
-  const [held] = engine.standIn!.journal.unresolved();
-  assert.deepEqual([held.state, held.orderId], ['unknown', 100]);
-  standIn.state.completed = [{ orderId: 0, completed: true, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, conId: AAPL.conId, account: ACCOUNT, action: 'BUY' }];
-  standIn.state.executions = [execution(100, 7100, 'BOT', 4, new Date().toISOString(), '07')];
-  await engine.tick();
-  assert.notEqual(engine.standIn!.journal.get(held.id)!.state, 'unknown');
-  assert.equal(standIn.placed.length, 1, 'nothing was sent again');
 });

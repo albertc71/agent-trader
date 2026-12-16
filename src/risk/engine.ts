@@ -770,6 +770,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     }
   }
 
+  // The journal's link saves the order number a venue chose; it runs only once the last checks pass.
+  const guardThen = (guard: () => void, link?: (orderId?: number) => void) => (orderId?: number) => { guard(); link?.(orderId); };
+
   const markNotSent = async <T>(notSent: () => void, send: () => Promise<T>): Promise<T> => {
     try { return await send(); } catch (error) { if (error instanceof NotSentError) notSent(); throw error; }
   };
@@ -812,9 +815,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     // The journal names the saved intent's id as the request id; its cost is saved under it, and the
     // buy's reservation passed to it, before anything is written, or the order is not sent.
     const intent = await submitApproved(approval, notSent => journal.submitOpen({
-      open: (order: OpenOrder, requestId: string) => markNotSent(notSent, async () => {
+      open: (order: OpenOrder, requestId: string, link?: (orderId?: number) => void) => markNotSent(notSent, async () => {
         try { store.bindIntentCost(requestId, costCents, now(), approval); } catch { throw new NotSentError('The order\'s approved cost could not be saved'); }
-        return broker.open(order, requestId, guard);
+        return broker.open(order, requestId, guardThen(guard, link));
       }),
     }, verdict.order));
     return { verdict, intent };
@@ -911,7 +914,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     const inTime = approvedUntil(check);
     const guard = () => { checks(); inTime(); };
     const intent = await submitApproved(approval, notSent => journal.submitClose({
-      close: (positionId: number, instrument: InstrumentKey, requestId: string) => markNotSent(notSent, () => broker.close(positionId, instrument, requestId, guard)),
+      close: (positionId: number, instrument: InstrumentKey, requestId: string, link?: (orderId?: number) => void) => markNotSent(notSent, () => broker.close(positionId, instrument, requestId, guardThen(guard, link))),
     }, position.positionId, position.instrument!, position.symbol));
     return { approved: true as const, intent };
   }

@@ -67,8 +67,8 @@ export function createPaperSession(expectedAccount: string) {
 export type PaperSession = ReturnType<typeof createPaperSession>;
 
 // A copy of a broker whose every call starts and ends only while the connection the token names stands, so a
-// journal round that straddles a reconnect changes nothing. The journal records a lookup that threw as a detail
-// and carries on, so every error a call raises is also pushed to failures for the caller to refuse the round.
+// reply that outlives its connection is never applied; what the round had already settled stays. The journal
+// records a lookup that threw as a detail and carries on, so every error a call raises is also pushed to failures for the caller to refuse the round.
 export function pinToConnection<T extends object>(session: PaperSession, broker: T, token: number, failures: unknown[] = []): T {
   return Object.fromEntries(Object.entries(broker).map(([name, member]) => [name, typeof member !== 'function' ? member : async (...args: unknown[]) => {
     try {
@@ -90,24 +90,27 @@ export async function settleByLookup(session: PaperSession, journal: { reconcile
   return left.length;
 }
 
-// Puts the engine's session under a supervisor: its refusal holds every buy, a lost link to IBKR's servers
-// revokes the confirmation and keeps a late account list from restoring it, and the supervisor ends an outage
-// only through this engine's own reconfirmation. detach() stops the supervisor calling into the engine and
-// resolves when the work it already started has finished.
-export function holdSessionTo(session: PaperSession, supervisor: SessionSupervisor, reconfirm: () => Promise<void>): { detach(): Promise<void> } {
+// Puts the engine's session under a supervisor: its refusal holds every buy, the supervisor revokes the
+// confirmation the moment it gives a connection up and keeps a late account list from restoring it, and it ends an
+// outage only through this engine's own reconfirmation. detach() stops the supervisor and answers null when none
+// of its work is still running, or a promise that resolves once that work has finished.
+export function holdSessionTo(session: PaperSession, supervisor: SessionSupervisor, reconfirm: () => Promise<void>): { detach(): Promise<void> | null } {
   session.addBuyGate(() => supervisor.buyRefusal());
-  session.holdAccounts(() => supervisor.isLinkLost());
-  supervisor.onLinkLost(() => session.onDisconnect());
-  let detached = false;
+  session.holdAccounts(() => !supervisor.acceptsAccounts());
+  supervisor.onRevoked(() => session.onDisconnect());
   const running = new Set<Promise<void>>();
   supervisor.bind({ reconfirm: () => {
-    if (detached) return Promise.reject(new Error('This IBKR engine has stopped'));
     const run = reconfirm();
     running.add(run);
     void run.then(() => running.delete(run), () => running.delete(run));
     return run;
   } });
-  return { async detach() { detached = true; await Promise.allSettled([...running]); } };
+  return {
+    detach() {
+      supervisor.stop();
+      return running.size === 0 ? null : Promise.allSettled([...running]).then(() => {});
+    },
+  };
 }
 
 // Reads that fail in a way that poisons their kind end the connection the supervisor holds, so the next try is made
