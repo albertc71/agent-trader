@@ -2,7 +2,7 @@
 // times from every token response, a single-flight proactive refresh with rotation, and a pause that
 // refuses every buy and close and never loops on the token endpoint.
 import test from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -806,6 +806,7 @@ test('Timers: the Monday reminder survives a Sunday pause, and a stopped session
   const reminder = h.scheduled.filter(timer => timer.delay === 3_600_000).at(-1)!;
   reminder.fn();
   assert.equal(h.notices.length, 1);
+  assert.equal(h.scheduled.filter(timer => timer.delay === 3_600_000).length, 2, 'the reminder armed the next hour');
 
   const g = await harness(t);
   await g.signInAndConfirm();
@@ -919,6 +920,9 @@ test('Ownership: two sessions holding the same revision spend the refresh token 
   assert.equal(two.stop()?.reason, 'unauthorized');
   two.clearPaused({ reason: 'unauthorized', signIn: 's' });
   assert.equal(one.stop(), null);
+  // A marker cut short on disk still stops trading.
+  writeFileSync(join(dir, 'saxo-sim-session.paused'), '{"reason":');
+  assert.deepEqual(one.stop(), { reason: 'persist-failed', signIn: '' });
 });
 
 test('Stale sign-in: an exchange overtaken by a later sign-in publishes nothing and raises no pause', async t => {
@@ -1147,6 +1151,20 @@ test('Account reads: a 401 during verification pauses from its headers, and a se
   await g.session.confirm();
   flags.deny = false;
   assert.deepEqual(await g.session.confirm(), { ok: false, reason: 'a fresh browser sign-in is required first' });
+
+  // A 403 names the reset only in its body: after an old 401 it still voids the sign-in that met it.
+  const answer = { status: 0 };
+  const k = await harness(t, { saxo: { onRequest: req => (answer.status && req.path === '/port/v1/clients/me' ? { status: answer.status, body: { ErrorInfo: { ErrorCode: answer.status === 401 ? 'Unauthorized' : 'SessionReset' } } } : null) } });
+  await k.signInAndConfirm();
+  answer.status = 401;
+  await assert.rejects(k.session.guardSend(k.transport)({ method: 'GET', path: '/port/v1/clients/me', credentials: await k.session.vault.read() }));
+  assert.equal(k.session.pauseReason(), 'unauthorized');
+  await freshSignIn(k);
+  answer.status = 403;
+  assert.equal((await k.session.confirm()).ok, false);
+  answer.status = 0;
+  assert.equal(k.session.pauseReason(), 'session-reset');
+  assert.deepEqual(await k.session.confirm(), { ok: false, reason: 'a fresh browser sign-in is required first' });
 });
 
 test('Recovery: a round overtaken by a new sign-in can neither read nor write the journal, and cannot read another account', async t => {
@@ -1180,6 +1198,9 @@ test('Identity: keys containing the separator do not let one account\'s confirma
   assert.deepEqual(await h.signInAndConfirm(), { ok: true });
   const other = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'a', accountSubType: 'Normal|Normal', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
   assert.equal(other.status(), 'unconfirmed');
+  // The same values in other fields, under the same AccountKey, are another identity too.
+  const shifted = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'a|Normal', clientKey: 'Normal', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
+  assert.equal(shifted.status(), 'unconfirmed');
 });
 
 test('Startup: an unreadable key store refuses the start with the alert', async t => {
