@@ -57,16 +57,18 @@ test('Live planning serializes Codex calls and never sends an aborted queued dra
     { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'low', maxOutputTokens: 4096 }])) }).roles;
   const active = new AbortController();
   const queued = new AbortController();
-  const sent = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
+  let sent!: () => void;
+  let finish!: () => void;
+  const sending = new Promise<void>(resolve => { sent = resolve; });
+  const finishing = new Promise<void>(resolve => { finish = resolve; });
   const signals: (AbortSignal | undefined)[] = [];
   const cli = {
     installed: () => ({ command: ['stand-in'], env: {} }),
     state: async () => ({ state: 'ready' as const, note: 'ready' }),
     async send(_: unknown, request: CliSendSpec) {
       signals.push(request.signal);
-      sent.resolve();
-      await finish.promise;
+      sent();
+      await finishing;
       return { model: 'gpt-6-luna', usage: { inputTokens: 65, outputTokens: 70, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
         text: JSON.stringify({ marketView: 'Wait for a setup.', noTradeReasons: ['No research input.'], stocks: {
           AAPL: { rating: 'Hold', conviction: 0, thesis: 'No basis for buy permission.', entryCondition: 'none', invalidation: 'No entry', positionSharePct: 0 },
@@ -74,7 +76,7 @@ test('Live planning serializes Codex calls and never sends an aborted queued dra
     },
   };
   const first = draftLiveCodexPlan({ ...setup('providers'), routes, signal: active.signal }, cli);
-  await sent.promise;
+  await sending;
   const second = draftLiveCodexPlan({ ...setup('providers'), routes, signal: queued.signal }, cli);
   try {
     // Without serialization the second call reaches the stand-in on this microtask turn.
@@ -82,7 +84,7 @@ test('Live planning serializes Codex calls and never sends an aborted queued dra
     assert.deepEqual(signals, [active.signal]);
   } finally {
     queued.abort(new Error('Queued draft cancelled'));
-    finish.resolve();
+    finish();
     await assert.rejects(second, /Queued draft cancelled/);
     await first;
   }
