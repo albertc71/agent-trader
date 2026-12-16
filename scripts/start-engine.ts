@@ -64,6 +64,9 @@ const environment = parseEnvironment(values.env);
 if (brokerKind === 'saxo' && environment !== 'real') {
   throw new Error('--broker saxo requires --env real');
 }
+if (brokerKind === 'saxo' && !values.fixtures) {
+  throw new Error('Saxo UK Live is built and verified against local stand-ins or recorded fixtures only; run `npm run saxo:live -- --stand-in` or pass `--fixtures <file>`');
+}
 const defaults = brokerKind === 'saxo'
   ? { ...ENVIRONMENT_DEFAULTS.real, dataDir: SAXO_LIVE_DEFAULTS.dataDir, port: SAXO_LIVE_DEFAULTS.port, label: 'Saxo Live' }
   : ENVIRONMENT_DEFAULTS[environment];

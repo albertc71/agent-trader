@@ -9,7 +9,7 @@ import { DEFAULT_LLM_CONFIG_PATH, loadLlmConfig, type LlmConfig, type Route } fr
 import { buildSnapshot, isCodeOnlySnapshot } from '../../../market/snapshot.ts';
 import { openMarketStore } from '../../../market/store.ts';
 import { openJournal } from '../../../orders/journal.ts';
-import { hasClaudePlannerRoute, runSessionPlan } from '../../../planner/agents.ts';
+import { hasClaudePlannerRoute, isCodexPlanner, runSessionPlan } from '../../../planner/agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig, type PlannerConfig } from '../../../planner/config.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from '../../../real/config.ts';
 import { createRealGuard, judgeCosts } from '../../../real/guard.ts';
@@ -37,13 +37,13 @@ const vault: SaxoVault = {
 const NOW_MS = Date.parse('2026-12-07T10:30:00.000Z');
 const ACCOUNT_KEY = 'saxo-live-formal-acct';
 
-test('Formal verification (property, seed 202612161, 300 cases): ISA cash-only invariants reject non-UKISA, non-GBP, margin collateral, negative/zero units, and overspending CashAvailableForTrading', async t => {
+test('Formal verification (property, seed 202612161, 300 cases): ISA cash-only invariants allow CollateralAvailable on funded accounts while rejecting non-UKISA, non-GBP, margin flags, negative/zero units, and overspending CashAvailableForTrading', async t => {
   const rand = prng(202612161);
   let accountSubType = 'UKISA';
+  let accountType = 'Normal';
   let currency = 'GBP';
   let useMargin = false;
   let allowMargin = false;
-  let collateralUnavailable = 0;
   let cashAvailable = 100;
   let precheckCash = 20;
 
@@ -63,7 +63,7 @@ test('Formal verification (property, seed 202612161, 300 cases): ISA cash-only i
               AccountKey: ACCOUNT_KEY,
               ClientKey: 'saxo-live-formal-client',
               AccountSubType: accountSubType,
-              AccountType: 'Normal',
+              AccountType: accountType,
               Currency: currency,
               UseCashPositionsAsMarginCollateral: useMargin,
               IsMarginTradingAllowed: allowMargin,
@@ -77,8 +77,11 @@ test('Formal verification (property, seed 202612161, 300 cases): ISA cash-only i
           body: {
             CashBalance: 5000,
             CashAvailableForTrading: cashAvailable,
+            // Documented funded cash account shape: positive CollateralAvailable is allowed on cash accounts.
+            CollateralAvailable: cashAvailable,
+            InitialMargin: {},
             Currency: currency,
-            MarginCollateralNotAvailable: collateralUnavailable,
+            MarginCollateralNotAvailable: 0,
           },
         };
       }
@@ -100,6 +103,7 @@ test('Formal verification (property, seed 202612161, 300 cases): ISA cash-only i
   t.after(() => standIn.close());
 
   const subTypes = ['UKISA', 'Normal', 'SIPP', 'Joint'] as const;
+  const accountTypes = ['Normal', 'Margin'] as const;
   const currencies = ['GBP', 'USD', 'EUR'] as const;
   let simMs = NOW_MS;
   const broker = createSaxoBroker({
@@ -116,15 +120,15 @@ test('Formal verification (property, seed 202612161, 300 cases): ISA cash-only i
   let refusedCount = 0;
   for (let i = 0; i < 300; i++) {
     accountSubType = subTypes[Math.floor(rand() * subTypes.length)];
+    accountType = rand() < 0.2 ? accountTypes[1] : accountTypes[0];
     currency = currencies[Math.floor(rand() * currencies.length)];
     useMargin = rand() < 0.2;
     allowMargin = rand() < 0.2;
-    collateralUnavailable = rand() < 0.2 ? 50 : 0;
     cashAvailable = Math.round((5 + rand() * 80) * 100) / 100;
     precheckCash = Math.round((5 + rand() * 80) * 100) / 100;
     const units = rand() < 0.15 ? 0 : rand() < 0.15 ? -5 : 1 + Math.floor(rand() * 20);
 
-    const accountOk = accountSubType === 'UKISA' && currency === 'GBP' && !useMargin && !allowMargin && collateralUnavailable === 0;
+    const accountOk = accountSubType === 'UKISA' && accountType !== 'Margin' && currency === 'GBP' && !useMargin && !allowMargin;
     const orderOk = units >= 1 && precheckCash <= cashAvailable;
     const shouldPass = accountOk && orderOk;
 
@@ -159,7 +163,7 @@ test('Formal verification (property, seed 202612161, 300 cases): ISA cash-only i
   assert.ok(validCount > 0 && refusedCount > 0);
 });
 
-test('Formal verification (property, seed 202612162, 250 cases): Real caps, arming hold, approval expiry, native cash cap, and 5-rejection halt enforce exact ceilings', async t => {
+test('Formal verification (property, seed 202612162, 250 cases): Real caps, arming hold, approval expiry, native cash cap, missing cash, and 5-rejection halt enforce exact ceilings', async t => {
   const rand = prng(202612162);
   const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
   const baseDir = mkdtempSync(join(tmpdir(), 'saxo-formal-caps-'));
@@ -187,6 +191,7 @@ test('Formal verification (property, seed 202612162, 250 cases): Real caps, armi
     const priorApprovals = Math.floor(rand() * (real.approvalsRequired + 2));
     const approvalAgeMin = Math.floor(rand() * 20);
     const rejections = Math.floor(rand() * (real.rejectionsToHalt + 2));
+    const cashMissing = rand() < 0.12;
     const cashNative = rand() < 0.15 ? 10 : 1000;
 
     for (let a = 0; a < priorApprovals; a++) {
@@ -245,11 +250,11 @@ test('Formal verification (property, seed 202612162, 250 cases): Real caps, armi
       ordersArmed,
       venueLabel: 'Saxo',
       requireEstimatedCashRequired: true,
-      availableCash: () => ({ cashCents: 100_000, pendingCents: 0, cashCurrency: 'GBP', cashAvailableNative: cashNative, gbpUsd: 1.27 }),
+      availableCash: () => cashMissing ? null : ({ cashCents: 100_000, pendingCents: 0, cashCurrency: 'GBP', cashAvailableNative: cashNative, gbpUsd: 1.27 }),
       judgeCostOptions: () => ({ venue: 'saxo', usdPerCurrency: { USD: 1, GBP: 1.27, GBX: 0.0127 }, minCommissionBps: 8, fxFeeBps: { uk: 0, us: 60 } }),
     });
 
-    const overNativeCash = validQuote.estimatedCashRequired > cashNative;
+    const overNativeCash = cashMissing || validQuote.estimatedCashRequired > cashNative;
     const needsApproval = (priorApprovals + rejections) < real.approvalsRequired;
     const haltedByRejections = rejections >= real.rejectionsToHalt;
     const expectedOk =
@@ -266,7 +271,7 @@ test('Formal verification (property, seed 202612162, 250 cases): Real caps, armi
         approvedId,
       );
       const isOk = verdict === null || (typeof verdict === 'object' && 'approvedUntil' in verdict);
-      assert.equal(isOk, expectedOk, `case ${i} armed=${ordersArmed} prior=${priorApprovals} rej=${rejections} cash=${cashNative} age=${approvalAgeMin} approved=${approveFresh} verdict=${JSON.stringify(verdict)}`);
+      assert.equal(isOk, expectedOk, `case ${i} armed=${ordersArmed} prior=${priorApprovals} rej=${rejections} cash=${cashMissing ? 'null' : cashNative} age=${approvalAgeMin} approved=${approveFresh} verdict=${JSON.stringify(verdict)}`);
       if (isOk) passed++; else blocked++;
     } finally {
       journal.close();
@@ -298,8 +303,6 @@ test('Formal verification (property, seed 202612163, 500 cases): judgeCosts conv
 
     const spreadBps = Math.floor(rand() * 80);
     const commBps = minCommBps + Math.floor(rand() * 25);
-    const fxBpsActual = fxBps;
-    const dutyBpsActual = dutyBps;
     const omitComm = rand() < 0.08;
     const omitFx = fxBps > 0 && rand() < 0.08;
     const omitDuty = dutyBps > 0 && rand() < 0.08;
@@ -313,8 +316,8 @@ test('Formal verification (property, seed 202612163, 500 cases): judgeCosts conv
     const spreadKind = venue === 'saxo' ? 'spread' : 'marketSpread';
     if (!omitComm) charges.push({ kind: 'commission', amount: toAmount(commBps), currency: chargeCur });
     charges.push({ kind: spreadKind, amount: toAmount(spreadBps), currency: chargeCur });
-    if (fxBps > 0 && !omitFx) charges.push({ kind: 'fx', amount: toAmount(fxBpsActual), currency: chargeCur });
-    if (dutyBps > 0 && !omitDuty) charges.push({ kind: 'stampDuty', amount: toAmount(dutyBpsActual), currency: chargeCur });
+    if (fxBps > 0 && !omitFx) charges.push({ kind: 'fx', amount: toAmount(fxBps), currency: chargeCur });
+    if (dutyBps > 0 && !omitDuty) charges.push({ kind: 'stampDuty', amount: toAmount(dutyBps), currency: chargeCur });
 
     const effectiveTotalBps = spreadBps + commBps + fxBps + dutyBps;
     const result = judgeCosts(
@@ -324,12 +327,7 @@ test('Formal verification (property, seed 202612163, 500 cases): judgeCosts conv
       real,
       { uk: 50, us: 0 },
       venue === 'saxo'
-        ? {
-            venue: 'saxo',
-            usdPerCurrency: rateMissing ? { USD: 1 } : { USD: 1, GBP: gbpUsd },
-            minCommissionBps: 8,
-            fxFeeBps: { uk: 0, us: 60 },
-          }
+        ? { venue: 'saxo', usdPerCurrency: rateMissing ? { USD: 1 } : { USD: 1, GBP: gbpUsd }, minCommissionBps: 8, fxFeeBps: { uk: 0, us: 60 } }
         : undefined,
     );
 
@@ -350,7 +348,7 @@ test('Formal verification (property, seed 202612163, 500 cases): judgeCosts conv
   assert.ok(okCount > 0 && rejCount > 0);
 });
 
-test('Formal verification (bounded, 32 combinations): zero Saxo fields leak through model fence and Claude/Antigravity routes are refused', async t => {
+test('Formal verification (bounded, 42 combinations): zero Saxo fields leak through model fence and non-Codex/Claude/Antigravity routes are refused', async t => {
   const basePlanner: PlannerConfig = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   const baseLlm = loadLlmConfig(DEFAULT_LLM_CONFIG_PATH);
   const makeLlm = (override: Partial<Record<string, Route>>): LlmConfig => {
@@ -366,66 +364,83 @@ test('Formal verification (bounded, 32 combinations): zero Saxo fields leak thro
     'IsMarginTradingAllowed',
     'AccountKey',
     'EstimatedCashRequired',
+    'saxo:2568',
   ] as const;
-  for (const key of sensitiveKeys) {
-    assert.throws(() => assertNoSaxoDataForModel({ nested: { [key]: 'val' } }, 'prompt'), /Saxo/i);
-  }
-  assert.throws(() => assertNoSaxoDataForModel('"owner": "saxo-live-recorded"', 'prompt'), /Saxo/i);
 
-  const tmp = mkdtempSync(join(tmpdir(), 'saxo-formal-vision-'));
-  t.after(() => rmSync(tmp, { recursive: true, force: true }));
-  const mkt = openMarketStore(join(tmp, 'market.sqlite'), 'saxo-live');
-  t.after(() => mkt.close());
-  const emptySnap = buildSnapshot(mkt, { symbol: 'VOD.L', market: 'UK' }, new Date(NOW_MS));
-  assert.equal(isCodeOnlySnapshot(emptySnap), true);
-  await assert.rejects(
-    () => runSessionPlan({ market: 'uk', trigger: 'manual', snapshots: [emptySnap], config: { ...basePlanner, mode: 'providers' } }),
-    /Saxo/i,
-  );
-  const cleanMkt = openMarketStore(join(tmp, 'clean-market.sqlite'));
-  t.after(() => cleanMkt.close());
-  const cleanSnap = buildSnapshot(cleanMkt, { symbol: 'VOD.L', market: 'UK' }, new Date(NOW_MS + 60_000));
-  assert.equal(isCodeOnlySnapshot(cleanSnap), false);
-
-  const routeConfigs: { planner: PlannerConfig; llm?: LlmConfig; expectRefused: boolean }[] = [
-    { planner: { ...basePlanner, mode: 'claude-cli' }, expectRefused: true },
-    { planner: { ...basePlanner, mode: 'claude-api' }, expectRefused: true },
+  const routeCases: { planner: PlannerConfig; llm?: LlmConfig; expectClaudeRefused: boolean; expectCodexAllowed: boolean }[] = [
+    { planner: { ...basePlanner, mode: 'claude-cli' }, expectClaudeRefused: true, expectCodexAllowed: false },
+    { planner: { ...basePlanner, mode: 'claude-api' }, expectClaudeRefused: true, expectCodexAllowed: false },
     {
       planner: { ...basePlanner, mode: 'providers' },
       llm: makeLlm({ researcher: { role: 'researcher', provider: 'claude-cli', model: 'claude-opus-4-6', effort: 'medium', maxOutputTokens: 4000, family: 'anthropic', needsKey: false, rates: null } }),
-      expectRefused: true,
+      expectClaudeRefused: true,
+      expectCodexAllowed: false,
     },
     {
       planner: { ...basePlanner, mode: 'providers' },
       llm: makeLlm({ analyst: { role: 'analyst', provider: 'antigravity-cli', model: 'gemini', effort: 'medium', maxOutputTokens: 4000, family: 'google', needsKey: false, rates: null } }),
-      expectRefused: true,
+      expectClaudeRefused: true,
+      expectCodexAllowed: false,
+    },
+    {
+      planner: { ...basePlanner, mode: 'providers' },
+      llm: makeLlm({
+        analyst: { role: 'analyst', provider: 'grok-cli', model: 'grok-4', effort: 'medium', maxOutputTokens: 4000, family: 'xai', needsKey: false, rates: null },
+        researcher: { role: 'researcher', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+        manager: { role: 'manager', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+      }),
+      expectClaudeRefused: false,
+      expectCodexAllowed: false,
     },
     {
       planner: { ...basePlanner, mode: 'providers' },
       llm: makeLlm({
         analyst: { role: 'analyst', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
         researcher: { role: 'researcher', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
-        manager: { role: 'manager', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+        manager: { role: 'manager', provider: 'openai', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: true, rates: null },
       }),
-      expectRefused: false,
+      expectClaudeRefused: false,
+      expectCodexAllowed: true,
     },
   ];
 
-  for (const cfg of routeConfigs) {
-    const verdict = hasClaudePlannerRoute(cfg.planner, cfg.llm);
-    assert.equal(verdict !== null, cfg.expectRefused);
-    if (cfg.expectRefused) {
+  const tmp = mkdtempSync(join(tmpdir(), 'saxo-formal-vision-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const mkt = openMarketStore(join(tmp, 'market.sqlite'), 'saxo-live');
+  t.after(() => mkt.close());
+  const codeOnlySnap = buildSnapshot(mkt, { symbol: 'VOD.L', market: 'UK' }, new Date(NOW_MS));
+  assert.equal(isCodeOnlySnapshot(codeOnlySnap), true);
+  const cleanMkt = openMarketStore(join(tmp, 'clean-market.sqlite'));
+  t.after(() => cleanMkt.close());
+  const cleanSnap = buildSnapshot(cleanMkt, { symbol: 'VOD.L', market: 'UK' }, new Date(NOW_MS + 60_000));
+  assert.equal(isCodeOnlySnapshot(cleanSnap), false);
+
+  let checks = 0;
+  for (const key of sensitiveKeys) {
+    for (const cfg of routeCases) {
+      checks++;
+      const payload = key.startsWith('saxo:') ? { instrument: key } : { nested: { [key]: 'val' } };
+      assert.throws(() => assertNoSaxoDataForModel(payload, 'prompt'), /Saxo/i);
+      assert.equal(hasClaudePlannerRoute(cfg.planner, cfg.llm) !== null, cfg.expectClaudeRefused);
+      assert.equal(isCodexPlanner(cfg.planner, cfg.llm), cfg.expectCodexAllowed);
       await assert.rejects(
-        () => runSessionPlan({
-          market: 'uk',
-          trigger: 'manual',
-          snapshots: [cleanSnap],
-          config: cfg.planner,
-          llmConfig: cfg.llm,
-          refuseClaudeRoutes: true,
-        }),
-        /Claude|Antigravity/i,
+        () => runSessionPlan({ market: 'uk', trigger: 'manual', snapshots: [codeOnlySnap], config: cfg.planner, llmConfig: cfg.llm }),
+        /Saxo/i,
       );
+      if (cfg.expectClaudeRefused) {
+        await assert.rejects(
+          () => runSessionPlan({
+            market: 'uk',
+            trigger: 'manual',
+            snapshots: [cleanSnap],
+            config: cfg.planner,
+            llmConfig: cfg.llm,
+            refuseClaudeRoutes: true,
+          }),
+          /Claude|Antigravity/i,
+        );
+      }
     }
   }
+  assert.equal(checks, 42);
 });

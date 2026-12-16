@@ -35,7 +35,7 @@ import { intentInstrument, RECONCILE_INTERVAL_MS, startReconciler } from '../ord
 import type { FillRow, Intent, Journal, Lookups } from '../orders/journal.ts';
 import { isFeedPlan } from '../planner/feed-plan-proof.ts';
 import type { runSessionPlan } from '../planner/agents.ts';
-import { hasClaudePlannerRoute } from '../planner/route-checks.ts';
+import { hasClaudePlannerRoute, isCodexPlanner } from '../planner/route-checks.ts';
 import type { SaxoAccountMode } from '../broker/adapters/saxo/venue.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
@@ -1364,10 +1364,11 @@ export function createTradingService(options: TradingServiceOptions) {
     const planId = plan.marketProvenance?.planId;
     if (!context || !screens || !generation || !planId || !(isFeedPlan(plan) || isRestoredFeedPlan(plan)) || !isLicensedJevScreener(jevScreener)) return;
     if (isSaxoLive) {
-      const codexApproved = plan.mode === 'providers' && plan.marketProvenance?.source === 'tiingo' &&
-        !hasClaudePlannerRoute(plannerConfig, llmConfig) && real!.liveCodexPlanApproved?.(plan) === true;
+      const codexApproved = isCodexPlanner(plannerConfig, llmConfig) &&
+        plan.marketProvenance?.source === 'tiingo' &&
+        real!.liveCodexPlanApproved?.(plan) === true;
       if (!codexApproved) {
-        loopStore.logEvent(now.toISOString(), 'blocked', null, 'Saxo Live refused buy: operator-approved Codex plan (AGT-263) from a non-Saxo feed is not active');
+        loopStore.logEvent(now.toISOString(), 'blocked', null, 'Saxo Live refused buy: operator-approved Codex plan from a non-Saxo feed is not active');
         return;
       }
     }
@@ -1900,8 +1901,9 @@ export function createTradingService(options: TradingServiceOptions) {
             if (isSaxoLive) {
               const signedActive = decision.strategyId !== null && approved.problem === null &&
                 (signedOnly ? real!.liveSignedStrategiesActive !== false : real!.liveSignedStrategiesActive === true);
-              const codexActive = decision.strategyId === null && plan !== null && plan.mode === 'providers' &&
-                plan.marketProvenance?.source === 'tiingo' && !hasClaudePlannerRoute(plannerConfig, llmConfig) &&
+              const codexActive = decision.strategyId === null && plan !== null &&
+                plan.marketProvenance?.source === 'tiingo' &&
+                isCodexPlanner(plannerConfig, llmConfig) &&
                 real!.liveCodexPlanApproved?.(plan) === true;
               if (!signedActive && !codexActive) {
                 loopStore.logEvent(
@@ -1909,8 +1911,8 @@ export function createTradingService(options: TradingServiceOptions) {
                   'blocked',
                   stock.symbol,
                   decision.strategyId !== null
-                    ? 'Saxo Live refused buy: operator-signed strategy live path (AGT-262) is not active'
-                    : 'Saxo Live refused buy: unreviewed AI plans cannot buy live without an approved Codex plan (AGT-263)',
+                    ? 'Saxo Live refused buy: operator-signed strategy live execution is not active'
+                    : 'Saxo Live refused buy: unreviewed AI plans cannot buy live without an operator-approved Codex plan',
                 );
                 continue;
               }

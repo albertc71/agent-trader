@@ -1,6 +1,6 @@
 # Saxo UK Live engine
 
-`npm run saxo:live -- --stand-in` starts the isolated Saxo UK Live engine against local stand-ins (`scripts/saxo-live.ts`, `src/loop/runtime.ts` with `broker: 'saxo'`). It refuses to launch without `--stand-in` so no live Saxo account or OS keyring is contacted during offline verification, and `SAXO_REAL_WRITES_ENABLED` in `src/broker/adapters/saxo/transport.ts` remains `false`.
+`npm run saxo:live -- --stand-in` starts the isolated Saxo UK Live engine against local stand-ins (`scripts/saxo-live.ts`, `src/loop/runtime.ts` with `broker: 'saxo'`). Both `scripts/saxo-live.ts` (requires `--stand-in`) and `scripts/start-engine.ts --broker saxo` (requires `--fixtures <file>`) refuse live-network launches so no live Saxo account or OS keyring is contacted during offline verification, and `SAXO_REAL_WRITES_ENABLED` in `src/broker/adapters/saxo/transport.ts` remains `false`.
 
 ## Isolation and defaults
 
@@ -15,16 +15,16 @@
 
 - Default account mode is `isa` (`--account-mode isa|general`).
 - In `isa` mode, every connect, reconnect, portfolio read, and order write verifies `AccountSubType === 'UKISA'` and `Currency === 'GBP'`. In `general` mode, `GBP` or `USD` cash accounts are accepted.
-- Both cash-only modes refuse margin trading flags (`UseCashPositionsAsMarginCollateral`, `IsMarginTradingAllowed`, `MarginType`/`MarginCollateralNotAvailable > 0`, `InitialMargin > 0`, `MaintenanceMargin > 0`, `MarginExposure > 0`, `CollateralAvailable > 0`, or margin `AccountType`), enforce `AssetType: 'Stock'` only, `leverage: 1`, long-only buys, and size strictly against `CashAvailableForTrading` minus pending unsettled commitments and precheck `EstimatedCashRequired`.
+- Both cash-only modes refuse margin trading flags (`UseCashPositionsAsMarginCollateral === true`, `IsMarginTradingAllowed === true`, or margin `AccountType`), enforce `AssetType: 'Stock'` only, `leverage: 1`, long-only buys, and size strictly against `CashAvailableForTrading` minus pending unsettled commitments and precheck `EstimatedCashRequired`. (Funded cash accounts report positive `CollateralAvailable` in Saxo `BalanceResponse`, so account eligibility is governed by those documented account flags and `CashAvailableForTrading`.)
 
 ## GBP/USD FX valuation and generalised cost judgement
 
-- `broker.fxRate('GBPUSD')` uses a narrow allowlisted read-only `FxSpot` quote lookup (`GET /ref/v1/instruments?Keywords=GBPUSD&AssetTypes=FxSpot` followed by `GET /trade/v1/infoprices/list?AssetType=FxSpot&Uics=<id>`), returning `null` (and reporting delayed LIVE quotes) whenever missing, unreadable, or delayed (`DelayedByMinutes > 0`).
-- `judgeCosts` in `src/real/guard.ts` converts Saxo precheck charges (`commission` min `0.08%`, `fx` conversion fee `0.60%` when crossing GBP/USD, UK `stampDuty` `0.50%` on LSE buys, and quoted bid-ask `spread` from precheck or infoprices) into USD and enforces `maxSpreadPct` (`0.5%`) and `maxTotalCostPct` (`1%`), while leaving eToro cost checks unchanged.
+- `broker.fxRate('GBPUSD')` uses a narrow allowlisted read-only `FxSpot` quote lookup (`GET /ref/v1/instruments?Keywords=GBPUSD&AssetTypes=FxSpot` followed by `GET /trade/v1/infoprices/list?AssetType=FxSpot&Uics=<id>`), returning `null` (and reporting delayed LIVE quotes) whenever missing, unreadable, or delayed (`DelayedByMinutes > 0`). If a held order's currency cannot be resolved, `portfolio()` flags `cashValuationMissing` rather than assuming `USD`.
+- `judgeCosts` in `src/real/guard.ts` converts Saxo precheck charges (`commission` min `0.08%`, `fx` conversion fee `0.60%` when crossing currencies, UK `stampDuty` `0.50%` on LSE buys, and quoted bid-ask `spread` from precheck or infoprices) into USD and enforces `maxSpreadPct` (`0.5%`) and `maxTotalCostPct` (`1%`), failing closed when available cash cannot be read, while leaving eToro cost checks unchanged.
 
 ## `VISION.md` live-order and model rules
 
 - Zero Saxo account, balance, position, margin, or market values can cross `src/broker/model-fence.ts` (`SaxoModelFenceError`) or `isCodeOnlyMarketStore` / `isCodeOnlySnapshot`.
-- `hasClaudePlannerRoute` and `runSessionPlan(..., { refuseClaudeRoutes: true })` refuse `claude-cli`, `claude-api`, Anthropic routes, and `antigravity-cli` routes.
+- `hasClaudePlannerRoute` and `runSessionPlan(..., { refuseClaudeRoutes: true })` refuse `claude-cli`, `claude-api`, Anthropic routes, and `antigravity-cli` routes; `isCodexPlanner` restricts Codex plans to `codex-cli` or `openai` routes only (refusing `grok-cli`, `xai`, `google`, and `openai-compatible`).
 - `PreTradeDisclaimers` blocks live buys, reads `GET /dm/v2/disclaimers`, never auto-accepts, and blocks further unattended buys on that instrument.
-- Live buys fail closed unless an active operator-signed strategy (`liveSignedStrategiesActive`) or an operator-approved Codex plan (`liveCodexPlanApproved`) built from a non-Saxo licensed feed permits the buy, and Jev news fast-lane exits are suppressed on Saxo Live.
+- Live buys fail closed by default: the runtime options `liveSignedStrategiesActive` and `liveCodexPlanApproved` are not enabled by any CLI switch and remain off until upstream signed-strategy and operator-approved Codex-plan workflows are wired, and Jev news fast-lane exits are suppressed on Saxo Live.

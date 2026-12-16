@@ -458,18 +458,6 @@ export function createSaxoBroker({
     }
   }
 
-  async function ensureFormat(uic: number, accountKey: string, creds: SaxoCredentials): Promise<SaxoInstrumentFormat> {
-    const cached = formatCache.get(uic);
-    if (cached) return cached;
-    const detail = record(await send({ ...saxoRoutes.instrumentDetail(uic, accountKey), credentials: creds }));
-    const fmt = extractFormat(detail);
-    if (fmt.Decimals === undefined && fmt.TickSize === undefined && !fmt.TickSizeScheme) {
-      throw new NotSentError(`Saxo instrument ${uic} lacks tick/decimal format`);
-    }
-    formatCache.set(uic, fmt);
-    return fmt;
-  }
-
   async function handleDisclaimers(
     uic: number,
     accountKey: string,
@@ -520,14 +508,6 @@ export function createSaxoBroker({
       send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }),
     ]);
     const balances = record(balancesRaw);
-    if (accountMode) {
-      for (const field of ['MarginCollateralNotAvailable', 'InitialMargin', 'MaintenanceMargin', 'MarginExposure', 'CollateralAvailable'] as const) {
-        const val = balances?.[field];
-        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-          throw new NotSentError(`Saxo cash-only mode refused non-zero ${field} (${val})`);
-        }
-      }
-    }
     const available = accountMode
       ? balances?.CashAvailableForTrading
       : (balances?.CashAvailableForTrading ?? balances?.CashBalance);
@@ -587,14 +567,22 @@ export function createSaxoBroker({
         const ordUic = parseSaxoIntId(row.Uic);
         const ordCur = typeof row.CurrencyCode === 'string' && row.CurrencyCode.trim()
           ? row.CurrencyCode.toUpperCase()
-          : (ordUic !== null ? await instrumentCurrency(ordUic, accountKey, creds) : null) ?? 'USD';
-        let usdAmount = row.Amount * price;
-        if (ordCur === 'GBX' || ordCur === 'GBP') {
+          : (ordUic !== null ? await instrumentCurrency(ordUic, accountKey, creds) : null);
+        if (ordCur === null) {
+          cashValuationMissing = true;
+          continue;
+        }
+        let usdAmount: number | null = null;
+        if (ordCur === 'USD') {
+          usdAmount = row.Amount * price;
+        } else if (ordCur === 'GBX' || ordCur === 'GBP') {
           if (gbpUsdRate === null) gbpUsdRate = await fxRate('GBPUSD');
           if (gbpUsdRate === null) cashValuationMissing = true;
           else usdAmount = row.Amount * price * (ordCur === 'GBX' ? 0.01 : 1) * gbpUsdRate;
+        } else {
+          cashValuationMissing = true;
         }
-        heldOrders.push({ orderId, cents: decimalCents(usdAmount, true) });
+        if (usdAmount !== null) heldOrders.push({ orderId, cents: decimalCents(usdAmount, true) });
       }
     }
 
@@ -816,12 +804,6 @@ export function createSaxoBroker({
         throw new NotSentError('Saxo cash-only precheck omitted readable EstimatedCashRequired');
       }
       const balances = record(await preWriteStep('cash balance check', () => send({ ...saxoRoutes.balancesMe(accountKey), credentials: creds })));
-      for (const field of ['MarginCollateralNotAvailable', 'InitialMargin', 'MaintenanceMargin', 'MarginExposure', 'CollateralAvailable'] as const) {
-        const val = balances?.[field];
-        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-          throw new NotSentError(`Saxo cash-only mode refused non-zero ${field} (${val})`);
-        }
-      }
       const avail = balances?.CashAvailableForTrading;
       const balCur = typeof balances?.Currency === 'string' && balances.Currency.trim() ? balances.Currency.trim().toUpperCase() : verifiedCurrency;
       if (typeof avail !== 'number' || !Number.isFinite(avail) || avail < 0 || !balCur) {

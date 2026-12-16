@@ -64,7 +64,7 @@ const standIn = createSaxoStandIn({
   clientKey,
   accountSubType: accountMode === 'isa' ? 'UKISA' : 'Normal',
   currency: accountMode === 'isa' ? 'GBP' : 'USD',
-  cashBalance: accountMode === 'isa' ? 1_000 : 1_000,
+  cashBalance: 1_000,
   ...script,
 });
 const oauth = createSaxoOAuthStandIn({ appKey: 'standin-saxo-live-app-key', tokenPrefix: 'live' });
@@ -138,11 +138,17 @@ async function cleanup() {
   rmSync(tmpGuardDir, { recursive: true, force: true });
 }
 
-if (values.once) {
-  if (saxoSession) {
-    await saxoSession.signIn();
-    await saxoSession.confirm();
+async function ensureSessionReady() {
+  if (!saxoSession) return;
+  await saxoSession.signIn();
+  const confirmed = await saxoSession.confirm();
+  if (!confirmed.ok) {
+    throw new Error(`Saxo Live session confirmation failed: ${confirmed.reason}`);
   }
+}
+
+if (values.once) {
+  await ensureSessionReady();
   await service.tick();
   const state = service.getState();
   console.log(JSON.stringify({
@@ -169,4 +175,5 @@ async function shutdown(signal: string) {
 }
 process.on('SIGINT', () => { void shutdown('SIGINT'); });
 process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+await ensureSessionReady();
 await service.start();

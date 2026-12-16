@@ -324,7 +324,9 @@ export function createRealGuard({
         finalReason = `${effectiveLabel} precheck omitted readable EstimatedCashRequired`;
       } else {
         const cashState = availableCash?.();
-        if (cashState) {
+        if (!cashState) {
+          finalReason = `${venueLabel} available cash could not be read to check EstimatedCashRequired`;
+        } else {
           const reqUsdCents = Math.ceil(req * reqRate * 100 - 1e-9);
           const availUsdCents = cashState.cashCents - cashState.pendingCents;
           if (reqUsdCents > availUsdCents) {

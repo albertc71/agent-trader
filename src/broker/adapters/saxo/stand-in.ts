@@ -404,9 +404,12 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
             if (currency === 'GBP') return sum + (inst?.currency === 'GBX' ? raw * 0.01 : raw / gbpUsd);
             return sum + (inst?.currency === 'GBX' ? raw * 0.01 * gbpUsd : raw);
           }, 0);
+        const cashAvailable = Math.max(0, Number((state.cashBalance - holds).toFixed(4)));
         sendJson(res, 200, {
           CashBalance: state.cashBalance,
-          CashAvailableForTrading: Math.max(0, Number((state.cashBalance - holds).toFixed(4))),
+          CashAvailableForTrading: cashAvailable,
+          CollateralAvailable: cashAvailable,
+          InitialMargin: {},
           Currency: currency,
           MarginCollateralNotAvailable: options.marginCollateralNotAvailable ?? 0,
         });

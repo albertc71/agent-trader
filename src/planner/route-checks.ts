@@ -7,6 +7,16 @@ export function isClaudeRoute(route: Route | undefined): boolean {
   return !!route && (route.provider === 'claude-cli' || route.provider === 'anthropic-api' || route.family === 'anthropic');
 }
 
+export function isCodexRoute(route: Route | undefined): boolean {
+  return !!route && (route.provider === 'codex-cli' || route.provider === 'openai');
+}
+
+export function isCodexPlanner(config: PlannerConfig, llmConfig?: LlmConfig): boolean {
+  if (config.mode !== 'providers' || !llmConfig) return false;
+  if (hasClaudePlannerRoute(config, llmConfig) !== null) return false;
+  return PLANNER_ROLES.every(role => isCodexRoute(llmConfig.roles[role]));
+}
+
 export function hasClaudePlannerRoute(config: PlannerConfig, llmConfig?: LlmConfig): string | null {
   if (config.mode === 'claude-cli' || config.mode === 'claude-api') {
     return `Claude planner mode (${config.mode}) is refused for live trading`;

@@ -256,8 +256,8 @@ export interface RunSessionPlanOptions {
   refuseClaudeRoutes?: boolean;
 }
 
-import { hasClaudePlannerRoute, isClaudeRoute } from './route-checks.ts';
-export { hasClaudePlannerRoute, isClaudeRoute } from './route-checks.ts';
+import { hasClaudePlannerRoute, isClaudeRoute, isCodexPlanner, isCodexRoute } from './route-checks.ts';
+export { hasClaudePlannerRoute, isClaudeRoute, isCodexPlanner, isCodexRoute } from './route-checks.ts';
 
 async function readyClaude(options: RunSessionPlanOptions): Promise<ClaudeProgram> {
   const program = options.claudeProgram === undefined ? installedClaude() : options.claudeProgram;

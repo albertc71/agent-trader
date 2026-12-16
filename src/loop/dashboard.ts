@@ -458,13 +458,14 @@ export function createDashboardServer(controller: DashboardController, options: 
   const digest = (text: string) => createHash('sha256').update(text).digest();
   const offCodeDigest = digest(offCode);
   const offCodeMatches = (given: unknown) => typeof given === 'string' && timingSafeEqual(digest(given), offCodeDigest);
-  const baseHtml = options.broker === 'saxo' ? DASHBOARD_HTML.replaceAll('eToro', 'Saxo') : DASHBOARD_HTML;
-  const titled = options.environment === 'real' ? baseHtml.replaceAll('Demo', 'Real') : baseHtml;
-  // A stand-in serves the Real page's limits and approvals, so the page says that nothing leaves this computer.
+  const titled = options.environment === 'real' ? DASHBOARD_HTML.replaceAll('Demo', 'Real') : DASHBOARD_HTML;
   const page = options.standIn === undefined ? titled : titled
     .replace('<body>', `<body>\n<p id="stand-in" role="note" style="padding:8px;border:1px solid">${options.standIn}: a scripted stand-in. No order leaves this computer and no real money moves.</p>`)
     .replace('Send this real-money order once it passes every check again?', `Send this order to the ${options.standIn} once it passes every check again? No real money moves.`);
-  const htmlWithToken = page.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
+  const finalHtml = options.broker === 'saxo'
+    ? page.replace('Quoted costs', "Saxo's quoted costs")
+    : page.replace('Quoted costs', "eToro's quoted costs");
+  const htmlWithToken = finalHtml.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
   let boundPort: number | null = null;
 
   function isAllowedHost(hostHeader: string | undefined): boolean {

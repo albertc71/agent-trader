@@ -471,17 +471,27 @@ export function recordedParts(
 ) {
   const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
   const clock: Clock = { now: () => fixedNowMs, sleep: async () => {} };
-  // Recorded lookup answers, keyed by order number, go through the same parsers as live ones.
+  // eToro lookup answers go through eToro's live parsers; Saxo recorded fixtures validate Saxo-shaped replies.
   // firstOrderId lets the order a fixture opens carry the number its recorded lookup answers for.
   let nextOrderId = Number.isInteger(fx.firstOrderId) ? fx.firstOrderId : 90001;
   const closeOrderIds: number[] = Array.isArray(fx.closeOrderIds) ? [...fx.closeOrderIds] : [];
   // Fixture files hold numeric instrument ids; the stand-in names each instrument by its venue key.
   const isSaxo = brokerKind === 'saxo';
   const keyOf = (item: Record<string, any>) => item.instrument ?? (typeof item.instrumentId === 'number' ? (isSaxo ? saxoKey(item.instrumentId) : etoroKey(item.instrumentId)) : null);
+  const parseRecordedFill = (raw: unknown) => {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const f = raw as Record<string, unknown>;
+    if (typeof f.price !== 'number' || !(f.price > 0) || typeof f.units !== 'number' || !(f.units > 0) ||
+        typeof f.at !== 'string' || typeof f.conversionRate !== 'number' || !(f.conversionRate > 0) ||
+        typeof f.feesUsd !== 'number' || !Number.isFinite(f.feesUsd) || f.feesUsd < 0) {
+      throw new TypeError('Invalid recorded Saxo fill');
+    }
+    return { price: f.price, units: f.units, at: f.at, conversionRate: f.conversionRate, feesUsd: f.feesUsd };
+  };
   const venueInfo = isSaxo ? saxoVenue(environment === 'real' ? 'live' : 'sim', accountMode) : etoroVenue(environment);
   const broker: BrokerAdapter = {
     ...venueInfo,
-    // A recorded costs answer, keyed by symbol, read through the same parser as a live one.
+    // A recorded costs answer, keyed by symbol, read through the venue's parser.
     ...(environment === 'real' ? {
       async quoteCosts(order: { symbol: string; instrument: string }) {
         if (isSaxo) {
@@ -489,7 +499,11 @@ export function recordedParts(
           if (uic === null) throw new Error('No instrument');
           const c = fx.costs?.[order.symbol];
           if (!c || !Array.isArray(c.charges)) throw new Error('No recorded Saxo costs');
-          return c;
+          return {
+            charges: c.charges,
+            ...(typeof c.estimatedCashRequired === 'number' ? { estimatedCashRequired: c.estimatedCashRequired } : {}),
+            ...(typeof c.estimatedCashRequiredCurrency === 'string' ? { estimatedCashRequiredCurrency: c.estimatedCashRequiredCurrency } : {}),
+          };
         }
         const instrumentId = etoroInstrumentId(order.instrument as never);
         if (instrumentId === null) throw new Error('No instrument');
@@ -519,7 +533,23 @@ export function recordedParts(
     async open(_order, _reqId, guard) { guard?.(); return { orderId: nextOrderId++ }; },
     async lookupOpen(expected) {
       const recorded = fx.openLookups?.[String(expected.orderId)];
-      if (isSaxo && recorded) return recorded;
+      if (isSaxo) {
+        if (recorded) {
+          const fill = parseRecordedFill(recorded.fill);
+          if (recorded.state === 'filled' || recorded.state === 'partial-terminal') {
+            if (!Number.isSafeInteger(recorded.positionId)) throw new TypeError('Invalid recorded Saxo positionId');
+            return { state: recorded.state, orderId: Number(recorded.orderId ?? expected.orderId), positionId: recorded.positionId, ...(fill ? { fill } : {}) };
+          }
+          if (recorded.state === 'filled-closed') {
+            return { state: 'filled-closed' as const, orderId: Number(recorded.orderId ?? expected.orderId), positionId: recorded.positionId, ...(fill ? { fill } : {}) };
+          }
+          if (recorded.state === 'rejected' || recorded.state === 'cancelled') return { state: recorded.state, executed: false as const };
+          if (recorded.state === 'pending') return { state: 'pending' as const, waitingForMarket: Boolean(recorded.waitingForMarket) };
+          if (recorded.state === 'partial' || recorded.state === 'unknown') return { state: recorded.state };
+          throw new TypeError(`Unsupported recorded Saxo open state ${String(recorded.state)}`);
+        }
+        return { state: 'filled' as const, orderId: expected.orderId, positionId: nextOrderId + 1000 };
+      }
       const instrumentId = etoroInstrumentId(expected.instrument);
       if (recorded && instrumentId !== null) return parseOpenLookup(recorded, { ...expected, instrumentId });
       return { state: 'filled' as const, orderId: expected.orderId, positionId: nextOrderId + 1000 };
@@ -527,6 +557,21 @@ export function recordedParts(
     async close(_positionId, _instrument, _reqId, guard) { guard?.(); return { orderId: closeOrderIds.shift() ?? nextOrderId++ }; },
     async lookupClose(orderId) {
       const recorded = fx.closeLookups?.[String(orderId)];
+      if (isSaxo) {
+        if (recorded) {
+          const fill = parseRecordedFill(recorded.fill);
+          if (recorded.state === 'filled') {
+            if (!Number.isSafeInteger(recorded.positionId)) throw new TypeError('Invalid recorded Saxo close positionId');
+            const remains = (fx.portfolio?.positions as { positionId: number }[] ?? []).some(position => position.positionId === recorded.positionId);
+            return { state: 'filled' as const, positionId: recorded.positionId, remainingUnits: remains ? 1 as const : 0 as const, ...(fill ? { fill } : {}) };
+          }
+          if (recorded.state === 'terminal-partial') return { state: 'terminal-partial' as const, ...(fill ? { fill } : {}) };
+          if (recorded.state === 'rejected' || recorded.state === 'cancelled') return { state: recorded.state, executed: false as const };
+          if (recorded.state === 'pending' || recorded.state === 'partial' || recorded.state === 'unknown') return { state: recorded.state };
+          throw new TypeError(`Unsupported recorded Saxo close state ${String(recorded.state)}`);
+        }
+        return { state: 'filled' as const, positionId: orderId, remainingUnits: 0 as const };
+      }
       if (recorded) {
         const parsed = parseCloseLookup(recorded, orderId);
         if (parsed.state !== 'filled') return parsed;
@@ -535,8 +580,30 @@ export function recordedParts(
       }
       return { state: 'filled' as const, positionId: orderId, remainingUnits: 0 as const };
     },
-    // A recorded closed-trade history answer, read through the same parser as a live one.
-    async closedPositions() { return parseTradeHistory(fx.tradeHistory ?? []).trades; },
+    // On eToro, parses through parseTradeHistory; on Saxo, reads Saxo closed-position fixture entries directly.
+    async closedPositions() {
+      if (!isSaxo) return parseTradeHistory(fx.tradeHistory ?? []).trades;
+      const rows = Array.isArray(fx.closedPositions ?? fx.tradeHistory) ? (fx.closedPositions ?? fx.tradeHistory) as Record<string, any>[] : [];
+      return rows.map(row => {
+        const inst = keyOf(row);
+        if (!inst || !Number.isSafeInteger(row.positionId) || !(row.units > 0) || !(row.closeRate > 0) || typeof row.closedAt !== 'string' ||
+            typeof row.netProfitUsd !== 'number' || !Number.isFinite(row.netProfitUsd) || typeof row.feesUsd !== 'number' || row.feesUsd < 0) {
+          throw new TypeError('Invalid recorded Saxo closed position');
+        }
+        return {
+          positionId: row.positionId,
+          instrument: inst,
+          units: row.units,
+          closeRate: row.closeRate,
+          closedAt: row.closedAt,
+          stopLossRate: typeof row.stopLossRate === 'number' ? row.stopLossRate : null,
+          takeProfitRate: typeof row.takeProfitRate === 'number' ? row.takeProfitRate : null,
+          exit: row.exit === 'stop-loss' || row.exit === 'take-profit' ? row.exit : 'other' as const,
+          netProfitUsd: row.netProfitUsd,
+          feesUsd: row.feesUsd,
+        };
+      });
+    },
     async cancel(_orderId, _reqId, guard) { guard?.(); return { accepted: true as const }; },
     async editStops() { return { accepted: true as const }; },
     async search(symbol: string) { return fx.search?.[symbol] ?? []; },
