@@ -52,19 +52,21 @@ export async function loadKeyStore(): Promise<EntryConstructor> {
 
 // Windows' text for a library that LoadLibrary cannot find (ERROR_MOD_NOT_FOUND), which libuv asks for in
 // English. Said of the module's own .node file, which exists, it means a library that file imports is
-// missing: the module's Windows build imports VCRUNTIME140.dll, which only the Microsoft Visual C++
-// Redistributable installs, as neither Node nor Electron ships it. napi-rs keeps only the message of each
-// failed load in the chain of causes it throws, not their error codes.
+// missing, but not which one. The module's Windows build imports VCRUNTIME140.dll, which neither Node nor
+// Electron ships: Windows finds it where the Microsoft Visual C++ Redistributable installed it, or only by
+// chance in another program's folder on Path, such as Python's. So the message names the runtime as the
+// likely cause. napi-rs keeps only the message of each failed load in the chain of causes it throws, not
+// their error codes.
 const LIBRARY_MISSING = 'The specified module could not be found.';
-export const VC_REDIST_PAGE = 'https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist';
+const VC_REDIST_PAGE = 'https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist';
 
 export function keyStoreLoadFailure(error: unknown, platform: NodeJS.Platform = process.platform): unknown {
   let cause = error;
   for (let depth = 0; platform === 'win32' && cause instanceof Error && depth < 16; depth++, cause = cause.cause) {
     if (cause.message.startsWith(LIBRARY_MISSING) && cause.message.includes('.node')) {
-      return new Error('agent-trader reaches Credential Manager through a module that needs the Microsoft Visual C++ '
-        + `Redistributable, and this computer does not have it (VCRUNTIME140.dll was not found). Install it from ${VC_REDIST_PAGE}, `
-        + 'then try again.', { cause: error });
+      return new Error('agent-trader reaches Credential Manager through a module that could not load, most likely because '
+        + 'this computer does not have the Microsoft Visual C++ Redistributable (VCRUNTIME140.dll). '
+        + `Install it from ${VC_REDIST_PAGE}, then try again.`, { cause: error });
     }
   }
   return error;

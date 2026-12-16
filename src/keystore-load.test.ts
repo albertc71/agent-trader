@@ -1,10 +1,10 @@
 // Intent: agent-trader starts on a Windows PC without the Microsoft Visual C++ runtime, which its key
-// store module needs (defect found on a clean Windows 11 install). A command that needs a key there must
-// say what to install, and nothing else may stop because the module cannot load.
+// store module needs (defect found on a clean Windows 11 install). Storing the eToro keys there must say
+// what to install, and nothing else may stop because the module cannot load.
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { keyStoreLoadFailure, loadKeyStore, SERVICE, VC_REDIST_PAGE } from './keystore.ts';
+import { keyStoreLoadFailure, loadKeyStore, SERVICE } from './keystore.ts';
 
 // What @napi-rs/keyring 2.1.2 threw on that Windows 11 PC, message for message: each load it tried, its
 // own .node file failing for a library that file imports, in the chain of causes it builds.
@@ -25,8 +25,8 @@ test('Key store module on Windows: a library its .node file imports is missing, 
   const failure = windowsLoadFailure();
   const reported = keyStoreLoadFailure(failure, 'win32');
   assert.ok(reported instanceof Error);
-  assert.equal(reported.message, 'agent-trader reaches Credential Manager through a module that needs the Microsoft Visual C++ '
-    + `Redistributable, and this computer does not have it (VCRUNTIME140.dll was not found). Install it from ${VC_REDIST_PAGE}, then try again.`);
+  assert.match(reported.message, /Microsoft Visual C\+\+ Redistributable/);
+  assert.ok(reported.message.includes('https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist'), reported.message);
   assert.equal(reported.cause, failure);
 });
 
