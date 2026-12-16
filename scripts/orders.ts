@@ -18,7 +18,7 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   data: { type: 'string', default: 'data' }, reason: { type: 'string' }, operator: { type: 'string' }, confirm: { type: 'boolean', default: false } } });
 const [command, ...rest] = positionals;
 
-// A Real folder's journal lists what its engine waits for, the rest of a split close included.
+// Both accounts list the rest of a split close; only Real enables its own-book recovery mode.
 const path = join(values.data, 'orders.sqlite');
 const owner = storeOwner(path);
 const journal = openJournal(path, undefined, { recoverSaved: false, recoverOwnBook: owner === 'real' || owner === 'real-recorded' });
