@@ -34,7 +34,7 @@ test('AGT-257: an autonomous live buy needs the operator’s signed trial at pil
       await engine.service.tick();
       const approvals = engine.service.getState().real!.approvals;
       assert.deepEqual(approvals.map(({ symbol, state }) => [symbol, state]), state === 'pilot' ? [['F', 'waiting']] : []);
-      assert.deepEqual(stand.standIn.placed, []);
+      assert.equal(stand.standIn.placed.length, 0);
       approveAll(engine);
       await engine.service.tick();
       assert.equal(stand.standIn.placed.length, state === 'pilot' ? 1 : 0);

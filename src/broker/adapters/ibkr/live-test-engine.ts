@@ -100,7 +100,7 @@ export async function setup(t: { after(fn: () => unknown): void }, options: Setu
       for (let day = Date.parse(today) - 86_400_000; finished.length < 30; day -= 86_400_000) {
         const date = new Date(day).toISOString().slice(0, 10);
         if (!tradingHours('US', date)) continue;
-        const close = finished.length === 0 && signalled.has(request.contract.symbol) ? 12 : 11.5;
+        const close: number = finished.length === 0 && signalled.has(request.contract.symbol) ? 12 : 11.5;
         finished.unshift({ time: date.replaceAll('-', ''), open: close - 0.02, high: close + 0.02, low: close - 0.05, close, volume: 100_000 });
       }
       return finished;
