@@ -1,0 +1,17 @@
+export const IBKR_MODES = ["paper", "live"] as const;
+export type IbkrMode = typeof IBKR_MODES[number];
+
+const commands = ["start", "halt", "resume", "flatten", "approval"] as const;
+type Command = typeof commands[number];
+
+type Handler = (payload: Record<string, unknown>) => unknown;
+
+export function dispatchIbkr(engines: Record<IbkrMode, Record<Command, Handler>>, input: unknown) {
+  if (typeof input !== "object" || input === null) throw new Error("Choose an IBKR engine and action.");
+  const payload = input as Record<string, unknown>;
+  const { mode, command } = payload;
+  if (mode !== "paper" && mode !== "live") throw new Error("Unknown IBKR engine.");
+  if (!commands.includes(command as Command)) throw new Error("Unknown IBKR action.");
+  if (mode === "paper" && command === "approval") throw new Error("IBKR Paper does not take first-ten approvals.");
+  return engines[mode][command as Command](payload);
+}

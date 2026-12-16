@@ -1,0 +1,23 @@
+# Interactive Brokers desktop replay
+
+Run the IBKR engine cards in their own desktop window, apart from the eToro app:
+
+```sh
+npm run desktop -- --ibkr --ibkr-recordings <recordings-folder> --data <scratch-folder>
+```
+
+An installed desktop app accepts the same arguments. `--ibkr` by itself shows the two cards without starting either engine. A replay needs an explicit scratch folder: do not use an existing engine's data folder. The app keeps each replay's orders, fills, risk switches and Live approvals in a separate store for its engine and recorded account under that scratch folder. Closing the window stops both engines and releases their locks.
+
+The recordings folder contains `paper.json`, `live.json`, or both. A recording has an `account` (paper `DU…` or live `U…`), the `managedAccounts` reply (`null` if the recording has no signed-in Gateway session), and `gateway`, an object holding the stand-in's recorded replies. An optional ISO `at` sets the starting time for replaying market hours. For example, this Paper recording reproduces a refused connection:
+
+```json
+{"account":"DU0000001","managedAccounts":null,"gateway":{}}
+```
+
+For a confirmed session, `managedAccounts` contains the one expected account and `gateway` supplies its replies, such as `summary`, `positions`, `statuses` and `executions`. Use only recordings without customer data. The cards render the actual session supervisor state, including **Sign in to IB Gateway** when reproduced by the recording. The app does not sign in, open IB Gateway, request credentials or connect to Interactive Brokers.
+
+- **IBKR Paper** starts the order-refusing Paper reconciler. HALT and Resume change the Paper risk state. Flatten records the Paper mode but does not send a close.
+- **IBKR Live** starts with orders held. **Arm recorded Live** requires typing `ARM RECORDED LIVE`; it enables simulated writes only. **First-ten approvals** lists each request and its terms. Approve or decline individually; answers use the engine's single-use approval tokens. HALT blocks new writes, including Flatten. Resume requires `RESUME` and does not override a HALT file.
+- **Orders**, **Fills** and **Not settled** open the selected engine's journal. Orders and Fills show the latest 40 entries; Not settled shows unresolved orders and why the journal holds them. Opening a journal neither retries nor resolves an order.
+
+This window does not demonstrate a real Gateway session, paper order or live order. The CLI's separate [Paper](ibkr-paper-engine.md) and [Live](ibkr-live-engine.md) launchers still work as before.

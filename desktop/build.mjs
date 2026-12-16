@@ -11,7 +11,7 @@ const shared = { bundle: true, platform: "node", target: "node22", external: ["e
 // Builds the panel page, as Packdeck's buildUi does: its TSX with esbuild into <name>.js, and
 // src/ui/styles/globals.css with the Tailwind CLI into ui.css, beside the Geist files that stylesheet
 // loads from ./fonts.
-async function buildUi(entry, outdir) {
+async function buildUi(entries, outdir) {
   await build({
     bundle: true,
     platform: "browser",
@@ -21,8 +21,8 @@ async function buildUi(entry, outdir) {
     minify: true,
     define: { "process.env.NODE_ENV": '"production"' },
     logLevel: "warning",
-    entryPoints: [entry],
-    outfile: path.join(outdir, `${path.basename(entry, path.extname(entry))}.js`),
+    entryPoints: entries,
+    outdir,
   });
   const tailwind = path.join(root, "node_modules", "@tailwindcss", "cli", "dist", "index.mjs");
   execFileSync(process.execPath, [tailwind, "--input", path.join(root, "src/ui/styles/globals.css"), "--output", path.join(outdir, "ui.css"), "--minify"], { cwd: root, stdio: ["ignore", "ignore", "inherit"] });
@@ -56,8 +56,9 @@ await build({
   banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
   // The installed engine runs outside any checkout, so the commit its orders record is stamped in here.
   define: builtFrom ? { AGENT_TRADER_BUILT_FROM: JSON.stringify(builtFrom) } : {},
-  entryPoints: [path.join(root, "src/engine-worker.ts")],
-  outfile: path.join(dist, "engine-worker.mjs"),
+  entryPoints: [path.join(root, "src/engine-worker.ts"), path.join(root, "src/ibkr-worker.ts")],
+  outdir: dist,
+  outExtension: { ".js": ".mjs" },
 });
 await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/search-worker.ts")], outfile: path.join(dist, "search-worker.mjs") });
 // Electron loads a sandboxed preload only as CommonJS.
@@ -65,6 +66,6 @@ await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/prelo
 // The installed app has no repository to read config from; main.ts copies these into its own folder on
 // first start.
 fs.mkdirSync(path.join(dist, "config"), { recursive: true });
-for (const file of ["risk.json", "risk-real.json", "planner.json", "llm.json", "schedule.json", "schedule-real.json"]) fs.copyFileSync(path.join(root, "..", "config", file), path.join(dist, "config", file));
-await buildUi(path.join(root, "src/panel/panel.tsx"), path.join(dist, "panel"));
-fs.copyFileSync(path.join(root, "src/panel/panel.html"), path.join(dist, "panel", "panel.html"));
+for (const file of ["risk.json", "risk-real.json", "risk-ibkr-real.json", "planner.json", "llm.json", "schedule.json", "schedule-real.json"]) fs.copyFileSync(path.join(root, "..", "config", file), path.join(dist, "config", file));
+await buildUi(["panel", "ibkr"].map(name => path.join(root, `src/panel/${name}.tsx`)), path.join(dist, "panel"));
+for (const name of ["panel", "ibkr"]) fs.copyFileSync(path.join(root, `src/panel/${name}.html`), path.join(dist, `panel/${name}.html`));

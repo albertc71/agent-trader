@@ -136,6 +136,7 @@ export interface IbkrLiveLoopOptions extends Pick<IbkrPaperLoopOptions, 'dataDir
   isa?: boolean;
   riskConfigPath?: string;
   signedStrategies?: TradingServiceOptions['signedStrategies'];
+  plannerConfigPath?: string;
   // The port that holds the one-live-IBKR-engine lock; only a test names another.
   machineLockPort?: number;
 }
@@ -163,7 +164,7 @@ export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
   const { risk, real } = deepFreeze(loadRealRiskConfig(options.riskConfigPath ?? IBKR_LIVE_DEFAULTS.riskConfigPath));
   const quoteMaxAgeMs = risk.quoteMaxAgeSeconds * 1000;
   const schedule = options.schedule ?? loadScheduleConfig(DEFAULT_REAL_SCHEDULE_CONFIG_PATH);
-  const plannerConfig = { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const };
+  const plannerConfig = { ...loadPlannerConfig(options.plannerConfigPath ?? DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const };
   const loop: IbkrPaperLoopOptions = {
     dataDir, gateway: armed ? options.gateway : holdWrites(options.gateway), account, clientId,
     baseCurrency: isa ? 'GBP' : 'USD', protection: 'verified', clock: options.clock, riskConfig: risk, plannerConfig, schedule,

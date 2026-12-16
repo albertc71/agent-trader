@@ -18,7 +18,7 @@ Options: `--script <json>` sets the stand-in's answers (without it, a made-up ac
 
 ## Held until armed
 
-Without `--arm-real-orders` nothing is placed, changed or cancelled: the Real guard refuses, and the gateway the engine writes through refuses every place and cancel as well. Reads go on.
+Without `--arm-real-orders` nothing is placed, changed or cancelled: the Real guard refuses, and the gateway the engine writes through refuses every place and cancel as well. Reads go on. The [IBKR desktop replay](ibkr-desktop.md) also starts Live held by default, with its own explicit simulated arming control and first-ten approvals.
 
 ## Limits
 

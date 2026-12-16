@@ -24,6 +24,8 @@ npm run desktop           # the desktop app
 
 `npm start` runs the same trading loop with a local dashboard on `127.0.0.1:3000` instead of the app. The planner and the Jev screen need their own keys or subscription sign-ins.
 
+`npm run desktop -- --ibkr` opens the separate [Interactive Brokers desktop replay](docs/ibkr-desktop.md), which runs the Paper and Live engines on recorded answers without an IBKR connection.
+
 ## Update it
 
 `git pull`, then `npm install` and `npm --prefix desktop install` again. The app does not update itself.
