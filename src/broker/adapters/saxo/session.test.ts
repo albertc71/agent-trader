@@ -1837,7 +1837,10 @@ test('Deadlines: an expiry met as another process signs in never confirms or pau
       saxo: { onRequest: req => { if (met === 'account read' && req.path === '/port/v1/accounts/me') expire(); return null; } },
       reconcile: async stillCurrent => {
         if (met === 'before publication' || met === 'journal guard') expire();
-        if (met === 'journal guard') assert.throws(() => { try { stillCurrent(); } finally { guardThrew = true; } });
+        if (met === 'journal guard') {
+          assert.throws(stillCurrent);
+          guardThrew = true;
+        }
         return true;
       },
     });
@@ -1907,6 +1910,8 @@ test('Akamai: a browser left open while another sign-in recovers from a block ex
   };
   await assert.rejects(h.session.signIn(), /signed in again during this sign-in/);
   await h.drive();
+  // The first sign-in's and the recovering one's: the older browser's code is never sent.
+  assert.equal(h.oauth.requests.filter(r => r.form.grant_type === 'authorization_code').length, 2);
   assert.equal(readSaxoSession(h.Entry, 'sim')!.codeVerifier, recovered);
   assert.equal(h.session.status(), 'active');
 });
