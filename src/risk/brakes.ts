@@ -31,7 +31,7 @@ export interface CloseRecord {
 // What the order journal knows about the stocks' recent closes and the app's opens.
 export interface TradeHistory {
   closes: CloseRecord[];
-  // Instruments of filled buys eToro reports closed whose close is not recorded yet.
+  // A recorded sale may not be the final one if the journal cannot account for all units.
   closedUntimed: InstrumentKey[];
 }
 
@@ -55,7 +55,7 @@ export function buyBrake(params: { instrument: InstrumentKey; orderTimes: readon
   const order = orderBrake(orderTimes, now);
   if (order) return order;
   if (!Array.isArray(history?.closes) || !Array.isArray(history.closedUntimed)) return 'The journal\'s closes cannot be read';
-  if (history.closedUntimed.includes(instrument)) return 'No re-entry for 4 hours after a close: eToro reports the stock\'s last position closed and its close time is not recorded yet';
+  if (history.closedUntimed.includes(instrument)) return 'No re-entry for 4 hours after a close: the journal has not confirmed the units and final close time for this stock';
   const close = history.closes.find(item => item.instrument === instrument && recent(item.at, nowMs, REENTRY_WAIT_MS));
   if (close) return `No re-entry for 4 hours after a close: the stock's position closed at ${close.at}`;
   // A close order the risk engine approved counts from its approval, before its fill is recorded.

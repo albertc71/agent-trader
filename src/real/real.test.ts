@@ -1167,9 +1167,10 @@ test('Spec loss: a close result the history supplies later clears the hold, whil
   const { dir, keep } = scratch(t);
   const at = new Date(LONDON_OPEN).toISOString();
   const gone = { cashCents: 0, heldOrders: [], positions: [] };
-  // eToro's close answer says filled with no conversion rate; later the position reads closed and
-  // eToro's history lists it with a US$1.23 loss.
-  const late = keep(openJournal(join(dir, 'late.sqlite'), () => new Date(LONDON_OPEN)));
+  // Real's own-book recovery can value a sale from its own history row even when Demo
+  // cannot use that same timestamp to establish a later exit for re-entry.
+  const book = (name: string) => keep(openJournal(join(dir, name), () => new Date(LONDON_OPEN), { recoverOwnBook: true }));
+  const late = book('late.sqlite');
   await journalOwned(late, [{ positionId: 3_384_520_391, instrument: VOD }]);
   await late.submitClose({ close: async () => ({ orderId: 13_960_001 }) }, 3_384_520_391, VOD);
   const history: ClosedPosition[] = [];
@@ -1182,7 +1183,7 @@ test('Spec loss: a close result the history supplies later clears the hold, whil
   assert.equal(late.realizedPnlCents(), -123);
 
   // The position reads closed while the app's own close still waits for its lookup.
-  const pending = keep(openJournal(join(dir, 'pending.sqlite'), () => new Date(LONDON_OPEN)));
+  const pending = book('pending.sqlite');
   await journalOwned(pending, [{ positionId: 3_384_520_392, instrument: VOD }]);
   await pending.submitClose({ close: async () => ({ orderId: 13_960_002 }) }, 3_384_520_392, VOD);
   await pending.reconcile({ lookupClose: async () => ({ state: 'pending' }), portfolio: async () => gone, closedPositions: async () => [],
@@ -1191,7 +1192,7 @@ test('Spec loss: a close result the history supplies later clears the hold, whil
   assert.equal(pending.realizedPnlCents(), null);
 
   // A close filled 4 of the 10 units, then the position reads closed with no record of the other 6.
-  const partial = keep(openJournal(join(dir, 'partial.sqlite'), () => new Date(LONDON_OPEN)));
+  const partial = book('partial.sqlite');
   await journalOwned(partial, [{ positionId: 3_384_520_393, instrument: VOD }]);
   await partial.submitClose({ close: async () => ({ orderId: 13_960_003 }) }, 3_384_520_393, VOD);
   await partial.reconcile({ lookupClose: async () => ({ state: 'filled', positionId: 3_384_520_393, remainingUnits: 6,

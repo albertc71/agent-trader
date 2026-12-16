@@ -291,7 +291,7 @@ test("Spec fills: on Real, a full close recorded before its buy's cost was reada
 // the bot sold part of a position and eToro sold the rest, without counting any units twice, and keep
 // the hold when the history cannot be matched. The bot closes 0.12 of the recorded 0.25-unit AAPL buy
 // at eToro's recorded close rate; eToro then closes the other 0.13 later, at the same rate.
-test("Spec fills: on Real, eToro's close of the rest after the bot's partial close is recorded from history only for exactly the units left; Demo keeps waiting", async t => {
+test("Spec fills: on Real and Demo, eToro's close of the rest after the bot's partial close is recorded from history only for exactly the units left", async t => {
   const dir = tempDir(t);
   const partial = structuredClone(recordedCloseLookup);
   partial.positions[0].units = 0.12;
@@ -310,13 +310,12 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
     partial.positions[0].units = units;
     await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
       { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 }, { strategyId: 'breakout-20@1' });
-    await journal.reconcile(lookups);
+    await journal.reconcile(venue().lookups);
     await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
     await journal.reconcile(lookups);
   }
 
-  // The orders list reads each folder's journal as its engine does: a Real folder lists the rest it
-  // waits for, a Demo folder does not.
+  // The orders command must show the same missing exit the engine is waiting for.
   const listed = (folder: string) => {
     const run = spawnSync(process.execPath, ['scripts/orders.ts', 'list', '--data', folder], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
@@ -367,13 +366,17 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
 
   const demo = openJournal(join(demoDir, 'orders.sqlite'));
   await splitClose(demo);
-  assert.equal(listed(demoDir), false);
-  history = [restRow];
-  await demo.reconcile(lookups);
+  // Demo's four-hour brake needs the final exit, not the partial sale. Until then the signed
+  // strategy's separate cooldown must not take the partial sale's result for the whole buy.
+  assert.equal(listed(demoDir), true);
   assert.equal(demo.realizedPnlCents(), null);
-  assert.equal(demo.fills().length, 2);
-  // Demo never reads the rest's close, so the strategy's cooldown is not told the partial sale's result for the whole buy.
   assert.deepEqual(demo.strategyBuys('breakout-20@1', 'AAPL').map(buy => [buy.mayHaveFilled, buy.pnlCents]), [[true, null]]);
+  history = [wholeRow, restRow, { ...restRow }];
+  await demo.reconcile(lookups);
+  await demo.reconcile(lookups);
+  assert.equal(listed(demoDir), false);
+  assert.deepEqual(closesOf(demo).map(fill => [fill.units, fill.executedAt]), [[0.13, restRow.closeTimestamp], [0.12, recordedHistoryTrade.closeTimestamp]]);
+  assert.deepEqual(demo.strategyBuys('breakout-20@1', 'AAPL').map(buy => [buy.closedAt, buy.pnlCents]), [[restRow.closeTimestamp, -19]]);
   demo.close();
 
   // The bot closes 0.2499995 of the 0.25 units: the 0.0000005 left are real units, not roundoff, so
