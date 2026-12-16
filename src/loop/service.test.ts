@@ -682,10 +682,15 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
   // Taken at the spawn, so the cleanup below also sees an exit that came first, such as an engine whose keyring
   // binding fails to load: a listener added after that exit never fires, and node:test then holds the whole run open.
   const exited = once(child, 'exit');
+  // 'close', not 'exit': it comes once both output pipes have ended, so the output then holds the last lines, such as
+  // the watchdog's line saying the engine exited before it was ready. It never rejects, so a passing run that does
+  // not wait for it leaves no unhandled rejection.
+  const closed = new Promise<string>(resolve => child.once('close', (code, signal) => resolve(String(code ?? signal))));
   let out = '';
   child.stdout.on('data', chunk => { out += chunk.toString(); });
   child.stderr.on('data', chunk => { out += chunk.toString(); });
 
+  let failure: { error: unknown } | null = null;
   try {
     const url = await new Promise<string>((resolve, reject) => {
       // A start takes 3 to 6 s alone on a Windows PC and over 8 s while npm test runs other files beside it,
@@ -698,11 +703,9 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
           resolve(match[0]);
         }
       });
-      // 'close', not 'exit': it comes once both output pipes have ended, so the output below holds the last lines,
-      // such as the watchdog's line saying the engine exited before it was ready.
-      child.on('close', (code, signal) => {
+      void closed.then(code => {
         clearTimeout(timer);
-        reject(new Error(`Child exited early with ${code ?? signal}`));
+        reject(new Error(`Child exited early with ${code}`));
       });
     });
 
@@ -712,11 +715,22 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
     assert.equal(state.status.running, true);
     assert.equal(state.account.equityCents, 1_000_000);
   } catch (error) {
-    // A child that stops while the state is read fails the fetch, which does not say why; its output does.
-    throw new Error(`${error instanceof Error ? error.message : String(error)}. Output: ${out}`, { cause: error });
+    failure = { error };
   } finally {
     child.kill('SIGTERM');
     await exited;
+    if (failure) {
+      // A child that stops while the state is read fails the fetch before its last lines arrive. The wait for them
+      // is bounded: an engine that outlived its watchdog would hold the pipes open, and the run must still end.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([closed, new Promise(resolve => { timer = setTimeout(resolve, 1_000); })]);
+      clearTimeout(timer);
+    }
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  if (failure) {
+    // A refused fetch does not say why the child stopped; its output does.
+    const { error } = failure;
+    throw new Error(`${error instanceof Error ? error.message : String(error)}. Output: ${out}`, { cause: error });
   }
 });
