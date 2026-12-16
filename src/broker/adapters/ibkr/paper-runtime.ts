@@ -44,17 +44,21 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
   let publishedToken: number | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let running: Promise<void> | null = null;
-  // Once stopped, the engine's lot journal is closed: the status then answers with the last list read before the stop.
+  // Once the engine's lot journal is closed, the status answers with the list read just before it closed.
   let lastUnprotected: UnprotectedLot[] = [];
-  const unprotectedNow = (): UnprotectedLot[] => stopped ? lastUnprotected : (lastUnprotected = engine.unprotected());
-  // Each lot is logged once when it is first seen unprotected, and again only if its record was cleared and made anew.
+  let journalClosed = false;
+  const unprotectedNow = (): UnprotectedLot[] => journalClosed ? lastUnprotected : (lastUnprotected = engine.unprotected());
+  // Each lot is logged once when it is first seen unprotected, and again when its record names a further missing leg
+  // or was cleared and made anew.
   const logged = new Set<string>();
+  const logKey = (lot: UnprotectedLot) => `${lot.lotId} ${lot.missing.join(' ')}`;
   function logUnprotected(): void {
     const found = unprotectedNow();
-    for (const lotId of [...logged]) if (!found.some(lot => lot.lotId === lotId)) logged.delete(lotId);
-    for (const lot of found.filter(item => !logged.has(item.lotId))) {
-      log(`IBKR position ${lot.positionId} has no working stop or target: ${lot.reason}`);
-      logged.add(lot.lotId);
+    const keys = new Set(found.map(logKey));
+    for (const key of [...logged]) if (!keys.has(key)) logged.delete(key);
+    for (const lot of found.filter(item => !logged.has(logKey(item)))) {
+      log(`IBKR position ${lot.positionId} has no working ${lot.missing.join(' or ')}: ${lot.reason}`);
+      logged.add(logKey(lot));
     }
   }
 
@@ -109,8 +113,13 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
       timer = null;
       await running?.catch(() => {});
       await reconfirming?.catch(() => {});
-      // Closing the engine also stops its supervisor, which would otherwise keep calling a stopped runtime.
-      await engine.close();
+      try {
+        unprotectedNow();
+      } finally {
+        journalClosed = true;
+        // Closing the engine also stops its supervisor, which would otherwise keep calling a stopped runtime.
+        await engine.close();
+      }
     },
   });
 }

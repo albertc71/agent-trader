@@ -41,7 +41,7 @@ test('Approved offline paper plan: the reconcile loop reads nothing until the pa
   // The lot was bought with no stop or target saved for it, so the status lists it as unprotected.
   const { unprotected: [lot, ...others], ...rest } = runtime.status();
   assert.deepEqual({ ...rest, lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 100_000, heldOrders: 0, unresolvedIntents: 0, positions: 1, trustedExecutionsAdded: 1, error: null, gateway: null, notice: null, orderFlow: { orders: 0, fills: 0, buysPaused: false } });
-  assert.deepEqual([{ ...lot, since: null }, others], [{ lotId: 'lot-100', positionId: 100, contractId: 265598, since: null, reason: 'IBKR shows no working stop or target for it' }, []]);
+  assert.deepEqual([{ ...lot, since: null }, others], [{ lotId: 'lot-100', positionId: 100, contractId: 265598, missing: ['stop', 'target'], since: null, reason: 'IBKR shows no working stop or target for it' }, []]);
   assert.ok(Number.isFinite(Date.parse(lot.since)));
   disconnect();
   // Before any further tick, the old connection's figures are no longer served as current.

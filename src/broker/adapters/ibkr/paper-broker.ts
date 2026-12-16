@@ -10,7 +10,7 @@ import { projectRecordedLots } from './execution-reconciliation.ts';
 import type { RecordedExecution } from './execution-reconciliation.ts';
 import { bindOwnOrders, checkAgainstTrusted, prepareBindings, isoExecutionTime, ownIntent, reconcileOwn, statusOf, TERMINAL, validatedExecutions } from './own-orders.ts';
 import type { LotLedger } from './own-orders.ts';
-import type { OwnIntent, UnprotectedLot } from './recorded-stores.ts';
+import type { OwnIntent, ProtectiveLeg, UnprotectedLot } from './recorded-stores.ts';
 import type { PaperSession } from './paper-session.ts';
 
 export interface PaperBrokerOptions {
@@ -81,6 +81,10 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   if (verified && !isGatewayStandIn(gateway)) throw new Error('IBKR protection is not verified on a real connection; only a stand-in gateway may be given it');
   const editingLots = new Set<string>();
   const closingLots = new Set<string>();
+  // Moves when a close of the lot starts and when it ends. A reading leaves alone the record of a lot whose count moved
+  // after it began reading order statuses, since those statuses may be from before that close's cancels.
+  const closeCounts = new Map<string, number>();
+  const countClose = (lotId: string) => { closeCounts.set(lotId, (closeCounts.get(lotId) ?? 0) + 1); };
   const clock = options.clock ?? systemClock;
 
   // One request, one connection: reads answer only while the epoch the request began in still stands, so a
@@ -263,11 +267,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   // Kept with no connection check, because it matters most just after the connection was lost. The close's own error
   // still reaches its caller unchanged, since the journal decides from it whether the close was sent; if this record
   // cannot be written, the next confirmed reading records the lot instead.
-  function noteUnprotected(opened: OwnIntent, error: unknown) {
+  function noteUnprotected(opened: OwnIntent, cancelled: ProtectiveLeg[], missing: ProtectiveLeg[], error: unknown) {
     const why = error instanceof Error ? error.message : 'an unreadable failure';
     const sale = error instanceof BrokerUnconfirmedError ? 'its sale may not have reached IBKR' : 'sent no sale';
     try {
-      ledger.markUnprotected({ lotId: opened.lotId, positionId: opened.orderId, contractId: opened.contractId, since: new Date(clock.now()).toISOString(), reason: `A close cancelled the stop or target and ${sale}: ${why}` });
+      ledger.markUnprotected({ lotId: opened.lotId, positionId: opened.orderId, contractId: opened.contractId, missing, since: new Date(clock.now()).toISOString(), reason: `A close cancelled its ${cancelled.join(' and ')}, then ${sale}: ${why}` });
     } catch {}
   }
 
@@ -279,10 +283,16 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const opened = ownIntent(ledger, clientId, positionId);
     if (!opened || opened.role !== 'open' || opened.contractId !== conId || opened.account !== session.account) throw new NotSentError('The journal owns no such lot');
     if (editingLots.has(opened.lotId)) throw new NotSentError('A stop edit of this lot is already in progress');
+    // Only the first close holds the lot, so a second one cannot end the first one's hold on it.
+    if (closingLots.has(opened.lotId)) throw new NotSentError('A close of this lot is already in progress');
     closingLots.add(opened.lotId);
-    // True once a cancel of the stop or target may have reached Gateway: from then on a close that ends without handing
-    // its sale to Gateway may have left the lot unprotected, so it records the lot before its error goes on.
-    let cancelled = false;
+    countClose(opened.lotId);
+    // Each leg a cancel of this close may have reached Gateway for, and each leg not working before the close began.
+    // Once a cancel may have gone, a close that ends without handing its sale to Gateway may have left the lot
+    // unprotected, so it records the lot before its error goes on.
+    const cancelled: ProtectiveLeg[] = [];
+    let endedBefore: ProtectiveLeg[] = [];
+    const legOf = (intent: OwnIntent): ProtectiveLeg => intent.role === 'stop' ? 'stop' : 'target';
     try {
       let statuses = await allStatuses(r);
       const first = await lotsNow(r, statuses);
@@ -306,6 +316,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         const parentNow = statusOf(ledger, statuses, opened);
         if (!parentNow || !TERMINAL.includes(parentNow.status)) throw new Error('IBKR has not confirmed that the buy ended');
         const live = guards.flatMap(guard => { const status = statusOf(ledger, statuses, guard); if (!status) throw new Error('IBKR protective order is not corroborated'); return TERMINAL.includes(status.status) ? [] : [{ guard, status }]; });
+        endedBefore = guards.filter(guard => !live.some(item => item.guard === guard)).map(legOf);
         // What Gateway reports as filled has to be in the trusted executions, for the parent and each child, before
         // the first cancel and again before the sale: a fill already reported must not be hidden by a cancel.
         const verifyFills = async (rows: IbOrderStatus[]) => {
@@ -336,10 +347,10 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
               () => { beforeWrite?.(); r.check(); },
             );
           } catch (error) {
-            if (passed && !(error instanceof NotSentError)) cancelled = true;
+            if (passed && !(error instanceof NotSentError)) cancelled.push(legOf(guard));
             throw error;
           }
-          cancelled = true;
+          cancelled.push(legOf(guard));
         }
         statuses = await allStatuses(r);
         const ended = [opened, ...guards].map(item => ({ item, status: statusOf(ledger, statuses, item) }));
@@ -349,6 +360,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         await verifyFills(statuses);
         const after = await lotsNow(r, statuses);
         const lot = after.lots.find(item => item.lotId === opened.lotId);
+        // A stop or target that filled what was left while the close ran sold the lot: it has nothing left to protect.
+        if (lot && lot.remaining < 1) { cancelled.length = 0; r.ledger.clearUnprotected(opened.lotId); }
         if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
         sale = { clientId, orderId, role: 'sale', lotId: opened.lotId, account: session.account, contractId: conId, side: 'SLD', units: lot.remaining };
         r.ledger.markSale(opened.lotId, sale);
@@ -375,10 +388,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       }
       return { orderId };
     } catch (error) {
-      if (cancelled) noteUnprotected(opened, error);
+      if (cancelled.length > 0) noteUnprotected(opened, cancelled, (['stop', 'target'] as const).filter(leg => cancelled.includes(leg) || endedBefore.includes(leg)), error);
       throw error;
     } finally {
       closingLots.delete(opened.lotId);
+      countClose(opened.lotId);
     }
   }
 
@@ -658,12 +672,13 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   // or has filled; any other is recorded as unprotected, and a lot that is sold, being sold or protected loses its record.
   // A filled stop or target counts as a sale: the other leg's cancel can be read before the fill's execution is trusted,
   // and that lot is leaving, not exposed. A lot that a close of this broker is working on is left to that close, which
-  // records it if it stops after a cancel. A lot this reading does not list keeps its record, since nothing shows it safe.
-  function keepProtectionRecord(r: Request, statuses: IbOrderStatus[], lots: ReturnType<typeof projectRecordedLots>) {
+  // records it if it stops after a cancel; so is a lot a close began or finished on since these statuses were read.
+  // A lot this reading does not list keeps its record, since nothing shows it safe.
+  function keepProtectionRecord(r: Request, statuses: IbOrderStatus[], lots: ReturnType<typeof projectRecordedLots>, countsBefore: Map<string, number>) {
     const kept = new Set(ledger.unprotected().map(item => item.lotId));
     const intents = ledger.intents();
     for (const lot of lots) {
-      if (closingLots.has(lot.lotId)) continue;
+      if (closingLots.has(lot.lotId) || closeCounts.get(lot.lotId) !== countsBefore.get(lot.lotId)) continue;
       const ofLot = intents.filter(item => item.lotId === lot.lotId);
       const opening = ofLot.find(item => item.role === 'open');
       const workingOne = (role: OwnIntent['role']) => { const found = ofLot.filter(item => item.role === role); return found.length === 1 && working(statusOf(ledger, statuses, found[0])); };
@@ -671,8 +686,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       const leaving = ofLot.some(item => { const status = statusOf(ledger, statuses, item); return item.role !== 'open' && (status?.status === 'Filled' || (item.role === 'sale' && working(status))); });
       if (lot.remaining < 1 || leaving || missing.length === 0) {
         if (kept.has(lot.lotId)) r.ledger.clearUnprotected(lot.lotId);
-      } else if (!kept.has(lot.lotId) && opening) {
-        r.ledger.markUnprotected({ lotId: lot.lotId, positionId: opening.orderId, contractId: lot.contractId, since: new Date(clock.now()).toISOString(), reason: `IBKR shows no working ${missing.join(' or ')} for it` });
+      } else if (opening) {
+        r.ledger.markUnprotected({ lotId: lot.lotId, positionId: opening.orderId, contractId: lot.contractId, missing: [...missing], since: new Date(clock.now()).toISOString(), reason: `IBKR shows no working ${missing.join(' or ')} for it` });
       }
     }
   }
@@ -686,6 +701,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     if (!Number.isFinite(dollars) || dollars < 0) throw new Error('IBKR cash is not readable');
     const net = rows.filter(row => row.tag === 'NetLiquidation' && row.currency === 'USD');
     const equity = net.length === 1 && net[0].value.trim() !== '' ? Number(net[0].value) : NaN;
+    const countsBefore = new Map(closeCounts);
     const statuses = await allStatuses(r);
     const { lots } = await lotsNow(r, statuses);
     const venuePositions = (await r.g.positions()).filter(item => item.account === session.account && item.pos !== 0);
@@ -709,7 +725,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         takeProfitRate: targetStatus && !TERMINAL.includes(targetStatus.status) ? (targetStatus.lmtPrice ?? null) : null,
       };
     });
-    keepProtectionRecord(r, statuses, lots);
+    keepProtectionRecord(r, statuses, lots, countsBefore);
     r.check();
     return { cashCents: Math.max(0, Math.floor(dollars * 100) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed), equityDollars: Number.isFinite(equity) ? equity : null };
   }

@@ -20,12 +20,16 @@ export interface OwnIntent {
   limitCents?: number;
 }
 
+export type ProtectiveLeg = 'stop' | 'target';
+
 // A lot of this engine with units left that has no working stop or target at IBKR, or whose close cancelled them and
-// sent no sale. since and reason are from when it was first recorded; positionId is the opening order's number.
+// sent no sale. missing names each leg that is not working, stop first. since is from when the lot was first recorded,
+// and reason from the record that last named a further missing leg; positionId is the opening order's number.
 export interface UnprotectedLot {
   lotId: string;
   positionId: number;
   contractId: number;
+  missing: ProtectiveLeg[];
   since: string;
   reason: string;
 }
@@ -133,9 +137,19 @@ export function openRecordedJournal(path: string) {
       return fresh.length;
     }),
     trustedExecutions: allTrusted,
-    // The lots kept as unprotected, oldest first. A lot already kept keeps its first time and reason.
+    // The lots kept as unprotected, oldest first.
     unprotected: () => (db.prepare('SELECT lot AS json FROM recorded_unprotected ORDER BY rowid').all() as { json: string }[]).map(row => parse<UnprotectedLot>(row)),
-    markUnprotected: (lot: UnprotectedLot) => { db.prepare('INSERT INTO recorded_unprotected (lot_id, lot) VALUES (?, ?) ON CONFLICT(lot_id) DO NOTHING').run(lot.lotId, JSON.stringify(lot)); },
+    // A lot already kept keeps its first time. Its record changes only when the new one names a leg it did not: a
+    // reading that finds the same legs missing keeps the reason a failed close gave, while a stop lost after the target
+    // widens the record to both legs with the reason that lost it.
+    markUnprotected: (lot: UnprotectedLot) => {
+      const row = db.prepare('SELECT lot AS json FROM recorded_unprotected WHERE lot_id = ?').get(lot.lotId) as { json: string } | undefined;
+      if (!row) { db.prepare('INSERT INTO recorded_unprotected (lot_id, lot) VALUES (?, ?)').run(lot.lotId, JSON.stringify(lot)); return; }
+      const kept = parse<UnprotectedLot>(row);
+      if (lot.missing.every(leg => kept.missing.includes(leg))) return;
+      const missing = (['stop', 'target'] as const).filter(leg => kept.missing.includes(leg) || lot.missing.includes(leg));
+      db.prepare('UPDATE recorded_unprotected SET lot = ? WHERE lot_id = ?').run(JSON.stringify({ ...lot, missing, since: kept.since }), lot.lotId);
+    },
     clearUnprotected: (lotId: string) => { db.prepare('DELETE FROM recorded_unprotected WHERE lot_id = ?').run(lotId); },
     // The order-to-fill hold for when its own file cannot be written.
     flowHold: (account: string, clientId: number) => ({

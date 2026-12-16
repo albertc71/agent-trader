@@ -201,16 +201,19 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
 
     const ledger = creditFills(asLotLedger(lots), orderFlow, clientId);
     // Each lot newly recorded as unprotected is logged once as a loop error, which the activity view and status line
-    // show; a lot whose record is cleared and later made again is logged again. A restart logs the lots still recorded.
+    // show; a lot whose record names a further missing leg, or is cleared and later made again, is logged again. A
+    // restart logs the lots still recorded.
     const alerted = new Set<string>();
+    const alertKey = (lot: UnprotectedLot) => `${lot.lotId} ${lot.missing.join(' ')}`;
     const alertUnprotected = (found: UnprotectedLot[]) => {
-      for (const lotId of [...alerted]) if (!found.some(lot => lot.lotId === lotId)) alerted.delete(lotId);
+      const keys = new Set(found.map(alertKey));
+      for (const key of [...alerted]) if (!keys.has(key)) alerted.delete(key);
       for (const lot of found) {
-        if (alerted.has(lot.lotId)) continue;
+        if (alerted.has(alertKey(lot))) continue;
         const symbol = journal.savedSymbol(lot.positionId, ibkrKey(lot.contractId));
         loopStore.logEvent(now().toISOString(), 'error', typeof symbol === 'string' ? symbol : null,
-          `IBKR position ${lot.positionId} has no working stop or target`, `${lot.reason} (since ${lot.since})`);
-        alerted.add(lot.lotId);
+          `IBKR position ${lot.positionId} has no working ${lot.missing.join(' or ')}`, `${lot.reason} (since ${lot.since})`);
+        alerted.add(alertKey(lot));
       }
     };
     const broker = createIbkrLoopBroker({

@@ -34,9 +34,11 @@ A close cancels the lot's target, then its stop, and only then sends the sale, s
 
 Instead, the lot is recorded as unprotected:
 
-- A close that may have sent a cancel and then ends without handing its sale to IBKR records the lot at once, before the connection is back.
-- Every confirmed reading records any lot with shares left whose stop or target IBKR does not show working, unless a sale of it works or has filled, and drops the record once the lot has both orders working, is being sold or is sold.
-- The record survives a restart. The engine status lists each such lot in its `unprotected` field (position, contract, since when and why), read from the lot record so it shows while the connection is down, and the log gets one line per lot. The trading loop adds one error for each lot to its activity, which the desktop's status line shows as the last loop error.
+- A close that may have sent a cancel and then ends without handing its sale to IBKR records the lot at once, before the connection is back, naming each order it cancelled. A close whose stop or target sold what was left while it ran records nothing, and drops any record the lot had.
+- Every confirmed reading records any lot with shares left whose stop or target IBKR does not show working, unless a sale of it works or has filled, and drops the record once the lot has both orders working, is being sold or is sold. A reading leaves alone a lot that a close is working on, or that a close began or finished on since the reading read IBKR's orders.
+- Only one close of a lot runs at a time: a second close while the first is under way is refused.
+- The record names what is missing: the stop, the target or both. It keeps the time the lot was first recorded, and its reason changes only when a further order is found missing, so a target lost first and the stop later make the record name both.
+- The record survives a restart. The engine status lists each such lot in its `unprotected` field (position, contract, what is missing, since when and why), read from the lot record so it shows while the connection is down, and the log gets one line per lot. The trading loop adds one error for each lot to its activity, which the desktop's status line shows as the last loop error. A lot whose record later names a further missing order is logged and added again.
 
 A later close that sends the lot's sale clears the record once a reading shows the sale working; a stop set by hand at IBKR is not the program's own order and does not clear it. The desktop screen for this engine is a later part; today the status and the loop's activity carry the alert.
 
