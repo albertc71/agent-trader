@@ -7,6 +7,7 @@ import { parseRiskConfig } from '../risk/config.ts';
 import type { RiskConfig } from '../risk/config.ts';
 
 export const DEFAULT_REAL_CONFIG_PATH = fileURLToPath(new URL('../../config/risk-real.json', import.meta.url));
+export const DEFAULT_SAXO_LIVE_CONFIG_PATH = fileURLToPath(new URL('../../config/risk-saxo-live.json', import.meta.url));
 
 export interface RealLimits {
   // The most one buy may cost in US cents, London stamp duty included.

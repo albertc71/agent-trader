@@ -7,7 +7,7 @@
 - **Data folder**: `data-saxo-live` (`risk.sqlite`, `market.sqlite`, `orders.sqlite`, `jev.sqlite`, `planner.sqlite`, `loop.sqlite`, `real.sqlite`).
 - **Store stamps**: `saxo-live` (live/stand-in runs) and `saxo-live-recorded` (recorded fixture runs). `claimStores`, `claimOpenStore`, `assertLegacyStore`, and `readOps` isolate these stores from Demo, Real (`real`/`real-recorded`), IBKR, and Saxo Sim (`saxo-sim`).
 - **Ports**: dashboard on `127.0.0.1:3005`, exclusive computer lock on `127.0.0.1:47303` (`SAXO_LIVE_LOCK_PORT`, separate from eToro Real's `47301`).
-- **Real caps & schedule**: uses `config/risk-real.json` (US$50/order, US$250 open across own journaled positions, 3 positions, US$25 daily loss pause, 10% own-book drawdown halt, first 10 orders approved on the dashboard within 10 minutes, 5 consecutive rejections halt) and `config/schedule-real.json`, never waived by another broker's orders.
+- **Real caps & schedule**: uses its own `config/risk-saxo-live.json` (US$50/order, US$250 open across own journaled positions, 3 positions, US$25 daily loss pause, 10% own-book drawdown halt, first 10 orders approved on the dashboard within 10 minutes, 5 consecutive rejections halt, checked by `loadRealRiskConfig` so looser values are refused) and its own `config/schedule-saxo-live.json`, separate from `config/risk-real.json` and `config/schedule-real.json`, and never waived by another broker's orders.
 - **Arming hold**: all order writes (`POST`/`PATCH`/`DELETE` in transport and `createRealGuard`) remain held unless started armed with `--arm-real-orders`.
 - **Own book**: values, caps, and closes only positions opened by this engine's own order journal (`recoverOwnBook: true`). Pre-existing or manual holdings on the account are untouched.
 

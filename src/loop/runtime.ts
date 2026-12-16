@@ -57,7 +57,7 @@ import { loadRiskConfig } from '../risk/config.ts';
 import { openRiskStore } from '../risk/store.ts';
 import { checkRealKeys, createVault, readAnthropicKey, readFinnhubKey, readTypesafeKey } from '../secrets.ts';
 import { loadLlmConfig } from '../llm/config.ts';
-import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
+import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
 import { credentialKeyReader } from '../llm/keys.ts';
 
 export { acquireEngineLock, acquireMachineLock, EngineLockedError } from './engine-lock.ts';
@@ -68,7 +68,7 @@ export interface RuntimeOptions {
   riskConfigPath: string;
   plannerConfigPath: string;
   llmConfigPath: string;
-  // When buys are decided: config/schedule.json for Demo and config/schedule-real.json for Real when not given.
+  // When buys are decided: config/schedule.json for Demo, config/schedule-real.json for eToro Real, and config/schedule-saxo-live.json for Saxo Live.
   scheduleConfigPath?: string;
   // The operator-signed registry and the promotion ladder the loop reads for approved strategies; the
   // lab's own defaults, relative to the folder the engine is started from, when not given.
@@ -191,7 +191,7 @@ export async function createRuntime(options: RuntimeOptions) {
     // A refused config/llm.json stops the start rather than planning on routes nobody checked.
     const llmConfig = plannerConfig.mode === 'providers' ? loadLlmConfig(llmConfigPath) : undefined;
     // A refused schedule file stops the start too: a schedule the check refuses is never run.
-    const schedule = loadScheduleConfig(scheduleConfigPath ?? (environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH));
+    const schedule = loadScheduleConfig(scheduleConfigPath ?? (isSaxoLive ? DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH : environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH));
 
     const saxoAccountMode: SaxoAccountMode = saxo?.accountMode ?? SAXO_LIVE_DEFAULTS.accountMode;
     let broker: BrokerAdapter;

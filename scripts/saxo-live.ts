@@ -1,6 +1,6 @@
 // Runs the isolated Saxo UK Live engine against local stand-ins (--stand-in) with its own data
 // folder (data-saxo-live), dashboard port (3005), machine lock port (47303), store owner stamp
-// (saxo-live), and config/risk-real.json caps. Sends no order unless --arm-real-orders is given,
+// (saxo-live), and config/risk-saxo-live.json caps. Sends no order unless --arm-real-orders is given,
 // and never contacts a live Saxo server.
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,8 +13,8 @@ import { createDashboardServer } from '../src/loop/dashboard.ts';
 import { createRuntime, EngineLockedError, SAXO_LIVE_LOCK_PORT } from '../src/loop/runtime.ts';
 import { DEFAULT_LLM_CONFIG_PATH } from '../src/llm/config.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH } from '../src/planner/config.ts';
-import { DEFAULT_REAL_CONFIG_PATH } from '../src/real/config.ts';
-import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
+import { DEFAULT_SAXO_LIVE_CONFIG_PATH } from '../src/real/config.ts';
+import { DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
 import { EnvironmentMismatchError } from '../src/environment.ts';
 import { Entry } from '../src/keyring.ts';
 import { storeSaxoAppKey } from '../src/secrets.ts';
@@ -94,10 +94,10 @@ const runtime = await createRuntime({
   environment: 'real',
   broker: 'saxo',
   dataDir,
-  riskConfigPath: values['risk-config'] ?? DEFAULT_REAL_CONFIG_PATH,
+  riskConfigPath: values['risk-config'] ?? DEFAULT_SAXO_LIVE_CONFIG_PATH,
   plannerConfigPath: values['planner-config'] ?? DEFAULT_PLANNER_CONFIG_PATH,
   llmConfigPath: DEFAULT_LLM_CONFIG_PATH,
-  scheduleConfigPath: values['schedule-config'] ?? DEFAULT_REAL_SCHEDULE_CONFIG_PATH,
+  scheduleConfigPath: values['schedule-config'] ?? DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH,
   armRealOrders: values['arm-real-orders'],
   machineLockPort: lockPort,
   saxo: {

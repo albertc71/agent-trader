@@ -15,10 +15,10 @@ import { assertFixturesDataDir, createRuntime, EngineLockedError, launchLockPort
 import { DEFAULT_LLM_CONFIG_PATH } from '../src/llm/config.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH } from '../src/planner/config.ts';
 import { DEFAULT_CONFIG_PATH } from '../src/risk/config.ts';
-import { DEFAULT_REAL_CONFIG_PATH } from '../src/real/config.ts';
+import { DEFAULT_REAL_CONFIG_PATH, DEFAULT_SAXO_LIVE_CONFIG_PATH } from '../src/real/config.ts';
 import { ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, parseEnvironment } from '../src/environment.ts';
 import { SAXO_ACCOUNT_MODES, SAXO_LIVE_DEFAULTS, type SaxoAccountMode } from '../src/broker/adapters/saxo/venue.ts';
-import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
+import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
 import { beatEvery, type EngineMessage } from '../src/watchdog/messages.ts';
 
 const tell = (message: EngineMessage) => { if (process.connected) process.send!(message); };
@@ -93,10 +93,10 @@ const runtime = await createRuntime({
   broker: brokerKind,
   ...(brokerKind === 'saxo' ? { saxo: { accountMode, accountKey: values['account-key'] } } : {}),
   dataDir,
-  riskConfigPath: values['risk-config'] ?? (environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : DEFAULT_CONFIG_PATH),
+  riskConfigPath: values['risk-config'] ?? (brokerKind === 'saxo' ? DEFAULT_SAXO_LIVE_CONFIG_PATH : environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : DEFAULT_CONFIG_PATH),
   plannerConfigPath: values['planner-config'],
   llmConfigPath: DEFAULT_LLM_CONFIG_PATH,
-  scheduleConfigPath: values['schedule-config'] ?? (environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH),
+  scheduleConfigPath: values['schedule-config'] ?? (brokerKind === 'saxo' ? DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH : environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH),
   maxOrderCents: values['max-order-cents'] !== undefined ? Number(values['max-order-cents']) : null,
   fixturesPath: values.fixtures,
   armRealOrders: values['arm-real-orders'],

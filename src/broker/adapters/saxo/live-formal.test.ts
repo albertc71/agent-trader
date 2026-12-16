@@ -11,7 +11,7 @@ import { openMarketStore } from '../../../market/store.ts';
 import { openJournal } from '../../../orders/journal.ts';
 import { hasClaudePlannerRoute, isCodexPlanner, runSessionPlan } from '../../../planner/agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig, type PlannerConfig } from '../../../planner/config.ts';
-import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from '../../../real/config.ts';
+import { DEFAULT_SAXO_LIVE_CONFIG_PATH, loadRealRiskConfig } from '../../../real/config.ts';
 import { createRealGuard, judgeCosts } from '../../../real/guard.ts';
 import { openRealStore } from '../../../real/store.ts';
 import { assertNoSaxoDataForModel } from '../../model-fence.ts';
@@ -165,7 +165,7 @@ test('Formal verification (property, seed 202612161, 300 cases): ISA cash-only i
 
 test('Formal verification (property, seed 202612162, 250 cases): Real caps, arming hold, approval expiry, native cash cap, missing cash, and 5-rejection halt enforce exact ceilings', async t => {
   const rand = prng(202612162);
-  const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  const { real } = loadRealRiskConfig(DEFAULT_SAXO_LIVE_CONFIG_PATH);
   const baseDir = mkdtempSync(join(tmpdir(), 'saxo-formal-caps-'));
   t.after(() => rmSync(baseDir, { recursive: true, force: true }));
 
@@ -283,7 +283,7 @@ test('Formal verification (property, seed 202612162, 250 cases): Real caps, armi
 
 test('Formal verification (property, seed 202612163, 500 cases): judgeCosts converts charges to USD, enforces 0.5% spread & 1% total cost, and fails closed on missing charges or rates', () => {
   const rand = prng(202612163);
-  const { real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+  const { real } = loadRealRiskConfig(DEFAULT_SAXO_LIVE_CONFIG_PATH);
 
   let okCount = 0;
   let rejCount = 0;

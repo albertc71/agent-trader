@@ -24,8 +24,8 @@ export const SAXO_LIVE_DEFAULTS = Object.freeze({
   lockPort: 47303,
   owner: 'saxo-live' as const,
   recordedOwner: 'saxo-live-recorded' as const,
-  riskConfig: 'config/risk-real.json',
-  scheduleConfig: 'config/schedule-real.json',
+  riskConfig: 'config/risk-saxo-live.json',
+  scheduleConfig: 'config/schedule-saxo-live.json',
   accountMode: 'isa' as SaxoAccountMode,
 });
 

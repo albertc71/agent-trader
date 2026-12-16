@@ -27,11 +27,11 @@ import { hasClaudePlannerRoute, isCodexPlanner, runSessionPlan } from '../../../
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../../../planner/config.ts';
 import { emptyUsage, PLAN_VERSION, type SessionPlan } from '../../../planner/schema.ts';
 import { openPlannerStore } from '../../../planner/store.ts';
-import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from '../../../real/config.ts';
+import { DEFAULT_SAXO_LIVE_CONFIG_PATH, loadRealRiskConfig } from '../../../real/config.ts';
 import { createRealGuard, judgeCosts } from '../../../real/guard.ts';
 import { openRealStore } from '../../../real/store.ts';
 import { openRiskStore } from '../../../risk/store.ts';
-import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, loadScheduleConfig, type DecisionSchedule } from '../../../schedule/config.ts';
+import { DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH, loadScheduleConfig, type DecisionSchedule } from '../../../schedule/config.ts';
 import { storeSaxoAppKey } from '../../../secrets.ts';
 import type { Entry } from '../../../keyring.ts';
 import { NotSentError } from '../../errors.ts';
@@ -157,8 +157,8 @@ function openSaxoLiveHarness(options: {
   const owner = 'saxo-live' as const;
   const accountMode = options.accountMode ?? 'isa';
 
-  const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
-  const schedule = options.schedule ?? loadScheduleConfig(DEFAULT_REAL_SCHEDULE_CONFIG_PATH);
+  const { risk, real } = loadRealRiskConfig(DEFAULT_SAXO_LIVE_CONFIG_PATH);
+  const schedule = options.schedule ?? loadScheduleConfig(DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH);
   const plannerBase = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   const plannerConfig = options.plannerMode === 'claude-cli'
     ? { ...plannerBase, mode: 'claude-cli' as const }
@@ -268,8 +268,8 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
   assert.equal(SAXO_LIVE_DEFAULTS.owner, 'saxo-live');
   assert.equal(SAXO_LIVE_DEFAULTS.recordedOwner, 'saxo-live-recorded');
   assert.equal(SAXO_LIVE_DEFAULTS.accountMode, 'isa');
-  assert.equal(SAXO_LIVE_DEFAULTS.riskConfig, 'config/risk-real.json');
-  assert.equal(SAXO_LIVE_DEFAULTS.scheduleConfig, 'config/schedule-real.json');
+  assert.equal(SAXO_LIVE_DEFAULTS.riskConfig, 'config/risk-saxo-live.json');
+  assert.equal(SAXO_LIVE_DEFAULTS.scheduleConfig, 'config/schedule-saxo-live.json');
   assert.equal(SAXO_LIVE_LOCK_PORT, 47303);
   assert.notEqual(SAXO_LIVE_LOCK_PORT, REAL_LOCK_PORT);
   assert.equal(SAXO_REAL_WRITES_ENABLED, false);
@@ -317,10 +317,10 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
     environment: 'real',
     broker: 'saxo',
     dataDir: runtimeDir1,
-    riskConfigPath: DEFAULT_REAL_CONFIG_PATH,
+    riskConfigPath: DEFAULT_SAXO_LIVE_CONFIG_PATH,
     plannerConfigPath: plannerPath,
     llmConfigPath: 'config/llm.json',
-    scheduleConfigPath: DEFAULT_REAL_SCHEDULE_CONFIG_PATH,
+    scheduleConfigPath: DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH,
     machineLockPort: lockPort,
     saxo: {
       accountMode: 'isa',
@@ -337,10 +337,10 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
     environment: 'real',
     broker: 'saxo',
     dataDir: runtimeDir2,
-    riskConfigPath: DEFAULT_REAL_CONFIG_PATH,
+    riskConfigPath: DEFAULT_SAXO_LIVE_CONFIG_PATH,
     plannerConfigPath: plannerPath,
     llmConfigPath: 'config/llm.json',
-    scheduleConfigPath: DEFAULT_REAL_SCHEDULE_CONFIG_PATH,
+    scheduleConfigPath: DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH,
     machineLockPort: lockPort,
     saxo: {
       accountMode: 'isa',
@@ -389,7 +389,7 @@ test('Spec saxo-live arming & Real caps: holds all order writes unless started a
   assert.equal(standIn.state.requests.filter(r => r.path === '/trade/v2/orders' && r.method === 'POST').length, 0);
 
   // 2) Armed vs Real caps on RealGuard: $50 max order, first-10 approval, 5 rejections, and missing availableCash refusal.
-  const realLimits = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH).real;
+  const realLimits = loadRealRiskConfig(DEFAULT_SAXO_LIVE_CONFIG_PATH).real;
   const dir = mkdtempSync(join(tmpdir(), 'saxo-caps-live-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const realStore = openRealStore(join(dir, 'real.sqlite'), 'saxo-live');
@@ -605,7 +605,7 @@ test('Spec saxo-live GBP/USD FxSpot valuation: resolves .L positions & GBP cash 
 });
 
 test('Spec saxo-live costs, PreTradeDisclaimers & own-book: converts GBP/USD charges and keeps foreign positions untouched during flatten and reconcile', async t => {
-  const realLimits = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH).real;
+  const realLimits = loadRealRiskConfig(DEFAULT_SAXO_LIVE_CONFIG_PATH).real;
   assert.equal(judgeCosts({ charges: [{ kind: 'commission', amount: 0, currency: 'USD' }, { kind: 'marketSpread', amount: 0.10, currency: 'USD' }, { kind: 'sdrt', amount: 0.20, currency: 'USD' }] }, 'VOD.L', 4000, realLimits, { uk: 50, us: 0 }).ok, true);
 
   const saxoCosts = saxoCostsFor('isa');
@@ -760,7 +760,7 @@ test('Spec saxo-live CLI & recorded fixtures: rejects live start-engine and bare
   const recLock = await freePort();
   const recRt = await createRuntime({
     environment: 'real', broker: 'saxo', dataDir: recDir,
-    riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath: DEFAULT_PLANNER_CONFIG_PATH, llmConfigPath: DEFAULT_LLM_CONFIG_PATH, scheduleConfigPath: DEFAULT_REAL_SCHEDULE_CONFIG_PATH,
+    riskConfigPath: DEFAULT_SAXO_LIVE_CONFIG_PATH, plannerConfigPath: DEFAULT_PLANNER_CONFIG_PATH, llmConfigPath: DEFAULT_LLM_CONFIG_PATH, scheduleConfigPath: DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH,
     fixturesPath: fxPath, machineLockPort: recLock, saxo: { accountMode: 'isa' },
   });
   t.after(() => recRt.close());
