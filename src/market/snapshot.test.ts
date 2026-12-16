@@ -448,7 +448,8 @@ test('Spec snapshot: the 5-minute history is read further back until 20 complete
 // bars read on 5 Dec 2026 did; Wednesday 25 Nov's bar is 233.50 high, 229.92 low and 233.24 close. The
 // averages and the ATR for the Friday after were worked out from the 54 bars of 11 Sep to 25 Nov, by Wilder's
 // smoothing as TA-Lib seeds it, not by this code. The Friday 4 Dec bar and the Saturday 5 Dec bar after it
-// are made up to follow the fixture. Each bar is read at 09:00 New York on its own day.
+// are made up to follow the fixture. Each bar is read at 09:00 New York on its own day, and again at 00:05 UTC
+// the next day, after it ended, as the poller's next daily read does.
 test('Spec snapshot: a US daily bar dated Thanksgiving or a Saturday is no session, and is left out of the prior day, the averages and the ATR', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-snapshot-'));
   const store = openMarketStore(join(dir, 'market.sqlite'));
@@ -457,7 +458,10 @@ test('Spec snapshot: a US daily bar dated Thanksgiving or a Saturday is no sessi
   const near = (actual: number | null, expected: number) => assert.ok(actual !== null && Math.abs(actual - expected) < 5e-7, `${actual} is not ${expected}`);
   try {
     store.putInstrument('AAPL', ID, 'Apple', '2026-09-11T13:00:00.000Z');
-    for (const bar of [...bars.cases.AAPL.daily, friday, saturday]) store.putCandles(ID, 'OneDay', [bar], `${bar.fromDate.slice(0, 10)}T14:00:00.000Z`);
+    for (const bar of [...bars.cases.AAPL.daily, friday, saturday]) {
+      store.putCandles(ID, 'OneDay', [bar], `${bar.fromDate.slice(0, 10)}T14:00:00.000Z`);
+      store.putCandles(ID, 'OneDay', [bar], new Date(Date.parse(bar.fromDate) + DAY_MS + 5 * 60_000).toISOString());
+    }
     const at = (time: string) => buildSnapshot(store, AAPL, new Date(time));
     // Noon New York on Thursday 26 Nov, with no quote and no 5-minute bars.
     const thanksgiving = at('2026-11-26T17:00:00.000Z');
@@ -487,7 +491,8 @@ test('Spec snapshot: a US daily bar dated Thanksgiving or a Saturday is no sessi
 //
 // Formal verification (bounded check, every day of 2026 to 2028, for each exchange): the store holds a daily
 // bar for every calendar day from 1 Jan 2026, weekends and holidays included, each read before the exchange
-// opens on its own day, with its own close and range, so a bar let in or left out moves the prior day, the
+// opens on its own day and again at 00:05 UTC the next day, after it ended, as the poller's next daily read
+// does, with its own close and range, so a bar let in or left out moves the prior day, the
 // averages and the ATR. On each day the snapshot at noon (17:00 UTC for New York, 12:00 UTC for London, an
 // hour later on summer time and before a half day's 12:30 close) is compared with figures worked out here
 // from the typed holidays and weekdays: the newest 300 sessions, as docs/operator-reference.md says a snapshot reads, today's
@@ -510,11 +515,14 @@ function dailyBarsEveryDay(stock: WatchedStock, holidays: readonly string[], rea
   try {
     store.putInstrument(stock.symbol, ID, stock.symbol, '2025-12-31T14:00:00.000Z');
     const sessionsBefore: Candle[] = [];
+    let yesterday: Candle | null = null;
     for (let at = Date.parse('2026-01-01T00:00:00Z'), k = 0; at <= Date.parse('2028-12-31T00:00:00Z'); at += DAY_MS, k++) {
       const date = new Date(at).toISOString().slice(0, 10);
       const close = 100 + (k % 37) * 0.5 + (k % 11) * 0.25;
       const bar: Candle = { fromDate: `${date}T00:00:00.000Z`, open: close - 0.2, high: close + 1 + (k % 5), low: close - 1 - (k % 3), close, volume: 1000 + k };
+      if (yesterday) store.putCandles(ID, 'OneDay', [yesterday], `${date}T00:05:00.000Z`);
       store.putCandles(ID, 'OneDay', [bar], `${date}T${readAt}`);
+      yesterday = bar;
       const figures = buildSnapshot(store, stock, new Date(`${date}T${noon}`)).indicators!;
       const finished = sessionsBefore.slice(-(300 - (opens(date) ? 1 : 0)));
       const prior = finished.length > 0 ? finished[finished.length - 1] : null;
@@ -541,4 +549,106 @@ test('Formal daily bars: on every New York day of 2026 to 2028 a US snapshot lea
 test('Formal daily bars: on every London day of 2026 to 2028 a London snapshot leaves out a daily bar dated a weekend or an LSE holiday', () => {
   // 261, 261 and 260 weekdays, less 8 weekday holidays a year.
   assert.deepEqual(dailyBarsEveryDay({ symbol: 'VOD.L', market: 'UK' }, LSE_HOLIDAYS, '06:00:00.000Z', '12:00:00.000Z'), { wrong: [], days: 1096, sessions: 758 });
+});
+
+// Rule, from the defect where Monday's snapshot took Friday's daily bar, read only at noon New York, as Friday's
+// close: a snapshot's prior-day high, low and close, 20- and 50-day averages, ATR and completed days use only
+// earlier daily bars whose newest read was asked for once a whole day from the bar's actual start had passed,
+// and none at or before the newest earlier bar read only while it was forming; today's bar is the session in
+// progress whenever it was read.
+//
+// Formal verification (bounded check, 2,048 cases): at noon on Friday 4 Dec 2026, New York for AAPL and London
+// for VOD.L, each of the four sessions before it, 30 Nov to 3 Dec, is last asked for at one of four moments -
+// noon on its own day, a millisecond before a day from its start has passed, exactly then, or a millisecond
+// after - in every combination, each answer arriving 2 ms after its request. Those four bars and today's start
+// at midnight UTC or at the exchange's open, and today's bar, built from the generated 5-minute bars to noon,
+// is read at noon or not at all. The older generated bars are read after they ended. The expected figures are
+// worked out here from each case's chosen moments and the typed holidays: the sessions after the newest one
+// asked for too early, the last of them as the prior day, plain means of their last 20 and 50 closes, and
+// Wilder's ATR by the lab's own tested formula.
+test('Formal daily bars: a past day last read while forming gives no prior day, averages or ATR, and no day before it does', () => {
+  const store = openMarketStore(':memory:');
+  const mean = (values: number[]) => values.reduce((total, value) => total + value, 0) / values.length;
+  const last = (values: number[], count: number) => values.length < count ? null : mean(values.slice(-count));
+  const near = (actual: number | null, expected: number | null) => expected === null ? actual === null : actual !== null && Math.abs(actual - expected) < 1e-9;
+  const exchanges = [[AAPL, NYSE_HOLIDAYS, '17:00', '14:30'], [{ symbol: 'VOD.L', market: 'UK' }, LSE_HOLIDAYS, '12:00', '08:00']] as const;
+  const wrong: string[] = [];
+  let cases = 0;
+  try {
+    for (const [stock, holidays, noon, open] of exchanges) {
+      const closed = new Set<string>(holidays);
+      const opens = (bar: Candle) => ![0, 6].includes(new Date(bar.fromDate).getUTCDay()) && !closed.has(bar.fromDate.slice(0, 10));
+      const { daily, fiveMinute } = bars.cases[stock.symbol];
+      const recent = daily.filter(opens).slice(-4);
+      const older = daily.filter(bar => !recent.includes(bar));
+      const soFar = fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-04'));
+      const todayBar = { open: soFar[0].open, high: Math.max(...soFar.map(bar => bar.high)), low: Math.min(...soFar.map(bar => bar.low)),
+        close: soFar[soFar.length - 1].close, volume: soFar.reduce((total, bar) => total + bar.volume!, 0) };
+      const now = new Date(`2026-12-04T${noon}:00.000Z`);
+      for (const start of ['00:00', open]) {
+        const shifted = recent.map(bar => ({ ...bar, fromDate: `${bar.fromDate.slice(0, 10)}T${start}:00.000Z` }));
+        for (let combination = 0; combination < 4 ** shifted.length; combination++) {
+          const moments = shifted.map((_, i) => Math.floor(combination / 4 ** i) % 4);
+          for (const readToday of [false, true]) {
+            resetMarketStore(store);
+            store.putInstrument(stock.symbol, ID, stock.symbol, '2026-09-10T00:00:00.000Z');
+            store.putCandles(ID, 'OneDay', older, '2026-12-04T06:00:00.000Z');
+            shifted.forEach((bar, i) => {
+              const ends = Date.parse(bar.fromDate) + DAY_MS;
+              const asked = [Date.parse(`${bar.fromDate.slice(0, 10)}T${noon}:00.000Z`), ends - 1, ends, ends + 1][moments[i]];
+              store.putCandles(ID, 'OneDay', [bar], new Date(asked + 2).toISOString(), new Date(asked).toISOString());
+            });
+            if (readToday) store.putCandles(ID, 'OneDay', [{ fromDate: `2026-12-04T${start}:00.000Z`, ...todayBar }], now.toISOString());
+            const figures = buildSnapshot(store, stock, now).indicators!;
+
+            const early = moments.findLastIndex(moment => moment < 2);
+            const finished = early < 0 ? [...older.filter(opens), ...shifted] : shifted.slice(early + 1);
+            const prior = finished.length > 0 ? finished[finished.length - 1] : null;
+            const closes = finished.map(bar => bar.close);
+            const label = `${stock.symbol} ${start} moments ${moments.join('')} today ${readToday}`;
+            const actual = [figures.sessionToday, figures.price, figures.sessionHigh, figures.sessionLow, figures.priorHigh, figures.priorLow, figures.priorClose, figures.completedDays];
+            const expected = [readToday, readToday ? todayBar.close : null, readToday ? todayBar.high : null, readToday ? todayBar.low : null,
+              prior?.high ?? null, prior?.low ?? null, prior?.close ?? null, finished.length];
+            if (JSON.stringify(actual) !== JSON.stringify(expected)) wrong.push(`${label} ${JSON.stringify(actual)} expected ${JSON.stringify(expected)}`);
+            if (!near(figures.average20, last(closes, 20)) || !near(figures.average50, last(closes, 50)) || !near(figures.atr14, latestAtr(finished, 14))) {
+              wrong.push(`${label} averages ${figures.average20} and ${figures.average50}, ATR ${figures.atr14}`);
+            }
+            cases++;
+          }
+        }
+      }
+    }
+  } finally { store.close(); }
+  assert.deepEqual({ wrong: wrong.slice(0, 20), cases }, { wrong: [], cases: 2048 });
+});
+
+// The defect as it was shown: the generated AAPL bars read at 04:00 New York on Friday 4 Dec, after the
+// older days ended, and Friday's own bar read only at noon, its close then 239.40 and its high 239.66. On
+// Monday at 10:00 New York, before the next daily read, nothing is known of the prior day; a read of Friday
+// asked for at 10:05, after it ended, gives Friday's whole range, made up to follow the fixture. The
+// snapshot saved before that read still rebuilds as it was.
+test('Spec snapshot: Monday takes nothing from a Friday bar read only at noon until Friday is read again after it ended, and replay keeps the earlier answer', () => {
+  const store = openMarketStore(':memory:');
+  try {
+    const soFar = bars.cases.AAPL.fiveMinute.filter(bar => bar.fromDate.startsWith('2026-12-04'));
+    const noonRead: Candle = { fromDate: '2026-12-04T00:00:00.000Z', open: soFar[0].open, high: Math.max(...soFar.map(bar => bar.high)),
+      low: Math.min(...soFar.map(bar => bar.low)), close: soFar[soFar.length - 1].close, volume: soFar.reduce((total, bar) => total + bar.volume!, 0) };
+    store.putInstrument('AAPL', ID, 'Apple', '2026-09-11T13:00:00.000Z');
+    store.putCandles(ID, 'OneDay', bars.cases.AAPL.daily, '2026-12-04T09:00:00.000Z');
+    store.putCandles(ID, 'OneDay', [noonRead], '2026-12-04T17:00:00.000Z');
+    store.putRates([{ instrumentId: ID, ask: 240.11, bid: 240.09, lastExecution: 240.1, date: '2026-12-07T15:00:00.000Z' }], '2026-12-07T15:00:01.000Z');
+    const prior = (at: string) => {
+      const { indicators: i, buckets: b } = buildSnapshot(store, AAPL, new Date(at));
+      return [i!.priorHigh, i!.priorLow, i!.priorClose, i!.average20 !== null, i!.average50 !== null, i!.atr14 !== null, i!.completedDays, b!.priorHigh];
+    };
+    assert.deepEqual([noonRead.high, noonRead.close], [239.66, 239.4]);
+    assert.deepEqual(prior('2026-12-07T15:00:30.000Z'), [null, null, null, false, false, false, 0, 'prior-day high unknown']);
+    store.putSnapshot('AAPL', '2026-12-07T15:00:30.000Z', SNAPSHOT_RULES, () => buildSnapshot(store, AAPL, new Date('2026-12-07T15:00:30.000Z')));
+
+    store.putCandles(ID, 'OneDay', [{ ...noonRead, high: 240.15, low: 236.16, close: 239.02, volume: 52310000 }], '2026-12-07T15:05:01.000Z', '2026-12-07T15:05:00.000Z');
+    // 59 sessions from 11 Sep to 3 Dec without Thanksgiving, and Friday.
+    assert.deepEqual(prior('2026-12-07T15:10:00.000Z'), [240.15, 236.16, 239.02, true, true, true, 60, 'just below prior-day high']);
+    const [saved] = store.snapshots('AAPL');
+    assert.equal(replayOutcome(store, AAPL, saved), 'same');
+  } finally { store.close(); }
 });
