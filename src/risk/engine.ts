@@ -250,7 +250,7 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     if (plan.date !== londonDate(now) || plan.market !== marketOf(proposal.symbol)) return { block: `Plan is for ${plan.date} ${plan.market}, not the current ${londonDate(now)} ${marketOf(proposal.symbol)} session` };
     return null;
   },
-  // 4 plan rates the stock Buy or Overweight; buys only, so nothing opens a short
+  // 4 buys only; a plan-based buy also needs a positive rating
   ({ inputs, config, proposal }) => {
     if (proposal.side !== 'buy') return { block: 'Only buys are allowed; a sell would open a short' };
     if (inputs.liveBuySource?.kind === 'signed-strategy') return null;

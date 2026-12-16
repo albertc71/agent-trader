@@ -38,7 +38,7 @@ test('AGT-257 signed live order path reaches no model caller in its runtime impo
     const local = relative(root, path).replaceAll('\\', '/');
     const next = [...chain, local];
     const trace = next.join(' -> ');
-    assert.doesNotMatch(local, /^src\/(?:research\/|llm\/(?!models\.ts$)|jev\/client\.ts$|planner\/(?:agents|claude-api|.*-cli|subscription-clis)\.ts$)/, trace);
+    assert.doesNotMatch(local, /^src\/(?:research\/|llm\/(?!models\.ts$)|jev\/client\.ts$|planner\/(?:agents|claude-api|.*-cli|subscription-clis|acp-connection|cli-process)\.ts$)/, trace);
     for (const spec of imports(path)) {
       assert.notEqual(spec, null, `Unresolved runtime import in ${trace}`);
       if (spec!.startsWith('.')) {

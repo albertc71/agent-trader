@@ -1,7 +1,7 @@
 // What the trading loop reads from the signed registry and the promotion ladder: which approved
 // strategies may trade the account this engine was started with, and whether one of them signals an
 // entry for a stock now. Reading fails closed: a registry or ladder that cannot be read, or whose
-// signature or chain does not hold, lets no strategy trade, and the loop's own plan path is unaffected.
+// signature or chain does not hold, lets no strategy trade.
 
 import { existsSync } from 'node:fs';
 import { tradingHours } from '../market/calendar.ts';
@@ -82,15 +82,7 @@ function priorSession(market: Market, today: string): string | null {
   return null;
 }
 
-// The comparisons the strategy's entry rule made at the close of the stock's last finished session when
-// it holds there, else null. That session is the bar
-// the backtest decides on before buying at the next open. `bars` are the stock's daily bars oldest
-// first. A bar counts only when it is dated before today and the request that read it was sent after it
-// ended (a forming version of a past day is not a close), and the signal is worked out on the newest
-// unbroken run of exchange sessions ending at the session just before today, so a missing day is never
-// bridged. That run must be at least twice the longest period the strategy takes, a warm-up floor that
-// does not make its averages equal the backtest's, whose values depend on where its history starts. A shorter
-// run, or a last bar that is not the prior session, gives no signal.
+// A gap in exchange sessions resets the indicator history; an in-progress bar cannot supply a close.
 export function finishedStrategyBars(market: Market, bars: readonly FinishedBar[], today: string): FinishedBar[] {
   const finished = bars.filter(bar => bar.date < today && tradingHours(market, bar.date) !== null
     && Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS);
@@ -105,6 +97,7 @@ export function strategySignal(entry: ApprovedEntry, market: Market, bars: reado
   const run = finishedStrategyBars(market, bars, today);
   const kind = (entry.template as { kind: TemplateKind }).kind;
   const periods = Object.entries(entry.chosen).filter(([name]) => /(Period|lookback)$/.test(name)).map(([, value]) => value);
+  // The warm-up floor limits, but does not eliminate, sensitivity to the start of the history.
   if (run.length < 2 * Math.max(1, ...periods)) return null;
   const sig = signals(kind, entry.chosen, run);
   const last = run.length - 1;

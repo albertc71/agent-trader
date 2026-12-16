@@ -11,6 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrokerAdapter, Candle } from '../broker/adapter.ts';
 import { ETORO_VENUE, etoroKey } from '../broker/adapters/etoro/venue.ts';
+import { saxoVenue } from '../broker/adapters/saxo/venue.ts';
+import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from '../real/config.ts';
+import { openRealStore } from '../real/store.ts';
 import { NotSentError } from '../broker/errors.ts';
 import { createJevScreener } from '../jev/client.ts';
 import { openJevStore } from '../jev/store.ts';
@@ -1338,4 +1341,28 @@ test('Formal news: across every tag arrival order and pass position, a story is 
       }
     }
   }
+});
+
+
+// AGT-257 part 5: the shared Real Saxo composition must not trust the legacy caller's strategy list.
+test('Real Saxo uses the shared signed-only admission mode without calling its planner', async t => {
+  const nowMs = Date.parse('2026-12-07T16:00:00Z');
+  const dir = mkdtempSync(join(tmpdir(), 'saxo-signed-source-'));
+  const store = openRealStore(join(dir, 'real.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const standIn = aaplBroker({ nowMs, exchangeOpen: true, closeCalls: 0, refuseNextClose: false });
+  const broker: BrokerAdapter = { ...standIn, ...saxoVenue('live') };
+  const writes = t.mock.method(broker, 'open');
+  let modelCalls = 0;
+  let legacyReads = 0;
+  await withService({ nowMs: () => nowMs, broker, stocks: [], gbpUsd: () => null, extra: {
+    real: { limits: loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH).real, ordersArmed: true, store },
+    approvedStrategies: () => { legacyReads++; return { strategies: [], problem: null }; },
+    runPlanner: async () => { modelCalls++; throw new Error('Model call on Real Saxo'); },
+  } }, async ({ service, plannerStore }) => {
+    const savedPlans = t.mock.method(plannerStore, 'latestPlanEntry');
+    await service.tick();
+    assert.equal(service.getState().status.liveBuySource, 'signed-strategy');
+    assert.deepEqual([legacyReads, modelCalls, savedPlans.mock.callCount(), writes.mock.callCount()], [0, 0, 0, 0]);
+  });
 });

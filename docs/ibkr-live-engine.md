@@ -7,7 +7,7 @@ npm run ibkr:live -- --stand-in                    # runs, orders held
 npm run ibkr:live -- --stand-in --arm-real-orders  # runs armed, against the stand-in
 ```
 
-Options: `--script <json>` sets the stand-in's answers (without it, a made-up account holds 1,000 in its base currency), `--account` (default `U0000001`), `--client-id` (4), `--data` (`data-ibkr-real`), `--port` (3003), `--risk-config` (`config/risk-ibkr-real.json`), `--isa` and `--once` (one tick, print the status, exit).
+Options: `--script <json>` sets the stand-in's answers (without it, a made-up account holds 1,000 in its base currency), `--account` (default `U0000001`), `--client-id` (4), `--data` (`data-ibkr-real`), `--port` (3003), `--risk-config` (`config/risk-ibkr-real.json`), `--registry <file>`, `--ladder <file>` and `--strategy-public-key <file>` (supply together for signed buys), `--isa` and `--once` (one tick, print the status, exit).
 
 ## What keeps it apart
 

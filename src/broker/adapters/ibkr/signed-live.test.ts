@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
+import { ibkrKey } from './venue.ts';
 import { attributedStrategy } from '../../../lab/registry.ts';
 import { climb, drop, pair, writeRegistry } from '../../../lab/test-registry.ts';
-import { approveAll, fillLastBracket, permitBuy, readMarket, seedModelBuy, setup } from './live-test-engine.ts';
+import { approveAll, ATT, fillLastBracket, FORD, GM, ownLot, permitBuy, readMarket, seedModelBuy, setup } from './live-test-engine.ts';
 
 const wrongKey = pair();
 
@@ -88,4 +89,75 @@ test('AGT-257: a signed time exit can close its owned lot without a session plan
   approveAll(engine);
   await engine.service.tick();
   assert.equal(stand.standIn.placed.at(-1)?.orders[0]?.action, 'SELL');
+  const close = engine.journal.recent().find(intent => intent.kind === 'close');
+  assert.ok(close);
+  const attribution = engine.journal.attributionOf(close.id);
+  assert.equal(attribution?.strategyId, attributedStrategy(stand.entry));
+  assert.equal(attribution?.exitReason, 'time');
+});
+
+// AGT-257 part 5: a saved model decision cannot rescue a missing signed source.
+test('AGT-257 bounded: configured source, signature, arming and code signal (16 combinations)', async t => {
+  for (const configured of [false, true]) for (const valid of [false, true]) {
+    for (const armed of [false, true]) for (const signal of [false, true]) {
+      await t.test(JSON.stringify({ configured, valid, armed, signal }), async t => {
+        const stand = await setup(t, { armed });
+        const engine = await stand.start(configured ? {} : { signedStrategies: undefined });
+        await permitBuy(stand, engine);
+        if (!signal) {
+          stand.signalled.clear();
+          stand.clock.nowMs += 60_000;
+          await readMarket(stand, engine);
+        }
+        if (!valid) writeRegistry(stand.registry, [stand.entry], wrongKey.priv);
+        seedModelBuy(stand, engine);
+        const reads = [
+          t.mock.method(engine.plannerStore, 'latestPlan'),
+          t.mock.method(engine.plannerStore, 'latestPlanEntry'),
+          t.mock.method(engine.plannerStore, 'hasScheduledPlan'),
+          t.mock.method(engine.jevStore, 'latestChartScreen'),
+          t.mock.method(engine.jevStore, 'recentNewsForRiskEngine'),
+        ];
+        await engine.service.tick();
+        approveAll(engine);
+        await engine.service.tick();
+        const allowed = configured && valid && armed && signal;
+        assert.deepEqual(stand.standIn.placed.map(({ orders }) => orders[0].action), allowed ? ['BUY'] : []);
+        assert.deepEqual(reads.map(read => read.mock.callCount()), [0, 0, 0, 0, 0]);
+        assert.deepEqual(engine.journal.openExposure().map(intent => engine.journal.attributionOf(intent.id)?.strategyId),
+          allowed ? [attributedStrategy(stand.entry)] : []);
+      });
+    }
+  }
+  t.diagnostic('Exercised 16 combinations with saved Buy and passing Jev: one attributed Gateway buy, zero planner or Jev reads.');
+});
+
+
+test('AGT-257: a busy or failing signed close cannot prevent another lot’s exit', async t => {
+  const stand = await setup(t);
+  stand.entry.chosen.maxHoldBars = 1;
+  const engine = await stand.start();
+  await permitBuy(stand, engine);
+  for (const contract of [FORD, ATT, GM]) {
+    const { positionId } = await ownLot(stand, engine, 4, contract);
+    const opened = engine.journal.recent().find(intent => intent.orderId === positionId);
+    assert.ok(opened);
+    engine.journal.recordAttribution(opened.id, { strategyId: attributedStrategy(stand.entry) });
+    if (contract === FORD) {
+      await engine.journal.submitClose({ async close() { throw new Error('Gateway connection lost after dispatch'); } }, positionId, ibkrKey(contract.conId), contract.symbol);
+      assert.ok(engine.journal.unresolved().some(intent => intent.subject === `position:${positionId}`));
+    }
+  }
+  const submit = engine.journal.submitClose;
+  t.mock.method(engine.journal, 'submitClose', (...args: Parameters<typeof submit>) => {
+    if (args[3] === ATT.symbol) throw new Error('Unable to save the close intent');
+    return submit(...args);
+  });
+  stand.clock.nowMs += 86_400_000;
+  await engine.service.tick();
+  const approvalSymbols = engine.service.getState().real!.approvals.filter(item => item.state === 'waiting').map(item => item.symbol);
+  assert.deepEqual([...approvalSymbols].sort(), ['GM', 'T']);
+  approveAll(engine);
+  await engine.service.tick();
+  assert.deepEqual(stand.standIn.placed.filter(item => item.orders[0].action === 'SELL').map(item => item.contract.symbol), ['GM']);
 });

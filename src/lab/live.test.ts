@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createPrivateKey, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { entryHold, entrySignalNow, readLiveStrategies, signedEntryText, strategiesFor, TRADES_FROM } from './live.ts';
+import { entryHold, entrySignalNow, readLiveStrategies, signedEntryText, strategiesFor, strategyExitDue, TRADES_FROM } from './live.ts';
 import type { FinishedBar, StrategyBuy } from './live.ts';
 import { simulate } from './backtest.ts';
 import type { ApprovedEntry } from './registry.ts';
@@ -294,4 +294,23 @@ test('Signed rule request: each template sends its rule and the finished session
     assert.deepEqual(sent.state.last_finished_session, expected.session);
     assert.match(JSON.stringify(sent.questions.entry_match), /Do the comparisons from the last finished session show that this rule holds\?/);
   }
+});
+
+// AGT-257 part 5: signed decisions cannot take effect before the operator signs them.
+test('a future-dated registry approval cannot authorize a pilot buy', t => {
+  const paths = scratch(t);
+  const entry = { ...A, approvedAt: '2026-12-15T16:00:00Z' };
+  writeRegistry(paths.registry, [entry]);
+  climb(paths, [entry], entry.strategyId, 'pilot');
+  const read = (at: string) => readLiveStrategies(paths, () => KEYS.pub, 'real', new Date(at));
+  assert.deepEqual(read('2026-12-15T15:00:00Z').strategies, []);
+  assert.match(read('2026-12-15T15:00:00Z').problem ?? '', /future/);
+  assert.deepEqual(read('2026-12-15T16:00:00Z').strategies.map(item => item.stage), ['pilot']);
+});
+
+test('a signed pullback closes on the finished session’s exit signal, not a forming bar', () => {
+  const entry = { ...A, template: { id: 'pullback', kind: 'pullback' }, chosen: { atrPeriod: 3, trendPeriod: 3, rsiPeriod: 3, rsiBelow: 30, exitRsiAbove: 70, maxHoldBars: 20 } };
+  const bars = sessions(105);
+  assert.equal(strategyExitDue(entry, 'US', bars, '2026-12-10', '2026-12-14'), 'signal');
+  assert.equal(strategyExitDue(entry, 'US', bars.slice(0, -1), '2026-12-10', '2026-12-14'), null);
 });

@@ -1469,30 +1469,36 @@ export function createTradingService(options: TradingServiceOptions) {
         }
         const flattenState = riskEngine.flatten();
         if (flattenState.readable && flattenState.on) await flattenAll(account.positions);
-        else if (signedOnly && signedFiles && account.positions.length > 0) {
+        else if (signedOnly && signedFiles && !riskStore.lossHalted() && account.positions.length > 0) {
           // Operational closes above never need a registry. A template exit uses the original trial,
           // even after ladder demotion, and leaves the resting bracket in place if it cannot be read.
           try {
             const signed = loadRegistry(signedFiles.registry, signedFiles.publicKeyPem());
             const opening = journal.openExposure();
+            const busy = new Set(journal.unresolved().map(intent => intent.subject));
             for (const position of account.positions) {
-              const instrument = position.instrument;
-              const nativeId = broker.native(instrument);
-              const stock = stocks.find(item => item.symbol === position.symbol);
-              if (!stock || !instrument || nativeId === null) continue;
-              const intent = opening.find(item => item.positionId === position.positionId && intentInstrument(item.payload) === instrument);
-              const attributed = intent && journal.attributionOf(intent.id)?.strategyId;
-              const entry = attributed && signed.find(item => attributedStrategy(item) === attributed);
-              const openedAt = entry && journal.openedAt(position.positionId);
-              if (!entry || !openedAt) continue;
-              const daily = marketStore.candles(nativeId, 'OneDay', at, REGISTRY_DAILY_BARS).map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }));
-              const reason = strategyExitDue(entry, stock.market, daily, openedAt.slice(0, 10), at.slice(0, 10));
-              if (!reason) continue;
-              const placed = await placeClose(journal, broker, position, { instrument,
-                exchangeOpen: sessionState(marketStore, stock.market, nativeId, at) === 'open',
-                currentlyTradable: eligibilityBySymbol.get(position.symbol)?.canClose ?? false,
-              });
-              if (placed.intent) journal.recordAttribution(placed.intent.id, { strategyId: attributed, exitReason: reason, ...provenance });
+              if (busy.has(`position:${position.positionId}`)) continue;
+              try {
+                const instrument = position.instrument;
+                const nativeId = broker.native(instrument);
+                const stock = stocks.find(item => item.symbol === position.symbol);
+                if (!stock || !instrument || nativeId === null) continue;
+                const intent = opening.find(item => item.positionId === position.positionId && intentInstrument(item.payload) === instrument);
+                const attributed = intent && journal.attributionOf(intent.id)?.strategyId;
+                const entry = attributed && signed.find(item => attributedStrategy(item) === attributed);
+                const openedAt = entry && journal.openedAt(position.positionId);
+                if (!entry || !openedAt) continue;
+                const daily = marketStore.candles(nativeId, 'OneDay', at, REGISTRY_DAILY_BARS).map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }));
+                const reason = strategyExitDue(entry, stock.market, daily, openedAt.slice(0, 10), at.slice(0, 10));
+                if (!reason) continue;
+                const placed = await placeClose(journal, broker, position, { instrument,
+                  exchangeOpen: sessionState(marketStore, stock.market, nativeId, at) === 'open',
+                  currentlyTradable: eligibilityBySymbol.get(position.symbol)?.canClose ?? false,
+                });
+                if (placed.intent) journal.recordAttribution(placed.intent.id, { strategyId: attributed, exitReason: reason, ...provenance });
+              } catch (error) {
+                loopStore.logEvent(at, 'error', position.symbol, 'Signed strategy exit skipped', error instanceof Error ? error.message : 'unknown');
+              }
             }
           } catch (error) {
             loopStore.logEvent(at, 'error', null, 'A signed strategy exit could not be checked', error instanceof Error ? error.message : 'unknown');
@@ -1511,7 +1517,7 @@ export function createTradingService(options: TradingServiceOptions) {
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
         // The span is read on a fresh clock: the broker reads above can carry a check that began inside the
         // window past its end. Such a plan is caught up, if the catch-up span still holds as the planner starts.
-        if (!feedBlocked && !saxoCodeOnly) {
+        if (!signedOnly && !feedBlocked && !saxoCodeOnly) {
           // Admission reads the clock again: the tick's own moment was taken before broker and exit work.
           const admittedAt = nowDate();
           for (const due of pausedFor ? [] : scheduledPlansDue(plannerStore, plannerConfig, admittedAt, aheadFor)) {
@@ -1535,7 +1541,7 @@ export function createTradingService(options: TradingServiceOptions) {
         // a snapshot priced at the close of the finished 5-minute bar the fire falls on.
         const decided: ReturnType<typeof decideThisCheck> = feedBlocked ? new Map() : decideThisCheck(now, snapshotsBySymbol);
 
-        if (!pausedFor && !feedBlocked) await screenNewsWithJev(account, snapshotsBySymbol);
+        if (!signedOnly && !pausedFor && !feedBlocked) await screenNewsWithJev(account, snapshotsBySymbol);
 
         // Retry any blocked early exit only for the specific positionId held when news arrived, and only
         // when the exchange is open, close-eligible, and kill switch is off. One whose position is gone
@@ -1990,7 +1996,7 @@ export function createTradingService(options: TradingServiceOptions) {
       jev: {
         newsScreens: page('news', history.news),
         chartScreens,
-        escalationsToday: plannerStore.escalationsOn(today),
+        escalationsToday: signedOnly ? 0 : plannerStore.escalationsOn(today),
         maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
       },
       orders: {
