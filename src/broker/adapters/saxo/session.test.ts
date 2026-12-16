@@ -1669,3 +1669,23 @@ test('Keys: a session entry holding only part of its secrets refuses the LIVE st
     assert.throws(() => storeSaxoAppKey(h.Entry, 'live', 'shared'), /cannot be read/);
   }
 });
+
+// A refused grant is raised once, so nothing raises it again if the retried write is not held.
+test('Writers: a refused grant retried over a milder pause stored meanwhile stops the writer', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  const token = gated();
+  h.oauth.replyNext({ status: 400, body: { error: 'invalid_grant' }, gate: token.gate });
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  const reading = h.session.vault.read();
+  reading.catch(() => undefined);
+  await until(() => h.refreshRequests().length === 1);
+  beforeNextLock(h, () => {
+    const stored = readSaxoSession(h.Entry, 'sim')!;
+    writeSaxoSession(h.Entry, 'sim', { ...stored, revision: stored.revision + 1, pause: { reason: 'delayed-quotes', at: h.clock.now() } });
+  });
+  token.release();
+  await assert.rejects(reading);
+  assert.equal(h.session.pauseReason(), 'invalid-grant');
+  await assert.rejects(h.session.vault.read(), /invalid-grant/);
+});
