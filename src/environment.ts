@@ -34,8 +34,8 @@ export class EnvironmentMismatchError extends Error {}
 export class ForeignStoreOwnerError extends EnvironmentMismatchError {}
 
 // The engine a store belongs to, including isolated recorded-answer runs.
-export type StoreOwner = Environment | 'real-recorded' | 'ibkr-recorded';
-const OWNER_LABELS: Record<string, string> = { demo: 'Demo', real: 'Real', 'real-recorded': 'recorded Real', 'ibkr-recorded': 'recorded IBKR' };
+export type StoreOwner = Environment | 'real-recorded' | 'ibkr-recorded' | 'saxo-sim';
+const OWNER_LABELS: Record<string, string> = { demo: 'Demo', real: 'Real', 'real-recorded': 'recorded Real', 'ibkr-recorded': 'recorded IBKR', 'saxo-sim': 'Saxo Sim' };
 
 // Guarded entry points check a non-Demo store's one-row owner stamp before opening it. Older Demo
 // stores have no stamp, so an unstamped nonempty store is treated as Demo. A missing or empty store
@@ -81,7 +81,7 @@ function stampStore(path: string, owner: StoreOwner): void {
       const stamped = stampOf(db);
       if (stamped === null) {
         if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
-        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded')))");
+        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded', 'saxo-sim')))");
         db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
       } else if (stamped !== owner) {
         throw mismatch(path, stamped, owner);
@@ -114,12 +114,13 @@ export function storeOwner(path: string): string | null {
 export function assertLegacyStore(db: DatabaseSync, path: string): void {
   const owner = stampOf(db);
   if (owner === 'ibkr-recorded') throw new ForeignStoreOwnerError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
+  if (owner === 'saxo-sim') throw new ForeignStoreOwnerError(`${path} belongs to a Saxo Sim engine and cannot be opened by this command`);
   if (owner !== null && owner !== 'real' && owner !== 'real-recorded') throw new EnvironmentMismatchError(`${path} has an unreadable store owner`);
 }
 
-// owner is only the offline IBKR engine: it stamps an empty store, or accepts its own stamp, in the
-// same write that creates the schema, so no other engine can claim the file between the two steps.
-export function initializeLegacyStore(db: DatabaseSync, path: string, schema: string, owner?: 'ibkr-recorded'): void {
+// owner is only an isolated venue engine (e.g. IBKR or Saxo Sim): it stamps an empty store, or accepts
+// its own stamp, in the same write that creates the schema, so no other engine can claim the file between the two steps.
+export function initializeLegacyStore(db: DatabaseSync, path: string, schema: string, owner?: 'ibkr-recorded' | 'saxo-sim'): void {
   try {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -137,6 +138,16 @@ export function initializeLegacyStore(db: DatabaseSync, path: string, schema: st
   }
 }
 
+export function assertOwnedStore(db: DatabaseSync, path: string, expected: StoreOwner): void {
+  const owner = stampOf(db);
+  if (expected === 'demo') {
+    if (owner !== null) throw mismatch(path, owner, expected);
+    return;
+  }
+  if (owner === expected) return;
+  throw mismatch(path, owner ?? 'demo', expected);
+}
+
 export function refuseRecordedIbkrStores(paths: readonly string[]): void {
   for (const path of paths) {
     if (storeOwner(path) === 'ibkr-recorded') throw new EnvironmentMismatchError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
@@ -148,7 +159,7 @@ export function claimOpenStore(db: DatabaseSync, path: string, owner: StoreOwner
   if (stamped === owner) return;
   if (stamped !== null) throw mismatch(path, stamped, owner);
   if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
-  db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded')))");
+  db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded', 'saxo-sim')))");
   db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
 }
 

@@ -1,4 +1,5 @@
 // The subscription routes beside claude-cli: each runs an installed CLI on the person's own plan.
+import { assertNoSaxoDataForModel } from '../broker/model-fence.ts';
 import type { SubscriptionCli } from '../llm/models.ts';
 import { antigravityState, installedAntigravity, sendWithAntigravityCli } from './antigravity-cli.ts';
 import type { CliProgram, CliResult, CliSendSpec, CliState } from './cli-process.ts';
@@ -26,7 +27,10 @@ export function isPlanCli(provider: string): provider is PlanCli {
 
 export type SendPlanCli = (provider: PlanCli, program: CliProgram, spec: CliSendSpec) => Promise<CliResult>;
 
-export const sendPlanCli: SendPlanCli = (provider, program, spec) => PLAN_CLIS[provider].send(program, spec);
+export const sendPlanCli: SendPlanCli = (provider, program, spec) => {
+  assertNoSaxoDataForModel(spec, `${provider} request`);
+  return PLAN_CLIS[provider].send(program, spec);
+};
 
 // Each CLI runs one call at a time across this process: the planner asks for several agents at
 // once, and a plan's CLI holds one sign-in whose usage limits and saved state assume one user.

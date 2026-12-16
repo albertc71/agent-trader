@@ -86,7 +86,7 @@ CREATE INDEX IF NOT EXISTS equity_readings_day ON equity_readings (day, at);
 // blocks instead of reading it as off or clear.
 export class UnreadableStateError extends Error {}
 
-export function openRiskStore(path: string, owner?: 'ibkr-recorded') {
+export function openRiskStore(path: string, owner?: 'ibkr-recorded' | 'saxo-sim') {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   const index = historyIndex(db, 'risk_events');

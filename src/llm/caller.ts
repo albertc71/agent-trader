@@ -2,6 +2,7 @@
 // model and effort, reserves the call's worst-case cost on the shared daily spend cap before any
 // paid request leaves this computer, and settles the real charge afterwards. Subscription CLI
 // routes cost nothing on the cap; they spend the person's plan allowance instead.
+import { assertNoSaxoDataForModel } from '../broker/model-fence.ts';
 import { sendWithClaudeApi, SpendCapError } from '../planner/claude-api.ts';
 import type { SpendCap } from '../planner/claude-api.ts';
 import { sendWithClaudeCli } from '../planner/claude-cli.ts';
@@ -159,6 +160,7 @@ export function createLlmCaller(options: LlmCallerOptions) {
   }
 
   async function call(spec: LlmCall): Promise<LlmReply> {
+    assertNoSaxoDataForModel(spec, `LLM call ${spec.name}`);
     if (!Object.hasOwn(options.routes, spec.role)) throw new LlmError(`No route for role ${spec.role}`);
     const route = options.routes[spec.role];
     if (options.licensed && (route.provider !== 'anthropic-api' || options.sendApi)) {

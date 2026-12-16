@@ -48,7 +48,7 @@ export interface Intent {
   updatedAt: string;
 }
 
-export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio' | 'closedPositions'>;
+export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio' | 'closedPositions'> & Pick<Partial<BrokerAdapter>, 'lookupOpenByRequestId'>;
 
 // The states of a close the app sent, with an order number, that a lookup can still settle: such a
 // close may still bring its own fill. An unknown close without an order number and a terminal-partial
@@ -217,11 +217,14 @@ function toIntent(row: Record<string, any>): Intent {
 }
 
 // Why an intent cannot be settled by lookup, or null when a lookup can still settle it. Only these
-// may be resolved by a person.
-export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: 'ibkr-recorded'): string | null {
+// may be resolved by a person. For Saxo, an open without an order number is still looked up by
+// ExternalReference on reconcile and is left to a person here only while that lookup has not settled it.
+export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: 'ibkr-recorded' | 'saxo-sim'): string | null {
   if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) return 'unknown with no order number to look up';
   if (intent.kind === 'close' && intent.state === 'terminal-partial') {
-    return owner === 'ibkr-recorded' ? 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person' : 'close ended part-filled; eToro is not asked again';
+    if (owner === 'ibkr-recorded') return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person';
+    if (owner === 'saxo-sim') return 'close ended part-filled; its fill is saved and Saxo is not asked again, so the unsold rest is left to a person';
+    return 'close ended part-filled; eToro is not asked again';
   }
   return null;
 }
@@ -233,7 +236,7 @@ type OpenedFill = { price: number; units: number; conversion_rate: number; fees_
 // engine's loss limits hold buys until every own result is known, so it recovers what eToro can
 // still tell it - an opening fill missing from the first answer, a close recorded before that fill,
 // and the rest of a position eToro closed after the bot's own partial close. Demo does none of it.
-export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: 'ibkr-recorded' } = {}) {
+export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: 'ibkr-recorded' | 'saxo-sim' } = {}) {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
@@ -628,10 +631,9 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     submit('edit', `position-stops:${positionId}`, { positionId, symbol, stopLossRate: stops.stopLossRate, takeProfitRate: stops.takeProfitRate },
       async (requestId, saved) => { await broker.editStops(saved.positionId, { stopLossRate: saved.stopLossRate, takeProfitRate: saved.takeProfitRate }, requestId); return {}; });
 
-  // Settles each unresolved intent by lookup. It never sends an order. An unknown open or close
-  // without an order number cannot be looked up, and a terminal-partial close is not looked up
-  // again (the lookup that reports it is the one that saves its fill, when the adapter returns one: the
-  // IBKR adapter's fill is saved before the state, eToro's returns none); both stay unresolved and keep
+  // Settles each unresolved intent by lookup. It never sends an order. For Saxo, an unknown open
+  // without an order number is looked up via lookupOpenByRequestId by its ExternalReference; other
+  // unknown opens/closes without an order number and terminal-partial closes stay unresolved and keep
   // their stock or position locked until a person checks them at the venue and releases them with
   // operatorResolve.
   async function reconcile(broker: Lookups, guard?: () => void): Promise<Intent[]> {
@@ -651,6 +653,14 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
           const result = await lookupOwnOpen(broker, intent.orderId, payload);
           const positionId = 'positionId' in result ? result.positionId : undefined;
           write(intent.id, result.state === 'unknown' ? intent.state : result.state, { positionId, detail: null, lookup: true });
+          if ('fill' in result && result.fill && positionId) writeFill(get(intent.id)!, positionId, result.fill);
+        } else if (intent.kind === 'open' && !intent.orderId && broker.lookupOpenByRequestId) {
+          const instrument = intentInstrument(payload);
+          if (instrument === null) throw new Error('The saved order names no instrument');
+          const result = await broker.lookupOpenByRequestId(intent.id, { instrument, symbol: payload.symbol });
+          const orderId = 'orderId' in result ? result.orderId : undefined;
+          const positionId = 'positionId' in result ? result.positionId : undefined;
+          write(intent.id, result.state === 'unknown' ? intent.state : result.state, { orderId, positionId, detail: null, lookup: true });
           if ('fill' in result && result.fill && positionId) writeFill(get(intent.id)!, positionId, result.fill);
         } else if (intent.kind === 'close' && intent.orderId) {
           const result = await broker.lookupClose(intent.orderId);

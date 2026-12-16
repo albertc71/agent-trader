@@ -1,3 +1,4 @@
+import { assertNoSaxoDataForModel } from '../broker/model-fence.ts';
 import Anthropic from '@anthropic-ai/sdk';
 import type { createSpendCap } from '../risk/spend.ts';
 import { costMicros, registeredRates, worstCaseCallMicros } from '../llm/models.ts';
@@ -95,6 +96,7 @@ export interface ClaudeApiResult {
 }
 
 export async function sendWithClaudeApi(spec: ClaudeApiSendSpec): Promise<ClaudeApiResult> {
+  assertNoSaxoDataForModel(spec, 'Claude API request');
   if (!spec.apiKey || spec.apiKey.trim() === '') {
     throw new ClaudeApiError('Anthropic API key is missing');
   }

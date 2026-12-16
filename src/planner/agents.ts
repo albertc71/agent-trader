@@ -1,3 +1,4 @@
+import { assertNoSaxoDataForModel } from '../broker/model-fence.ts';
 import { randomUUID } from 'node:crypto';
 import { londonDate } from '../risk/store.ts';
 import type { Snapshot, TaggedItem } from '../market/snapshot.ts';
@@ -106,6 +107,7 @@ function stripUrls(items: TaggedItem[] | string) {
 }
 
 export function buildAnalystContext(snapshots: Snapshot[], jevSignals?: Record<string, JevSignal>): string {
+  assertNoSaxoDataForModel({ snapshots, jevSignals }, 'planner analyst context');
   const payload = snapshots.map(snap => ({
     symbol: snap.symbol,
     market: snap.market,
@@ -407,6 +409,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
   const date = options.date ?? londonDate(at);
   const generatedAt = at.toISOString();
   const { config, market, trigger, jevSignals } = options;
+  assertNoSaxoDataForModel({ snapshots: options.snapshots, jevSignals }, 'session planner');
   let snapshots = options.snapshots;
   if (options.licensedFeed) {
     const required: readonly FeedDataset[] = ['five-minute-bars', 'daily-bars', 'latest-price', 'company-news'];

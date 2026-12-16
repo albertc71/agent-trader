@@ -48,7 +48,10 @@ class NotDueError extends NotSentError {}
 const reason = (error: unknown) => error instanceof BrokerStatusError || error instanceof FeedStatusError ? `HTTP ${error.status}`
   : error instanceof Error ? error.message : 'failed';
 
-export type MarketBroker = Pick<BrokerAdapter, 'search' | 'rates' | 'candles'>;
+export type MarketBroker = Pick<BrokerAdapter, 'search' | 'rates' | 'candles'> & {
+  venue?: string;
+  capabilities?: Pick<BrokerAdapter['capabilities'], 'historyBarCap'>;
+};
 
 export interface PollerOptions {
   broker: MarketBroker;
@@ -75,6 +78,8 @@ let lastCall = 0;
 export const currentCall = (): number | null => calls.getStore() ?? null;
 
 export function createPoller({ broker, store, stocks, finnhub, edgar, clock = systemClock }: PollerOptions) {
+  const venue = broker.venue ?? 'etoro';
+  const barCap = broker.capabilities?.historyBarCap && broker.capabilities.historyBarCap > 0 ? broker.capabilities.historyBarCap : MAX_CANDLES;
   const nextRun = new Map<Job, number>();
   // When the rates job next also quotes stocks whose state is unknown: once every 5 minutes, on its own
   // timer, so a slow search round never delays it.
@@ -117,7 +122,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
         const ids = [...new Set(items.map(item => item.instrumentId))];
         return ids.length === 1 ? ids[0] : null;
       };
-      await attempt('etoro', target, () => broker.search(stock.symbol), items => `${items.length} exact matches`, found => {
+      await attempt(venue, target, () => broker.search(stock.symbol), items => `${items.length} exact matches`, found => {
         const id = idOf(found);
         if (id === null) return;
         const item = found.find(entry => entry.instrumentId === id)!;
@@ -156,7 +161,7 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
         lapsed = true;
         throw new NotDueError(`Not sent: at the request ${gone.map(({ stock, state }) => `${stock.symbol} read ${state}`).join(', ')}`);
       };
-      await attempt('etoro', target, () => withSendCheck(recheck, () => broker.rates(ids)), items => `${items.length} quotes`, rates => {
+      await attempt(venue, target, () => withSendCheck(recheck, () => broker.rates(ids)), items => `${items.length} quotes`, rates => {
         if (!lapsed) store.putRates(rates.filter(rate => ids.includes(rate.instrumentId) && quotes(rates, rate.instrumentId) === 1), stamp());
       }, items => {
         const absent = ids.filter(id => quotes(items, id) === 0);
@@ -177,13 +182,13 @@ export function createPoller({ broker, store, stocks, finnhub, edgar, clock = sy
     const newest = store.newestCandleDate(id, interval);
     if (newest !== null && onlyTrading && sessionState(store, stock.market, id, now) === 'closed') return null;
     let asked = now;
-    const count = newest === null ? MAX_CANDLES : Math.min(MAX_CANDLES, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
+    const count = newest === null ? barCap : Math.min(barCap, Math.max(1, Math.ceil((Date.parse(now) - Date.parse(newest)) / BAR_MS[interval])) + 2);
     const read = async () => {
       const { value, lastStart } = await withRequestStarts(() => broker.candles(id, interval as CandleInterval, count));
       if (lastStart !== null) asked = new Date(lastStart).toISOString();
       return value;
     };
-    await attempt('etoro', `candles ${stock.symbol} ${interval} ${count}`, read, reply => `${reply.bars.length} bars`, candles => {
+    await attempt(venue, `candles ${stock.symbol} ${interval} ${count}`, read, reply => `${reply.bars.length} bars`, candles => {
       if (candles.bars.length === 0) return;
       const added = store.putCandles(id, interval, candles.bars, stamp(), asked);
       store.log('store', `candles ${stock.symbol} ${interval}`, true, `${added} new versions`, stamp());
