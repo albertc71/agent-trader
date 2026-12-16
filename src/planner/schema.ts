@@ -44,6 +44,7 @@ export interface SessionPlan {
   trigger: PlanTrigger;
   mode: PlannerMode;
   fallbackFrom?: LlmPlannerMode;
+  liveCodexDraft?: string;
   marketProvenance?: { source: 'tiingo'; generation: string; planId?: string; datasets: readonly FeedDataset[]; products: Readonly<Record<FeedDataset, string>> };
   marketView: string;
   noTradeReasons: string[];
@@ -172,5 +173,38 @@ export function parseSessionPlan(raw: unknown, envelope: PlanEnvelope): SessionP
     stocks,
     ratings,
     usage: envelope.usage,
+  };
+}
+
+export function sessionPlanJsonSchema(symbols: string[]): Record<string, unknown> {
+  const stockEntrySchema = {
+    type: 'object',
+    properties: {
+      rating: { type: 'string', enum: [...RATINGS] },
+      conviction: { type: 'number' },
+      thesis: { type: 'string' },
+      entryCondition: { type: 'string', enum: [...ENTRY_CONDITIONS] },
+      invalidation: { type: 'string' },
+      positionSharePct: { type: 'number' },
+    },
+    required: ['rating', 'conviction', 'thesis', 'entryCondition', 'invalidation', 'positionSharePct'],
+    additionalProperties: false,
+  };
+  const stockProperties: Record<string, unknown> = {};
+  for (const symbol of symbols) stockProperties[symbol] = stockEntrySchema;
+  return {
+    type: 'object',
+    properties: {
+      marketView: { type: 'string' },
+      noTradeReasons: { type: 'array', items: { type: 'string' } },
+      stocks: {
+        type: 'object',
+        properties: stockProperties,
+        required: symbols,
+        additionalProperties: false,
+      },
+    },
+    required: ['marketView', 'noTradeReasons', 'stocks'],
+    additionalProperties: false,
   };
 }

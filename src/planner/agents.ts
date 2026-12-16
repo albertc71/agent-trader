@@ -32,9 +32,11 @@ import {
   extractJsonObject,
   MAX_POSITION_SHARE_PCT,
   parseSessionPlan,
+  sessionPlanJsonSchema,
 } from './schema.ts';
 import type { PlanTrigger, PlanUsage, SessionPlan } from './schema.ts';
 import type { PlannerStore } from './store.ts';
+export { sessionPlanJsonSchema } from './schema.ts';
 
 export interface AgentCall {
   role: 'analyst' | 'researcher' | 'manager';
@@ -66,39 +68,6 @@ const ROLE_REPORT_SCHEMA: Record<string, unknown> = {
   required: ['summary', 'keyPoints'],
   additionalProperties: false,
 };
-
-export function sessionPlanJsonSchema(symbols: string[]): Record<string, unknown> {
-  const stockEntrySchema = {
-    type: 'object',
-    properties: {
-      rating: { type: 'string', enum: [...RATINGS] },
-      conviction: { type: 'number' },
-      thesis: { type: 'string' },
-      entryCondition: { type: 'string', enum: [...ENTRY_CONDITIONS] },
-      invalidation: { type: 'string' },
-      positionSharePct: { type: 'number' },
-    },
-    required: ['rating', 'conviction', 'thesis', 'entryCondition', 'invalidation', 'positionSharePct'],
-    additionalProperties: false,
-  };
-  const stockProperties: Record<string, unknown> = {};
-  for (const symbol of symbols) stockProperties[symbol] = stockEntrySchema;
-  return {
-    type: 'object',
-    properties: {
-      marketView: { type: 'string' },
-      noTradeReasons: { type: 'array', items: { type: 'string' } },
-      stocks: {
-        type: 'object',
-        properties: stockProperties,
-        required: symbols,
-        additionalProperties: false,
-      },
-    },
-    required: ['marketView', 'noTradeReasons', 'stocks'],
-    additionalProperties: false,
-  };
-}
 
 // Analysts receive only code-computed numbers, buckets, and dated news/filings (without open-web
 // URLs or tools), so they reason solely over the provided market snapshot data.

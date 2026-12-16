@@ -307,6 +307,7 @@ export async function createRuntime(options: RuntimeOptions) {
         feedScreens: feedScreens ?? undefined,
         clock: customClock,
         runPlanner: customRunPlanner,
+        runLivePlanner: fixturesPath ? null : undefined,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
         real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders } : null,

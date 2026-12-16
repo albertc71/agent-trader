@@ -72,6 +72,7 @@ type Requests = {
   "trader.config": [undefined, Routes]
   "trader.routes.save": [{ mode: string; roles: Record<string, { provider: string; model: string; effort: string }> }, Routes]
   "trader.chart": [{ symbol: string }, ChartData]
+  "trader.plan.approve": [{ market: "uk" | "us"; id: string }, TraderState]
   "trader.planner.time": [undefined, { offered: boolean }]
   "trader.planner.time.answer": [{ answer: "update" | "keep" }, { changed: string[]; usTime: string; answerError: string | null }]
   "trader.schedule": [undefined, ScheduleFile]

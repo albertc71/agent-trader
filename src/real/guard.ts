@@ -201,9 +201,11 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
 
   // Runs after the gates approve a buy and before it is saved or written: the hold, the venue's costs,
   // then the approved request selected for the buy's decision, which is used up here.
-  async function beforeSend(order: OpenOrder, costCents: number, selected?: number): Promise<SendCheck> {
+  async function beforeSend(order: OpenOrder, costCents: number, selected?: number, sourceStillPermitted?: () => boolean): Promise<SendCheck> {
     const held = heldReason();
     if (held) return held;
+    const planRefusal = 'This buy has no matching approved live session plan';
+    if (sourceStillPermitted && !sourceStillPermitted()) return planRefusal;
     const at = now();
     if (!broker.quoteCosts) return 'The venue answers no costs before a buy';
     let quote: CostQuote;
@@ -218,8 +220,12 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
     store.recordCosts({ at: at.toISOString(), symbol: order.symbol, instrument: order.instrument, costCents, spreadBps: verdict.spreadBps, totalBps: verdict.totalBps,
       verdict: verdict.reason ?? 'within limits', answer: quote });
     if (!verdict.ok) return verdict.reason;
+    if (sourceStillPermitted && !sourceStillPermitted()) return planRefusal;
     return takeApproval({ kind: 'buy', instrument: order.instrument }, approval => approvalMismatch(approval, { kind: 'buy', order, costCents }), 'buy', selected);
   }
+
+  const beforeSessionPlanSend = (order: OpenOrder, costCents: number, selected: number | undefined, sourceStillPermitted: () => boolean) =>
+    beforeSend(order, costCents, selected, sourceStillPermitted);
 
   // Runs after the engine approves a close and before it is written: the hold, then, while approvals
   // are needed, the position's approved request.
@@ -232,7 +238,7 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
   // A person turning the kill switch off starts a new run of rejections.
   function resetStreak() { store.setState(STREAK_RESET_KEY, String(journal.lastEventSeq())); }
 
-  return { approvalsNeeded, sentOrders, beforeSend, beforeClose, heldReason, lossHold, markLossChecked, streak, resetStreak, ordersArmed };
+  return { approvalsNeeded, sentOrders, beforeSend, beforeSessionPlanSend, beforeClose, heldReason, lossHold, markLossChecked, streak, resetStreak, ordersArmed };
 }
 
 export type RealGuard = ReturnType<typeof createRealGuard>;

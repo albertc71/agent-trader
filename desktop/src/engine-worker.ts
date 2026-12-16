@@ -187,6 +187,14 @@ const handlers: Record<string, (input: unknown) => unknown> = {
     if (!search || restarting) throw new Error("History is unavailable.");
     return search.read(input);
   },
+  "trader.plan.approve"(input) {
+    const { market, id } = (input ?? {}) as { market?: unknown; id?: unknown };
+    if (!runtime || restarting || (market !== "uk" && market !== "us") || typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) {
+      throw new Error("The displayed plan is unavailable. Refresh Plans before approving.");
+    }
+    if (!runtime.service.approveSessionPlan(market, id)) throw new Error("The plan changed or its approval window has closed.");
+    return state();
+  },
   // HALT never waits for a restart. On the closing engine it also stops the orders its last tick
   // would still send, and its risk store keeps the switch for the next engine; the next engine sets
   // it again before its loop starts, in case the old stores had already closed.
