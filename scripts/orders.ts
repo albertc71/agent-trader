@@ -1,5 +1,5 @@
 // The order journal from the command line: list the intents still holding a stock or position and
-// the positions eToro closed whose close record is not yet read, and release an intent that no
+// the closed positions whose final exit is unconfirmed, and release an intent that no
 // lookup can settle after checking it in eToro. It sends nothing to eToro.
 //   npm run orders -- list
 //   npm run orders -- resolve <intent id> --reason "<what eToro showed>" --confirm [--operator <name>]
@@ -32,8 +32,12 @@ try {
         console.log(`${intent.id} ${intent.kind} ${intent.subject} ${intent.state} order ${intent.orderId ?? '-'} updated ${intent.updatedAt}`);
         console.log(`  ${stuck ? `RESOLVABLE: ${stuck}` : 'settles by lookup; not resolvable by hand'}${intent.detail ? ` | ${intent.detail}` : ''}`);
       }
-      for (const intent of journal.awaitingCloseRecord()) {
-        console.log(`position ${intent.positionId} closed at eToro, close record not yet read from its trade history (buy ${intent.id}, order ${intent.orderId ?? '-'})`);
+      const awaiting = journal.awaitingCloseRecord();
+      const polling = new Set(awaiting.map(intent => intent.id));
+      for (const intent of owner === 'demo' ? journal.untimedCloses() : awaiting) {
+        const reason = polling.has(intent.id) ? 'close record not yet read from its trade history'
+          : 'buys held until the journal confirms the units and final close time';
+        console.log(`position ${intent.positionId} closed at eToro, ${reason} (buy ${intent.id}, order ${intent.orderId ?? '-'})`);
       }
       break;
     }

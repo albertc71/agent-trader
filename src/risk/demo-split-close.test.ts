@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
 import { parseCloseLookup, parseOpenLookup } from '../broker/adapters/etoro/broker.ts';
 import { RECORDED_CLOSE_ORDER_ID, RECORDED_OPEN_ORDER, RECORDED_POSITION_ID, recordedCloseLookup, recordedHistoryTrade, recordedOpenLookup } from '../broker/adapters/etoro/recorded-lookups.ts';
+import { openJournal } from '../orders/journal.ts';
 import { HELD, journalCases, placeBuy, venue } from '../orders/test-journal.ts';
 import { AAPL_BUY, MSFT_BUY, engineFor, inputs } from './test-inputs.ts';
 
@@ -11,10 +14,11 @@ const finalAt = '2026-12-04T14:31:05.112Z';
 const unlock = Date.parse('2026-12-04T18:31:05.112Z');
 const remainder = { ...recordedHistoryTrade, closeTimestamp: finalAt, units: 0.13, netProfit: -0.1, investment: 30.74, initialInvestment: 30.74 };
 
-function splitSale(sold: number) {
+function splitSale(sold: number, conversionRate = recordedCloseLookup.positions[0].conversionRate) {
   const { state, lookups } = venue();
   const sale = structuredClone(recordedCloseLookup);
   sale.positions[0].units = sold;
+  sale.positions[0].conversionRate = conversionRate;
   lookups.lookupClose = async orderId => {
     const answer = parseCloseLookup(sale, orderId);
     return answer.state === 'filled' && !state.closed ? { ...answer, remainingUnits: 1 } : answer;
@@ -65,28 +69,95 @@ test('Demo split close: a pending sale lookup or missing opening fill cannot rel
   assert.deepEqual(sent, ['AAPL']);
 });
 
-// A sale without a conversion rate leaves no app fill. Its history row alone must not
-// establish the final exit or prevent a complete record from settling it later.
-test('Demo split close: a partial history row cannot time an entire position when the app fill is missing', async t => {
+// The operator reference promises to list the closed positions still waiting. Both the
+// history and the app can supply a sale before the journal knows how many units were bought.
+test('Demo split close: orders list and the buy refusal explain a missing opening quantity even with a sale on file', async t => {
+  for (const source of ['venue', 'app']) {
+    const { engine, dir, keep } = engineFor(t);
+    const journal = keep(openJournal(join(dir, 'orders.sqlite')));
+    const { state, lookups } = splitSale(0.12);
+    const noRate = structuredClone(recordedOpenLookup);
+    noRate.positionExecutions[0].openingData.avgConversionRate = 0;
+    const incomplete = { ...lookups, lookupOpen: async () => parseOpenLookup(noRate, RECORDED_OPEN_ORDER) };
+    const buy = await placeBuy(journal);
+    noRate.positionExecutions[0].state = 'open';
+    await journal.reconcile({ ...incomplete, portfolio: venue().lookups.portfolio });
+    if (source === 'app') await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, AAPL_BUY.instrument);
+    else state.history = [recordedHistoryTrade];
+    noRate.positionExecutions[0].state = 'closed';
+    state.closed = true;
+    await journal.reconcile(incomplete);
+    assert.deepEqual(journal.fills().map(fill => fill.units), [source === 'app' ? 0.12 : 0.25]);
+    const listed = () => execFileSync(process.execPath, ['scripts/orders.ts', 'list', '--data', dir], { encoding: 'utf8' });
+    const line = listed().split('\n').find(row => row.includes(`position ${RECORDED_POSITION_ID} `)) ?? '';
+    assert.ok(line.includes(buy.id), `${source} sale: the missing opening quantity should appear in orders list`);
+    assert.match(line, /units.*final close time/);
+    assert.match(engine.buyBrakeHold('AAPL', AAPL_BUY.instrument, journal.tradeHistory) ?? '', /units.*final close time/);
+    if (source === 'app') state.history = [remainder];
+    await journal.reconcile(lookups);
+    assert.doesNotMatch(listed(), new RegExp(`position ${RECORDED_POSITION_ID} `));
+  }
+});
+
+// The chosen Demo rule when a sale has no conversion rate: a whole-position row must be
+// later than the recorded filled answer, not merely later than order submission or execution.
+test('Demo split close: only a whole exit after the unreadable sale record can end the hold (bounded)', async t => {
   const { engine, clock } = engineFor(t, { now: new Date('2026-12-04T02:06:00Z') });
   const cases = journalCases(t, { now: () => clock.now });
   await cases.seedBuy();
-  const journal = cases.start();
-  const { state, lookups } = venue();
-  const sale = structuredClone(recordedCloseLookup);
-  sale.positions[0].conversionRate = 0;
-  sale.positions[0].units = 0.12;
-  lookups.lookupClose = async id => parseCloseLookup(sale, id);
-  clock.now = new Date('2026-12-04T02:21:00Z');
-  await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, AAPL_BUY.instrument);
-  state.closed = true;
-  clock.now = new Date(unlock);
-  state.history = [{ ...recordedHistoryTrade, units: 0.12, netProfit: -0.09, investment: 28.37, initialInvestment: 28.37 }];
-  await journal.reconcile(lookups);
-  assert.ok(engine.buyBrakeHold('AAPL', AAPL_BUY.instrument, journal.tradeHistory));
-  state.history = [{ ...recordedHistoryTrade, closeTimestamp: finalAt }];
-  await journal.reconcile(lookups);
-  assert.equal(engine.buyBrakeHold('AAPL', AAPL_BUY.instrument, journal.tradeHistory), null);
+  const sold = { ...recordedHistoryTrade, units: 0.12, netProfit: -0.09, investment: 28.37, initialInvestment: 28.37 };
+  const whole = (closeTimestamp: string) => ({ ...recordedHistoryTrade, closeTimestamp });
+  const recorded = '2026-12-04T14:31:05.111Z';
+  for (const reply of [
+    { name: 'separate rows', rows: [sold, remainder], accepted: false },
+    { name: 'whole at sale, then remainder', rows: [recordedHistoryTrade, remainder], accepted: false },
+    { name: 'just before the filled answer', rows: [whole('2026-12-04T14:31:05.110Z')], accepted: false },
+    { name: 'simultaneous with the answer', rows: [whole(recorded)], accepted: false },
+    { name: 'one millisecond after the answer', rows: [whole(finalAt)], accepted: true },
+  ]) {
+    const journal = cases.start();
+    const { state, lookups } = splitSale(0.12, 0);
+    clock.now = new Date('2026-12-04T02:21:00Z');
+    await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, AAPL_BUY.instrument);
+    state.closed = true;
+    clock.now = new Date(recorded);
+    await journal.reconcile(lookups);
+    const reopened = cases.restart();
+    state.history = reply.rows;
+    clock.now = new Date(unlock - 1);
+    await reopened.reconcile(lookups);
+    const held = () => engine.buyBrakeHold('AAPL', AAPL_BUY.instrument, reopened.tradeHistory) !== null;
+    assert.ok(held(), reply.name);
+    clock.now = new Date(unlock);
+    assert.equal(held(), !reply.accepted, reply.name);
+    // A refused row must not take the venue slot and prevent a later match.
+    state.history = [whole(finalAt)];
+    await reopened.reconcile(lookups);
+    assert.equal(held(), false, reply.name);
+  }
+});
+
+// The same cutoff applies on reopening a journal that already saved a whole row at the
+// sale time. The own-book reader still accepts that row, as earlier Demo builds did.
+test('Demo split close: an old whole row saved before the unreadable-sale check cannot release a buy', async t => {
+  const { engine, clock, dir, keep } = engineFor(t, { now: new Date('2026-12-04T02:06:00Z') });
+  const path = join(dir, 'orders.sqlite');
+  const earlier = openJournal(path, () => clock.now, { recoverOwnBook: true });
+  try {
+    const { state, lookups } = splitSale(0.12, 0);
+    await placeBuy(earlier);
+    await earlier.reconcile(venue().lookups);
+    clock.now = new Date('2026-12-04T02:21:00Z');
+    await earlier.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, AAPL_BUY.instrument);
+    state.closed = true;
+    state.history = [recordedHistoryTrade];
+    clock.now = new Date('2026-12-04T15:00:00Z');
+    await earlier.reconcile(lookups);
+    assert.deepEqual(earlier.tradeHistory('2026-12-04T00:00:00Z').closedUntimed, []);
+  } finally { earlier.close(); }
+  const demo = keep(openJournal(path, () => clock.now));
+  assert.deepEqual(demo.fills().map(fill => fill.units), [0.25, 0.25]);
+  assert.ok(engine.buyBrakeHold('AAPL', AAPL_BUY.instrument, demo.tradeHistory));
 });
 
 test('Formal verification (bounded): Demo re-entry after a split close depends on the last execution, not the earlier sale or the history read', async t => {

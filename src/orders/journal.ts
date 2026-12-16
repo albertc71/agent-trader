@@ -480,8 +480,15 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
         > (SELECT SUM(units) FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id) + ${UNITS_ROUNDOFF}` : ''})
     AND NOT EXISTS (SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id
       AND (c.state = 'saved' OR (c.order_id IS NOT NULL AND c.state IN (${CLOSE_SETTLES_BY_LOOKUP.map(() => '?').join(',')}))))`;
+  // An unreadable sale has no execution time in fills. Its filled answer settles the intent
+  // as closed, so updated_at is the latest the sale could have happened. Use the same cutoff
+  // for new Demo matches and for history an earlier build already saved, without rewriting it.
+  const afterUnpricedSales = (at: '?' | 'v.closed_at') => `NOT EXISTS (
+    SELECT 1 FROM intents c WHERE c.kind = 'close' AND c.subject = 'position:' || o.position_id AND c.state = 'closed'
+      AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = c.id)
+      AND (julianday(${at}) > julianday(c.updated_at)) IS NOT TRUE)`;
   const awaitingAll = db.prepare(`${AWAITING} ORDER BY o.created_at, o.id`);
-  const awaitingOne = db.prepare(`${AWAITING} AND o.position_id = ? LIMIT 1`);
+  const awaitingOne = db.prepare(`${AWAITING} AND o.position_id = ? ${demo ? `AND ${afterUnpricedSales('?')}` : ''} LIMIT 1`);
   function awaitingCloseRecord(): Intent[] {
     return (awaitingAll.all(...CLOSE_SETTLES_BY_LOOKUP) as Record<string, any>[]).map(toIntent);
   }
@@ -504,19 +511,21 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // A closed position with no opening fill has neither a known cost nor a quantity against which
   // to check the sales. The requested quantity need not be the amount that actually filled.
-  const uncovered = `FROM intents o WHERE o.kind = 'open' AND o.state = 'filled-closed' AND o.position_id IS NOT NULL
+  const uncovered = (forBrake: boolean) => `FROM intents o WHERE o.kind = 'open' AND o.state = 'filled-closed' AND o.position_id IS NOT NULL
     AND COALESCE((SELECT units FROM fills f WHERE f.kind = 'open' AND f.position_id = o.position_id LIMIT 1), 1e308)
       > (SELECT COALESCE(SUM(units), 0) FROM fills f WHERE f.kind = 'close' AND f.position_id = o.position_id)
-        + (SELECT COALESCE(SUM(units), 0) FROM venue_closes v WHERE v.position_id = o.position_id) + ${UNITS_ROUNDOFF}`;
+        + (SELECT COALESCE(SUM(units), 0) FROM venue_closes v WHERE v.position_id = o.position_id
+            ${forBrake ? `AND ${afterUnpricedSales('v.closed_at')}` : ''}) + ${UNITS_ROUNDOFF}`;
 
   // History polling waits for a pending app close to settle, but the Demo brake must already
   // hold that stock. Count all uncovered units, even when the earlier fill predates the lookback.
-  const untimedDemo = db.prepare(`SELECT o.payload ${uncovered} ORDER BY o.created_at, o.id`);
+  const untimedDemo = db.prepare(`SELECT o.* ${uncovered(true)} ORDER BY o.created_at, o.id`);
+  function untimedCloses(): Intent[] {
+    return demo ? untimedDemo.all().map(toIntent) : awaitingCloseRecord();
+  }
+
   function tradeHistory(since: string): TradeHistory {
-    const missing = demo
-      ? untimedDemo.all().map(row => JSON.parse(row.payload as string))
-      : awaitingCloseRecord().map(intent => intent.payload);
-    const closedUntimed = missing.map(intentInstrument).filter((key): key is InstrumentKey => key !== null);
+    const closedUntimed = untimedCloses().map(intent => intentInstrument(intent.payload)).filter((key): key is InstrumentKey => key !== null);
     const closes: CloseRecord[] = [
       ...(db.prepare("SELECT instrument, executed_at FROM fills WHERE kind = 'close' AND executed_at >= ? ORDER BY executed_at").all(since) as Record<string, any>[])
         .map(row => ({ instrument: row.instrument as InstrumentKey, at: row.executed_at as string, exit: 'app' as const })),
@@ -577,7 +586,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // named another instrument is not this buy's position. After the bot's own partial close only a
   // later entry for exactly the units left is this record.
   function waitingBuyOf(closed: ClosedPosition): Record<string, any> | undefined {
-    const row = awaitingOne.get(...CLOSE_SETTLES_BY_LOOKUP, closed.positionId) as Record<string, any> | undefined;
+    const row = awaitingOne.get(...CLOSE_SETTLES_BY_LOOKUP, closed.positionId, ...(demo ? [closed.closedAt] : [])) as Record<string, any> | undefined;
     if (!row || intentInstrument(toIntent(row).payload) !== closed.instrument) return undefined;
     const left = unitsLeftAfterOwnCloses.get(closed.positionId, closed.positionId) as { open: number | null; closed: number | null };
     // With neither fill, keep reporting venue exits (including stops), but Demo's brake still
@@ -894,7 +903,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = c.id)
     AND NOT EXISTS (SELECT 1 FROM venue_closes v WHERE c.subject = 'position:' || v.position_id)`);
 
-  const closedNotValued = db.prepare(`SELECT COUNT(*) AS n ${uncovered}`);
+  const closedNotValued = db.prepare(`SELECT COUNT(*) AS n ${uncovered(false)}`);
 
   // The realized result in US cents of every close the journal recorded, its own fills and the
   // venue's closes alike. Null when any close's result could not be worked out - a fill with no
@@ -912,7 +921,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   return { submitOpen, submitClose, submitCancel, submitEdit, reconcile, unresolved, openExposure, recent, savedSymbol, get, recordAttribution, attributionOf, fills,
     index, fill,
     strategyBuys,
-    awaitingCloseRecord, tradeHistory, openedAt, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, venueOutcomesAfter, lastEventSeq, heldUnits, heldCostCents, realizedPnlCents, close: () => db.close() };
+    awaitingCloseRecord, untimedCloses, tradeHistory, openedAt, operatorResolve, operatorActions, events, ownedPositions, opensSince, ordersSince, venueOutcomesAfter, lastEventSeq, heldUnits, heldCostCents, realizedPnlCents, close: () => db.close() };
 }
 
 export type Journal = ReturnType<typeof openJournal>;
