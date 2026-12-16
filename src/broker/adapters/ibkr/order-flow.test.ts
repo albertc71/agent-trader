@@ -10,7 +10,7 @@ import { reconcileOwn } from './own-orders.ts';
 import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
 import type { IbExecution, IbOrder } from './gateway.ts';
 
-// Source: the AGT-260 brief: pause buys above 10 orders per fill; IBKR expects about 20 or less.
+// Source: the approved session rules (docs/ibkr-gateway-session.md): pause buys above 10 orders per fill; IBKR expects about 20 or less.
 const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART' };
 const order = (orderId: number): IbOrder => ({ orderId, action: 'BUY', orderType: 'LMT', totalQuantity: 1, lmtPrice: 1, tif: 'IOC', transmit: true, account: 'DU1234567', orderRef: 'r' });
 const fill = (n: number): IbExecution => ({ execId: `0000e0d5.65a${n}.01.01`, orderId: n, permId: 7000 + n, clientId: 3, conId: 265598, account: 'DU1234567', side: 'BOT', shares: 1, price: 1, at: '2026-12-09T15:00:01Z', commission: 1, commissionCurrency: 'USD' });
@@ -102,7 +102,7 @@ test('a message counted while the window cannot be written still holds buys afte
   t.after(() => { lots.close(); rmSync(dir, { recursive: true, force: true }); });
   const file = join(dir, 'window.json');
   let now = 5000;
-  const open = () => { const monitor = createOrderFlowMonitor({ now: () => now, windowMs: 10_000 }); monitor.persistTo(file, lots.flowHold(3)); return monitor; };
+  const open = () => { const monitor = createOrderFlowMonitor({ now: () => now, windowMs: 10_000 }); monitor.persistTo(file, lots.flowHold('DU1234567', 3)); return monitor; };
   let monitor = open();
   monitor.recordOrders(10);
   mkdirSync(`${file}.tmp`);

@@ -190,7 +190,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
     let prePassed = false;
     try {
-      await withPreSend(() => { beforeWrite?.(parentId); r.check(); session.assertBuyAllowed(); prePassed = true; }, () => gateway.place(contract, orders), () => beforeWrite?.());
+      await withPreSend(() => { beforeWrite?.(parentId); r.check(); session.assertBuyAllowed(); prePassed = true; }, () => gateway.place(contract, orders), () => { beforeWrite?.(); r.check(); });
     } catch (error) {
       // Refused before anything left: the intents describe orders that were never sent, so they go.
       if (!prePassed || error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
@@ -333,7 +333,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         await withPreSend(
           () => { beforeWrite?.(orderId); r.check(); prePassed = true; },
           () => gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], expectation!),
-          () => beforeWrite?.(),
+          () => { beforeWrite?.(); r.check(); },
         );
       } catch (error) {
         if (!prePassed || error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
@@ -397,7 +397,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     await withPreSend(
       () => { beforeWrite?.(); r.check(); },
       () => gateway.cancel(orderId, clientId, { permId: row.permId, conId: intent.contractId, account: session.account, action: intent.side === 'BOT' ? 'BUY' : 'SELL' }),
-      () => beforeWrite?.(),
+      () => { beforeWrite?.(); r.check(); },
     );
     return { accepted: true as const };
   }

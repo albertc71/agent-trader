@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
@@ -9,13 +9,14 @@ import { createIbkrPaperLoop } from './paper-loop.ts';
 import { createIbkrPaperRuntime } from './paper-runtime.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { createOrderFlowMonitor } from './order-flow.ts';
+import { openRecordedJournal } from './recorded-stores.ts';
 import { createSessionSupervisor, SIGN_IN_NOTICE } from './session-supervisor.ts';
 import { createFakeScheduler } from './session-test-kit.ts';
 import type { OpenOrder } from '../../adapter.ts';
 import { ibkrKey } from './venue.ts';
 import { NotSentError } from '../../errors.ts';
 
-// Source: the AGT-260 brief: reconnect with backoff, survive the daily auto-restart, detect the weekly Monday
+// Source: the approved session rules (docs/ibkr-gateway-session.md): reconnect with backoff, survive the daily auto-restart, detect the weekly Monday
 // re-authentication; while Gateway needs the operator's sign-in or the session is down every new buy is refused
 // and the desktop shows 'Sign in to IB Gateway'; buys resume only after the account is reconfirmed.
 const ACCOUNT = 'DU1234567';
@@ -328,8 +329,10 @@ test('the trading loop is held by the same supervisor and order-to-fill monitor 
   standIn.managedAccounts(ACCOUNT); supervisor.onManagedAccounts(ACCOUNT);
   await until(() => supervisor.status().state === 'ready');
   loop.orderFlow.recordOrders(11);
+  const numbered = standIn.calls.filter(call => call === 'nextOrderId').length;
   await assert.rejects(() => loop.broker.open(OPEN, 'three'), /buys are paused/);
   assert.equal(standIn.placed.length, 1);
+  assert.equal(standIn.calls.filter(call => call === 'nextOrderId').length, numbered, 'a paused buy is refused before an order number is reserved');
 });
 
 test('the loop\'s reconfirmation fails when a lookup of an unknown order cannot be read', async t => {
@@ -758,6 +761,113 @@ test('a window file that cannot be read holds buys instead of starting an empty 
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   assert.match(engine.orderFlow.buyRefusal() ?? '', /buys are paused/);
 });
+
+// The count is saved to disk between the first check and the send; each case moves something in that gap.
+for (const owner of ['engine', 'loop'] as const) {
+  for (const moved of ['a fill ages out of the window', 'the caller\'s last check loses the link'] as const) {
+    test(`an ${owner} buy is refused when ${moved} while its order count is saved, and nothing of it is kept`, async t => {
+      let now = Date.parse('2026-12-09T15:00:00Z');
+      let armed = false;
+      let saved = false;
+      const monitor = createOrderFlowMonitor({ now: () => now });
+      const orderFlow = { ...monitor, recordOrders: (count: number, ids?: readonly number[]) => {
+        const release = monitor.recordOrders(count, ids);
+        if (armed && ids !== undefined) { saved = true; if (moved === 'a fill ages out of the window') now += 2_000; }
+        return release;
+      } };
+      // Twelve messages over two fills is six per fill; with the older fill gone it is twelve.
+      monitor.recordFill('older', now - 86_400_000 + 1_000);
+      monitor.recordFill('newer', now);
+      monitor.recordOrders(12);
+      const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-gap-'));
+      const standIn = createGatewayStandIn(SCRIPT);
+      const { supervisor } = harness('2026-12-09T10:00:00');
+      const options = { dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, protection: 'verified' as const, clock: pacedClock(), supervisor, orderFlow };
+      const engine = owner === 'engine' ? createIbkrPaperEngine({ ...options, baseCurrency: 'USD' }) : null;
+      const loop = owner === 'loop' ? createIbkrPaperLoop({ ...options, stocks: [{ symbol: 'AAPL', market: 'US' }] }) : null;
+      t.after(async () => { await (engine ?? loop)!.close(); rmSync(dir, { recursive: true, force: true }); });
+      supervisor.start();
+      standIn.managedAccounts(ACCOUNT); supervisor.onManagedAccounts(ACCOUNT);
+      await until(() => supervisor.status().state === 'ready');
+      const broker = engine ? engine.standIn!.broker : loop!.broker;
+      armed = true;
+      const check = () => { if (saved && moved !== 'a fill ages out of the window') supervisor.onApiError(1100); };
+      await assert.rejects(() => broker.open(OPEN, 'late', check), (error: unknown) => error instanceof NotSentError && (moved === 'a fill ages out of the window' ? /12\.0, above 10/ : /connection changed|not confirmed/).test(error.message));
+      assert.equal(saved, true);
+      assert.equal(standIn.placed.length, 0);
+      assert.equal(monitor.counts().orders, 12);
+      const lots = openRecordedJournal(join(dir, 'data-ibkr', 'lots.sqlite'));
+      assert.deepEqual(lots.intents(), []);
+      lots.close();
+    });
+  }
+}
+
+for (const name of ['sale', 'cancel'] as const) {
+  test(`a ${name} is not sent when the caller's last check loses the link while its order count is saved`, async t => {
+    let armed = false;
+    let saved = false;
+    const monitor = createOrderFlowMonitor();
+    const orderFlow = { ...monitor, recordOrders: (count: number, ids?: readonly number[]) => { const release = monitor.recordOrders(count, ids); if (armed && (name === 'cancel' || ids !== undefined)) saved = true; return release; } };
+    const { standIn, supervisor, engine, signIn } = engineHarness(t, { orderFlow });
+    supervisor.start();
+    await signIn();
+    const { broker } = engine.standIn!;
+    const { parent } = await ownedLot(standIn, engine);
+    const placed = standIn.placed.length;
+    const check = () => { if (saved) supervisor.onApiError(1100); };
+    armed = true;
+    await assert.rejects(name === 'sale' ? () => broker.close(parent, OPEN.instrument, 'late', check) : () => broker.cancel!(parent + 1, 'late', check), (error: unknown) => error instanceof NotSentError && /connection changed|not confirmed/.test(error.message));
+    assert.equal(saved, true);
+    assert.equal(standIn.placed.length, placed);
+    // A close ends the stop and target before it sizes the sale; the refused write is the sale alone.
+    assert.deepEqual(standIn.cancelled, name === 'sale' ? [parent + 1, parent + 2] : []);
+    assert.equal(engine.standIn!.lots.intents().filter(item => item.role === 'sale').length, 0);
+  });
+}
+
+for (const owner of ['engine', 'loop'] as const) {
+  test(`an unsaved ${owner} count holds its own account only, and still does after another account used the folder`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-hold-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const standIn = createGatewayStandIn(SCRIPT);
+    const open = (account: string) => {
+      const options = { dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account, clientId: 3, protection: 'verified' as const, clock: pacedClock() };
+      return owner === 'engine' ? createIbkrPaperEngine({ ...options, baseCurrency: 'USD' }) : createIbkrPaperLoop({ ...options, stocks: [{ symbol: 'AAPL', market: 'US' }] });
+    };
+    let running = open(ACCOUNT);
+    running.orderFlow.recordOrders(10);
+    const tmp = join(dir, 'data-ibkr', `order-flow-${ACCOUNT}-3.json.tmp`);
+    mkdirSync(tmp);
+    running.orderFlow.recordOrders(1);
+    await running.close();
+    rmdirSync(tmp);
+    running = open('DU7654321');
+    assert.equal(running.orderFlow.buyRefusal(), null);
+    await running.close();
+    running = open(ACCOUNT);
+    assert.match(running.orderFlow.buyRefusal() ?? '', /could not be read or saved/);
+    await running.close();
+  });
+}
+
+for (const [damage, saved] of [
+  ['fill identities that are not text', { fills: [[null, 0], [false, 0]] }],
+  ['an empty fill identity', { fills: [['', 0]] }],
+  ['a fill entry with too many parts', { fills: [['a', 0, 0]] }],
+  ['an order number that is not one', { placed: [[null, 0]] }],
+] as const) {
+  test(`a window file with ${damage} is treated as unreadable and holds buys`, t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-window-'));
+    // The times are now's, so only the damaged identity can be what is refused.
+    const now = Date.now();
+    const timed = Object.fromEntries(Object.entries(saved).map(([key, entries]) => [key, entries.map(([id, , ...rest]) => [id, now, ...rest])]));
+    writeFileSync(join(dir, `order-flow-${ACCOUNT}-3.json`), JSON.stringify({ orders: Array(12).fill(now), fills: [], placed: [], heldUntil: 0, ...timed }));
+    const engine = createIbkrPaperEngine({ dataDir: dir, gateway: createGatewayStandIn(SCRIPT).gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD' });
+    t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+    assert.match(engine.orderFlow.buyRefusal() ?? '', /could not be read or saved/);
+  });
+}
 
 test('a restarted trading loop keeps the rolling window too', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-loop-restart-'));

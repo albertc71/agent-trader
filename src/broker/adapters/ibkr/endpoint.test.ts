@@ -4,7 +4,7 @@ import { assertGatewayEndpoint } from './endpoint.ts';
 import { createGatewayConnection } from './connection.ts';
 import type { IbApiLike } from './stoqey-gateway.ts';
 
-// Source: the AGT-260 brief: loopback only; paper ports 4002 and 7497; live ports 4001 and 7496 only for an armed live engine.
+// Source: the approved session rules (docs/ibkr-gateway-session.md): loopback only; paper ports 4002 and 7497; live ports 4001 and 7496 only for an armed live engine.
 const LOOPBACK = ['127.0.0.1', 'localhost', '::1'];
 
 test('a paper engine reaches only the paper ports on this computer', () => {

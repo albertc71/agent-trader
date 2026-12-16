@@ -682,7 +682,7 @@ test('Approved offline paper plan: a reconcile or settle round pinned to an expi
   assert.equal(await engine.reconcile(), 1, 'the same round on a current token settles');
 });
 
-// Source: the AGT-260 brief: an unknown order settles by lookup after reconnect and is never sent again. The orders
+// Source: the approved session rules (docs/ibkr-gateway-session.md): an unknown order settles by lookup after reconnect and is never sent again. The orders
 // go through the risk engine, as the app sends them, and the process stops before Gateway acknowledges.
 for (const side of ['buy', 'close'] as const) {
   for (const bound of [true, false]) {

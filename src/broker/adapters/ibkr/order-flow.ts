@@ -63,10 +63,12 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
     } catch { unsaved = true; }
     // The file a restart would read lacks what was just counted, so the hold is kept where it can still be written.
     if (!outside || !(unsaved || marked)) return;
-    try { outside.write(unsaved ? now() + windowMs : 0); marked = unsaved; } catch { /* the file and the stores both refuse writes; buys stay held here */ }
+    try { outside.write(unsaved ? now() + windowMs : 0); marked = unsaved; } catch { /* A refused hold is kept by this process only, so a restart loses it; a refused clear leaves the saved hold, which only delays buys. */ }
   };
   const isSaved = (): boolean => { if (unsaved) save(); return !unsaved; };
-  const ratio = (): number => { prune(); return orders.length / Math.max(1, fills.size); };
+  const ratio = (pending = 0): number => { prune(); return (orders.length - pending) / Math.max(1, fills.size); };
+  // Each entry must have the shape it was written in: a damaged one must not earn a fill's credit.
+  const isEntry = (entry: unknown, isId: (id: unknown) => boolean): boolean => Array.isArray(entry) && entry.length === 2 && isId(entry[0]) && Number.isFinite(entry[1]);
   return Object.freeze({
     // Keeps the window in this file and takes up what an earlier run left there, so a restart does not lift a pause.
     persistTo(path: string, hold?: OrderFlowHold): void {
@@ -74,7 +76,7 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
       if (existsSync(path)) {
         try {
           saved = JSON.parse(readFileSync(path, 'utf8'));
-          if (!saved!.orders.every(Number.isFinite) || !saved!.fills.every(([, at]) => Number.isFinite(at)) || !saved!.placed.every(([, at]) => Number.isFinite(at)) || !Number.isFinite(saved!.heldUntil)) throw new Error('not a window');
+          if (!saved!.orders.every(Number.isFinite) || !saved!.fills.every(entry => isEntry(entry, id => typeof id === 'string' && id !== '')) || !saved!.placed.every(entry => isEntry(entry, Number.isSafeInteger)) || !Number.isFinite(saved!.heldUntil)) throw new Error('not a window');
         } catch {
           // An unreadable window may have held a pause: buys wait out a whole window, and exits still run.
           saved = { orders: [], fills: [], placed: [], heldUntil: now() + windowMs };
@@ -112,12 +114,13 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
     isSaved,
     // A fill counts from the time the execution happened, so one older than the window is pruned at the next read.
     recordFill(execId: string, atMs: number): void { if (!Number.isFinite(atMs) || fills.has(execId)) return; fills.set(execId, atMs); save(); },
-    ratio,
+    ratio: (): number => ratio(),
     counts: () => { prune(); return { orders: orders.length, fills: fills.size }; },
-    buyRefusal: (): string | null => {
+    // pending is a bracket's own count, left out when it is judged again after being counted.
+    buyRefusal: (pending = 0): string | null => {
       if (now() < heldUntil) return 'IBKR order-to-fill window could not be read or saved; buys are paused until it has passed';
       if (!isSaved()) return 'IBKR order-to-fill window cannot be saved; buys are paused';
-      const value = ratio();
+      const value = ratio(pending);
       return value > pauseAbove ? `IBKR order-to-fill ratio is ${value.toFixed(1)}, above ${pauseAbove}; buys are paused` : null;
     },
   });
@@ -138,8 +141,15 @@ export function watchOrderFlow(gateway: IbGateway, monitor: OrderFlowMonitor): I
     async place(contract, orders, expect) {
       const release = monitor.recordOrders(orders.length, orders.map(item => item.orderId));
       // A buy a restart would forget is not sent. Sales and stop changes still go.
-      if (orders[0]?.action === 'BUY' && !monitor.isSaved()) { release(); throw new NotSentError('IBKR order-to-fill window cannot be saved; the buy was not sent'); }
-      await counted(release, () => { recheckBeforeSend(); return gateway.place(contract, orders, expect); });
+      const buy = orders[0]?.action === 'BUY';
+      if (buy && !monitor.isSaved()) { release(); throw new NotSentError('IBKR order-to-fill window cannot be saved; the buy was not sent'); }
+      await counted(release, () => {
+        recheckBeforeSend();
+        // Fills can age out while the count is saved, so the pause is judged again, on what stood before this bracket.
+        const held = buy ? monitor.buyRefusal(orders.length) : null;
+        if (held !== null) throw new NotSentError(held);
+        return gateway.place(contract, orders, expect);
+      });
     },
     async cancel(orderId, clientId, expect) { await counted(monitor.recordOrders(1), () => { recheckBeforeSend(); return gateway.cancel(orderId, clientId, expect); }); },
   });

@@ -111,7 +111,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     const journal = openJournal(paths[0], now, { owner, recoverOwnBook: true }); opened.push(journal);
     const riskStore = openRiskStore(paths[1], owner); opened.push(riskStore);
     const lots = openRecordedJournal(paths[2]); opened.push(lots);
-    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(clientId));
+    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(options.account, clientId));
     const risk = createRiskEngine({ config, store: riskStore, haltFile: join(dataDir, 'HALT'), now });
     const spend = createSpendCap({ config, store: riskStore, now });
     const ledger = creditFills(asLotLedger(lots), orderFlow, clientId);

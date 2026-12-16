@@ -9,7 +9,7 @@ import type { IbApiConstructor } from './connection.ts';
 import type { SessionState } from './session-supervisor.ts';
 import { createTwsStandInServer } from './tws-stand-in-server.ts';
 
-// Source: the AGT-260 brief: reconnect with backoff, survive IB Gateway's daily auto-restart, detect the weekly
+// Source: the approved session rules (docs/ibkr-gateway-session.md): reconnect with backoff, survive IB Gateway's daily auto-restart, detect the weekly
 // re-authentication, and test against a stand-in TCP server replaying documented TWS frames. The client below is
 // the real @stoqey/ib SDK over a real loopback socket; only Gateway itself is scripted.
 const ACCOUNT = 'DU1234567';
