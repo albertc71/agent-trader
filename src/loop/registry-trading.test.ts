@@ -320,15 +320,17 @@ test('Registry trading: an engine that starts on a journal holding today\'s buy 
 
 test('Registry trading: after a losing close in the journal the signed cooldown holds the stock for its sessions', async t => {
   const lost = { boughtAt: '2026-12-04T15:00:00.000Z', closedAt: '2026-12-04T16:00:00.000Z', netProfitUsd: -2 };
-  const cooled = (cooldownBars: number) => {
+  const cooled = (cooldownBars: number, earlier = lost) => {
     const paths = scratch(t);
     const cooling = { ...entry, chosen: { ...chosen, cooldownLosses: 1, cooldownBars } };
     writeRegistry(paths.registry, [cooling]);
     climb(paths, [cooling], cooling.strategyId, 'paper');
-    return run(() => readLiveStrategies(paths, () => KEYS.pub, 'demo'), true, undefined, undefined, undefined, { earlier: lost });
+    return run(() => readLiveStrategies(paths, () => KEYS.pub, 'demo'), true, undefined, undefined, undefined, { earlier });
   };
   assert.equal((await cooled(1)).opens, 0);
   assert.equal((await cooled(0)).opens, 1);
+  // The same close recorded as a win starts no cooldown.
+  assert.equal((await cooled(1, { ...lost, netProfitUsd: 2 })).opens, 1);
 });
 
 // The same registry and ladder files, as a Real engine reads them, with the strategy's trial replaced by
