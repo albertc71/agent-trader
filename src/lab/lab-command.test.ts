@@ -1,6 +1,6 @@
-// Intent: `lab parity`, `promote` and `drift` judge each stage on its own account's journal - paper on
-// Demo, pilot and scale on Real - carry on past a strategy they cannot check, and leave a data folder
-// untouched when they refuse the request. Fixture rationale: the generated AAPL days, 11 Sep to
+// Intent: `lab promote` and `drift` judge each stage on its own account's journal - paper on Demo,
+// pilot and scale on Real - and `drift` carries on past a strategy it cannot check. `parity` reads the
+// journal under --data and leaves that folder untouched when it refuses the request. Fixture rationale: the generated AAPL days, 11 Sep to
 // 8 Oct 2026, on which the five-session breakout enters on 7 and 8 October; journals written by the
 // order journal; scratch Ed25519 keys behind a stand-in for the key store.
 import assert from 'node:assert/strict';

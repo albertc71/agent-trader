@@ -87,8 +87,9 @@ interface Setup {
   // eToro's written permission on a Real engine; given unless said otherwise. 'omitted' leaves the
   // setting out, as the runtime does.
   permission?: boolean | 'omitted';
-  // An earlier buy still unanswered in the journal, which reconciliation closes at the venue at the
-  // point named: before the engine's first check, or while Jev is asked about the signed rule.
+  // An earlier buy still unanswered in the journal, which reconciliation records as filled and closed
+  // at the point named: before the engine's first check, while Jev is asked about the signed rule, or
+  // between two checks. 'never' leaves it unanswered.
   late?: { point: 'before the check' | 'during the screen' | 'between two checks' | 'never'; netProfitUsd: number };
   // Runs on the journal's file inside the broker's open, ahead of the engine's last guard.
   atWrite?: (file: string) => void;

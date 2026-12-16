@@ -1,5 +1,5 @@
-// Intent: a cached chart screen answers only the question it was asked, the plan's condition or one
-// signed question. Fixture rationale: scores in the shape the screener returns.
+// Intent: a cached signed screen answers only its own question, apart from the plan-only screens,
+// which share one key. Fixture rationale: scores in the shape the screener returns.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

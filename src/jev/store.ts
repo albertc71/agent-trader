@@ -211,7 +211,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
     symbol: string,
     now: Date,
     maxAgeMs = DEFAULT_CHART_MAX_AGE_MS,
-    // A screen answers only the question it was asked: the plan's condition, or one signed question.
+    // A signed question's screen answers only that question. Every plan-only screen shares the null key.
     question: string | null = null,
   ): { screenedAt: string; entryMatch: number; invalidated: number } | null {
     const row = latestChartStmt.get(symbol, fence.last_chart, question) as {
