@@ -105,9 +105,9 @@ export function openRecordedJournal(path: string, owner: IbkrOwner = 'ibkr-recor
       if (row?.order_id != null) db.prepare('DELETE FROM recorded_order_intents WHERE client_id = ? AND order_id = ?').run(row.client_id, row.order_id);
       db.prepare('DELETE FROM recorded_sales WHERE lot_id = ?').run(lotId);
     }),
-    // A sale IBKR ended with nothing filled frees its lot. Only the reservation that names this very sale goes, so a
-    // lookup of an older sale can never free the reservation a later close holds. The sale's intent stays: IBKR knows
-    // the order, and its rows must still be explained as this engine's own.
+    // A sale IBKR ended frees its lot; the paper broker's close lookup decides which endings do. Only the reservation
+    // that names this very sale goes, so a lookup of an older sale can never free the reservation a later close holds.
+    // The sale's intent stays: IBKR knows the order, and its rows must still be explained as this engine's own.
     releaseEndedSale: (lotId: string, sale: Pick<OwnIntent, 'clientId' | 'orderId'>) => {
       db.prepare('DELETE FROM recorded_sales WHERE lot_id = ? AND client_id = ? AND order_id = ?').run(lotId, sale.clientId, sale.orderId);
     },
