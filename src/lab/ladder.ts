@@ -166,6 +166,14 @@ function assertJudged(strategyId: string, judged: Stage | undefined, stage: Stag
   if (judged !== undefined && judged !== stage) throw new Error(`${strategyId} moved from ${judged} to ${stage} on the ladder while its fills were replayed; run the command again`);
 }
 
+// Parity dates are UTC days. Bound the history before taking either window so future days
+// cannot displace days that already count.
+function daysAtStage(days: readonly ParityDay[], since: string, decidedAt: string): ParityDay[] {
+  const after = since.slice(0, 10);
+  const through = decidedAt.slice(0, 10);
+  return days.filter(d => d.day > after && d.day <= through);
+}
+
 // Moves a strategy up one stage under the operator's signature. Paper needs the strategy in the
 // signed registry; pilot and scale need `minDays` trading days in tolerance among the latest
 // `windowDays` at the current stage.
@@ -180,10 +188,10 @@ export function promote(request: PromoteRequest, keys: OperatorKeys): LadderEven
   assertJudged(request.strategyId, request.judged, from);
   if (from === 'scale') throw new Error(`${request.strategyId} is already at scale, the top stage`);
   const to = STAGES[rank(from) + 1];
+  const decidedAt = request.now.toISOString();
   let evidence: ParityEvidence | null = null;
   if (from !== 'none') {
-    const sinceDay = at!.since.slice(0, 10);
-    evidence = parityEvidence(request.days.filter(d => d.day > sinceDay), rules);
+    evidence = parityEvidence(daysAtStage(request.days, at!.since, decidedAt), rules);
     if (!evidence || evidence.okDays < rules.minDays) {
       throw new Error(`${request.strategyId} has ${evidence?.okDays ?? 0} trading days in parity tolerance at ${from} among its latest ${evidence?.observedDays ?? 0}; ${to} needs ${rules.minDays} among the latest ${rules.windowDays}`);
     }
@@ -193,7 +201,7 @@ export function promote(request: PromoteRequest, keys: OperatorKeys): LadderEven
   // history as no permission at all, so the promotion is refused before it is signed.
   if (at && at.trial !== approved.journal.sha256) throw new Error(`${request.strategyId} reached ${from} on promotions not all signed for this approved trial; promoting it would leave it unable to trade`);
   const event: LadderEvent = {
-    seq: events.length + 1, at: request.now.toISOString(), strategyId: request.strategyId, kind: 'promote', from, to, trial: approved.journal.sha256,
+    seq: events.length + 1, at: decidedAt, strategyId: request.strategyId, kind: 'promote', from, to, trial: approved.journal.sha256,
     reason: from === 'none' ? 'approved in the signed registry' : `${evidence!.okDays} of ${evidence!.observedDays} trading days in parity tolerance`,
     evidence, operator: request.operator, prev: events.length === 0 ? '' : eventHash(events[events.length - 1]), signature: null,
   };
@@ -225,11 +233,12 @@ export function demoteForDrift(request: DriftRequest, publicKeyPem: string): Lad
   if (!at || at.stage === 'none') return null;
   // Fills of another trial under the same id cannot show this trial's stage drifting, nor excuse it.
   if (at.trial !== request.trial) throw new Error(`${request.strategyId} reached ${at.stage} on promotions not all signed for the trial whose fills were replayed; its drift cannot be judged from them`);
-  const latest = request.days.filter(d => d.day > at.since.slice(0, 10)).slice(-rules.driftDays);
+  const decidedAt = request.now.toISOString();
+  const latest = daysAtStage(request.days, at.since, decidedAt).slice(-rules.driftDays);
   const bad = latest.filter(d => !d.ok);
   if (bad.length < rules.driftBad) return null;
   const event: LadderEvent = {
-    seq: events.length + 1, at: request.now.toISOString(), strategyId: request.strategyId, kind: 'demote', from: at.stage, to: STAGES[rank(at.stage) - 1],
+    seq: events.length + 1, at: decidedAt, strategyId: request.strategyId, kind: 'demote', from: at.stage, to: STAGES[rank(at.stage) - 1],
     reason: `drift: ${bad.length} of the latest ${latest.length} trading days out of parity tolerance (${bad.map(d => `${d.day} ${d.why}`).join('; ')})`,
     evidence: null, operator: null, prev: events.length === 0 ? '' : eventHash(events[events.length - 1]), signature: null,
   };

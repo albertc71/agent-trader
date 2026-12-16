@@ -1,8 +1,9 @@
 // Intent: `lab promote` and `drift` judge each stage on its own account's journal - paper on Demo,
 // pilot and scale on Real - and `drift` carries on past a strategy it cannot check. `parity` reads the
 // journal under --data and leaves that folder untouched when it refuses the request. Fixture rationale: the generated AAPL days, 11 Sep to
-// 8 Oct 2026, on which the five-session breakout enters on 7 and 8 October; journals written by the
-// order journal; scratch Ed25519 keys behind a stand-in for the key store.
+// 9 Oct 2026, with breakout entries on 7 and 8 October. The ladder decides on 8 October, so even a
+// quiet 9 October must not count. The order journal records the fills; scratch Ed25519 keys stand in
+// for the key store.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -22,7 +23,7 @@ import { climb, entryOf, KEYS, writeRegistry } from './test-registry.ts';
 
 const raw = JSON.parse(readFileSync(new URL('../fixtures/generated-candles.json', import.meta.url), 'utf8')) as { cases: Record<'AAPL', { daily: Candle[] }> };
 const bars = raw.cases.AAPL.daily.map(candle => ({ ...candle, date: candle.fromDate.slice(0, 10) }))
-  .filter(bar => bar.date <= '2026-10-08').sort((a, b) => a.date.localeCompare(b.date));
+  .filter(bar => bar.date <= '2026-10-09').sort((a, b) => a.date.localeCompare(b.date));
 // The backtest buys these days' opens.
 const ENTRIES = [{ day: '2026-10-07', price: 203.43 }, { day: '2026-10-08', price: 226.76 }];
 
@@ -78,7 +79,10 @@ async function lab(t: { after(fn: () => void): void }) {
   // each read of the registry or ladder.
   const standIn = `import { copyFileSync } from 'node:fs'; const keys = ${JSON.stringify(accounts)}; let reads = 0; export class Entry { constructor(service, account) { this.account = account; } getPassword() { if (this.account === 'lab-operator-public-key' && ++reads === Number(process.env.LAB_SWAP_AT)) copyFileSync(process.env.LAB_SWAP_FROM, ${JSON.stringify(paths.ladder)}); return keys[this.account]; } }`;
   const loader = join(dir, 'keyring-loader.mjs');
-  writeFileSync(loader, `import { registerHooks } from 'node:module';\nregisterHooks({ resolve(specifier, context, next) { if (specifier === '@napi-rs/keyring') return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(standIn))}, shortCircuit: true }; return next(specifier, context); } });\n`);
+  writeFileSync(loader, `import { registerHooks } from 'node:module';
+import { mock } from 'node:test';
+mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-08T21:00:00Z') });
+registerHooks({ resolve(specifier, context, next) { if (specifier === '@napi-rs/keyring') return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(standIn))}, shortCircuit: true }; return next(specifier, context); } });\n`);
   const invoke = (args: string[], swap?: { at: number; from: string }) => spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, 'scripts/lab.ts', ...args,
     '--registry', paths.registry, '--ladder', paths.ladder, '--data', folders.demo, '--real-data', folders.real],
     { encoding: 'utf8', env: { ...process.env, ...(swap && { LAB_SWAP_AT: String(swap.at), LAB_SWAP_FROM: swap.from }) } });
