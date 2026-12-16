@@ -118,14 +118,20 @@ export function createSessionSupervisor(options: SupervisorOptions) {
     cancelRetry = scheduler.after(delay, () => { cancelRetry = null; attempt(); });
   }
 
+  // A connection that does not name its account in time is dropped; the same timer guards the second request for
+  // the account after a restored link, which Gateway may never answer.
+  function armHandshake() {
+    cancelHandshake = clear(cancelHandshake);
+    cancelHandshake = scheduler.after(handshakeTimeout, () => { cancelHandshake = null; if (live && (state === 'connecting' || state === 'restarting' || state === 'sign-in-required' || state === 'confirming')) lose('timeout'); });
+  }
+
   function attempt() {
     if (state === 'stopped') return;
     live = true;
     linkLost = false;
     epoch += 1;
     if (state !== 'sign-in-required') setState(everReady ? 'restarting' : 'connecting');
-    cancelHandshake = clear(cancelHandshake);
-    cancelHandshake = scheduler.after(handshakeTimeout, () => { cancelHandshake = null; if (live && (state === 'connecting' || state === 'restarting' || state === 'sign-in-required' || state === 'confirming')) lose('timeout'); });
+    armHandshake();
     try { options.transport.connect(); } catch { lose('refused'); }
   }
 
@@ -199,6 +205,7 @@ export function createSessionSupervisor(options: SupervisorOptions) {
         // that answer starts the reconfirmation.
         linkLost = false; epoch += 1;
         if (state !== 'sign-in-required') setState('confirming');
+        armHandshake();
         try { options.transport.requestAccounts?.(); } catch { lose('dropped'); }
       } else if (code === 1300) lose('dropped');
     },
@@ -214,6 +221,10 @@ export function createSessionSupervisor(options: SupervisorOptions) {
     onChange(listener: () => void) { listeners.push(listener); },
     // Called when Gateway says its link to IBKR's servers dropped: the account named earlier no longer stands.
     onLinkLost(listener: () => void) { linkLostListeners.push(listener); },
+    isLinkLost: () => linkLost,
+    // A read that timed out leaves its kind refused until the connection ends, so the connection is dropped and
+    // made again with backoff wherever the failure was met, not only during reconfirmation.
+    reportReadFailure() { lose('dropped'); },
   });
 }
 

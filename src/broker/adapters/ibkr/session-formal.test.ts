@@ -78,7 +78,10 @@ async function run(sequence: readonly Event[], withGate = true) {
     const before = standIn.placed.length;
     seen.states.add(supervisor.status().state);
     const allowed = model.confirmed();
-    try { await broker.open(order, `${serial}-${label}`); } catch (error) { if (!(error instanceof NotSentError)) throw error; }
+    let refusedWith: NotSentError | null = null;
+    try { await broker.open(order, `${serial}-${label}`); } catch (error) { if (!(error instanceof NotSentError)) throw error; refusedWith = error; }
+    // A refusal is the not-sent error itself; a call that returns without writing is not one.
+    if (!allowed && refusedWith === null) seen.violations.push(`${label}: the buy returned without a not-sent refusal though the connection was not confirmed`);
     const wrote = standIn.placed.length - before;
     if (wrote > 0) { seen.sent += wrote; if (!allowed) seen.violations.push(`${label}: a buy was written though the connection was not confirmed`); } else seen.refused += 1;
   };

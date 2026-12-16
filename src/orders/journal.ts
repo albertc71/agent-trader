@@ -580,7 +580,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Saves the intent, sends it once, and records the answer. The subject names what it acts on,
   // such as instrument:etoro:1001, position:3384520391 or order:13902598.
-  async function submit<T>(kind: IntentKind, subject: string, payload: T, sendOnce: (requestId: string, saved: T) => Promise<{ orderId?: number }>): Promise<Intent> {
+  async function submit<T>(kind: IntentKind, subject: string, payload: T, // link saves the order number a venue chose before it sends, so a crash after the send still leaves a number to look up.
+  sendOnce: (requestId: string, saved: T, link: (orderId?: number) => void) => Promise<{ orderId?: number }>): Promise<Intent> {
     const text = JSON.stringify(payload);
     const saved = JSON.parse(text) as T;
     const id = randomUUID();
@@ -598,7 +599,7 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
     let result: { orderId?: number };
     try {
-      result = await sendOnce(id, saved);
+      result = await sendOnce(id, saved, orderId => { if (typeof orderId === 'number') update(id, 'saved', { orderId }); });
     } catch (error) {
       if (error instanceof NotSentError) update(id, 'refused', { detail: error.message });
       else if (error instanceof BrokerStatusError) {
@@ -618,10 +619,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     const { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate } = order;
     if (!isInstrumentKey(instrument)) return Promise.reject(new NotSentError('The order names no instrument key'));
     return submit('open', openSubject(instrument), { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate },
-      (requestId, saved) => broker.open(saved, requestId));
+      (requestId, saved, link) => broker.open(saved, requestId, link));
   };
   const submitClose = (broker: Pick<BrokerAdapter, 'close'>, positionId: number, instrument: InstrumentKey, symbol?: string) =>
-    submit('close', `position:${positionId}`, { positionId, instrument, symbol }, (requestId, saved) => broker.close(saved.positionId, saved.instrument, requestId));
+    submit('close', `position:${positionId}`, { positionId, instrument, symbol }, (requestId, saved, link) => broker.close(saved.positionId, saved.instrument, requestId, link));
   const submitCancel = (broker: Pick<BrokerAdapter, 'cancel'>, target: { orderId: number; instrument: InstrumentKey; symbol?: string }) => {
     const { orderId, instrument, symbol } = target;
     return submit('cancel', `order:${orderId}`, { orderId, instrument, symbol },

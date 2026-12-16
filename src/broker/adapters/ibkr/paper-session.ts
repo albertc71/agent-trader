@@ -1,4 +1,7 @@
 import { NotSentError } from '../../errors.ts';
+import { preserveStandIn } from './gateway-stand-in.ts';
+import type { IbGateway } from './gateway.ts';
+import { isPoisoningFailure } from './stoqey-gateway.ts';
 import type { SessionSupervisor } from './session-supervisor.ts';
 
 // IBKR paper account ids start with DU; live ids start with U. Documentation names only this prefix, so
@@ -13,6 +16,8 @@ export const isPaperAccountId = (value: unknown): value is string => typeof valu
 export function createPaperSession(expectedAccount: string) {
   if (!isPaperAccountId(expectedAccount)) throw new Error('Expected account is not a paper account id');
   let confirmed = false;
+  // Answers true while the account may not be confirmed, such as while Gateway's link to IBKR is down.
+  let holdAccounts: () => boolean = () => false;
   // Every answer that confirms and every disconnect starts a new connection epoch. A request holds the
   // epoch it began in and is refused after any await that crossed an epoch, so work begun on one
   // connection never finishes on another.
@@ -33,9 +38,10 @@ export function createPaperSession(expectedAccount: string) {
     account: expectedAccount,
     onManagedAccounts(accountsList: string): void {
       const accounts = String(accountsList).split(',').map(value => value.trim()).filter(Boolean);
-      confirmed = accounts.length === 1 && accounts[0] === expectedAccount;
+      confirmed = !holdAccounts() && accounts.length === 1 && accounts[0] === expectedAccount;
       epoch += 1;
     },
+    holdAccounts(hold: () => boolean): void { holdAccounts = hold; },
     onDisconnect(): void { confirmed = false; epoch += 1; },
     isConfirmed: () => confirmed,
     addBuyGate(gate: () => string | null): void { buyGates.push(gate); },
@@ -85,10 +91,29 @@ export async function settleByLookup(session: PaperSession, journal: { reconcile
 }
 
 // Puts the engine's session under a supervisor: its refusal holds every buy, a lost link to IBKR's servers
-// revokes the confirmation (the account must be named again before anything trades), and the supervisor
-// ends an outage only through this engine's own reconfirmation.
-export function holdSessionTo(session: PaperSession, supervisor: SessionSupervisor, reconfirm: () => Promise<void>): void {
+// revokes the confirmation and keeps a late account list from restoring it, and the supervisor ends an outage
+// only through this engine's own reconfirmation. detach() stops the supervisor calling into the engine and
+// resolves when the work it already started has finished.
+export function holdSessionTo(session: PaperSession, supervisor: SessionSupervisor, reconfirm: () => Promise<void>): { detach(): Promise<void> } {
   session.addBuyGate(() => supervisor.buyRefusal());
+  session.holdAccounts(() => supervisor.isLinkLost());
   supervisor.onLinkLost(() => session.onDisconnect());
-  supervisor.bind({ reconfirm });
+  let detached = false;
+  const running = new Set<Promise<void>>();
+  supervisor.bind({ reconfirm: () => {
+    if (detached) return Promise.reject(new Error('This IBKR engine has stopped'));
+    const run = reconfirm();
+    running.add(run);
+    void run.then(() => running.delete(run), () => running.delete(run));
+    return run;
+  } });
+  return { async detach() { detached = true; await Promise.allSettled([...running]); } };
+}
+
+// Reads that fail in a way that poisons their kind end the connection the supervisor holds, so the next try is made
+// on a new one.
+export function superviseReads(gateway: IbGateway, supervisor: SessionSupervisor): IbGateway {
+  return preserveStandIn(gateway, Object.fromEntries(Object.entries(gateway).map(([name, member]) => [name, typeof member !== 'function' ? member : async (...args: unknown[]) => {
+    try { return await (gateway as unknown as Record<string, (...inner: unknown[]) => unknown>)[name](...args); } catch (error) { if (isPoisoningFailure(error)) supervisor.reportReadFailure(); throw error; }
+  }])) as unknown as IbGateway);
 }

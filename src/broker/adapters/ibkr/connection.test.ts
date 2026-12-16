@@ -134,13 +134,16 @@ test('Gateway\'s code 1100 holds buys and code 1102 lets them resume after recon
   const server = createTwsStandInServer({ account: ACCOUNT });
   const port = await server.listen();
   t.after(() => server.stop());
-  const { supervisor } = connect(t, port);
+  const { supervisor, states } = connect(t, port);
   supervisor.start();
   await until(() => supervisor.status().state === 'ready', 'ready');
   server.sendError(1100, 'Connectivity between IB and Trader Workstation has been lost.');
   await until(() => supervisor.buyRefusal() !== null, 'held');
+  const seen = states.length;
   server.sendError(1102, 'Connectivity between IB and Trader Workstation has been restored - data maintained.');
   await until(() => supervisor.buyRefusal() === null, 'resumed');
+  // The account is asked for again on the same socket; dropping it and reconnecting would also end in ready.
+  assert.deepEqual(states.slice(seen), ['confirming', 'reconfirming', 'ready']);
 });
 
 test('the engine status carries the notice and the order-to-fill count while a real socket is down', async t => {

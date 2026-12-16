@@ -15,7 +15,7 @@ import { isGatewayStandIn } from './gateway-stand-in.ts';
 import { explainsAll, reconcileGateway } from './own-orders.ts';
 import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
-import { createPaperSession, holdSessionTo, settleByLookup } from './paper-session.ts';
+import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
 import { createOrderFlowMonitor, watchOrderFlow } from './order-flow.ts';
 import type { SessionSupervisor } from './session-supervisor.ts';
 import type { OrderFlowMonitor } from './order-flow.ts';
@@ -84,7 +84,8 @@ export function fenceWrites(gateway: IbGateway): IbGateway {
 export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
   const { dataDir, clientId } = options;
   const orderFlow = options.orderFlow ?? createOrderFlowMonitor();
-  const gateway = paceGateway(fenceWrites(watchOrderFlow(options.gateway, orderFlow, clientId)), options.clock);
+  const supervised = options.supervisor ? superviseReads(options.gateway, options.supervisor) : options.gateway;
+  const gateway = paceGateway(fenceWrites(watchOrderFlow(supervised, orderFlow, clientId)), options.clock);
   const now = options.now ?? (() => new Date());
   // Inputs are judged before any file is created or stamped.
   const session = createPaperSession(options.account);
@@ -105,6 +106,7 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       if (found !== null && found !== owner) throw new Error(`${path} belongs to a ${found === 'demo' ? 'Demo' : found} engine and this folder is not its own`);
     }
     claimStores(paths, owner);
+    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`));
     options.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
     options.gateway.onDisconnect(() => session.onDisconnect());
     const journal = openJournal(paths[0], now, { owner, recoverOwnBook: true }); opened.push(journal);
@@ -118,8 +120,8 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     const askGate = isGatewayStandIn(options.gateway) && options.askGate ? options.askGate : isFreshIbkrAsk;
     const refuse = (reason: string) => ({ admitted: false as const, reason });
 
-    // Every buy passes the quote gate first, and the gate admits nothing until an ask's source time is
-    // verified. Past it, the account, eligibility, instrument and quote are read here and bound to the
+    // Every buy passes the session check first, then the quote gate, which admits nothing until an ask's
+    // source time is verified. Past them, the account, eligibility, instrument and quote are read here and bound to the
     // proposal's stock, never taken from the caller.
     async function buy(proposal: Proposal, context: IbkrBuyContext) {
       if (proposal.side !== 'buy') return refuse('IBKR paper engine only buys');
@@ -216,13 +218,14 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     // The account as the engine's own broker reads it: cash less working buys, and the lots this journal owns.
     const readAccount = () => broker.portfolio();
 
-    if (options.supervisor) holdSessionTo(session, options.supervisor, async () => { await tick(); });
+    const hold = options.supervisor ? holdSessionTo(session, options.supervisor, async () => { await tick(); }) : null;
 
     return Object.freeze({
       session, orderFlow, buy, reconcile, settle, tick, readAccount, spend,
       // Simulated writes and the engine's raw parts exist only over a stand-in gateway, for checks.
       standIn: isGatewayStandIn(options.gateway) ? Object.freeze({ broker, risk, journal, riskStore, lots, config }) : null,
-      close: () => { for (const item of opened.splice(0).reverse()) item.close(); },
+      // Stops the supervisor calling in before the stores close; a caller that must wait for work already started drains it first.
+      close: () => { void hold?.detach(); for (const item of opened.splice(0).reverse()) item.close(); },
     });
   } catch (error) {
     for (const item of [...opened].reverse()) item.close();

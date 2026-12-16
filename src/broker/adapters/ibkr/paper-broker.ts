@@ -159,7 +159,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     return { executions, trusted, lots: projectRecordedLots(session.account, ledger.bindings(), trusted, trusted) };
   }
 
-  async function open(order: OpenOrder, requestId: string, beforeWrite?: () => void) {
+  async function open(order: OpenOrder, requestId: string, beforeWrite?: (orderId?: number) => void) {
     refuseUnverified();
     // A buy needs a confirmed, reconfirmed session; the check runs again at the write so a hold that begins
     // while the request is being prepared still stops it. Closes never come through here.
@@ -190,7 +190,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
     let prePassed = false;
     try {
-      await withPreSend(() => { beforeWrite?.(); r.check(); session.assertBuyAllowed(); prePassed = true; }, () => gateway.place(contract, orders));
+      await withPreSend(() => { beforeWrite?.(parentId); r.check(); session.assertBuyAllowed(); prePassed = true; }, () => gateway.place(contract, orders));
     } catch (error) {
       // Refused before anything left: the intents describe orders that were never sent, so they go.
       if (!prePassed || error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
@@ -252,7 +252,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
 
   const protective = (lotId: string) => ledger.intents().filter(item => item.lotId === lotId && (item.role === 'stop' || item.role === 'target'));
 
-  async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void) {
+  async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: (orderId?: number) => void) {
     refuseUnverified();
     const r = begin();
     const conId = ibkrContractId(instrument);
@@ -331,7 +331,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       let prePassed = false;
       try {
         await withPreSend(
-          () => { beforeWrite?.(); r.check(); prePassed = true; },
+          () => { beforeWrite?.(orderId); r.check(); prePassed = true; },
           () => gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], expectation!),
         );
       } catch (error) {

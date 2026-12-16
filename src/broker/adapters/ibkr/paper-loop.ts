@@ -34,7 +34,7 @@ import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker } from './paper-broker.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
-import { createPaperSession, holdSessionTo, settleByLookup } from './paper-session.ts';
+import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
 import { createOrderFlowMonitor, watchOrderFlow } from './order-flow.ts';
 import type { SessionSupervisor } from './session-supervisor.ts';
 import type { OrderFlowMonitor } from './order-flow.ts';
@@ -171,6 +171,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       }
     }
     claimStores(paths, owner);
+    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`));
     options.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
     options.gateway.onDisconnect(() => session.onDisconnect());
 
@@ -185,7 +186,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
 
     const ledger = asLotLedger(lots);
     const broker = createIbkrLoopBroker({
-      gateway: watchOrderFlow(options.gateway, orderFlow, clientId),
+      gateway: watchOrderFlow(options.supervisor ? superviseReads(options.gateway, options.supervisor) : options.gateway, orderFlow, clientId),
       session,
       ledger,
       clientId,
@@ -234,9 +235,10 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       session.assertCurrent(token);
       await settleByLookup(session, journal, broker, token);
     }
-    if (options.supervisor) holdSessionTo(session, options.supervisor, reconfirm);
+    const hold = options.supervisor ? holdSessionTo(session, options.supervisor, reconfirm) : null;
 
     const close = async () => {
+      await hold?.detach();
       await service.stop();
       while (opened.length > 0) opened.pop()!.close();
     };

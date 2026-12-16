@@ -242,7 +242,8 @@ export function engineOrderSupport(capabilities: VenueCapabilities): string | nu
 }
 
 // beforeWrite, when given, runs immediately before the order is written to the venue; a
-// NotSentError it throws stops the order with nothing sent.
+// NotSentError it throws stops the order with nothing sent. A venue that numbers the order before it sends it
+// passes that number, so the caller can save the link between its request and the order before anything leaves.
 export interface BrokerAdapter<Native = number> {
   readonly venue: VenueId;
   readonly capabilities: VenueCapabilities;
@@ -253,10 +254,10 @@ export interface BrokerAdapter<Native = number> {
   native(key: InstrumentKey | null): Native | null;
   portfolio(): Promise<Portfolio>;
   eligibility(symbols: readonly string[]): Promise<Eligibility[]>;
-  open(order: OpenOrder, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }>;
+  open(order: OpenOrder, requestId: string, beforeWrite?: (orderId?: number) => void): Promise<{ orderId: number }>;
   lookupOpen(expected: { orderId: number; instrument: InstrumentKey; symbol?: string }): Promise<OpenState>;
   lookupOpenByRequestId?(requestId: string, expected: { instrument: InstrumentKey; symbol?: string }): Promise<OpenState>;
-  close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }>;
+  close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: (orderId?: number) => void): Promise<{ orderId: number }>;
   lookupClose(orderId: number): Promise<CloseState>;
   // Positions the venue reports closed from the start of since, a UTC calendar date such as
   // 2026-12-04, to now, as far as one read reaches: an adapter may list only part of them, so a

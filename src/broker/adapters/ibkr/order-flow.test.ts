@@ -17,14 +17,14 @@ test('buys pause above ten orders per fill and resume once fills bring it back',
   assert.equal(monitor.buyRefusal(), null, 'ten orders and no fill is a ratio of ten, which is not above ten');
   monitor.recordOrders(1);
   assert.match(monitor.buyRefusal()!, /11\.0, above 10; buys are paused/);
-  monitor.recordFill('a');
+  monitor.recordFill('a', 0);
   assert.equal(monitor.ratio(), 11);
-  monitor.recordFill('a');
+  monitor.recordFill('a', 0);
   assert.equal(monitor.counts().fills, 1, 'one execution reported twice is one fill');
   monitor.recordOrders(11);
-  monitor.recordFill('b');
+  monitor.recordFill('b', 0);
   assert.equal(monitor.ratio(), 11, '22 orders over two fills');
-  monitor.recordFill('c');
+  monitor.recordFill('c', 0);
   assert.equal(monitor.buyRefusal(), null, '22 orders over three fills is about 7.3');
 });
 

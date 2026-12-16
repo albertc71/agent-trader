@@ -43,7 +43,7 @@ export function assertPaperEndpoint(host: string, port: number): void {
   assertGatewayEndpoint(host, port, { mode: 'paper' });
 }
 
-// The only place an SDK object is built: the endpoint and client id are checked first, and the object
+// One of the two places an SDK object is built (connection.ts is the other): the endpoint and client id are checked first, and the object
 // comes back unconnected. Connecting is a separate step this file does not take; connection.ts is the one place that does.
 export function createPaperGatewayClient(Api: new (options: { host: string; port: number; clientId: number }) => IbApiLike, options: { host: string; port: number; clientId: number; account: string; timeoutMs?: number }) {
   assertPaperEndpoint(options.host, options.port);
@@ -73,6 +73,9 @@ export function planPlacement(mine: string, orders: readonly IbOrder[], reserved
 
 // account pins every request to the one paper account the engine expects. Placement and cancellation refuse
 // here whatever the engine above does: this wrapper has no path that sends either.
+// A read that fails like this leaves its kind refused until the connection ends.
+export const isPoisoningFailure = (error: unknown): boolean => error instanceof Error && /timed out|account list changed|did not finish on this connection/.test(error.message);
+
 export function createStoqeyGateway(api: IbApiLike, options: { account: string; clientId: number; timeoutMs?: number; reserved?: Set<number> }): IbGateway & { handshake(): void } {
   if (!isPaperAccountId(options.account)) throw new NotSentError('Expected account is not a paper account id');
   const timeoutMs = options.timeoutMs ?? 10_000;
@@ -180,7 +183,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     const guarded = async () => {
       if (asked !== epoch) throw new NotSentError('IBKR connection changed before the request started');
       if (poisoned.has(kind)) throw new NotSentError('An earlier IBKR read of this kind did not finish on this connection');
-      try { return await work(); } catch (error) { if (error instanceof Error && /timed out|account list changed/.test(error.message)) poisoned.add(kind); throw error; }
+      try { return await work(); } catch (error) { if (isPoisoningFailure(error)) poisoned.add(kind); throw error; }
     };
     const next = turn.then(guarded, guarded);
     turn = next.catch(() => {});
