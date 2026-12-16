@@ -424,8 +424,10 @@ test('an account list that arrives while the link is down does not authorize the
   await assert.rejects(() => broker.open(OPEN, 'during'), /not confirmed/);
   const placed = standIn.placed.length;
   assert.equal((await journal.submitClose(broker, parent, OPEN.instrument, 'AAPL')).state, 'refused');
-  assert.equal(standIn.placed.length, placed, 'no sale went out, and the stop and target were left alone');
-  assert.deepEqual(standIn.cancelled, []);
+  await assert.rejects(() => broker.cancel!(parent + 1, 'cancel-during'), /not confirmed/);
+  await assert.rejects(() => broker.editStops!(parent, { stopLossRate: 235 }, 'edit-during'), /not confirmed/);
+  assert.equal(standIn.placed.length, placed, 'no sale or changed stop went out');
+  assert.deepEqual(standIn.cancelled, [], 'the stop and target were left alone');
 });
 
 test('a read that times out in an ordinary tick drops the connection; other failures leave it', async t => {
@@ -659,4 +661,30 @@ test('a runtime whose reconfirming tick ends without current readings keeps buys
   assert.match(runtime.status().error ?? '', /cash is not readable/);
   assert.notEqual(supervisor.status().state, 'ready');
   assert.ok(supervisor.buyRefusal());
+});
+
+test('a restart between dispatch and acknowledgement recovers a completed order by lookup from the same stores, with no resend', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-recover-'));
+  const standIn = createGatewayStandIn(SCRIPT);
+  const open = () => createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock: pacedClock() });
+  let engine = open();
+  t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+  standIn.managedAccounts(ACCOUNT);
+  const place = standIn.gateway.place;
+  // The process stops while the write is out: the journal never hears an answer.
+  standIn.gateway.place = async (contract, orders, expect) => { await place(contract, orders, expect); return new Promise<never>(() => {}); };
+  void engine.standIn!.journal.submitOpen(engine.standIn!.broker, OPEN);
+  await until(() => standIn.placed.length === 1);
+  standIn.gateway.place = place;
+  engine.standIn!.lots.addBinding({ account: ACCOUNT, lotId: engine.standIn!.lots.intents()[0].lotId, clientId: 3, orderId: 100, permId: 7100, contractId: AAPL.conId, side: 'BOT' });
+  engine.close();
+  engine = open();
+  standIn.managedAccounts(ACCOUNT);
+  const [held] = engine.standIn!.journal.unresolved();
+  assert.deepEqual([held.state, held.orderId], ['unknown', 100]);
+  standIn.state.completed = [{ orderId: 0, completed: true, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, conId: AAPL.conId, account: ACCOUNT, action: 'BUY' }];
+  standIn.state.executions = [execution(100, 7100, 'BOT', 4, new Date().toISOString(), '07')];
+  await engine.tick();
+  assert.notEqual(engine.standIn!.journal.get(held.id)!.state, 'unknown');
+  assert.equal(standIn.placed.length, 1, 'nothing was sent again');
 });
