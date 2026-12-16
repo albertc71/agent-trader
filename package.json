@@ -10,8 +10,9 @@
   },
   "scripts": {
     "test": "node --test --test-concurrency=6 \"src/**/*.test.ts\" desktop/test/filter.test.ts desktop/test/dashboard.test.ts desktop/test/engine-worker.test.ts desktop/test/activation.test.ts desktop/test/search.test.ts",
-    "test:platform": "node --test scripts/platform/results.test.mjs",
+    "test:platform": "node --test scripts/platform/results.test.mjs scripts/platform/windows.test.mjs",
     "platform": "node scripts/platform/check.mjs",
+    "platform:windows": "node scripts/platform/windows.mjs",
     "check": "tsc --noEmit",
     "start": "node scripts/start.ts",
     "desktop": "npm --prefix desktop run desktop --",

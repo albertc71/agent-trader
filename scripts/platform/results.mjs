@@ -43,6 +43,12 @@ export const linuxKeyring = [
   'Linux keyring: with no Secret Service to reach, storing the Demo keys fails, prints no key and leaves nothing in the kernel keyring',
 ];
 const keyringReason = windows => windows ? 'Linux only' : 'dbus-run-session is not installed';
+// Tests that skip on Windows itself, in the root suite and in each desktop window suite.
+export const windowsRoot = [
+  'an update whose answer cannot be kept is still saved and answered with the error, and a keep that cannot be kept stays offered',
+  'a keep whose write is refused after its file was created leaves no answer, and the offer can be answered again',
+];
+export const windowsDesktop = ['a saved update whose answer cannot be kept still asks for the restart that applies it'];
 
 export function results(tap, suite, windows = process.platform === 'win32') {
   const count = key => {
@@ -54,13 +60,10 @@ export function results(tap, suite, windows = process.platform === 'win32') {
   assert(passed > 0 && count('tests') === passed + skipped);
   for (const key of ['fail', 'cancelled', 'todo']) assert.equal(count(key), 0);
   const desktop = suite === 'installed' || suite === 'source';
-  const allowed = suite === 'root' ? windows ? [
-    'an update whose answer cannot be kept is still saved and answered with the error, and a keep that cannot be kept stays offered',
-    'a keep whose write is refused after its file was created leaves no answer, and the offer can be answered again',
-  ] : windowsOnly : [];
+  const allowed = suite === 'root' ? windows ? windowsRoot : windowsOnly : [];
   const skips = [...allowed];
   if (suite === 'root') skips.push(...linuxKeyring);
-  if (desktop && windows) skips.push('a saved update whose answer cannot be kept still asks for the restart that applies it');
+  if (desktop && windows) skips.push(...windowsDesktop);
   if (suite === 'source') skips.push(...packages);
   const rows = [...tap.matchAll(/^\s*ok \d+ - (.+?)\s*$/gm)].map(m => m[1]);
   const skippedRows = rows.filter(row => row.includes(' # SKIP')).map(row => {
