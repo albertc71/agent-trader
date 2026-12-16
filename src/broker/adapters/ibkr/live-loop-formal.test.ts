@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { createRealGuard } from '../../../real/guard.ts';
 import type { Intent, IntentState } from '../../../orders/journal.ts';
 import { IBKR_GUARD_VENUE } from './live-loop.ts';
-import { FORD, FORD_KEY, live, ownLot, permitBuy, setup } from './live-test-engine.ts';
+import { ATT, FORD, FORD_KEY, live, ownLot, permitBuy, setup } from './live-test-engine.ts';
+import { ibkrKey } from './venue.ts';
 
 // A small seeded generator (mulberry32), so every run draws the same cases.
 function seeded(seed: number) {
@@ -22,34 +23,42 @@ function seeded(seed: number) {
 
 const BUY = { symbol: 'F', instrument: FORD_KEY, units: 1, limitRate: 12, stopLossRate: 11.76, takeProfitRate: 12.48 };
 
-// VISION.md: no order is sent until the engine is started armed.
+// VISION.md: no order is sent until the engine is started armed. Arming is fixed for a process and an unarmed
+// engine's Gateway refuses to dispatch, so no interleaving of actors can arm it: what remains is what each
+// action does, in any order, which this runs on the real engine instead of a written spec. Every sequence
+// starts from its own armed folder holding one protected lot, restarted unarmed.
 test('rule: an unarmed live engine never sends, changes or cancels an order, in any order of up to three actions', async t => {
-  type Engine = Awaited<ReturnType<Awaited<ReturnType<typeof setup>>['start']>>;
-  const stand = await setup(t);
-  const first = await stand.start();
-  const lot = await ownLot(stand, first);
-  await first.close();
-  let engine: Engine = await stand.start({ armRealOrders: false });
-  const actions: Record<string, () => Promise<unknown>> = {
-    buy: () => engine.broker.open(BUY, 'open'),
-    close: () => engine.broker.close(lot.positionId, FORD_KEY, 'close'),
-    cancel: () => engine.broker.cancel(lot.target.orderId, 'cancel'),
-    edit: () => engine.broker.editStops(lot.positionId, { stopLossRate: 11.8 }, 'edit'),
-    loop: async () => { await permitBuy(stand, engine); await engine.service.tick(); },
-    flatten: async () => { engine.service.setFlatten(true, 'check'); await engine.service.tick(); },
-    restart: async () => { await engine.close(); engine = await stand.start({ armRealOrders: false }); },
-  };
-  const names = Object.keys(actions);
+  const names = ['buy', 'close', 'cancel', 'edit', 'loop', 'flatten', 'restart'] as const;
   const sequences = names.flatMap(a => [[a], ...names.flatMap(b => [[a, b], ...names.map(c => [a, b, c])])]);
   assert.equal(sequences.length, 7 + 49 + 343);
-  const sent = stand.standIn.placed.length;
   for (const sequence of sequences) {
+    const undo: (() => unknown)[] = [];
+    const stand = await setup({ after: fn => undo.unshift(fn) });
+    const first = await stand.start();
+    const lot = await ownLot(stand, first);
+    await first.close();
+    let engine = await stand.start({ armRealOrders: false });
+    assert.deepEqual([engine.ordersArmed, (await engine.broker.portfolio()).positions[0].units], [false, 4]);
+    const sent = stand.standIn.placed.length;
+    let step = 0;
+    const refused = (write: () => Promise<unknown>) => assert.rejects(write, /not armed/, sequence.join(', '));
+    const actions: Record<(typeof names)[number], () => Promise<unknown>> = {
+      buy: () => refused(() => engine.broker.open({ ...BUY, units: 4, symbol: 'T', instrument: ibkrKey(ATT.conId) }, `open-${step}`)),
+      close: () => refused(() => engine.broker.close(lot.positionId, FORD_KEY, `close-${step}`)),
+      cancel: () => refused(() => engine.broker.cancel(lot.target.orderId, `cancel-${step}`)),
+      edit: () => refused(() => engine.broker.editStops(lot.positionId, { stopLossRate: 11.8 }, `edit-${step}`)),
+      loop: async () => { await permitBuy(stand, engine, 'T'); await engine.service.tick(); },
+      flatten: async () => { engine.service.setFlatten(true, 'check'); await engine.service.tick(); },
+      restart: async () => { await engine.close(); engine = await stand.start({ armRealOrders: false }); },
+    };
     for (const name of sequence) {
+      step++;
       stand.clock.nowMs += 1_000;
-      await actions[name]().catch(() => undefined);
+      await actions[name]();
       assert.equal(stand.standIn.placed.length, sent, `${sequence.join(', ')} sent an order`);
       assert.deepEqual(stand.standIn.cancelled, [], `${sequence.join(', ')} cancelled an order`);
     }
+    for (const fn of undo) await fn();
   }
 });
 
@@ -61,9 +70,10 @@ test('rule: a live buy is sent only when its value and every charge are within t
     const isa = draw(2) === 1;
     const units = 1 + draw(4);
     const limitCents = 500 + draw(700);
-    const spreadCents = draw(4);
-    const commissionCents = draw(120);
     const valueCents = units * limitCents;
+    // Spread and commission stay under 0.4% and 0.5% of the buy, inside the cost limits, so cash alone decides.
+    const spreadCents = draw(Math.floor(limitCents * 4 / 1000) + 1);
+    const commissionCents = draw(Math.floor(valueCents * 5 / 1000) + 1);
     // Worked in whole cents from the rule: price, spread and commission, and in a sterling account 0.03% for conversion.
     const costCents = valueCents + units * spreadCents + commissionCents + (isa ? Math.ceil(valueCents * 3 / 10_000) : 0);
     // Cash on both sides of the cost, often within a cent or two of it.
@@ -90,20 +100,30 @@ test('rule: a live buy is sent only when its value and every charge are within t
   assert.ok(sent > 20 && refused > 20, `${sent} sent, ${refused} refused`);
 });
 
+// A regression the seeded cases found: £24.04 at a bid of 1.25 is exactly US$30.05, which floating point puts a
+// hair under, and reading it a cent short refused a buy of exactly that cost.
+test('rule example: £24.04 reads as US$30.05 and buys what costs exactly that', async t => {
+  // Four at US$7.46 with US$0.01 spread each, US$0.16 commission and 0.03% conversion: US$30.048952.
+  const stand = await setup(t, { isa: true, cash: '24.04', commission: 0.16, quotes: { [FORD.conId]: live(FORD.conId, 7.45, 7.46) } });
+  const engine = await stand.start();
+  assert.equal((await engine.broker.portfolio()).cashCents, 3005);
+  await engine.broker.open({ ...BUY, units: 4, limitRate: 7.46, stopLossRate: 7.31, takeProfitRate: 7.76 }, 'exact');
+  assert.equal(stand.standIn.placed.length, 1);
+});
+
 // The goal: the engine closes only its own positions; a sale larger than what IBKR holds would borrow shares.
 test('rule: a sale never takes more shares than IBKR says are held, for every lot of 1 to 3 shares and holding of 0 to 5', async t => {
   for (let own = 1; own <= 3; own++) {
     for (let held = 0; held <= 5; held++) {
-      const stand = await setup(t);
+      const stand = await setup(t, { commission: 0.02 });
       const engine = await stand.start();
       const lot = await ownLot(stand, engine, own);
       stand.positions[0].pos = held;
       const outcome = await engine.broker.close(lot.positionId, FORD_KEY, 'close').then(() => 'sent', () => 'refused');
-      // The stand-in's protective orders stay working after a cancel, so no sale follows; what matters is whether
-      // the engine went on to cancel them, which it does only when the shares are there.
+      // With the shares there, the stop and target are cancelled and then the lot is sold; short of them, neither.
       assert.equal(stand.standIn.cancelled.length > 0, held >= own, `own ${own}, held ${held}: ${outcome}`);
       const sales = stand.standIn.placed.slice(1).flatMap(item => item.orders);
-      assert.ok(sales.every(order => order.totalQuantity === own && held >= own), `own ${own}, held ${held}`);
+      assert.deepEqual(sales.map(order => [order.action, order.totalQuantity]), held >= own ? [['SELL', own]] : [], `own ${own}, held ${held}: ${outcome}`);
       await engine.close();
     }
   }

@@ -37,7 +37,8 @@ const currency = values.isa ? 'GBP' : 'USD';
 const script = values.script ? JSON.parse(readFileSync(values.script, 'utf8')) as Parameters<typeof createGatewayStandIn>[0] : {
   summary: ['TotalCashValue', 'SettledCash', 'NetLiquidation'].map(tag => ({ tag, value: '1000', currency })),
   contracts: [{ conId: 12087792, symbol: 'GBP', currency: 'USD', exchange: 'IDEALPRO', secType: 'CASH' }],
-  quotes: { 12087792: { conId: 12087792, ask: 1.2702, bid: 1.2698, marketDataType: 1, tickType: 2, sourceTimeMs: null } },
+  // The made-up pound rate is as of whenever it is read.
+  quotes: { 12087792: { conId: 12087792, ask: 1.2702, bid: 1.2698, marketDataType: 1, tickType: 2, get sourceTimeMs() { return Date.now(); } } },
 };
 const standIn = createGatewayStandIn(script);
 const engine = await createIbkrLiveLoop({
@@ -60,7 +61,7 @@ if (values.once) {
   process.exit(state.status.lastError === null ? 0 : 1);
 }
 
-const dashboard = createDashboardServer(engine.service, { environment: 'real' });
+const dashboard = createDashboardServer(engine.service, { environment: 'real', standIn: 'IBKR stand-in' });
 const address = await dashboard.listen(port);
 console.log(`agent-trader IBKR live engine (stand-in, ${engine.ordersArmed ? 'armed' : 'orders held'}) dashboard on ${address.url}`);
 console.log(`Code to turn the kill switch off: ${dashboard.offCode}`);

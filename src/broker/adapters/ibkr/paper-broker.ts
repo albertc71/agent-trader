@@ -30,7 +30,12 @@ export interface PaperBrokerOptions {
   venueAccount?: 'paper' | 'real';
   // A UK ISA holds pounds only and lends nothing: cash is read in pounds, never more than has settled.
   isa?: boolean;
+  // How old a quote may be when money is judged by it, on the live engine.
+  quoteMaxAgeMs?: number;
 }
+
+// The live engine's costs, with the source time of the oldest quote they rest on.
+export type DatedCostQuote = CostQuote & { asOfMs: number };
 
 // IBKR sets no minimum order value, so one whole share is the floor; the per-order share cap is this engine's own.
 export const MAX_UNITS_PER_ORDER = 10_000;
@@ -74,6 +79,12 @@ export interface PaperReading {
   working: IbOrderStatus[];
   // Net liquidation in US dollars from the same account read as the cash, or null when it is not readable.
   equityDollars: number | null;
+  // Live engine only. Why the buying power cannot be read, or why IBKR does not corroborate every own lot: either
+  // one holds buys, and neither stops an exit of a lot that is corroborated.
+  cashError: string | null;
+  shortfall: string | null;
+  // The source time of the pound rate the ISA's cash was turned at, or null when none was needed.
+  cashAsOfMs: number | null;
 }
 
 // unprotected answers from the lot ledger alone, with no Gateway call, so it still answers while the connection is down.
@@ -85,6 +96,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   const verified = options.protection === 'verified';
   if (verified && !isGatewayStandIn(gateway)) throw new Error('IBKR protection is not verified on a real connection; only a stand-in gateway may be given it');
   if (options.isa && baseCurrency !== 'GBP') throw new Error('An IBKR ISA account holds pounds');
+  const real = options.venueAccount === 'real';
+  const clock = options.clock ?? systemClock;
+  const quoteMaxAgeMs = options.quoteMaxAgeMs ?? 60_000;
   const capabilities: VenueCapabilities = Object.freeze({ ...(verified ? VERIFIED_CAPABILITIES : IBKR_CAPABILITIES), account: options.venueAccount ?? 'paper' });
   const editingLots = new Set<string>();
   const closingLots = new Set<string>();
@@ -284,6 +298,28 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     } catch {}
   }
 
+  // Why IBKR's positions do not corroborate the own units of one stock, or null. Only one row can be read as the
+  // holding: two reports of it cannot be told from twice the shares. A surplus is someone else's and is left alone.
+  function uncorroborated(venuePositions: PaperReading['venuePositions'], conId: number, own: number): string | null {
+    const rows = venuePositions.filter(item => item.conId === conId);
+    if (rows.length > 1) return `IBKR reports contract ${conId} ${rows.length} times, so the holding cannot be read`;
+    const held = rows[0]?.pos ?? 0;
+    return held >= own ? null : `IBKR holds ${held} shares of contract ${conId}, fewer than the ${own} this engine bought`;
+  }
+  const ownPositions = async (r: Request) => (await r.g.positions()).filter(item => item.account === session.account && item.pos !== 0);
+
+  // A sale of more shares than IBKR says the account holds would open a short, so the live engine reads the
+  // holding before it cancels the lot's protection and again before the sale.
+  async function assertHeld(r: Request, lots: ReturnType<typeof projectRecordedLots>, conId: number) {
+    if (!real) return;
+    let reason: string | null;
+    try {
+      const own = lots.filter(lot => lot.contractId === conId).reduce((sum, lot) => sum + lot.remaining, 0);
+      reason = uncorroborated(await ownPositions(r), conId, own);
+    } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'IBKR positions are not readable'); }
+    if (reason !== null) throw new NotSentError(`${reason}; nothing is sold`);
+  }
+
   async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: (orderId?: number) => void) {
     refuseUnverified();
     const r = begin();
@@ -308,6 +344,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       const firstLot = first.lots.find(item => item.lotId === opened.lotId);
       if (!firstLot || firstLot.contractId !== conId) throw new NotSentError('The journal owns no such lot');
       if (firstLot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
+      await assertHeld(r, first.lots, conId);
       const contract = await contractOf(r, instrument);
       // The first reservation is the lot's one durable owner, so a second close, or a restart, cannot sell it
       // twice. Whoever holds it releases it on every path that ends before the sale can have been sent; once it may
@@ -373,6 +410,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         // A stop or target that filled what was left while the close ran sold the lot: it has nothing left to protect.
         if (lot && lot.remaining < 1) { cancelled.length = 0; r.ledger.clearUnprotected(opened.lotId); }
         if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
+        await assertHeld(r, after.lots, conId);
         sale = { clientId, orderId, role: 'sale', lotId: opened.lotId, account: session.account, contractId: conId, side: 'SLD', units: lot.remaining };
         r.ledger.markSale(opened.lotId, sale);
         // The dispatch is held to what this sizing rested on: the orders as corroborated just now (the buy and
@@ -717,7 +755,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const rows = await r.g.accountSummary(['TotalCashValue', 'NetLiquidation']);
     const cash = figure(rows, 'TotalCashValue', 'USD'), net = figure(rows, 'NetLiquidation', 'USD');
     if (!Number.isFinite(cash) || cash < 0) throw new Error('IBKR cash is not readable');
-    return { cashDollars: cash, equityDollars: Number.isFinite(net) ? net : null };
+    return { cashDollars: cash, equityDollars: Number.isFinite(net) ? net : null, cashAsOfMs: null };
   }
 
   // Pounds are turned into dollars at the live bid, the fewer dollars of the two sides. Sale proceeds that have
@@ -726,35 +764,41 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const rows = await r.g.accountSummary(['TotalCashValue', 'SettledCash', 'NetLiquidation']);
     const total = figure(rows, 'TotalCashValue', 'GBP'), settled = figure(rows, 'SettledCash', 'GBP'), net = figure(rows, 'NetLiquidation', 'GBP');
     if (!Number.isFinite(total) || total < 0 || !Number.isFinite(settled) || settled < 0) throw new Error('IBKR cash is not readable');
-    const { bid } = await sterlingRate(r);
-    return { cashDollars: Math.min(total, settled) * bid, equityDollars: Number.isFinite(net) ? net * bid : null };
+    const { bid, asOfMs } = await sterlingRate(r);
+    return { cashDollars: Math.min(total, settled) * bid, equityDollars: Number.isFinite(net) ? net * bid : null, cashAsOfMs: asOfMs };
   }
 
-  async function sterlingRate(r: Request): Promise<{ bid: number; ask: number }> {
+  async function sterlingRate(r: Request): Promise<{ bid: number; ask: number; asOfMs: number }> {
     const contract = await r.g.contractBySymbol('GBPUSD');
     if (!contract || contract.secType !== 'CASH' || contract.symbol !== 'GBP' || contract.currency !== 'USD') throw new NotSentError('IBKR pound rate is not readable');
     return liveSides(await r.g.quote(contract.conId), contract.conId, 'pound rate');
   }
 
-  // Both sides of a live level-1 quote: a delayed, frozen, one-sided or crossed one is no rate to judge money by.
-  function liveSides(q: IbQuote, conId: number, what: string): { bid: number; ask: number } {
+  // Both sides of a live level-1 quote: a delayed, frozen, one-sided, crossed or old one, or one that names no
+  // source time, is no rate to judge money by.
+  function liveSides(q: IbQuote, conId: number, what: string): { bid: number; ask: number; asOfMs: number } {
     const { bid, ask } = q;
     if (q.conId !== conId || q.marketDataType !== 1 || (q.tickType !== null && q.tickType >= 66) ||
         bid === null || ask === null || !Number.isFinite(bid) || !Number.isFinite(ask) || !(bid > 0) || !(ask >= bid)) throw new NotSentError(`IBKR ${what} is not a live two-sided quote`);
-    return { bid, ask };
+    const age = q.sourceTimeMs === null ? NaN : clock.now() - q.sourceTimeMs;
+    if (!(age >= 0 && age <= quoteMaxAgeMs)) throw new NotSentError(`IBKR ${what} has no source time within the last ${quoteMaxAgeMs / 1000} seconds`);
+    return { bid, ask, asOfMs: q.sourceTimeMs! };
   }
 
   // What a buy costs on top of its price, all in dollars: the market spread, IBKR's what-if commission, the
   // conversion charge and stamp duty. A charge in pounds is turned at the ask, the more dollars of the two sides.
-  async function dollarCosts(order: OpenOrder): Promise<CostQuote> {
+  async function dollarCosts(order: OpenOrder): Promise<DatedCostQuote> {
     const { charges } = await quoteCosts(order);
     const r = begin();
     const contract = await contractOf(r, order.instrument);
     const magnifier = contract.priceMagnifier && contract.priceMagnifier > 0 ? contract.priceMagnifier : 1;
-    const { bid, ask } = liveSides(await r.g.quote(contract.conId), contract.conId, 'quote');
+    const { bid, ask, asOfMs } = liveSides(await r.g.quote(contract.conId), contract.conId, 'quote');
+    // A fill is valued only with its fee in dollars, so a dollar stock quoted another commission is not bought.
+    if (contract.currency === 'USD' && charges.some(charge => charge.kind === 'commission' && charge.currency !== 'USD')) throw new NotSentError('IBKR quoted the commission in a currency other than US dollars, which a fill cannot be valued in');
     const all = [{ kind: 'marketSpread', amount: (ask - bid) * order.units / magnifier, currency: contract.currency }, ...charges];
-    const pounds = all.some(charge => charge.currency === 'GBP') ? (await sterlingRate(r)).ask : null;
-    return { charges: all.map(charge => {
+    const rate = all.some(charge => charge.currency === 'GBP') ? await sterlingRate(r) : null;
+    const pounds = rate?.ask ?? null;
+    return { asOfMs: Math.min(asOfMs, rate?.asOfMs ?? asOfMs), charges: all.map(charge => {
       if (!Number.isFinite(charge.amount) || charge.amount < 0) throw new Error(`IBKR ${charge.kind} is not readable`);
       if (charge.currency === 'USD') return charge;
       if (charge.currency !== 'GBP' || pounds === null) throw new Error(`IBKR quoted a charge in ${charge.currency}, which this engine cannot turn into dollars`);
@@ -762,18 +806,63 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     }) };
   }
 
+  // What one working buy will still take from the live engine's cash, in whole cents: its limit value and the
+  // charges IBKR quotes for it. An order that cannot be priced this way throws, and buys wait for it to end.
+  async function commitmentCents(r: Request, conId: number | undefined, units: number, limit: number | undefined): Promise<number> {
+    if (conId === undefined || !(units >= 0) || limit === undefined || !(limit > 0)) throw new Error('A working buy at IBKR names no contract, size or limit price, so the cash it takes is unknown');
+    if (units === 0) return 0;
+    const contract = await contractOf(r, ibkrKey(conId));
+    if (contract.secType !== 'STK') throw new Error('A working buy at IBKR is not a stock order, so the cash it takes is unknown');
+    const { charges } = await dollarCosts({ symbol: loopSymbolOf(contract), instrument: ibkrKey(conId), units, limitRate: limit, stopLossRate: 0, takeProfitRate: 0 });
+    const magnifier = contract.priceMagnifier && contract.priceMagnifier > 0 ? contract.priceMagnifier : 1;
+    const value = units * limit / magnifier;
+    if (contract.currency !== 'USD' && contract.currency !== 'GBP') throw new Error(`A working buy at IBKR is priced in ${contract.currency}, which this engine cannot turn into dollars`);
+    const dollars = contract.currency === 'USD' ? value : value * (await sterlingRate(r)).ask;
+    return Math.ceil((dollars + charges.reduce((sum, charge) => sum + charge.amount, 0)) * 100 - 1e-9);
+  }
+
   async function reading(): Promise<PaperReading> {
     const r = begin();
-    const { cashDollars, equityDollars } = options.isa ? await sterlingMoney(r) : await dollarMoney(r);
+    let money: { cashDollars: number; equityDollars: number | null; cashAsOfMs: number | null } = { cashDollars: 0, equityDollars: null, cashAsOfMs: null };
+    let cashError: string | null = null;
+    // On the live engine unreadable buying power holds buys and nothing else: the holdings below are still
+    // read, so an exit does not wait for the cash or the pound rate.
+    const unreadable = (error: unknown) => {
+      if (!real) throw error;
+      cashError = error instanceof Error ? error.message : 'IBKR cash is not readable';
+    };
+    try { money = options.isa ? await sterlingMoney(r) : await dollarMoney(r); } catch (error) { unreadable(error); }
     const countsBefore = new Map(closeCounts);
     const statuses = await allStatuses(r);
     const { lots } = await lotsNow(r, statuses);
-    const venuePositions = (await r.g.positions()).filter(item => item.account === session.account && item.pos !== 0);
-    // A buy still working holds its limit value, so the cash left is what a new order may spend.
-    const heldOrders = ledger.intents()
-      .filter(item => item.role === 'open' && item.limitCents !== undefined && !TERMINAL.includes(statusOf(ledger, statuses, item)?.status ?? 'PendingSubmit'))
-      .map(item => ({ orderId: item.orderId, cents: item.limitCents! }));
-    const held = heldOrders.reduce((sum, item) => sum + item.cents, 0);
+    const venuePositions = await ownPositions(r);
+    const ownBuys = ledger.intents()
+      .filter(item => item.role === 'open' && item.limitCents !== undefined && !TERMINAL.includes(statusOf(ledger, statuses, item)?.status ?? 'PendingSubmit'));
+    let heldOrders = ownBuys.map(item => ({ orderId: item.orderId, cents: item.limitCents! }));
+    let held = heldOrders.reduce((sum, item) => sum + item.cents, 0);
+    // The paper engine holds its own buys' limit value. The live one also reserves their charges, and every
+    // other buy working in the account, such as one placed by hand.
+    if (real) {
+      try {
+        heldOrders = [];
+        for (const item of ownBuys) {
+          const units = statusOf(ledger, statuses, item)?.remaining ?? item.units;
+          heldOrders.push({ orderId: item.orderId, cents: await commitmentCents(r, item.contractId, units, item.limitCents! / 100 / item.units) });
+        }
+        held = heldOrders.reduce((sum, item) => sum + item.cents, 0);
+        const ownRows = new Set(ownBuys.map(item => statusOf(ledger, statuses, item)?.permId).filter(id => id !== undefined && id > 0));
+        const others = statuses.filter(row => !row.completed && row.action !== 'SELL' && !TERMINAL.includes(row.status) && (row.account === undefined || row.account === session.account) &&
+          !ownRows.has(row.permId) && !ownBuys.some(item => item.clientId === row.clientId && item.orderId === row.orderId));
+        for (const row of others) {
+          if (row.action !== 'BUY') throw new Error('A working order at IBKR names no side, so the cash it takes is unknown');
+          held += await commitmentCents(r, row.conId, row.remaining, row.lmtPrice);
+        }
+      } catch (error) { unreadable(error); }
+    }
+    const remaining = lots.filter(lot => lot.remaining > 0);
+    const gaps = new Map(real ? remaining.map(lot => [lot.contractId, uncorroborated(venuePositions, lot.contractId,
+      remaining.filter(item => item.contractId === lot.contractId).reduce((sum, item) => sum + item.remaining, 0))]) : []);
+    const shortfall = [...gaps.values()].find(reason => reason !== null) ?? null;
     const positions = lots.filter(lot => lot.remaining > 0).map(lot => {
       const opening = ledger.intents().find(item => item.lotId === lot.lotId && item.role === 'open')!;
       const stopIntent = ledger.intents().find(item => item.lotId === lot.lotId && item.role === 'stop');
@@ -783,7 +872,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       return {
         positionId: opening.orderId,
         instrument: ibkrKey(lot.contractId),
-        units: lot.remaining,
+        // An uncorroborated lot has no known size, so the book is not valued and the loss rules hold buys.
+        units: gaps.get(lot.contractId) ? null : lot.remaining,
         openRate: null,
         stopLossRate: stopStatus && !TERMINAL.includes(stopStatus.status) ? (stopStatus.auxPrice ?? null) : null,
         takeProfitRate: targetStatus && !TERMINAL.includes(targetStatus.status) ? (targetStatus.lmtPrice ?? null) : null,
@@ -791,7 +881,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     });
     keepProtectionRecord(r, statuses, lots, countsBefore);
     r.check();
-    return { cashCents: Math.max(0, Math.floor(cashDollars * 100 + 1e-6) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed), equityDollars };
+    return { cashCents: cashError !== null ? 0 : Math.max(0, Math.floor(money.cashDollars * 100 + 1e-6) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed),
+      equityDollars: money.equityDollars, cashError, shortfall, cashAsOfMs: money.cashAsOfMs };
   }
 
   return Object.freeze({
@@ -878,6 +969,6 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     instruments,
     rates,
     candles,
-    quoteCosts: options.venueAccount === 'real' ? dollarCosts : quoteCosts,
+    quoteCosts: real ? dollarCosts : quoteCosts,
   } as PaperBroker);
 }

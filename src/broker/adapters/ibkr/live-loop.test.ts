@@ -6,11 +6,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { storeOwner } from '../../../environment.ts';
+import { createDashboardServer } from '../../../loop/dashboard.ts';
 import { createIbkrLiveLoop, IBKR_LIVE_DEFAULTS } from './live-loop.ts';
-import { ACCOUNT, approveAll, CLIENT, FORD, FORD_KEY, fillLastBracket, live, ownLot, permitBuy, setup, VOD } from './live-test-engine.ts';
+import { ACCOUNT, approveAll, ATT, CLIENT, FORD, FORD_KEY, fillLastBracket, fillLastSale, GBPUSD, GM, KO, live, money, ownLot, permitBuy, setup, US_OPEN, VOD } from './live-test-engine.ts';
+import { createIbkrPaperLoop } from './paper-loop.ts';
 import { createOrderFlowMonitor } from './order-flow.ts';
-import type { Setup } from './live-test-engine.ts';
+import type { Setup, Stand } from './live-test-engine.ts';
 import { ibkrKey } from './venue.ts';
+
+// Four F at 12, or another stock or size of it, with the stop and target the engine would set.
+const order = (extra: { units?: number } = {}, contract = FORD) =>
+  ({ symbol: contract.symbol, instrument: ibkrKey(contract.conId), units: 4, limitRate: 12, stopLossRate: 11.76, takeProfitRate: 12.48, ...extra });
 
 test('held until armed: an unarmed live engine places and cancels nothing, whichever way a write is asked for', async t => {
   const stand = await setup(t);
@@ -74,7 +80,9 @@ test('cost judge: a buy is sent only when IBKR\'s commission and the spread are 
     { name: 'fixed US$1 minimum commission', setup: { commission: 1 }, verdict: /IBKR's costs are 2\.17% of the buy, over 1%/ },
     { name: 'wide spread', setup: { quotes: { [FORD.conId]: live(FORD.conId, 11.9, 12) } }, verdict: /IBKR's spread is 0\.84% of the buy, over 0\.5%/ },
     { name: 'no commission', setup: { commission: null }, verdict: /IBKR's costs could not be read: IBKR gave no commission/ },
-    { name: 'commission in a currency with no rate', setup: { commissionCurrency: 'EUR' }, verdict: /cannot turn into dollars/ },
+    { name: 'commission in a currency with no rate', setup: { commissionCurrency: 'EUR' }, verdict: /other than US dollars/ },
+    // A fill is valued only with its fee in dollars, so pounds on a dollar stock are refused though they could be turned.
+    { name: 'commission in pounds on a dollar stock', setup: { commissionCurrency: 'GBP' }, verdict: /other than US dollars/ },
   ];
   for (const item of cases) {
     const stand = await setup(t, item.setup);
@@ -131,7 +139,9 @@ test('ISA: cash is pounds that have settled, turned at the bid, and a buy that w
   await assert.rejects(() => second.broker.open({ symbol: 'VOD.L', instrument: ibkrKey(VOD.conId), units: 1, limitRate: 68.2, stopLossRate: 66.8, takeProfitRate: 70.9 }, 'london'), /only dollar stocks/);
 
   short.summary.find(row => row.tag === 'SettledCash')!.value = '-1';
-  await assert.rejects(() => second.broker.portfolio(), /cash is not readable/);
+  assert.equal((await second.broker.portfolio()).cashCents, 0);
+  await assert.rejects(() => second.broker.open(order, 'negative'), /cash is not readable/);
+  assert.equal(short.standIn.placed.length, 0);
 });
 
 test('the live engine takes only a live account over a stand-in, holds its own folder and runs one per computer', async t => {
@@ -144,27 +154,278 @@ test('the live engine takes only a live account over a stand-in, holds its own f
   await assert.rejects(() => createIbkrLiveLoop({ ...stand.loopOptions, dataDir: `${stand.dataDir}-second` }), /A live IBKR engine already runs on this computer/);
 });
 
-test('rejection halt: five orders IBKR rejects in a row turn the kill switch on, and nothing more is sent', async t => {
-  const stand = await setup(t);
-  // The pause reads the same clock as the fills, or it would not count them.
+test('rejection halt: five orders IBKR rejects in a row turn the kill switch on, and a buy that would otherwise be asked for is not', async t => {
+  // Four rejections are the control: the same buy of a stock not held is then asked for and sent.
+  for (const rejections of [4, 5]) {
+    // A small commission, so lots of one share are within the cost limits.
+    const stand = await setup(t, { commission: 0.02 });
+    // The pause reads the same clock as the fills, or it would not count them.
+    const engine = await stand.start({ orderFlow: createOrderFlowMonitor({ now: () => stand.clock.now() }) });
+    // Earlier fills keep the orders-per-fill pause, which would otherwise stop the buy of T, out of the way.
+    // Each lot is a position, so two leave room for it.
+    for (let index = 0; index < 2; index++) {
+      await ownLot(stand, engine, 1);
+      stand.clock.nowMs += 60_000;
+    }
+    for (let index = 0; index < rejections; index++) {
+      const intent = await engine.journal.submitOpen(engine.broker, order({ units: 1 }));
+      const { orderId, orders: [parent] } = { orderId: intent.orderId!, orders: stand.standIn.placed.at(-1)!.orders };
+      stand.standIn.state.statuses.push({ orderId, permId: 8000 + orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT, action: parent.action, status: 'Inactive', filled: 0, remaining: 1, avgFillPrice: 0, lmtPrice: 12 });
+      stand.clock.nowMs += 60_000;
+      await engine.service.reconcile();
+      assert.equal(engine.journal.get(intent.id)!.state, 'rejected', `${index}: ${engine.journal.get(intent.id)!.detail}`);
+      assert.equal(engine.service.riskEngine.killSwitch().on, index === 4, `after ${index + 1} rejections`);
+    }
+    const sent = stand.standIn.placed.length;
+    await permitBuy(stand, engine, 'T');
+    await engine.service.tick();
+    approveAll(engine);
+    await engine.service.tick();
+    assert.equal(stand.standIn.placed.length, rejections === 5 ? sent : sent + 1, `after ${rejections} rejections`);
+    if (rejections === 5) assert.ok(engine.service.riskEngine.killSwitch().reasons.some(reason => reason.includes('5 orders rejected by IBKR in a row')), engine.service.riskEngine.killSwitch().reasons.join('; '));
+    await engine.close();
+  }
+});
+
+test('ten approvals: the tenth order, a close, still asks a person, and the eleventh is sent without one', async t => {
+  // A small commission, so lots of one share are within the cost limits.
+  const stand = await setup(t, { commission: 0.02 });
   const engine = await stand.start({ orderFlow: createOrderFlowMonitor({ now: () => stand.clock.now() }) });
-  // Earlier fills keep the orders-per-fill pause, which would otherwise stop the fifth buy, out of the way.
-  for (let index = 0; index < 3; index++) {
-    await ownLot(stand, engine, 1);
-    stand.clock.nowMs += 60_000;
-  }
+  const lots = [];
   for (let index = 0; index < 5; index++) {
-    const intent = await engine.journal.submitOpen(engine.broker, { symbol: 'F', instrument: FORD_KEY, units: 1, limitRate: 12, stopLossRate: 11.76, takeProfitRate: 12.48 });
-    const { orderId, orders: [parent] } = { orderId: intent.orderId!, orders: stand.standIn.placed.at(-1)!.orders };
-    stand.standIn.state.statuses.push({ orderId, permId: 8000 + orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT, action: parent.action, status: 'Inactive', filled: 0, remaining: 1, avgFillPrice: 0, lmtPrice: 12 });
+    lots.push(await ownLot(stand, engine, 1));
+    // The first four are sold again, which makes nine orders and leaves one lot.
+    if (index < 4) {
+      const closed = await engine.journal.submitClose(engine.broker, lots[index].positionId, FORD_KEY);
+      assert.equal(closed.state, 'accepted', closed.detail ?? '');
+      fillLastSale(stand, 12);
+    }
     stand.clock.nowMs += 60_000;
-    await engine.service.reconcile();
-    assert.equal(engine.journal.get(intent.id)!.state, 'rejected', `${index}: ${engine.journal.get(intent.id)!.detail}`);
-    assert.equal(engine.service.riskEngine.killSwitch().on, index === 4, `after ${index + 1} rejections`);
+    await engine.journal.reconcile(engine.broker);
   }
-  assert.ok(engine.service.riskEngine.killSwitch().reasons.some(reason => reason.includes('5 orders rejected by IBKR in a row')), engine.service.riskEngine.killSwitch().reasons.join('; '));
+  await engine.service.reconcile();
+  assert.equal(engine.service.getState().real!.approvalsLeft, 1);
+
   const sent = stand.standIn.placed.length;
+  engine.service.setFlatten(true, 'test');
+  await engine.service.tick();
+  assert.equal(stand.standIn.placed.length, sent, 'the tenth order is not sent before a person approves it');
+  assert.deepEqual(stand.standIn.cancelled.includes(lots[4].stop.orderId), false);
+  assert.deepEqual(engine.service.getState().real!.approvals.filter(item => item.state === 'waiting').map(item => item.kind), ['close']);
+  approveAll(engine);
+  await engine.service.tick();
+  assert.equal(stand.standIn.placed.length, sent + 1);
+  fillLastSale(stand, 12);
+  stand.clock.nowMs += 60_000;
+  await engine.service.reconcile();
+  assert.equal(engine.service.getState().real!.approvalsLeft, 0);
+
+  engine.service.setFlatten(false, 'test');
+  await permitBuy(stand, engine, 'T');
+  await engine.service.tick();
+  await engine.service.tick();
+  assert.equal(stand.standIn.placed.length, sent + 2);
+  assert.deepEqual(engine.service.getState().real!.approvals.filter(item => item.state === 'waiting'), []);
+});
+
+test('three positions: two held and one buy still unfilled leave no room for a fourth', async t => {
+  // Two held are the control: the same buy of KO is then asked for.
+  for (const pending of [false, true]) {
+    const stand = await setup(t, { commission: 0.02 });
+    const engine = await stand.start();
+    await ownLot(stand, engine, 1, FORD);
+    await ownLot(stand, engine, 1, ATT);
+    if (pending) assert.equal((await engine.journal.submitOpen(engine.broker, order({ units: 1 }, GM))).state, 'accepted');
+    stand.clock.nowMs += 60_000;
+    await permitBuy(stand, engine, 'KO');
+    await engine.service.tick();
+    assert.deepEqual(engine.service.getState().real!.approvals.map(item => item.symbol), pending ? [] : ['KO']);
+    await engine.close();
+  }
+});
+
+test('US$250 open: a buy is cut to the room left under the cap with what is held, and refused when there is none', async t => {
+  // Four F bought at US$12, with the price risen since: US$200, US$226 and US$252 held.
+  for (const [bid, units] of [[50, [4]], [56.5, [1]], [63, []]] as const) {
+    const stand = await setup(t);
+    const engine = await stand.start();
+    await ownLot(stand, engine);
+    stand.quotes[FORD.conId] = { ...live(FORD.conId, bid, bid + 0.01), sourceTimeMs: stand.clock.nowMs };
+    await permitBuy(stand, engine, 'T');
+    await engine.service.tick();
+    // A buy of T is US$12 a share.
+    assert.deepEqual(engine.service.getState().real!.approvals.map(item => item.units), units, `price ${bid}`);
+    await engine.close();
+  }
+});
+
+test('day loss: US$25 lost in a day pauses buys, and US$24.80 does not', async t => {
+  // Four F bought at US$12: a bid of 5.80 is US$24.80 down, 5.70 is US$25.20 down.
+  for (const [bid, paused] of [[5.8, false], [5.7, true]] as const) {
+    const stand = await setup(t);
+    const engine = await stand.start();
+    await ownLot(stand, engine);
+    await engine.service.tick();
+    stand.clock.nowMs += 60_000;
+    stand.quotes[FORD.conId] = { ...live(FORD.conId, bid, bid + 0.01), sourceTimeMs: stand.clock.nowMs };
+    await permitBuy(stand, engine, 'T');
+    await engine.service.tick();
+    assert.equal(engine.service.getState().account.dayPaused, paused, `bid ${bid}`);
+    assert.equal(engine.service.getState().real!.approvals.some(item => item.symbol === 'T'), !paused, `bid ${bid}`);
+    await engine.close();
+  }
+});
+
+test('one account and mode a folder: an approval given in it cannot be spent by another account or an ISA', async t => {
+  const stand = await setup(t);
+  const engine = await stand.start();
   await permitBuy(stand, engine);
   await engine.service.tick();
-  assert.equal(stand.standIn.placed.length, sent);
+  approveAll(engine);
+  await engine.close();
+  await assert.rejects(() => stand.start({ account: 'U7654321' }), /belongs to the engine for account U1234567 margin/);
+  stand.summary.splice(0, stand.summary.length, ...money('GBP', '1000'));
+  await assert.rejects(() => stand.start({ isa: true }), /belongs to the engine for account U1234567 margin/);
+  assert.equal(stand.standIn.placed.length, 0);
+});
+
+test('folders apart: the paper engine refuses the live folder, and the live engine a paper one', async t => {
+  const stand = await setup(t);
+  await (await stand.start()).close();
+  const paper = { dataDir: stand.dataDir, gateway: stand.standIn.gateway, account: 'DU1234567', clientId: CLIENT, clock: stand.clock, stocks: stand.loopOptions.stocks, protection: 'verified' as const };
+  assert.throws(() => createIbkrPaperLoop(paper), /ibkr-real-recorded/);
+  const folder = `${stand.dataDir}-paper`;
+  await createIbkrPaperLoop({ ...paper, dataDir: folder }).close();
+  await assert.rejects(() => stand.start({ dataDir: folder }), /belongs to a recorded IBKR engine/);
+});
+
+test('cash already promised: the charges of a working buy of its own, and a buy placed by hand, come out of the cash', async t => {
+  // Each buy is US$48 and US$0.39 of charges: two need US$96.78.
+  for (const [cash, second] of [['96.50', false], ['96.78', true]] as const) {
+    const own = await setup(t, { cash });
+    const engine = await own.start();
+    await engine.broker.open(order(), 'first');
+    const outcome = await engine.broker.open(order(), 'second').then(() => 'sent', (error: Error) => error.message);
+    assert.match(outcome, second ? /sent/ : /does not borrow/, cash);
+    await engine.close();
+
+    const hand = await setup(t, { cash });
+    const beside = await hand.start();
+    hand.standIn.state.statuses.push({ orderId: 900, permId: 999, clientId: 0, conId: FORD.conId, account: ACCOUNT, action: 'BUY', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, lmtPrice: 12 });
+    const placed = await beside.broker.open(order(), 'beside').then(() => 'sent', (error: Error) => error.message);
+    assert.match(placed, second ? /sent/ : /does not borrow/, cash);
+    await beside.close();
+  }
+  const market = await setup(t);
+  const engine = await market.start();
+  market.standIn.state.statuses.push({ orderId: 900, permId: 999, clientId: 0, conId: FORD.conId, account: ACCOUNT, action: 'BUY', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0 });
+  await assert.rejects(() => engine.broker.open(order(), 'unpriced'), /names no contract, size or limit price/);
+  assert.equal(market.standIn.placed.length, 0);
+});
+
+test('refreshed costs: the broker judges the costs it reads itself before it writes', async t => {
+  // The raw order path, past the guard: US$1 commission on US$48 is over 1%.
+  const stand = await setup(t, { commission: 1 });
+  const engine = await stand.start();
+  await assert.rejects(() => engine.broker.open(order(), 'dear'), /costs are 2\.17% of the buy, over 1%/);
+  assert.equal(stand.standIn.placed.length, 0);
+});
+
+test('fresh quotes: an old or undated stock quote or pound rate buys nothing, and a quote that ages before the write is not sent', async t => {
+  for (const sourceTimeMs of [US_OPEN - 61_000, null]) {
+    const stock = await setup(t);
+    const engine = await stock.start();
+    stock.quotes[FORD.conId] = { ...live(FORD.conId, 11.99, 12), sourceTimeMs };
+    await assert.rejects(() => engine.broker.open(order(), 'old'), /no source time within the last 60 seconds/);
+    assert.equal(stock.standIn.placed.length, 0);
+    await engine.close();
+
+    const isa = await setup(t, { isa: true });
+    const sterling = await isa.start();
+    isa.quotes[GBPUSD.conId] = { ...live(GBPUSD.conId, 1.25, 1.26), sourceTimeMs };
+    assert.equal((await sterling.broker.portfolio()).cashCents, 0);
+    await assert.rejects(() => sterling.broker.open(order(), 'old-pound'), /pound rate has no source time/);
+    assert.equal(isa.standIn.placed.length, 0);
+    await sterling.close();
+  }
+  const stand = await setup(t);
+  const next = stand.standIn.gateway.nextOrderId.bind(stand.standIn.gateway);
+  stand.standIn.gateway.nextOrderId = async () => { stand.clock.nowMs += 2_000; return next(); };
+  const engine = await stand.start();
+  stand.quotes[FORD.conId] = { ...live(FORD.conId, 11.99, 12), sourceTimeMs: stand.clock.nowMs - 59_000 };
+  await assert.rejects(() => engine.broker.open(order(), 'aged'), /too old to send it/);
+  assert.equal(stand.standIn.placed.length, 0);
+});
+
+test('holdings must cover the own book: a short or doubled report buys nothing and sells nothing, and it is read again after the cancel', async t => {
+  const reports: [string, (stand: Stand) => void, RegExp][] = [
+    ['short', stand => { stand.positions[0].pos = 2; }, /fewer than the 4/],
+    ['two reports of two', stand => { stand.positions[0].pos = 2; stand.positions.push({ ...stand.positions[0] }); }, /2 times, so the holding cannot be read/],
+  ];
+  for (const [name, spoil, reason] of reports) {
+    const stand = await setup(t);
+    const engine = await stand.start();
+    const lot = await ownLot(stand, engine);
+    spoil(stand);
+    await assert.rejects(() => engine.broker.close(lot.positionId, FORD_KEY, 'close'), reason, name);
+    assert.deepEqual([stand.standIn.placed.length, stand.standIn.cancelled.length], [1, 0], name);
+    await assert.rejects(() => engine.broker.open(order({}, ATT), 'buy'), reason, name);
+    assert.equal((await engine.broker.portfolio()).positions[0].units, null, name);
+    await engine.close();
+  }
+  const stand = await setup(t);
+  const cancel = stand.standIn.gateway.cancel.bind(stand.standIn.gateway);
+  stand.standIn.gateway.cancel = async (...args) => { await cancel(...args); stand.positions[0].pos = 2; };
+  const engine = await stand.start();
+  const lot = await ownLot(stand, engine);
+  await assert.rejects(() => engine.broker.close(lot.positionId, FORD_KEY, 'after'), /nothing is sold/);
+  assert.equal(stand.standIn.placed.length, 1);
+});
+
+test('flatten: only the engine\'s own shares are sold and only its protective orders cancelled, though the cash cannot be read', async t => {
+  const stand = await setup(t);
+  const engine = await stand.start();
+  const lot = await ownLot(stand, engine);
+  // A holding the engine did not buy, a short, and cash IBKR no longer reports.
+  stand.positions.push({ account: ACCOUNT, conId: VOD.conId, pos: 500, avgCost: 1 }, { account: ACCOUNT, conId: ATT.conId, pos: -100, avgCost: 12 });
+  stand.summary.find(row => row.tag === 'TotalCashValue')!.value = '';
+  engine.service.setFlatten(true, 'test');
+  await engine.service.tick();
+  approveAll(engine);
+  await engine.service.tick();
+  assert.deepEqual(stand.standIn.placed.slice(1).map(item => [item.contract.conId, item.orders.map(sale => [sale.action, sale.totalQuantity])]), [[FORD.conId, [['SELL', 4]]]]);
+  assert.deepEqual([...stand.standIn.cancelled].sort(), [lot.stop.orderId, lot.target.orderId].sort());
+});
+
+test('a read that fails before anything is written is a refusal, never an unknown order', async t => {
+  const stand = await setup(t);
+  const down = new Set<'quote' | 'executions'>();
+  const { quote, executions } = stand.standIn.gateway;
+  const timeOut = () => Promise.reject(new Error('Gateway timed out'));
+  stand.standIn.gateway.quote = conId => down.has('quote') ? timeOut() : quote(conId);
+  stand.standIn.gateway.executions = () => down.has('executions') ? timeOut() : executions();
+  const engine = await stand.start();
+  const lot = await ownLot(stand, engine);
+  down.add('quote');
+  const bought = await engine.journal.submitOpen(engine.broker, order({}, ATT));
+  assert.equal(bought.state, 'refused', bought.detail ?? '');
+  down.delete('quote');
+  down.add('executions');
+  const closed = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
+  assert.equal(closed.state, 'refused', closed.detail ?? '');
+  assert.equal(stand.standIn.placed.length, 1);
+});
+
+test('what a launcher gets: no broker or journal to order through, and a page that says it is a stand-in', async t => {
+  const stand = await setup(t);
+  const engine = await createIbkrLiveLoop(stand.loopOptions);
+  t.after(() => engine.close());
+  assert.deepEqual(Object.keys(engine).sort(), ['close', 'isa', 'limits', 'ordersArmed', 'owner', 'service']);
+  const server = createDashboardServer(engine.service, { environment: 'real', standIn: 'IBKR stand-in' });
+  const { url } = await server.listen(0);
+  t.after(() => server.close());
+  const page = await (await fetch(url)).text();
+  assert.match(page, /IBKR stand-in: a scripted stand-in\. No order leaves this computer/);
+  assert.match(page, /Send this order to the IBKR stand-in once it passes every check again\?/);
+  assert.doesNotMatch(page, /this real-money order/);
 });

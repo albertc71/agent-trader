@@ -16,7 +16,6 @@ import { openMarketStore } from '../../../market/store.ts';
 import type { Edgar } from '../../../news/edgar.ts';
 import type { Finnhub } from '../../../news/finnhub.ts';
 import { openJournal } from '../../../orders/journal.ts';
-import type { Journal } from '../../../orders/journal.ts';
 import type { LlmConfig, Route } from '../../../llm/config.ts';
 import type { runSessionPlan } from '../../../planner/agents.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../../../planner/config.ts';
@@ -57,6 +56,7 @@ export interface IbkrLoopBrokerOptions {
   onUnprotected?: (lots: UnprotectedLot[]) => void;
   venueAccount?: 'paper' | 'real';
   isa?: boolean;
+  quoteMaxAgeMs?: number;
 }
 
 export type IbkrLoopBroker = PaperBroker & { reconcileNow(): Promise<void> };
@@ -66,7 +66,7 @@ export type IbkrLoopBroker = PaperBroker & { reconcileNow(): Promise<void> };
 export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBroker {
   const gateway = paceGateway(fenceWrites(options.gateway), options.clock);
   const { session, ledger, clientId, baseCurrency, protection, clock } = options;
-  const inner = createPaperIbkrBroker({ gateway, session, ledger, clientId, baseCurrency, protection, clock, venueAccount: options.venueAccount, isa: options.isa });
+  const inner = createPaperIbkrBroker({ gateway, session, ledger, clientId, baseCurrency, protection, clock, venueAccount: options.venueAccount, isa: options.isa, quoteMaxAgeMs: options.quoteMaxAgeMs });
 
   async function reconcileNow(): Promise<void> {
     await reconcileGateway(gateway, session, ledger);
@@ -171,11 +171,11 @@ export interface IbkrLoopEngine {
   // Stores this engine keeps beside the loop's own, stamped with the same owner.
   stores?: readonly string[];
   // The broker the trading service sees, built over the loop broker. It opens any store of its own with keep.
-  serve?: (parts: { broker: IbkrLoopBroker; gateway: IbGateway; ledger: LotLedger; journal: Journal; keep: <T extends { close(): void }>(item: T) => T; path: (name: string) => string }) => {
+  serve?: (parts: { broker: IbkrLoopBroker; keep: <T extends { close(): void }>(item: T) => T; path: (name: string) => string }) => {
     broker: IbkrLoopBroker;
     real?: TradingServiceOptions['real'];
   };
-  broker?: Pick<IbkrLoopBrokerOptions, 'venueAccount' | 'isa'>;
+  broker?: Pick<IbkrLoopBrokerOptions, 'venueAccount' | 'isa' | 'quoteMaxAgeMs'>;
 }
 
 export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
@@ -248,7 +248,7 @@ export function createIbkrLoop(options: IbkrPaperLoopOptions, engine: IbkrLoopEn
       onUnprotected: alertUnprotected,
       ...engine.broker,
     });
-    const served = engine.serve?.({ broker, gateway: options.gateway, ledger, journal, keep: item => { opened.push(item); return item; }, path: name => join(dataDir, name) })
+    const served = engine.serve?.({ broker, keep: item => { opened.push(item); return item; }, path: name => join(dataDir, name) })
       ?? { broker };
 
     const service = createTradingService({
