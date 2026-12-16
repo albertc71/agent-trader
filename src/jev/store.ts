@@ -52,8 +52,8 @@ CREATE TABLE IF NOT EXISTS chart_screens (
   invalidated REAL NOT NULL,
   input_tokens INTEGER,
   cost_micros INTEGER NOT NULL,
-  -- The signed rule, its finished session comparisons and the veto that were asked about; NULL when the
-  -- plan's condition was.
+  -- The entry and invalidation asked about, including session comparisons for a signed rule.
+  -- Older plan screens have NULL here and cannot answer a new buy decision.
   question TEXT
 );
 CREATE INDEX IF NOT EXISTS chart_screens_by_symbol_at ON chart_screens (symbol, screened_at);
@@ -211,7 +211,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
     symbol: string,
     now: Date,
     maxAgeMs = DEFAULT_CHART_MAX_AGE_MS,
-    // A signed question's screen answers only that question. Every plan-only screen shares the null key.
+    // A null lookup reads only historical screens whose questions were not recorded.
     question: string | null = null,
   ): { screenedAt: string; entryMatch: number; invalidated: number } | null {
     const row = latestChartStmt.get(symbol, fence.last_chart, question) as {

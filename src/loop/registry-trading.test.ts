@@ -35,7 +35,7 @@ import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from '../real/config.ts'
 import { openRealStore } from '../real/store.ts';
 import type { DecisionSchedule } from '../schedule/config.ts';
 import type { TradingService } from './service.ts';
-import { createTradingService } from './service.ts';
+import { chartQuestion, createTradingService } from './service.ts';
 import { openLoopStore } from './store.ts';
 import { buildRecordedBars } from './test-fixtures.ts';
 
@@ -80,7 +80,7 @@ interface Setup {
   planEntry?: SessionPlan['stocks'][string]['entryCondition'];
   // Jev's entry_match for the entry text it was asked about.
   entryMatch?: (entry: string) => number;
-  // A screen of the plan's condition, cached before the engine starts its second check.
+  // A passing plan-only screen already cached when the signed rule comes up for screening.
   planScreen?: boolean;
   // An earlier buy of the strategy in the journal the engine starts on, closed by the venue.
   earlier?: { boughtAt: string; closedAt: string; netProfitUsd: number };
@@ -244,7 +244,11 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
       await service.tick();
       await service.flush();
       nowMs = Date.parse('2026-12-07T14:45:00.000Z');
-      if (setup.planScreen) jevStore.recordChartScreen({ symbol: 'AAPL', result: { entryMatch: 0.99, invalidated: 0.01, model: 'jev-latest', inputTokens: 80, outputTokens: 5, costMicros: 4 }, at: new Date(nowMs) });
+      if (setup.planScreen) {
+        const planned = plannerStore.latestPlan('2026-12-07', 'us')!.stocks.AAPL;
+        jevStore.recordChartScreen({ symbol: 'AAPL', question: chartQuestion(planned), at: new Date(nowMs),
+          result: { entryMatch: 0.99, invalidated: 0.01, model: 'jev-latest', inputTokens: 80, outputTokens: 5, costMicros: 4 } });
+      }
       await service.tick();
       await service.flush();
       if (setup.replannedInvalidation !== undefined) {

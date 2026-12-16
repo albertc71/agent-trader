@@ -1,5 +1,4 @@
-// Intent: a cached signed screen answers only its own question, apart from the plan-only screens,
-// which share one key. Fixture rationale: scores in the shape the screener returns.
+// A cached screen answers only its own question. Legacy rows without a question stay separate.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
