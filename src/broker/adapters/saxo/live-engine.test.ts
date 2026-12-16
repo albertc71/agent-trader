@@ -360,7 +360,7 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
   const apiState = await fetch(`${addr.url}/api/state`).then(r => r.json()) as Record<string, any>;
   assert.equal(apiState.real?.venue, 'saxo');
   assert.equal(apiState.real?.accountMode, 'isa');
-  assert.ok(html.includes('<h3 id="costs-heading">Saxo\'s quoted costs</h3>'), 'Dashboard static heading shows Saxo');
+  assert.ok(html.includes('<h3 id="costs-title">Saxo\'s quoted costs</h3>'), 'Dashboard static heading shows Saxo');
   assert.ok(!html.includes("eToro's quoted costs"), 'Dashboard static HTML does not leave eToro heading in Saxo mode');
 });
 
