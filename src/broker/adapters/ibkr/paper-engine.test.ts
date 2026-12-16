@@ -21,6 +21,8 @@ import { EngineLockedError } from '../../../loop/engine-lock.ts';
 const ACCOUNT = 'DU1234567';
 const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART' };
 const ACCOUNT_VALUES = [{ tag: 'TradingType-S', value: 'STKNOPT', currency: '' }];
+// Request pacing runs on this clock, so stand-in tests exercise the pacer without waiting on real timers.
+const pacedClock = () => { let paced = 0; return { now: () => paced, sleep: async (ms: number) => { paced += ms; } }; };
 
 function engineIn(t: { after(fn: () => void): void }, script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified') {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-engine-'));
@@ -29,7 +31,7 @@ function engineIn(t: { after(fn: () => void): void }, script: Parameters<typeof 
     accountValues: ACCOUNT_VALUES,
     ...script,
   });
-  const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection });
+  const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection, clock: pacedClock() });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, engine, ...standIn };
 }
@@ -171,7 +173,7 @@ test('Approved offline paper plan: a trusted execution Gateway later reports dif
 const ready = (t: { after(fn: () => void): void }, script: Parameters<typeof createGatewayStandIn>[0] = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-buy-'));
   const standIn = createGatewayStandIn({ contracts: [AAPL, { conId: 4082345, symbol: 'VOD', currency: 'GBP', exchange: 'LSE' }], quotes: { 265598: AAPL_QUOTE }, accountValues: ACCOUNT_VALUES, ...script });
-  const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
+  const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true, clock: pacedClock() });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   standIn.managedAccounts(ACCOUNT);
   return { dir, engine, ...standIn };
@@ -349,10 +351,9 @@ test('Approved offline paper plan: through the runnable buy, each cap refuses al
 
 test('Approved offline paper plan: a runtime tick settles an order in the shared journal from what the stand-in Gateway reports', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-settle-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE } });
-  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
-  t.after(() => runtime.stop());
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true, clock: pacedClock() });
+  t.after(async () => { await runtime.stop(); rmSync(dir, { recursive: true, force: true }); });
   standIn.managedAccounts(ACCOUNT);
   const { proposal, input } = ibkrInputs();
   const { engine } = runtime;
@@ -411,11 +412,10 @@ test('Approved offline paper plan: a refused account or config stamps nothing, a
 // One bounded event order: the connection drops and is confirmed again between two lookups of one journal round, so each later broker call would pass on its own. It is not a proof for every interleaving.
 test('Approved offline paper plan: a reconnect during the journal round leaves the intent unresolved, and the status never shows the old figures as current while the next tick is pending', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-reconnect-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   let reads = 0, armed = false, pendingStatus: ReturnType<typeof runtime.status> | null = null;
   const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE }, afterCall: call => { if (armed && call === 'openOrderStatuses' && ++reads === 2) { standIn.disconnect(); pendingStatus = runtime.status(); standIn.managedAccounts(ACCOUNT); } } });
-  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
-  t.after(() => runtime.stop());
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true, clock: pacedClock() });
+  t.after(async () => { await runtime.stop(); rmSync(dir, { recursive: true, force: true }); });
   standIn.managedAccounts(ACCOUNT);
   const { proposal, input } = ibkrInputs();
   assert.equal((await runtime.engine.buy(proposal, { conId: 265598, ask: verifiedAsk, bid: 238.41, plan: input.plan, signals: input.stock })).admitted, true);
@@ -529,44 +529,51 @@ test('Approved offline paper plan: a buy is refused when a working row of anothe
 });
 
 // a bounded event order, not a proof of every interleaving. A reconnect lands after each of the first 14 Gateway calls of a tick that settles two buys; whichever call it follows, each saved intent is either as it was or wholly settled with one opening fill, and the next tick settles both exactly once and sends nothing twice.
-test('Approved offline paper plan: a reconnect after any one of the first fourteen calls of a tick that settles two buys leaves each saved intent whole, and the next tick settles each exactly once', async t => {
+test('Approved offline paper plan: a reconnect after any one of the first fourteen calls of a tick that settles two buys leaves each saved intent whole, and the next tick settles each exactly once', async () => {
   const MSFT_ASK = { ...MSFT_QUOTE, ask: 400, bid: 399.9 };
   let torn = 0, wholly = 0;
   for (let k = 1; k <= 14; k++) {
     const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-order-'));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    let count = 0, armed = false;
-    const standIn = createGatewayStandIn({ contracts: [AAPL, MSFT], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE, 272093: MSFT_ASK }, afterCall: () => { if (armed && ++count === k) { standIn.disconnect(); standIn.managedAccounts(ACCOUNT); } } });
-    const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
-    t.after(() => runtime.stop());
-    standIn.managedAccounts(ACCOUNT);
-    const { journal } = runtime.engine.standIn!;
-    const { proposal } = ibkrInputs();
-    const first = await runtime.engine.buy(proposal, BUY_CONTEXT());
-    const msft = { ...proposal, symbol: 'MSFT', instrument: ibkrKey(272093), limitRate: 399.9 };
-    const { input } = ibkrInputs();
-    const second = await runtime.engine.buy(msft, { conId: 272093, ask: { ...verifiedAsk, ask: 400 }, bid: 399.9, plan: input.plan, signals: input.stock });
-    assert.ok(first.admitted && 'intent' in first && first.intent && second.admitted && 'intent' in second && second.intent, `call ${k}: both buys saved an intent`);
-    const ids = [first.intent!.id, second.intent!.id];
-    const orders = standIn.placed.map(item => item.orders[0]);
-    assert.equal(orders.length, 2);
-    standIn.state.statuses = orders.flatMap((parent, i) => [{ orderId: parent.orderId, permId: 7100 + i, status: 'Filled' as const, filled: parent.totalQuantity, remaining: 0, avgFillPrice: parent.lmtPrice!, ...BUY_IDENTITY, conId: parent.orderId === orders[0].orderId ? 265598 : 272093 }]);
-    standIn.state.executions = orders.map((parent, i) => ({ execId: `0000e0d5.65a1${i}.01.01`, orderId: parent.orderId, permId: 7100 + i, clientId: 3, conId: i === 0 ? 265598 : 272093, account: ACCOUNT, side: 'BOT' as const, shares: parent.totalQuantity, price: parent.lmtPrice!, at: '2026-12-04T15:00:01Z', commission: 1, commissionCurrency: 'USD' }));
-    const pristine = ids.map(id => JSON.stringify([journal.get(id)!.state, journal.get(id)!.lookups, journal.get(id)!.detail]));
-    armed = true;
-    await runtime.tick();
-    armed = false;
-    ids.forEach((id, i) => {
-      const row = journal.get(id)!, opens = journal.fills().filter(fill => fill.intentId === id && fill.kind === 'open');
-      const unchanged = JSON.stringify([row.state, row.lookups, row.detail]) === pristine[i] && opens.length === 0;
-      const settled = row.state === 'filled' && opens.length === 1;
-      assert.ok(unchanged || settled, `call ${k}, intent ${i}: whole or untouched, never half written (${row.state}, ${opens.length} fills)`);
-      if (unchanged) torn++; else wholly++;
-    });
-    await runtime.tick();
-    ids.forEach((id, i) => assert.equal(journal.fills().filter(fill => fill.intentId === id && fill.kind === 'open').length, 1, `call ${k}, intent ${i}: settled exactly once`));
-    assert.equal(journal.unresolved().length, 0, `call ${k}: nothing left`);
-    assert.equal(standIn.placed.length, 2, `call ${k}: nothing sent twice`);
+    let runtime: ReturnType<typeof createIbkrPaperRuntime> | null = null;
+    try {
+      let count = 0, armed = false;
+      const standIn = createGatewayStandIn({ contracts: [AAPL, MSFT], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE, 272093: MSFT_ASK }, afterCall: () => { if (armed && ++count === k) { standIn.disconnect(); standIn.managedAccounts(ACCOUNT); } } });
+      runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true, clock: pacedClock() });
+      standIn.managedAccounts(ACCOUNT);
+      const { journal } = runtime.engine.standIn!;
+      const { proposal } = ibkrInputs();
+      const first = await runtime.engine.buy(proposal, BUY_CONTEXT());
+      const msft = { ...proposal, symbol: 'MSFT', instrument: ibkrKey(272093), limitRate: 399.9 };
+      const { input } = ibkrInputs();
+      const second = await runtime.engine.buy(msft, { conId: 272093, ask: { ...verifiedAsk, ask: 400 }, bid: 399.9, plan: input.plan, signals: input.stock });
+      assert.ok(first.admitted && 'intent' in first && first.intent && second.admitted && 'intent' in second && second.intent, `call ${k}: both buys saved an intent`);
+      const ids = [first.intent!.id, second.intent!.id];
+      const orders = standIn.placed.map(item => item.orders[0]);
+      assert.equal(orders.length, 2);
+      standIn.state.statuses = orders.flatMap((parent, i) => [{ orderId: parent.orderId, permId: 7100 + i, status: 'Filled' as const, filled: parent.totalQuantity, remaining: 0, avgFillPrice: parent.lmtPrice!, ...BUY_IDENTITY, conId: parent.orderId === orders[0].orderId ? 265598 : 272093 }]);
+      standIn.state.executions = orders.map((parent, i) => ({ execId: `0000e0d5.65a1${i}.01.01`, orderId: parent.orderId, permId: 7100 + i, clientId: 3, conId: i === 0 ? 265598 : 272093, account: ACCOUNT, side: 'BOT' as const, shares: parent.totalQuantity, price: parent.lmtPrice!, at: '2026-12-04T15:00:01Z', commission: 1, commissionCurrency: 'USD' }));
+      const pristine = ids.map(id => JSON.stringify([journal.get(id)!.state, journal.get(id)!.lookups, journal.get(id)!.detail]));
+      armed = true;
+      await runtime.tick();
+      armed = false;
+      assert.match(runtime.status().error ?? '', /changed during/, `call ${k}: interrupted tick failed for the reconnect`);
+      ids.forEach((id, i) => {
+        const row = journal.get(id)!, opens = journal.fills().filter(fill => fill.intentId === id && fill.kind === 'open');
+        const unchanged = JSON.stringify([row.state, row.lookups, row.detail]) === pristine[i] && opens.length === 0;
+        const settled = row.state === 'filled' && opens.length === 1;
+        assert.ok(unchanged || settled, `call ${k}, intent ${i}: whole or untouched, never half written (${row.state}, ${row.lookups} lookups, ${row.detail ?? 'no detail'}, ${opens.length} fills)`);
+        if (unchanged) torn++; else wholly++;
+      });
+      await runtime.tick();
+      assert.equal(runtime.status().error, null, `call ${k}: recovery tick succeeded`);
+      assert.equal(runtime.status().readings, 'current', `call ${k}: readings are current after recovery`);
+      ids.forEach((id, i) => assert.equal(journal.fills().filter(fill => fill.intentId === id && fill.kind === 'open').length, 1, `call ${k}, intent ${i}: settled exactly once`));
+      assert.equal(journal.unresolved().length, 0, `call ${k}: nothing left`);
+      assert.equal(standIn.placed.length, 2, `call ${k}: nothing sent twice`);
+    } finally {
+      await runtime?.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
   assert.ok(torn > 0 && wholly > 0, 'the bound reaches both an untouched and a settled outcome');
 });
@@ -574,10 +581,9 @@ test('Approved offline paper plan: a reconnect after any one of the first fourte
 // when protection sells part of a lot and the app sells the rest, the saved journal records each exit once, with its own units, fees and reason.
 test('Approved offline paper plan: a stop that sold part of the lot and a sale of the rest are two recorded exits, once each, and a second tick adds nothing', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-split-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE } });
-  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
-  t.after(() => runtime.stop());
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true, clock: pacedClock() });
+  t.after(async () => { await runtime.stop(); rmSync(dir, { recursive: true, force: true }); });
   standIn.managedAccounts(ACCOUNT);
   const { proposal } = ibkrInputs();
   const { journal, broker } = runtime.engine.standIn!;
@@ -614,10 +620,9 @@ test('Approved offline paper plan: a stop that sold part of the lot and a sale o
 // a sale that fills part of the lot and is then cancelled is looked at once more only while its fee is missing; its fill is saved exactly once.
 test('Approved offline paper plan: a sale cancelled after a partial fill saves that fill once, after its fee has been reported', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-partial-sale-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE } });
-  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true });
-  t.after(() => runtime.stop());
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified', askGate: () => true, clock: pacedClock() });
+  t.after(async () => { await runtime.stop(); rmSync(dir, { recursive: true, force: true }); });
   standIn.managedAccounts(ACCOUNT);
   const { proposal } = ibkrInputs();
   const { journal, broker } = runtime.engine.standIn!;
@@ -689,9 +694,7 @@ for (const side of ['buy', 'close'] as const) {
     test(`a risk-approved ${side} cut off before its acknowledgement keeps its order number and ${bound ? 'settles from the completed list' : 'stays held without a bound permanent id'}`, async t => {
       const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-cut-off-'));
       const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE } });
-      // Request pacing runs on this clock, so no wait depends on real timers.
-      let paced = 0;
-      const clock = { now: () => paced, sleep: async (ms: number) => { paced += ms; } };
+      const clock = pacedClock();
       let today = NOW;
       const open = () => createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => today, protection: 'verified', askGate: () => true, clock });
       let engine = open();
