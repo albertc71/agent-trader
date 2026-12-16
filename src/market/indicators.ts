@@ -118,10 +118,13 @@ export function computeIndicators({ market, daily, fiveMinute, quote, observatio
   const today = local.date;
   const hours = hoursOn(today);
   const sorted = [...daily].sort((a, b) => Date.parse(a.fromDate) - Date.parse(b.fromDate));
-  const current = sorted.length > 0 && day(sorted[sorted.length - 1].fromDate) === today ? sorted[sorted.length - 1] : null;
+  // A feed can already include tomorrow's UTC label before local midnight. Only earlier labels are
+  // finished, and today's bar can be present without being last.
+  const lastFinished = sorted.findLastIndex(bar => day(bar.fromDate) < today);
+  const finishedBars = sorted.slice(0, lastFinished + 1);
+  const current = sorted.slice(lastFinished + 1).findLast(bar => day(bar.fromDate) === today) ?? null;
   // A daily history whose newest finished bar is more than MAX_PRIOR_GAP_DAYS before today has
   // stopped updating: its prior day, averages and ATR describe an older market, so they are unknown.
-  const finishedBars = current ? sorted.slice(0, -1) : sorted;
   const newestFinished = finishedBars.length > 0 ? finishedBars[finishedBars.length - 1] : null;
   const stale = newestFinished !== null && Date.parse(today) - Date.parse(day(newestFinished.fromDate)) > MAX_PRIOR_GAP_DAYS * 86_400_000;
   const complete = stale ? [] : finishedBars;

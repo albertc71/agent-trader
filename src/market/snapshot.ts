@@ -46,7 +46,8 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 //    knows the closures since 2022 that no recurring rule gives, such as NYSE's on 9 Jan 2025.
 // 11: a day before today whose newest daily read was asked for before its full day ended gives no prior
 //    day, averages or ATR, and neither does any day before it.
-export const SNAPSHOT_RULES = 11;
+// 12: a daily bar dated after the pricing day on the exchange's clock takes no place in the history.
+export const SNAPSHOT_RULES = 12;
 // The daily bars a snapshot reads: the sessions of the stock's exchange.
 const DAILY_HISTORY = 300;
 const DAY_MS = 24 * 60 * 60_000;
@@ -93,8 +94,11 @@ export function replayOutcome(store: MarketStore, stock: WatchedStock, saved: Sa
 // is not taken as today's session in progress, the prior day or a day of the averages and the ATR, and
 // reads an older session in its place. The lab uses the same exchange calendar. A short page means the
 // history has run out; each page reads only bars older than the last.
-function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedStock['market'], at: string): StoredCandle[] {
-  let page = store.candles(instrumentId, 'OneDay', at, DAILY_HISTORY);
+function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedStock['market'], at: string, today: string): StoredCandle[] {
+  // The UTC date labels the session. Bound those labels before paging, not the read time: a bar dated
+  // tomorrow can already be stored on a New York evening and must not displace an older session.
+  const tomorrow = new Date(Date.parse(today) + DAY_MS).toISOString();
+  let page = store.candles(instrumentId, 'OneDay', at, DAILY_HISTORY, tomorrow);
   const opened = (bar: StoredCandle) => tradingHours(market, bar.fromDate.slice(0, 10)) !== null;
   let asked = DAILY_HISTORY;
   let sessions = page.filter(opened);
@@ -114,8 +118,7 @@ function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedS
 // only from the finished days after it, and with none, as on that Monday, they are unknown until a read
 // finds it finished. A request time that cannot be read counts as forming. Today's bar, the session in
 // progress, is kept whenever it was read.
-function finishedHistory(daily: StoredCandle[], market: WatchedStock['market'], now: Date): StoredCandle[] {
-  const today = localTime(now, REGULAR_SESSION[market].zone).date;
+function finishedHistory(daily: StoredCandle[], today: string): StoredCandle[] {
   const forming = daily.filter(bar => bar.fromDate.slice(0, 10) < today && !(Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS));
   if (forming.length === 0) return daily;
   const newest = Math.max(...forming.map(bar => Date.parse(bar.fromDate)));
@@ -182,7 +185,8 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   const quote = rate && !barEnd ? observe(rate) : null;
   const observations = store.observations(instrumentId, at, SESSION_QUOTES_MS).filter(seen => !barEnd || Date.parse(seen.at) < barEnd.getTime());
   const session = sessionState(store, stock.market, instrumentId, at);
-  const daily = finishedHistory(dailyHistory(store, instrumentId, stock.market, at), stock.market, pricedAt);
+  const today = localTime(pricedAt, REGULAR_SESSION[stock.market].zone).date;
+  const daily = finishedHistory(dailyHistory(store, instrumentId, stock.market, at, today), today);
   let asked = FIVE_MINUTE_HISTORY;
   let fiveMinute = store.candles(instrumentId, 'FiveMinutes', at, asked);
   let got = fiveMinute.length;
