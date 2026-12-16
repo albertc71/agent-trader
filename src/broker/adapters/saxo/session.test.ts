@@ -830,3 +830,12 @@ test('Dispatch: credentials replaced by a rotation while an order waited are ref
   assert.equal(g.session.pauseReason(), 'refresh-expired');
   assert.equal(g.refreshRequests().length, 0);
 });
+
+test('Pause: a read after a milder pause, with the access token due, sends no token request', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  h.session.reportDelayedQuote();
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  await h.session.vault.read();
+  assert.equal(h.refreshRequests().length, 0);
+});
