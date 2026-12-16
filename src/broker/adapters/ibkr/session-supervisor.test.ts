@@ -7,6 +7,8 @@ import { createGatewayStandIn } from './gateway-stand-in.ts';
 import { createIbkrPaperEngine } from './paper-engine.ts';
 import { createIbkrPaperLoop } from './paper-loop.ts';
 import { createIbkrPaperRuntime } from './paper-runtime.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { createOrderFlowMonitor } from './order-flow.ts';
 import { createSessionSupervisor, SIGN_IN_NOTICE } from './session-supervisor.ts';
 import { createFakeScheduler } from './session-test-kit.ts';
 import type { OpenOrder } from '../../adapter.ts';
@@ -211,7 +213,7 @@ function engineHarness(t: { after(fn: () => unknown): void }, extra: Partial<Par
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock: pacedClock(), supervisor, ...extra });
   t.after(async () => { await engine.close(); rmSync(dir, { recursive: true, force: true }); });
   const signIn = async () => { standIn.managedAccounts(ACCOUNT); supervisor.onManagedAccounts(ACCOUNT); await until(() => supervisor.status().state === 'ready'); };
-  return { standIn, fake, supervisor, engine, signIn, connects };
+  return { standIn, fake, supervisor, engine, signIn, connects, dir };
 }
 
 test('through a drop with a lost acknowledgement: the same intent settles by lookup, resting stops are untouched, nothing is resent, and buys resume only after that', async t => {
@@ -680,6 +682,43 @@ for (const [name, begin, refusal] of [
   });
 }
 
+for (const name of ['buy', 'sale', 'cancel'] as const) {
+  test(`the caller's last check runs again after the order count is saved, so a ${name} it then refuses is not sent`, async t => {
+    let halted = false;
+    let armed = false;
+    const monitor = createOrderFlowMonitor();
+    // The halt arrives while the count is being written to disk, after the first check passed.
+    const orderFlow = { ...monitor, recordOrders: (count: number, ids?: readonly number[]) => { const release = monitor.recordOrders(count, ids); if (armed && (name === 'cancel' || ids !== undefined)) halted = true; return release; } };
+    const { standIn, supervisor, engine, signIn } = engineHarness(t, { orderFlow });
+    supervisor.start();
+    await signIn();
+    const { broker, lots } = engine.standIn!;
+    const { parent } = name === 'buy' ? { parent: 0 } : await ownedLot(standIn, engine);
+    const check = () => { if (halted) throw new NotSentError('halted'); };
+    const placed = standIn.placed.length;
+    const intents = lots.intents();
+    armed = true;
+    const send = name === 'buy' ? () => broker.open(OPEN, 'late', check) : name === 'sale' ? () => broker.close(parent, OPEN.instrument, 'late', check) : () => broker.cancel!(parent + 1, 'late', check);
+    await assert.rejects(send, /halted/);
+    assert.equal(standIn.placed.length, placed);
+    if (name === 'cancel') assert.deepEqual(standIn.cancelled, []);
+    if (name === 'buy') assert.deepEqual(lots.intents(), intents);
+    if (name === 'sale') assert.equal(lots.intents().filter(item => item.role === 'sale').length, 0);
+  });
+}
+
+test('an order number that cannot be saved refuses the order: nothing is sent and nothing is left unknown', async t => {
+  const { standIn, supervisor, engine, signIn, dir } = engineHarness(t);
+  const { broker, journal } = engine.standIn!;
+  supervisor.start();
+  await signIn();
+  const db = new DatabaseSync(join(dir, 'data-ibkr', 'orders.sqlite'));
+  db.exec("CREATE TRIGGER no_number BEFORE UPDATE ON intents WHEN NEW.state = 'saved' BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  db.close();
+  const sent = await journal.submitOpen(broker, OPEN);
+  assert.deepEqual([sent.state, standIn.placed.length, journal.unresolved().length], ['refused', 0, 0]);
+});
+
 test('a close whose link is lost at the queued write is not sent', async t => {
   const { standIn, supervisor, engine, signIn } = engineHarness(t);
   const { broker } = engine.standIn!;
@@ -744,6 +783,7 @@ test('a runtime whose reconfirming tick ends without current readings keeps buys
   await until(() => runtime.status().error !== null);
   for (let i = 0; i < 5; i += 1) await flush();
   assert.match(runtime.status().error ?? '', /cash is not readable/);
+  assert.equal(runtime.status().connection, 'unconfirmed', 'the failed attempt gave up the account, so the status says so');
   assert.notEqual(supervisor.status().state, 'ready');
   assert.ok(supervisor.buyRefusal());
 });

@@ -106,12 +106,12 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
       if (found !== null && found !== owner) throw new Error(`${path} belongs to a ${found === 'demo' ? 'Demo' : found} engine and this folder is not its own`);
     }
     claimStores(paths, owner);
-    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`));
     options.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
     options.gateway.onDisconnect(() => session.onDisconnect());
     const journal = openJournal(paths[0], now, { owner, recoverOwnBook: true }); opened.push(journal);
     const riskStore = openRiskStore(paths[1], owner); opened.push(riskStore);
     const lots = openRecordedJournal(paths[2]); opened.push(lots);
+    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(clientId));
     const risk = createRiskEngine({ config, store: riskStore, haltFile: join(dataDir, 'HALT'), now });
     const spend = createSpendCap({ config, store: riskStore, now });
     const ledger = creditFills(asLotLedger(lots), orderFlow, clientId);

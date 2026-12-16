@@ -599,7 +599,11 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
     let result: { orderId?: number };
     try {
-      result = await sendOnce(id, saved, orderId => { if (typeof orderId === 'number') update(id, 'saved', { orderId }); });
+      result = await sendOnce(id, saved, orderId => {
+        if (typeof orderId !== 'number') return;
+        // link runs before the send, so a number that cannot be saved means nothing left.
+        try { update(id, 'saved', { orderId }); } catch { throw new NotSentError('The order number could not be saved; the order was not sent'); }
+      });
     } catch (error) {
       if (error instanceof NotSentError) update(id, 'refused', { detail: error.message });
       else if (error instanceof BrokerStatusError) {

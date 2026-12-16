@@ -36,7 +36,8 @@ export function openRecordedJournal(path: string) {
       db.exec(`CREATE TABLE IF NOT EXISTS recorded_lot_bindings (client_id INTEGER NOT NULL, order_id INTEGER NOT NULL, perm_id INTEGER NOT NULL UNIQUE, binding TEXT NOT NULL, PRIMARY KEY (client_id, order_id));
         CREATE TABLE IF NOT EXISTS recorded_trusted_executions (exec_id TEXT PRIMARY KEY, execution TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS recorded_order_intents (client_id INTEGER NOT NULL, order_id INTEGER NOT NULL, intent TEXT NOT NULL, PRIMARY KEY (client_id, order_id));
-        CREATE TABLE IF NOT EXISTS recorded_sales (lot_id TEXT PRIMARY KEY, client_id INTEGER, order_id INTEGER)`);
+        CREATE TABLE IF NOT EXISTS recorded_sales (lot_id TEXT PRIMARY KEY, client_id INTEGER, order_id INTEGER);
+        CREATE TABLE IF NOT EXISTS recorded_flow_hold (client_id INTEGER PRIMARY KEY, until INTEGER NOT NULL)`);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -121,6 +122,11 @@ export function openRecordedJournal(path: string) {
       return fresh.length;
     }),
     trustedExecutions: allTrusted,
+    // The order-to-fill hold for when its own file cannot be written.
+    flowHold: (clientId: number) => ({
+      read: (): number => (db.prepare('SELECT until FROM recorded_flow_hold WHERE client_id = ?').get(clientId) as { until: number } | undefined)?.until ?? 0,
+      write: (until: number) => { db.prepare('INSERT INTO recorded_flow_hold (client_id, until) VALUES (?, ?) ON CONFLICT(client_id) DO UPDATE SET until = excluded.until').run(clientId, until); },
+    }),
     close: () => db.close(),
   });
 }

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { NotSentError } from '../../errors.ts';
+import { recheckBeforeSend } from './pacing.ts';
 import { preserveStandIn } from './gateway-stand-in.ts';
 import type { IbGateway } from './gateway.ts';
 import { isoExecutionTime } from './own-orders.ts';
@@ -10,6 +11,12 @@ import type { LotLedger } from './own-orders.ts';
 export const IBKR_EXPECTED_ORDERS_PER_FILL = 20;
 export const PAUSE_BUYS_ABOVE_ORDERS_PER_FILL = 10;
 const DAY_MS = 86_400_000;
+
+// A hold kept outside the window file, for when that file cannot be written: the time buys wait until, 0 for none.
+export interface OrderFlowHold {
+  read(): number;
+  write(until: number): void;
+}
 
 export interface OrderFlowOptions {
   now?: () => number;
@@ -30,14 +37,17 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
   // The numbers of the orders placed here, with when, one entry per dispatch: a fill is credited only to one of
   // them, and taking back a refused change leaves the entry of the placement it changed.
   const placed: [number, number][] = [];
-  // Buys wait until this time, whatever fills arrive, after a saved window could not be read.
+  // Buys wait until this time, whatever fills arrive, after a saved window could not be read or was left behind.
   let heldUntil = 0;
+  let outside: OrderFlowHold | null = null;
+  let marked = false;
   let file: string | null = null;
   let unsaved = false;
   const prune = () => {
     const edge = now() - windowMs;
     while (orders.length > 0 && orders[0] <= edge) orders.shift();
-    for (const [id, at] of fills) if (at <= edge) fills.delete(id);
+    // A fill dated after now is outside the rolling day too.
+    for (const [id, at] of fills) if (at <= edge || at > now()) fills.delete(id);
     for (let i = placed.length - 1; i >= 0; i--) if (placed[i][1] <= edge) placed.splice(i, 1);
   };
   // Written whole and renamed into place, so a stop mid-write leaves the previous window.
@@ -51,12 +61,15 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
       renameSync(`${file}.tmp`, file);
       unsaved = false;
     } catch { unsaved = true; }
+    // The file a restart would read lacks what was just counted, so the hold is kept where it can still be written.
+    if (!outside || !(unsaved || marked)) return;
+    try { outside.write(unsaved ? now() + windowMs : 0); marked = unsaved; } catch { /* the file and the stores both refuse writes; buys stay held here */ }
   };
   const isSaved = (): boolean => { if (unsaved) save(); return !unsaved; };
   const ratio = (): number => { prune(); return orders.length / Math.max(1, fills.size); };
   return Object.freeze({
     // Keeps the window in this file and takes up what an earlier run left there, so a restart does not lift a pause.
-    persistTo(path: string): void {
+    persistTo(path: string, hold?: OrderFlowHold): void {
       let saved: { orders: number[]; fills: [string, number][]; placed: [number, number][]; heldUntil: number } | null = null;
       if (existsSync(path)) {
         try {
@@ -74,10 +87,15 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
         placed.push(...saved.placed);
         heldUntil = saved.heldUntil;
       }
+      outside = hold ?? null;
+      const left = outside?.read() ?? 0;
+      marked = left > 0;
+      heldUntil = Math.max(heldUntil, left);
       file = path;
       save();
     },
-    wasPlaced: (orderId: number): boolean => placed.some(([id]) => id === orderId),
+    // The same cutoff whether or not anything has pruned yet, so reading the status changes no credit.
+    wasPlaced: (orderId: number): boolean => { const edge = now() - windowMs; return placed.some(([id, at]) => id === orderId && at > edge); },
     // Counts messages at dispatch. The answer takes back exactly this dispatch, for one proved never to have left.
     recordOrders(count: number, placedIds: readonly number[] = []): () => void {
       const at = now();
@@ -97,7 +115,7 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
     ratio,
     counts: () => { prune(); return { orders: orders.length, fills: fills.size }; },
     buyRefusal: (): string | null => {
-      if (now() < heldUntil) return 'IBKR order-to-fill window could not be read; buys are paused until it has passed';
+      if (now() < heldUntil) return 'IBKR order-to-fill window could not be read or saved; buys are paused until it has passed';
       if (!isSaved()) return 'IBKR order-to-fill window cannot be saved; buys are paused';
       const value = ratio();
       return value > pauseAbove ? `IBKR order-to-fill ratio is ${value.toFixed(1)}, above ${pauseAbove}; buys are paused` : null;
@@ -121,9 +139,9 @@ export function watchOrderFlow(gateway: IbGateway, monitor: OrderFlowMonitor): I
       const release = monitor.recordOrders(orders.length, orders.map(item => item.orderId));
       // A buy a restart would forget is not sent. Sales and stop changes still go.
       if (orders[0]?.action === 'BUY' && !monitor.isSaved()) { release(); throw new NotSentError('IBKR order-to-fill window cannot be saved; the buy was not sent'); }
-      await counted(release, () => gateway.place(contract, orders, expect));
+      await counted(release, () => { recheckBeforeSend(); return gateway.place(contract, orders, expect); });
     },
-    async cancel(orderId, clientId, expect) { await counted(monitor.recordOrders(1), () => gateway.cancel(orderId, clientId, expect)); },
+    async cancel(orderId, clientId, expect) { await counted(monitor.recordOrders(1), () => { recheckBeforeSend(); return gateway.cancel(orderId, clientId, expect); }); },
   });
 }
 

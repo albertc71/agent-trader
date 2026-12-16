@@ -26,12 +26,15 @@ export interface IbkrPacing {
   runHistorical<T>(call: () => Promise<T>, beforeWrite?: () => void): Promise<T>;
 }
 
-const preSends = new AsyncLocalStorage<() => void>();
+const preSends = new AsyncLocalStorage<{ first: () => void; again?: () => void }>();
 
-// Runs fn immediately before the paced gateway request writes/executes, after budget waits pass.
-export function withPreSend<T>(fn: () => void, run: () => Promise<T>): Promise<T> {
-  return preSends.run(fn, run);
+// Runs fn immediately before the paced gateway request writes/executes, after budget waits pass. again is for a layer
+// below that blocks on storage before the send, such as a disk write, during which the clock or a halt file may move.
+export function withPreSend<T>(fn: () => void, run: () => Promise<T>, again?: () => void): Promise<T> {
+  return preSends.run({ first: fn, again }, run);
 }
+
+export const recheckBeforeSend = (): void => preSends.getStore()?.again?.();
 
 export function createIbkrPacing(clock: Clock = systemClock): IbkrPacing {
   const general: PacingWindow = { limit: IBKR_MAX_REQUESTS_PER_SECOND, windowMs: 1_000, started: [] };
@@ -69,7 +72,7 @@ export function createIbkrPacing(clock: Clock = systemClock): IbkrPacing {
     const localPre = preSends.getStore();
     await acquire(windows);
     checkBeforeSend();
-    localPre?.();
+    localPre?.first();
     beforeWrite?.();
     noteRequestStart(clock.now());
     return call();

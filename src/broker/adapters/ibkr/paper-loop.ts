@@ -171,7 +171,6 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       }
     }
     claimStores(paths, owner);
-    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`));
     options.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
     options.gateway.onDisconnect(() => session.onDisconnect());
 
@@ -179,6 +178,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
     const journal = openJournal(ordersPath, now, { owner, recoverOwnBook: true }); opened.push(journal);
     const riskStore = openRiskStore(riskPath, owner); opened.push(riskStore);
     const lots = openRecordedJournal(lotsPath); opened.push(lots);
+    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(clientId));
     const marketStore = openMarketStore(marketPath, owner); opened.push(marketStore);
     const loopStore = openLoopStore(loopPath, owner); opened.push(loopStore);
     const plannerStore = openPlannerStore(plannerPath, undefined, undefined, owner); opened.push(plannerStore);

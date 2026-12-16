@@ -96,6 +96,51 @@ test('taking back a refused dispatch leaves later dispatches counted and an earl
   assert.equal(monitor.counts().orders, 4, 'what was taken back was the refused dispatches, not the later one');
 });
 
+test('a message counted while the window cannot be written still holds buys after a restart', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-order-flow-'));
+  const lots = openRecordedJournal(join(dir, 'lots.sqlite'));
+  t.after(() => { lots.close(); rmSync(dir, { recursive: true, force: true }); });
+  const file = join(dir, 'window.json');
+  let now = 5000;
+  const open = () => { const monitor = createOrderFlowMonitor({ now: () => now, windowMs: 10_000 }); monitor.persistTo(file, lots.flowHold(3)); return monitor; };
+  let monitor = open();
+  monitor.recordOrders(10);
+  mkdirSync(`${file}.tmp`);
+  await watchOrderFlow(createGatewayStandIn({ contracts: [AAPL] }).gateway, monitor).cancel(101, 3);
+  rmdirSync(`${file}.tmp`);
+  // The process stops here: the file still holds ten messages, one short of the pause.
+  monitor = open();
+  assert.equal(monitor.counts().orders, 10);
+  assert.match(monitor.buyRefusal() ?? '', /could not be read or saved; buys are paused/);
+  now = 14_999;
+  monitor = open();
+  assert.notEqual(monitor.buyRefusal(), null);
+  now = 15_000;
+  assert.equal(open().buyRefusal(), null);
+});
+
+test('a fill dated after now earns no credit, newly reported or restored', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-order-flow-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'window.json');
+  const now = at('2026-12-09T16:00:00Z');
+  writeFileSync(file, JSON.stringify({ orders: Array(12).fill(now), fills: [['restored', now + 86_400_000]], placed: [], heldUntil: 0 }));
+  const monitor = createOrderFlowMonitor({ now: () => now });
+  monitor.persistTo(file);
+  monitor.recordFill('reported', now + 60_000);
+  assert.equal(monitor.counts().fills, 0);
+  assert.match(monitor.buyRefusal() ?? '', /12\.0, above 10/);
+});
+
+test('an expired placement is credited no fill whether or not anything has read the counts since', () => {
+  let now = 1000;
+  const monitor = createOrderFlowMonitor({ now: () => now, windowMs: 1000 });
+  monitor.recordOrders(1, [100]);
+  assert.equal(monitor.wasPlaced(100), true);
+  now = 2000;
+  assert.equal(monitor.wasPlaced(100), false);
+});
+
 test('a window that cannot be written holds buys and sends none, lets cancels and sales go, and recovers when it can be written', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-order-flow-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -131,10 +176,10 @@ test('an unreadable window holds buys for a whole window, whatever fills arrive 
   let monitor = open();
   monitor.recordOrders(6);
   for (const id of ['a', 'b', 'c']) monitor.recordFill(id, now);
-  assert.match(monitor.buyRefusal() ?? '', /could not be read; buys are paused/);
+  assert.match(monitor.buyRefusal() ?? '', /could not be read or saved; buys are paused/);
   now = 14_999;
   monitor = open();
-  assert.match(monitor.buyRefusal() ?? '', /could not be read; buys are paused/);
+  assert.match(monitor.buyRefusal() ?? '', /could not be read or saved; buys are paused/);
   now = 15_000;
   assert.equal(monitor.buyRefusal(), null);
 });

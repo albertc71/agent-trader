@@ -82,7 +82,7 @@ export function createIbkrPaperRuntime(options: IbkrPaperEngineOptions & { inter
       const gateway = options.supervisor ? options.supervisor.status() : null;
       const flow = { ...engine.orderFlow.counts(), buysPaused: engine.orderFlow.buyRefusal() !== null };
       const live = { gateway, notice: gateway?.notice ?? null, orderFlow: flow };
-      if (publishedToken !== null && !engine.session.isCurrent(publishedToken)) return { ...status, ...live, connection: 'unconfirmed', readings: 'none', cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
+      if (!engine.session.isConfirmed() || (publishedToken !== null && !engine.session.isCurrent(publishedToken))) return { ...status, ...live, connection: 'unconfirmed', readings: 'none', cashCents: null, heldOrders: 0, unresolvedIntents: 0, positions: 0 };
       return { ...status, ...live };
     },
     start() { if (!timer) timer = setInterval(() => { void tick(); }, options.intervalMs ?? 60_000); },
