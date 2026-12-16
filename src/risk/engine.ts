@@ -74,6 +74,9 @@ export interface HeldPosition {
 export interface AccountInputs {
   // When the portfolio these figures come from was read.
   at: string;
+  // A held price may expire before the portfolio read. Keep its time separate: losses are
+  // ordered by the portfolio read, not by the oldest quote used to value it.
+  oldestMarkMs?: number;
   equityCents: number;
   // The venue's cash less the holds for its open orders, as the adapter's portfolio returns it.
   cashCents: number;
@@ -220,6 +223,11 @@ const dayLossLabel = (config: RiskConfig, real: RealCaps | null) => real ? `US$$
 // longer describes the chart a buy would be placed on.
 export const CHART_SCREEN_MAX_AGE_MS = 6 * 60_000;
 
+export function freshHeldMark(quotedMs: number, nowMs: number, config: RiskConfig): boolean {
+  const age = nowMs - quotedMs;
+  return age >= 0 && age < config.quoteMaxAgeSeconds * 1000;
+}
+
 const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
   // 1 kill switch
   ({ killSwitch }) => killSwitch.on ? { block: `Kill switch on: ${killSwitch.reasons.join('; ')}` } : null,
@@ -244,6 +252,8 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     if (!Number.isFinite(readAt)) return { block: 'The portfolio reading has no time' };
     const readAge = now.getTime() - readAt;
     if (readAge >= config.quoteMaxAgeSeconds * 1000) return { block: `Portfolio was read ${Math.floor(readAge / 1000)} s ago` };
+    const oldest = inputs.account.oldestMarkMs;
+    if (oldest !== undefined && !freshHeldMark(oldest, now.getTime(), config)) return { block: 'A held price needs a fresh valuation' };
     if (inputs.liveBuySource?.kind === 'signed-strategy') return inputs.liveBuySource.day === londonDate(now) ? null : { block: 'Signed strategy signal has expired' };
     const plan = inputs.plan;
     if (!plan) return { block: 'No plan' };
@@ -484,7 +494,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
   // drawdown halt, or a drawdown that now halves sizes when the approved size was not halved - and,
   // last, the exchange's hours. Any of these stops the buy, which needs a fresh check; loss state that
   // cannot be read stops it too. A close is never stopped by the loss rules.
-  function buyGuard(approved: { symbol: string; day: string; quoteAt: number; halved: boolean }) {
+  function buyGuard(approved: { symbol: string; day: string; quoteAt: number; oldestMarkMs?: number; halved: boolean }) {
     return () => {
       sendGuard();
       inSession(approved.symbol);
@@ -503,6 +513,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       let held: string | null;
       try { held = buyHold ? buyHold() : null; } catch { held = 'The loss inputs cannot be read; the buy needs a fresh check'; }
       if (held) throw new NotSentError(held);
+      if (approved.oldestMarkMs !== undefined && !freshHeldMark(approved.oldestMarkMs, now().getTime(), config)) {
+        throw new NotSentError('A held price expired before the write; the buy needs a fresh valuation');
+      }
       hoursGuard(approved.symbol);
     };
   }
@@ -828,6 +841,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account), since => journal.tradeHistory(since));
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
+    const oldestMarkMs = inputs.account.oldestMarkMs;
     let check: SendCheck = null;
     if (beforeSend) {
       try { check = await beforeSend(verdict.order, costCents); } catch (error) { check = `Check before sending failed: ${error instanceof Error ? error.message : 'unknown'}`; }
@@ -838,7 +852,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         return { verdict: { approved: false as const, gate: 8, gateName: GATES[7], reason, clamps: verdict.clamps }, intent: null };
       }
     }
-    const checks = buyGuard({ symbol: proposal.symbol, day, quoteAt: Date.parse(inputs.stock.quote!.at), halved: verdict.clamps.some(clamp => clamp.gate === 7) });
+    const checks = buyGuard({ symbol: proposal.symbol, day, quoteAt: Date.parse(inputs.stock.quote!.at), oldestMarkMs, halved: verdict.clamps.some(clamp => clamp.gate === 7) });
     const inTime = approvedUntil(check);
     const guard = () => {
       checks(); inTime();

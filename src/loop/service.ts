@@ -41,7 +41,7 @@ import type { PlannedStock, PlanTrigger, SessionPlan } from '../planner/schema.t
 import { admitEscalation, nextScheduledPlan, planEntry, planningTime, scheduledPlansDue } from '../planner/scheduler.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
-import { createRiskEngine } from '../risk/engine.ts';
+import { createRiskEngine, freshHeldMark } from '../risk/engine.ts';
 import type { AccountInputs, HeldPosition, SendCheck, SignedBuy, StockInputs } from '../risk/engine.ts';
 import { createSpendCap } from '../risk/spend.ts';
 import { londonDate } from '../risk/store.ts';
@@ -305,6 +305,7 @@ export function createTradingService(options: TradingServiceOptions) {
   if (unsupported !== null) throw new Error(`The ${broker.venue} adapter cannot serve the risk engine: ${unsupported}`);
   // Without a licensed feed, IBKR data stays strictly code-only and never reaches any model request.
   const ibkrCodeOnly = broker.venue === 'ibkr' && options.feedPolicy?.source !== 'tiingo';
+  const etoroReal = !!real && broker.venue === 'etoro';
 
   const saxoCodeOnly = broker.venue === 'saxo' || isCodeOnlyMarketStore(marketStore);
   const signedOnly = real !== null && (broker.venue === 'ibkr' || broker.venue === 'saxo');
@@ -417,7 +418,7 @@ export function createTradingService(options: TradingServiceOptions) {
   let lastMetaRefreshMs = -Infinity;
   const eligibilityBySymbol = new Map<string, Eligibility>();
   const symbolByInstrumentId = new Map<number, string>();
-  let cachedGbpUsd: { rate: number | null; atMs: number } = { rate: null, atMs: -Infinity };
+  let cachedGbpUsd: { rate: number; atMs: number; quotedMs: number } | null = null;
   let resolveAccountValued!: () => void;
   const accountValued = new Promise<void>(resolve => { resolveAccountValued = resolve; });
   let lastAccount: {
@@ -437,13 +438,20 @@ export function createTradingService(options: TradingServiceOptions) {
     return symbolByInstrumentId.get(instrumentId) ?? `ID:${instrumentId}`;
   };
 
-  async function getGbpUsdRate(): Promise<number | null> {
+  // The market store can substitute the fetch time for an absent timestamp. That is not
+  // evidence of a current price for a Real holding, nor is a quote dated after its receipt.
+  function markTime(date: string | null, receivedMs: number): number {
+    const quotedMs = Date.parse(date ?? '');
+    return quotedMs <= receivedMs ? quotedMs : NaN;
+  }
+
+  async function getGbpUsdRate(forHeldStock: boolean) {
     const nowMs = clock.now();
-    if (nowMs - cachedGbpUsd.atMs < refreshMetadataIntervalMs && cachedGbpUsd.rate !== null) {
-      return cachedGbpUsd.rate;
-    }
+    if (cachedGbpUsd && nowMs - cachedGbpUsd.atMs < refreshMetadataIntervalMs &&
+        (!forHeldStock || freshHeldMark(cachedGbpUsd.quotedMs, nowMs, riskConfig))) return cachedGbpUsd;
     try {
       let rate: number | null = null;
+      let quotedMs = nowMs;
       if (options.readGbpUsdRate) {
         rate = await options.readGbpUsdRate();
       } else {
@@ -453,16 +461,16 @@ export function createTradingService(options: TradingServiceOptions) {
           const rates = await broker.rates([id]);
           const first = rates[0];
           if (first) {
+            quotedMs = rates.length === 1 && first.instrumentId === id ? markTime(first.date, clock.now()) : NaN;
             rate = first.lastExecution ?? (first.ask > 0 && first.bid > 0 ? (first.ask + first.bid) / 2 : null);
           }
         }
       }
-      const numericRate = typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : null;
-      cachedGbpUsd = { rate: numericRate, atMs: nowMs };
+      cachedGbpUsd = typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? { rate, atMs: nowMs, quotedMs } : null;
     } catch {
-      cachedGbpUsd = { rate: null, atMs: nowMs };
+      cachedGbpUsd = null;
     }
-    return cachedGbpUsd.rate;
+    return cachedGbpUsd;
   }
 
   function usdPerQuoteUnitFor(stock: Pick<WatchedStock, 'market'>, gbpUsd: number | null): number | null {
@@ -485,7 +493,7 @@ export function createTradingService(options: TradingServiceOptions) {
     }
   }
 
-  async function buildAccountInputs(portfolio: Portfolio, gbpUsd: number | null): Promise<{ account: AccountInputs; valuationComplete: boolean; valuationGaps: string[] }> {
+  async function buildAccountInputs(portfolio: Portfolio, fx: typeof cachedGbpUsd): Promise<{ account: AccountInputs; valuationComplete: boolean; valuationGaps: string[] }> {
     const at = nowIso();
     const heldPositions: HeldPosition[] = [];
     const dashPositions: DashboardPosition[] = [];
@@ -507,21 +515,41 @@ export function createTradingService(options: TradingServiceOptions) {
     }
 
     const markMaxAgeMs = real?.venue?.markMaxAgeMs;
-    const unpricedIds = portfolio.positions
-      .map(p => broker.native(p.instrument))
-      .filter((id): id is number => id !== null && (markMaxAgeMs !== undefined || marketStore.latestRate(id, at) === null));
-    const fallbackPrices = new Map<number, number>();
-    if (unpricedIds.length > 0) {
+    const prices = new Map<number, { price: number; quotedMs: number }>();
+    const unpricedIds = new Set<number>();
+    for (const pos of portfolio.positions) {
+      const id = broker.native(pos.instrument);
+      if (id === null) continue;
+      const stored = markMaxAgeMs === undefined ? marketStore.latestRate(id, at) : null;
+      // The poller refreshes watched stocks on its own schedule. A stock no longer watched
+      // would otherwise keep its last stored quote forever instead of using the direct read.
+      if (stored) {
+        const quotedMs = markTime(stored.date, Date.parse(stored.fetchedAt));
+        if (!etoroReal || freshHeldMark(quotedMs, clock.now(), riskConfig) || stocks.some(stock => marketStore.instrumentId(stock.symbol) === id)) {
+          prices.set(id, { price: observe(stored).price, quotedMs });
+          continue;
+        }
+      }
+      unpricedIds.add(id);
+    }
+    if (unpricedIds.size > 0) {
       try {
-        const rates = await broker.rates(unpricedIds);
+        const rates = await broker.rates([...unpricedIds]);
+        const receivedMs = clock.now();
         for (const r of rates) {
-          const age = nowDate().getTime() - Date.parse(r.date ?? '');
+          if (!unpricedIds.has(r.instrumentId) || (etoroReal && rates.filter(item => item.instrumentId === r.instrumentId).length !== 1)) continue;
+          const quotedMs = markTime(r.date, receivedMs);
+          const age = receivedMs - quotedMs;
           if (markMaxAgeMs !== undefined && !(age >= 0 && age <= markMaxAgeMs)) continue;
           const p = r.lastExecution ?? (r.ask > 0 && r.bid > 0 ? (r.ask + r.bid) / 2 : null);
-          if (typeof p === 'number' && Number.isFinite(p) && p > 0) fallbackPrices.set(r.instrumentId, p);
+          if (typeof p === 'number' && Number.isFinite(p) && p > 0) prices.set(r.instrumentId, { price: p, quotedMs });
         }
       } catch { /* handled below via valuationComplete */ }
     }
+
+    // Check all inputs together after the last broker wait, not just when each answer arrived.
+    const valuedMs = clock.now();
+    let oldestMarkMs: number | undefined;
 
     for (const pos of portfolio.positions) {
       // Market data is kept under the venue's own ids; the position names its instrument by key.
@@ -531,17 +559,20 @@ export function createTradingService(options: TradingServiceOptions) {
       const stock = stocks.find(s => s.symbol === symbol);
       const isUk = symbol.toUpperCase().endsWith('.L');
       const isUs = stock?.market === 'US' || (!isUnknownSymbol && !symbol.includes('.'));
-      const unitRate = isUnknownSymbol ? null : isUk ? usdPerQuoteUnitFor({ market: 'UK' }, gbpUsd) : isUs ? 1 : null;
-      const storedRate = nativeId && markMaxAgeMs === undefined ? marketStore.latestRate(nativeId, at) : null;
-      const currentPrice = storedRate
-        ? observe(storedRate).price
-        : (nativeId ? fallbackPrices.get(nativeId) ?? null : null);
+      const unitRate = isUnknownSymbol ? null : isUk ? usdPerQuoteUnitFor({ market: 'UK' }, fx?.rate ?? null) : isUs ? 1 : null;
+      const mark = nativeId === null ? undefined : prices.get(nativeId);
+      const currentPrice = mark?.price ?? null;
 
       let valueCents = 0;
       const missing: string[] = [];
       if (pos.units === null || !(pos.units > 0)) missing.push('missing units');
       if (currentPrice === null || !(currentPrice > 0)) missing.push('missing price');
       if (unitRate === null || !(unitRate > 0)) missing.push(isUk ? 'missing GBP/USD rate' : 'unknown currency');
+      if (etoroReal && mark) {
+        if (!freshHeldMark(mark.quotedMs, valuedMs, riskConfig)) missing.push('stale or undated price');
+        if (isUk && fx && !freshHeldMark(fx.quotedMs, valuedMs, riskConfig)) missing.push('stale or undated GBP/USD rate');
+        oldestMarkMs = Math.min(oldestMarkMs ?? Infinity, mark.quotedMs, isUk && fx ? fx.quotedMs : Infinity);
+      }
       if (missing.length > 0) {
         valuationGaps.push(`${symbol} (${missing.join(', ')})`);
       } else {
@@ -585,6 +616,7 @@ export function createTradingService(options: TradingServiceOptions) {
       valuationGaps,
       account: {
         at,
+        oldestMarkMs,
         equityCents,
         cashCents: portfolio.cashCents,
         heldOrders: portfolio.heldOrders,
@@ -1372,11 +1404,12 @@ export function createTradingService(options: TradingServiceOptions) {
         // 2. Refresh portfolio and mark equity only when every open position is valued in USD.
         const portfolio = ownBook(await broker.portfolio());
         const needsGbpUsd = stocks.some(s => s.market === 'UK') || portfolio.positions.length > 0;
-        const gbpUsd = needsGbpUsd ? await getGbpUsdRate() : null;
+        const holdsLondon = etoroReal && portfolio.positions.some(p => symbolForInstrumentId(broker.native(p.instrument)).toUpperCase().endsWith('.L'));
+        const fx = needsGbpUsd ? await getGbpUsdRate(holdsLondon) : null;
         // A Real book that cannot be valued keeps showing its last valued reading, never the whole
         // account's equity, which the reading below would otherwise leave on the dashboard.
         const lastValued = lastAccount;
-        const built = await buildAccountInputs(portfolio, gbpUsd);
+        const built = await buildAccountInputs(portfolio, fx);
         const { account, valuationGaps } = built;
         let valuationComplete = built.valuationComplete;
         if (real && valuationComplete) {
@@ -1696,7 +1729,7 @@ export function createTradingService(options: TradingServiceOptions) {
               exchangeOpen: sessionState(marketStore, stock.market, instrumentId, at) === 'open',
               currentlyTradable: elig?.canOpen ?? false,
               quote: storedRate ? { instrument: broker.key(storedRate.instrumentId), ask: storedRate.ask, bid: storedRate.bid, at: storedRate.quotedAt } : null,
-              usdPerQuoteUnit: usdPerQuoteUnitFor(stock, gbpUsd),
+              usdPerQuoteUnit: usdPerQuoteUnitFor(stock, fx?.rate ?? null),
               eligibility: elig && elig.instrument !== null
                 ? { instrument: elig.instrument, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
                 : null,
