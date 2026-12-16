@@ -14,10 +14,13 @@ const AAPL = { conId: 265598, symbol: 'AAPL', currency: 'USD', exchange: 'SMART'
 const script = fileURLToPath(new URL('../../../../scripts/ibkr-paper.ts', import.meta.url));
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 
+// Request pacing runs on this clock, so no wait depends on real timers.
+const pacedClock = () => { let paced = 0; return { now: () => paced, sleep: async (ms: number) => { paced += ms; } }; };
+
 function runtimeIn(t: { after(fn: () => void): void }, scriptInput: Parameters<typeof createGatewayStandIn>[0] = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-runtime-'));
   const standIn = createGatewayStandIn({ contracts: [AAPL], summary: [{ tag: 'TotalCashValue', value: '1000.00', currency: 'USD' }], ...scriptInput });
-  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW });
+  const runtime = createIbkrPaperRuntime({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, clock: pacedClock() });
   t.after(async () => { await runtime.stop(); rmSync(dir, { recursive: true, force: true }); });
   return { runtime, ...standIn };
 }

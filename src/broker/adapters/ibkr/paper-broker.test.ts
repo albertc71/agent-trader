@@ -27,6 +27,9 @@ const status = (patch: Partial<IbOrderStatus>): IbOrderStatus => ({ orderId: 100
 // A completed order is known by permanent id alone: the pinned decoder reads no order or client id for it.
 const completedRow = (patch: Partial<IbOrderStatus>): IbOrderStatus => { const { clientId: _client, ...rest } = status(patch); return { ...rest, orderId: 0, completed: true }; };
 
+// Request pacing runs on this clock, so no wait depends on real timers.
+const pacedClock = () => { let paced = 0; return { now: () => paced, sleep: async (ms: number) => { paced += ms; } }; };
+
 function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protection: 'verified' | 'unverified' = 'verified', baseCurrency = 'USD', path = ':memory:', wrap: (ledger: LotLedger) => LotLedger = ledger => ledger) {
   const standIn = createGatewayStandIn({ contracts: [AAPL, VOD], ...script });
   const session = createPaperSession(ACCOUNT);
@@ -34,7 +37,7 @@ function build(script: Parameters<typeof createGatewayStandIn>[0] = {}, protecti
   standIn.gateway.onDisconnect(() => session.onDisconnect());
   const lots = openRecordedJournal(path);
   const ledger = asLotLedger(lots);
-  const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger: wrap(ledger), clientId: 3, baseCurrency, protection });
+  const broker = createPaperIbkrBroker({ gateway: standIn.gateway, session, ledger: wrap(ledger), clientId: 3, baseCurrency, protection, clock: pacedClock() });
   // What an engine reconcile does: bind the orders Gateway has named, then trust what it reports of them.
   const reconcile = () => { bindOwnOrders(ledger, standIn.state.statuses, standIn.state.executions); return reconcileOwn(ACCOUNT, standIn.state.executions, ledger); };
   return { ...standIn, session, ledger, lots, broker, reconcile };
