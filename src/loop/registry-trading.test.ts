@@ -285,7 +285,7 @@ test('Registry trading: a signed paper-stage strategy buys on its code signal, i
   const result = await run(signed(t, 'paper'), true);
   assert.equal(result.opens, 1);
   assert.equal(result.attribution?.strategyId, NAMED);
-  assert.ok(result.events.some(e => e.kind === 'proposal' && e.summary.includes(`(${NAMED}, conv=0.80)`)));
+  assert.ok(result.events.some(e => e.kind === 'proposal' && e.summary.includes('(breakout-20@1#aaaaaaaaaaaa, conv=0.80)')));
   assert.deepEqual(result.fills.map(f => [f.kind, f.strategyId, f.price]), [['open', NAMED, 205.1]]);
   // The backtest enters at Monday's open of 205; the fill is 205.1, 4.88 basis points away.
   assert.deepEqual(result.ownDays, [{ day: '2026-12-07', ok: true, why: null }]);
@@ -511,6 +511,8 @@ test('Registry trading, Real: an approval asked for a strategy\'s buy sends that
     d.setApproved(signedReused(t));
     await d.tick();
     assert.equal(d.opens.length, 0);
+    // The activity list names the ended request's trial by the short form.
+    assert.ok(d.service.getState().loopEvents.some(e => e.summary === 'The approval request for the every-check via breakout-20@1#aaaaaaaaaaaa decision ended: a new decision replaces it'));
     const now = waiting(d);
     assert.equal(now.some(a => a.id === asked.id), false);
     assert.equal(now.length, 1);

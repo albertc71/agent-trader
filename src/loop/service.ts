@@ -250,6 +250,10 @@ export function storedHistory(
 
 export type History = ReturnType<typeof storedHistory>;
 
+// Activity text shows a trial by its first twelve characters, as the order tables do: the full digest is
+// one unbroken word that overruns its column. Saved attributions and approvals keep it whole.
+const shortTrial = (text: string) => text.replace(/#([0-9a-f]{12})[0-9a-f]+/g, '#$1');
+
 export function createTradingService(options: TradingServiceOptions) {
   const {
     broker,
@@ -1640,7 +1644,7 @@ export function createTradingService(options: TradingServiceOptions) {
               at,
               'proposal',
               stock.symbol,
-              `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${decision.strategyId ?? decision.entryCondition}, conv=${decision.conviction.toFixed(2)})`,
+              `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${shortTrial(decision.strategyId ?? decision.entryCondition)}, conv=${decision.conviction.toFixed(2)})`,
             );
 
             try {
@@ -1672,7 +1676,7 @@ export function createTradingService(options: TradingServiceOptions) {
                 else if (realGuard!.approvalsNeeded()) {
                   if (open && !bound) {
                     real.store.supersede(now, open.id);
-                    loopStore.logEvent(at, 'approval', stock.symbol, `The approval request for the ${open.decision ?? 'earlier'} decision ended: a new decision replaces it`);
+                    loopStore.logEvent(at, 'approval', stock.symbol, `The approval request for the ${shortTrial(open.decision ?? 'earlier')} decision ended: a new decision replaces it`);
                   }
                   if (!bound) requestApproval(decision.proposal, buyInputs, at, approvalDecision);
                   continue;
