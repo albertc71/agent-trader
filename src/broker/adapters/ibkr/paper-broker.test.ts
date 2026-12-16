@@ -578,14 +578,16 @@ test('Approved offline paper plan: one execution id reported with different cont
 
 const CASH = { summary: [{ tag: 'TotalCashValue', value: '10000', currency: 'USD' }] };
 
-// A timeout while reading an edit's tick size used to lock the position despite zero writes.
-// VISION.md also forbids resending an unknown order, even when the position still shows the old rates.
+// VISION.md forbids resending an unknown order: the old rates do not rule out a delayed edit.
 test('bounded check: only a definitely unsent stop or target edit leaves the journal free for a fresh edit', async ctx => {
   const edits = [{ stopLossRate: 235.1 }, { takeProfitRate: 249.5 }, { stopLossRate: 235.1, takeProfitRate: 249.5 }];
   const faults = ['openOrderStatuses', 'completedOrders', 'executions', 'contract', 'priceIncrements', 'intents', 'send check', 'refusal', 'lost reply'] as const;
   for (const edit of edits) for (const fault of faults) {
     const name = `${JSON.stringify(edit)}: ${fault}`;
     const t = await heldLot(CASH);
+    const [, stop, target] = t.placed[0].orders;
+    t.state.statuses[1].auxPrice = stop.auxPrice;
+    t.state.statuses[2].lmtPrice = target.lmtPrice;
     const journal = openJournal(':memory:', undefined, { owner: 'ibkr-recorded' });
     try {
       const timeout = () => { throw new Error('Request timed out'); };
