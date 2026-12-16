@@ -485,3 +485,25 @@ test('Spec saxo broker: rates reports a delayed LIVE item that has no quote, and
   assert.deepEqual(seen, [211]);
   await assert.rejects(broker.portfolio(), /Incomplete Saxo list/);
 });
+
+// Intent: absence from a list concludes a close, so a row that cannot be identified is a failed lookup; and
+// an edit that never sent a PATCH is refused, not left unknown.
+test('Spec saxo broker: an unidentifiable position row is not a closed position, and a malformed orders answer before any edit sends nothing', async t => {
+  const standIn = createSaxoStandIn();
+  const origin = await standIn.start();
+  t.after(() => standIn.close());
+  const transport = createSaxoTransport({ standInOrigin: origin, environment: 'sim' });
+  const answers: Record<string, unknown> = {
+    '/port/v1/orders/me': { Data: [] },
+    '/cs/v1/audit/orderactivities': { Data: [{ OrderId: 7, Status: 'FinalFill', PositionId: 9, FilledAmount: 1, ExecutionPrice: 10 }] },
+  };
+  const broker = createSaxoBroker({ send: input => input.path in answers ? Promise.resolve(answers[input.path]) : transport(input), vault, environment: 'sim' });
+  for (const rows of [[null], [{}]]) {
+    answers['/port/v1/positions/me'] = { Data: rows };
+    await assert.rejects(broker.lookupClose(7), /usable PositionId/);
+  }
+  answers['/port/v1/positions/me'] = { Data: [] };
+  assert.equal((await broker.lookupClose(7)).state, 'filled');
+  answers['/port/v1/orders/me'] = { Data: [{}] };
+  await assert.rejects(broker.editStops(9, { stopLossRate: 39 }, reqId(50)), NotSentError);
+});

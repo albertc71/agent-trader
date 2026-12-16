@@ -201,28 +201,26 @@ export function parseSaxoSession(raw: string | null): SaxoStoredSession | null {
 
 const other = (environment: SaxoEnvironmentName): SaxoEnvironmentName => environment === 'sim' ? 'live' : 'sim';
 
-const readEntry = (Entry: EntryConstructor, name: string) => {
-  const value = new Entry(SERVICE, name).getPassword();
-  return usable(value) ? value : null;
-};
-
 // Every secret an environment holds, in any slot: its app key, tokens and code_verifier. SIM and LIVE
 // values are issued separately, so one value found in both environments, in any slots, means a
 // credential sits in the wrong environment (a SIM refresh token used as the LIVE client_id, say).
-// The token fields are read whatever else the entry holds; an entry that cannot be read at all leaves
-// the comparison undecided, and that refuses.
+// Surrounding whitespace hides nothing. Only an absent entry is empty: one that is present but cannot
+// be read as a session leaves the comparison undecided, and that refuses.
 function credentialValues(Entry: EntryConstructor, environment: SaxoEnvironmentName, candidate: { appKey?: string; session?: SaxoStoredSession } = {}): string[] {
-  const appKey = candidate.appKey ?? readEntry(Entry, SAXO_ENTRIES[environment].appKey);
-  let session: unknown = candidate.session ?? null;
+  const appKey = candidate.appKey ?? new Entry(SERVICE, SAXO_ENTRIES[environment].appKey).getPassword();
+  let session: unknown = candidate.session;
   const text = candidate.session ? null : new Entry(SERVICE, SAXO_ENTRIES[environment].session).getPassword();
-  if (usable(text)) {
-    try { session = JSON.parse(text); } catch { session = undefined; }
-    if (!session || typeof session !== 'object') {
+  if (typeof text === 'string') {
+    try { session = JSON.parse(text.trim()); } catch { session = undefined; }
+    const readable = !!session && typeof session === 'object' && !Array.isArray(session) &&
+      ['accessToken', 'refreshToken', 'codeVerifier'].every(name => ['string', 'undefined'].includes(typeof (session as Record<string, unknown>)[name]));
+    if (!readable) {
       throw new Error(`The Saxo ${environment.toUpperCase()} session entry cannot be read, so it cannot be told apart from the other environment's; delete it and sign in again`);
     }
   }
   const fields = (session ?? {}) as Record<string, unknown>;
-  return [appKey, fields.accessToken, fields.refreshToken, fields.codeVerifier].filter((v): v is string => typeof v === 'string' && v !== '');
+  return [appKey, fields.accessToken, fields.refreshToken, fields.codeVerifier]
+    .flatMap(value => typeof value === 'string' && value.trim() !== '' ? [value.trim()] : []);
 }
 
 function refuseOverlap(Entry: EntryConstructor, environment: SaxoEnvironmentName, candidate: { appKey?: string; session?: SaxoStoredSession }): void {

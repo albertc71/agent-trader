@@ -72,9 +72,11 @@ const unconfirmed = (reason: string) => new BrokerUnconfirmedError(reason, 'Saxo
 
 // A list answer without its Data array is a failed lookup, never an empty list: an empty list would let
 // reconciliation conclude that a position or order is gone.
-function listRows(answer: unknown): any[] {
+// id: where absence from the list concludes something, a row that cannot be identified fails it too.
+function listRows(answer: unknown, id?: 'OrderId' | 'PositionId'): any[] {
   const data = answer && typeof answer === 'object' ? (answer as { Data?: unknown }).Data : undefined;
   if (!Array.isArray(data)) throw new TypeError('Incomplete Saxo list answer');
+  if (id && !data.every(row => parseSaxoIntId((row as Record<string, unknown> | null)?.[id]) !== null)) throw new TypeError(`Saxo list row without a usable ${id}`);
   return data;
 }
 
@@ -680,7 +682,7 @@ export function createSaxoBroker({
       ...saxoRoutes.ordersMe({ accountKey, ...(query.orderId !== undefined ? { orderId: query.orderId } : {}) }),
       credentials: creds,
     }));
-    const openOrders = listRows(ordersRaw).map(record).filter((r): r is Record<string, any> => !!r);
+    const openOrders = listRows(ordersRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r);
     const working = openOrders.find(row =>
       (query.orderId !== undefined && parseSaxoIntId(row.OrderId) === query.orderId) ||
       (query.externalReference !== undefined && row.ExternalReference === query.externalReference)
@@ -702,7 +704,7 @@ export function createSaxoBroker({
       }),
       credentials: creds,
     }));
-    const activities = (listRows(auditRaw).map(record).filter((r): r is Record<string, any> => !!r))
+    const activities = (listRows(auditRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r))
       .filter(a =>
         (query.orderId !== undefined && parseSaxoIntId(a.OrderId) === query.orderId) ||
         (query.externalReference !== undefined && a.ExternalReference === query.externalReference)
@@ -730,7 +732,7 @@ export function createSaxoBroker({
     }
 
     const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-    const openPositions = listRows(positionsRaw).map(record).filter((r): r is Record<string, any> => !!r);
+    const openPositions = listRows(positionsRaw, 'PositionId').map(record).filter((r): r is Record<string, any> => !!r);
     const matchedOpenPos = openPositions.find(pos => {
       const base = record(pos.PositionBase) ?? pos;
       return parseSaxoIntId(base.SourceOrderId) === activityOrderId ||
@@ -799,7 +801,7 @@ export function createSaxoBroker({
 
     const readPosition = async () => {
       const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-      const list = listRows(positionsRaw).map(record).filter((r): r is Record<string, any> => !!r);
+      const list = listRows(positionsRaw, 'PositionId').map(record).filter((r): r is Record<string, any> => !!r);
       return list.find(p => parseSaxoIntId(p.PositionId) === posId) ?? null;
     };
 
@@ -816,7 +818,7 @@ export function createSaxoBroker({
 
     const readRelatedWorking = async (): Promise<number[]> => {
       const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }));
-      const orders = listRows(ordersRaw).map(record).filter((r): r is Record<string, any> => !!r);
+      const orders = listRows(ordersRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r);
       const relatedIds: number[] = [];
       for (const ord of orders) {
         const oid = parseSaxoIntId(ord.OrderId);
@@ -866,7 +868,7 @@ export function createSaxoBroker({
         }
         for (const oid of toCancel) {
           const auditRaw = record(await send({ ...saxoRoutes.orderActivities({ accountKey, orderId: oid }), credentials: creds }));
-          const acts = (listRows(auditRaw).map(record).filter((r): r is Record<string, any> => !!r))
+          const acts = (listRows(auditRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r))
             .filter(a => parseSaxoIntId(a.OrderId) === oid);
           const terminal = acts.some(a => {
             const s = lowerStr(a.Status);
@@ -928,7 +930,7 @@ export function createSaxoBroker({
     const creds = await vault.read();
     const { accountKey } = await ensureAccount(creds);
     const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey, orderId: id }), credentials: creds }));
-    const openOrders = listRows(ordersRaw).map(record).filter((r): r is Record<string, any> => !!r);
+    const openOrders = listRows(ordersRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r);
     const working = openOrders.find(o => parseSaxoIntId(o.OrderId) === id);
     if (working) {
       const filled = nonNegNumber(working.FilledAmount) ? working.FilledAmount as number : 0;
@@ -936,7 +938,7 @@ export function createSaxoBroker({
     }
 
     const auditRaw = record(await send({ ...saxoRoutes.orderActivities({ accountKey, orderId: id }), credentials: creds }));
-    const activities = (listRows(auditRaw).map(record).filter((r): r is Record<string, any> => !!r))
+    const activities = (listRows(auditRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r))
       .filter(a => parseSaxoIntId(a.OrderId) === id);
     if (activities.length === 0) return { state: 'unknown' };
 
@@ -955,7 +957,7 @@ export function createSaxoBroker({
     const positionId = activities.map(a => parseSaxoIntId(a.PositionId ?? a.RelatedPositionId)).find((pid): pid is number => pid !== null) ?? null;
     if (positionId === null) return { state: 'unknown' };
     const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-    const openPositions = listRows(positionsRaw).map(record).filter((r): r is Record<string, any> => !!r);
+    const openPositions = listRows(positionsRaw, 'PositionId').map(record).filter((r): r is Record<string, any> => !!r);
     const remains = openPositions.some(p => parseSaxoIntId(p.PositionId) === positionId);
     return {
       state: 'filled',
@@ -1030,9 +1032,8 @@ export function createSaxoBroker({
 
     const creds = await writeCredentials();
     const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
-    const ordersRaw = await preWriteStep('working orders lookup', async () =>
-      record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds })));
-    const orders = listRows(ordersRaw).map(record).filter((r): r is Record<string, any> => !!r);
+    const orders = await preWriteStep('working orders lookup', async () =>
+      listRows(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }), 'OrderId').map(record).filter((r): r is Record<string, any> => !!r));
     const related = orders.filter(o => parseSaxoIntId(o.RelatedPositionId ?? o.PositionId) === posId);
 
     const buildPatchBody = async (ord: Record<string, any> | undefined, newPrice: number, roundDir: 'up' | 'down', kindLabel: string) => {

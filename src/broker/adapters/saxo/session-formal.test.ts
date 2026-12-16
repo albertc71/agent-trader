@@ -61,8 +61,14 @@ async function world(t: import('node:test').TestContext) {
 type World = Awaited<ReturnType<typeof world>>;
 
 function memoryGuard(): SaxoSessionGuard {
-  let marker: SaxoStop | null = null;
-  return { exclusive: fn => fn(), markPaused: stop => { marker = stop; }, stop: () => marker, clearPaused: stop => { if (marker?.signIn === stop.signIn && marker.reason === stop.reason) marker = null; } };
+  const markers = new Map<string, Omit<SaxoStop, 'id'>>();
+  let added = 0;
+  return {
+    exclusive: fn => fn(),
+    markPaused: stop => { const id = `stop-${++added}`; markers.set(id, stop); return id; },
+    stops: () => [...markers].map(([id, stop]) => ({ id, ...stop })),
+    clearPaused: ids => { for (const id of ids) markers.delete(id); },
+  };
 }
 
 // A broken variant swaps in a vault that ignores the session state and drops the transport guard.
