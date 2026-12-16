@@ -80,6 +80,19 @@ function listRows(answer: unknown, id?: 'OrderId' | 'PositionId'): any[] {
   return data;
 }
 
+// History rows come nested under ClosedPosition or flat.
+function closedPositionId(row: Record<string, any>): number | null {
+  const closed = record(row.ClosedPosition) ?? row;
+  return parseSaxoIntId(closed.OpeningPositionId ?? row.PositionId ?? closed.PositionId ?? closed.ClosedPositionId);
+}
+
+// A row that names no position could be the one asked about, so it fails the read.
+function historyRows(answer: unknown): Record<string, any>[] {
+  const rows = listRows(answer).map(record);
+  if (!rows.every((row): row is Record<string, any> => !!row && closedPositionId(row) !== null)) throw new TypeError('Saxo closed position without a usable identity');
+  return rows;
+}
+
 // Rejects fractional, zero, negative, or non-numeric Saxo order/position ids.
 export function parseSaxoIntId(value: unknown): number | null {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -752,7 +765,7 @@ export function createSaxoBroker({
     const closedPosId = activities.map(a => parseSaxoIntId(a.PositionId ?? a.RelatedPositionId)).find((id): id is number => id !== null) ?? null;
     if (closedPosId !== null) {
       const closedRaw = record(await send({ ...saxoRoutes.closedPositionsMe(accountKey), credentials: creds }));
-      const closedList = listRows(closedRaw).map(record).filter((r): r is Record<string, any> => !!r);
+      const closedList = historyRows(closedRaw);
       if (closedList.some(c => {
         const cc = record(c.ClosedPosition) ?? c;
         return parseSaxoIntId(cc.ClosedPositionId ?? cc.PositionId ?? c.PositionId ?? cc.OpeningPositionId) === closedPosId ||
@@ -972,14 +985,10 @@ export function createSaxoBroker({
     const creds = await vault.read();
     const { accountKey } = await ensureAccount(creds);
     const raw = record(await send({ ...saxoRoutes.closedPositionsMe(accountKey), credentials: creds }));
-    if (!raw || !Array.isArray(raw.Data)) throw new TypeError('Incomplete Saxo closed positions');
-
     const out: ClosedPosition[] = [];
-    for (const item of raw.Data) {
-      const row = record(item);
-      if (!row) continue;
+    for (const row of historyRows(raw)) {
       const closed = record(row.ClosedPosition) ?? row;
-      const positionId = parseSaxoIntId(closed.OpeningPositionId ?? row.PositionId ?? closed.ClosedPositionId);
+      const positionId = closedPositionId(row);
       const uic = parseSaxoIntId(closed.Uic);
       const units = positiveNumber(closed.Amount) ? closed.Amount : null;
       const closeRate = positiveNumber(closed.ClosingPrice ?? closed.ClosePrice) ? (closed.ClosingPrice ?? closed.ClosePrice) as number : null;

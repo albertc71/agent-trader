@@ -1384,6 +1384,11 @@ test('Account reads: a refresh token expiring before the accounts answer pauses,
   assert.equal((await h.session.verifyAccount()).ok, false);
   assert.equal(h.session.pauseReason(), 'refresh-expired');
   assert.equal(h.alerts.length, 1);
+  expire = () => {};
+  await freshSignIn(h);
+  expire = () => h.clock.advance(3_000_000);
+  assert.equal((await h.session.confirm()).ok, false);
+  assert.equal(h.session.pauseReason(), 'refresh-expired');
   assert.equal(rounds, 0);
 });
 
@@ -1411,7 +1416,7 @@ test('Account reads: a blank ClientKey confirms nothing', async t => {
   assert.equal(h.session.status(), 'paused');
 });
 
-test('Recovery: a stop arriving during the journal round refuses the journal write it was about to make', async t => {
+for (const event of ['a stop', 'a replacement sign-in'] as const) test(`Recovery: ${event} arriving during the journal round refuses the journal write it was about to make`, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'saxo-journal-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const journal = openJournal(join(dir, 'orders.db'));
@@ -1426,9 +1431,13 @@ test('Recovery: a stop arriving during the journal round refuses the journal wri
   await journal.submitEdit({ editStops: async () => { throw new BrokerUnconfirmedError('lost', 'Saxo'); } }, 80_001, { stopLossRate: 39 }).catch(() => undefined);
   const before = journal.unresolved().map(entry => entry.state);
   assert.equal(before.length, 1);
-  arrive = () => { h.guard.markPaused({ reason: 'unauthorized', signIn: 'other' }); };
+  arrive = () => {
+    if (event === 'a stop') { h.guard.markPaused({ reason: 'unauthorized', signIn: 'other' }); return; }
+    const old = readSaxoSession(h.Entry, 'sim')!;
+    writeSaxoSession(h.Entry, 'sim', { ...old, revision: old.revision + 1, codeVerifier: 'v'.repeat(43), accessToken: 'other-access', refreshToken: 'other-refresh' });
+  };
   assert.equal((await h.session.confirm()).ok, false);
-  assert.deepEqual(journal.unresolved().map(entry => entry.state), before, 'nothing was written after the stop');
+  assert.deepEqual(journal.unresolved().map(entry => entry.state), before, 'nothing was written after it');
 });
 
 test('Keys: a LIVE start is refused when whitespace or an unexpected shape would hide a shared SIM token', async t => {
@@ -1517,4 +1526,146 @@ test('Account reads: a stop arriving between the two reads keeps the second from
   stop = () => { h.guard.markPaused({ reason: 'akamai', signIn: 'other' }); };
   assert.equal((await h.session.verifyAccount()).ok, false);
   assert.equal(h.saxo.state.requests.filter(r => r.path === '/port/v1/accounts/me').length, 0);
+  // The block is against this computer: confirming again never lifts it, only a later browser sign-in.
+  stop = () => {};
+  assert.deepEqual(await h.session.confirm(), { ok: false, reason: 'a fresh browser sign-in is required first' });
+  assert.equal(h.session.pauseReason(), 'akamai');
+  await freshSignIn(h);
+  assert.deepEqual(await h.session.confirm(), { ok: true });
+});
+
+for (const denial of ['unauthorized', 'akamai'] as const) test(`Rotation: ${denial} answering a read while a peer refreshes is stored, and the peer's successor is dropped`, async t => {
+  const token = gated();
+  let answer = () => {};
+  let denying = false;
+  const h = await harness(t, { saxo: { onRequest: req => {
+    if (!denying || req.path !== '/port/v1/balances/me') return null;
+    answer();
+    return denial === 'unauthorized' ? { status: 401, body: {} } : { status: 403, body: 'Access Denied', headers: { 'content-type': 'text/html', server: 'AkamaiGHost' } };
+  } } });
+  await h.signInAndConfirm();
+  const peer = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
+  const credentials = await h.session.vault.read();
+  h.oauth.replyNext({ status: 201, body: TOKENS, gate: token.gate });
+  let refreshing: Promise<void> | undefined;
+  answer = () => { h.clock.advance(1200 * 1000 * REFRESH_FRACTION); refreshing = peer.maintain(); };
+  denying = true;
+  await assert.rejects(h.session.guardSend(h.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials }));
+  token.release();
+  await refreshing;
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.pause?.reason, denial);
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.accessToken, credentials.accessToken, 'the successor was not published');
+  assert.deepEqual(h.alerts.map(alert => alert.reason), [denial]);
+  assert.equal(peer.status(), 'paused');
+});
+
+test('Writers: a pause retried over a newer record of the same sign-in keeps the stronger stop, and the writer holds it', async t => {
+  for (const [theirs, ours] of [['delayed-quotes', 'unauthorized'], ['akamai', 'delayed-quotes']] as const) {
+    let denying = false;
+    const h = await harness(t, { saxo: { onRequest: req => (denying && req.path === '/port/v1/balances/me' ? { status: 401, body: {} } : null) } });
+    await h.signInAndConfirm();
+    const credentials = await h.session.vault.read();
+    const old = readSaxoSession(h.Entry, 'sim')!;
+    beforeNextLock(h, () => writeSaxoSession(h.Entry, 'sim', { ...old, revision: old.revision + 1, pause: { reason: theirs, at: h.clock.now() } }));
+    if (ours === 'unauthorized') {
+      denying = true;
+      await assert.rejects(h.session.guardSend(h.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials }));
+    } else h.session.reportDelayedQuote();
+    const kept = theirs === 'akamai' ? theirs : ours;
+    assert.equal(readSaxoSession(h.Entry, 'sim')!.pause?.reason, kept);
+    assert.equal(h.session.pauseReason(), kept);
+    await assert.rejects(h.session.vault.read(), new RegExp(kept));
+  }
+});
+
+test('Refresh authority: a mild stop arriving while the successor is stored lets reads continue and refuses the waiting write', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  const proto = h.Entry.prototype;
+  const { setPassword } = proto;
+  proto.setPassword = function (value: string) {
+    setPassword.call(this, value);
+    if (!JSON.parse(value).rotating && h.refreshRequests().length === 1) h.guard.markPaused({ reason: 'delayed-quotes', signIn: 'other' });
+  };
+  t.after(() => Object.assign(proto, { setPassword }));
+  await assert.rejects(h.session.vault.write(), NotSentError);
+  assert.equal(h.refreshRequests().length, 1);
+  assert.ok(await h.session.vault.read());
+});
+
+test('Dispatch: a rotation adopted during any key store read never lets the replaced bearer leave after it', async t => {
+  // Each round, the peer's rotated record appears from one later read of the session entry onwards.
+  for (let from = 1; from <= 8; from++) {
+    const h = await harness(t);
+    await h.signInAndConfirm();
+    const credentials = await h.session.vault.read();
+    const old = readSaxoSession(h.Entry, 'sim')!;
+    const rotated = JSON.stringify({ ...old, revision: old.revision + 1, accessToken: 'rotated-access', refreshToken: 'rotated-refresh' });
+    const proto = h.Entry.prototype;
+    const { getPassword } = proto;
+    let reads = 0;
+    let seen = false;
+    let seenAtDispatch = false;
+    proto.getPassword = function () {
+      if (!this.key.endsWith('saxo-sim-session') || ++reads < from) return getPassword.call(this);
+      seen = true;
+      return rotated;
+    };
+    const sent = await h.session.guardSend(h.transport)({ method: 'POST', path: '/trade/v2/orders/precheck', body: { AccountKey: 'acct-1' }, credentials, beforeWrite: () => { seenAtDispatch = seen; } })
+      .then(() => true, error => !(error instanceof NotSentError));
+    Object.assign(proto, { getPassword });
+    assert.equal(sent && seenAtDispatch, false, `rotation from read ${from}`);
+  }
+});
+
+test('Confirm: a deadline passing or a peer stop stored while the confirmation is published reports failure and stays off', async t => {
+  for (const [label, seconds, reason] of [['refresh', 3000, 'refresh-expired'], ['access', 1300, 'persist-failed']] as const) {
+    const h = await harness(t);
+    await freshSignIn(h);
+    const proto = h.Entry.prototype;
+    const { setPassword } = proto;
+    proto.setPassword = function (value: string) { setPassword.call(this, value); if (JSON.parse(value).confirmedAt !== null) h.clock.advance(seconds * 1000); };
+    assert.equal((await h.session.confirm()).ok, false, label);
+    Object.assign(proto, { setPassword });
+    assert.equal(h.session.pauseReason(), reason, label);
+    assert.deepEqual(h.alerts.map(alert => alert.reason), [reason], label);
+    assert.equal(h.clears(), 0, label);
+  }
+
+  const h = await harness(t);
+  await freshSignIn(h);
+  const { exclusive } = h.guard;
+  h.guard.exclusive = fn => {
+    const result = exclusive(fn);
+    const stored = readSaxoSession(h.Entry, 'sim')!;
+    if (stored.confirmedAt !== null) writeSaxoSession(h.Entry, 'sim', { ...stored, revision: stored.revision + 1, pause: { reason: 'delayed-quotes', at: h.clock.now() } });
+    return result;
+  };
+  assert.equal((await h.session.confirm()).ok, false);
+  assert.equal(h.session.status(), 'paused');
+  assert.equal(h.clears(), 0);
+});
+
+test('Tokens: an answer whose tokens could not be read back pauses as invalid and leaves the stored record readable', async t => {
+  for (const [field, value] of [['access_token', ' padded '], ['refresh_token', '   ']] as const) {
+    const h = await harness(t);
+    await h.signInAndConfirm();
+    h.oauth.replyNext({ status: 201, body: { ...TOKENS, [field]: value } });
+    h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+    await assert.rejects(h.session.vault.read());
+    assert.equal(h.session.pauseReason(), 'invalid-response', field);
+    assert.ok(readSaxoSession(h.Entry, 'sim'), field);
+  }
+});
+
+test('Keys: a session entry holding only part of its secrets refuses the LIVE start and a LIVE key', async t => {
+  const h = await harness(t);
+  new h.Entry('agent-trader', SAXO_ENTRIES.live.appKey).setPassword('live-app-key');
+  const entry = new h.Entry('agent-trader', SAXO_ENTRIES.sim.session);
+  for (const partial of [{ refresh_token: 'shared' }, { accessToken: 'only-this' }, {}]) {
+    entry.setPassword(JSON.stringify(partial));
+    assert.throws(() => checkSaxoLiveSeparate(h.Entry), /cannot be read/);
+    assert.throws(() => storeSaxoAppKey(h.Entry, 'live', 'shared'), /cannot be read/);
+  }
 });
