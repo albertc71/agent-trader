@@ -263,16 +263,16 @@ function openSaxoLiveHarness(options: {
   };
 }
 
-test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard API & HTML, and separate lock port 47303', async t => {
+test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard API & HTML, and separate lock port 47305', async t => {
   assert.equal(SAXO_LIVE_DEFAULTS.dataDir, 'data-saxo-live');
   assert.equal(SAXO_LIVE_DEFAULTS.port, 3005);
-  assert.equal(SAXO_LIVE_DEFAULTS.lockPort, 47303);
+  assert.equal(SAXO_LIVE_DEFAULTS.lockPort, 47305);
   assert.equal(SAXO_LIVE_DEFAULTS.owner, 'saxo-live');
   assert.equal(SAXO_LIVE_DEFAULTS.recordedOwner, 'saxo-live-recorded');
   assert.equal(SAXO_LIVE_DEFAULTS.accountMode, 'isa');
   assert.equal(SAXO_LIVE_DEFAULTS.riskConfig, 'config/risk-saxo-live.json');
   assert.equal(SAXO_LIVE_DEFAULTS.scheduleConfig, 'config/schedule-saxo-live.json');
-  assert.equal(SAXO_LIVE_LOCK_PORT, 47303);
+  assert.equal(SAXO_LIVE_LOCK_PORT, 47305);
   assert.notEqual(SAXO_LIVE_LOCK_PORT, REAL_LOCK_PORT);
   assert.equal(SAXO_REAL_WRITES_ENABLED, false);
 

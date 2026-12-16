@@ -21,7 +21,7 @@ export const SAXO_SIM_DEFAULTS = Object.freeze({
 export const SAXO_LIVE_DEFAULTS = Object.freeze({
   dataDir: 'data-saxo-live',
   port: 3005,
-  lockPort: 47303,
+  lockPort: 47305,
   owner: 'saxo-live' as const,
   recordedOwner: 'saxo-live-recorded' as const,
   riskConfig: 'config/risk-saxo-live.json',

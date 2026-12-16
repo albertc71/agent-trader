@@ -1,5 +1,5 @@
 // Runs the isolated Saxo UK Live engine against local stand-ins (--stand-in) with its own data
-// folder (data-saxo-live), dashboard port (3005), machine lock port (47303), store owner stamp
+// folder (data-saxo-live), dashboard port (3005), machine lock port (47305), store owner stamp
 // (saxo-live), and config/risk-saxo-live.json caps. Sends no order unless --arm-real-orders is given,
 // and never contacts a live Saxo server.
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
