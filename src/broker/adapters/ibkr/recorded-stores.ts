@@ -20,6 +20,16 @@ export interface OwnIntent {
   limitCents?: number;
 }
 
+// A lot of this engine with units left that has no working stop or target at IBKR, or whose close cancelled them and
+// sent no sale. since and reason are from when it was first recorded; positionId is the opening order's number.
+export interface UnprotectedLot {
+  lotId: string;
+  positionId: number;
+  contractId: number;
+  since: string;
+  reason: string;
+}
+
 const parse = <T>(row: { json: string }) => JSON.parse(row.json) as T;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -37,7 +47,8 @@ export function openRecordedJournal(path: string) {
         CREATE TABLE IF NOT EXISTS recorded_trusted_executions (exec_id TEXT PRIMARY KEY, execution TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS recorded_order_intents (client_id INTEGER NOT NULL, order_id INTEGER NOT NULL, intent TEXT NOT NULL, PRIMARY KEY (client_id, order_id));
         CREATE TABLE IF NOT EXISTS recorded_sales (lot_id TEXT PRIMARY KEY, client_id INTEGER, order_id INTEGER);
-        CREATE TABLE IF NOT EXISTS recorded_flow_hold (account TEXT NOT NULL, client_id INTEGER NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (account, client_id))`);
+        CREATE TABLE IF NOT EXISTS recorded_flow_hold (account TEXT NOT NULL, client_id INTEGER NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (account, client_id));
+        CREATE TABLE IF NOT EXISTS recorded_unprotected (lot_id TEXT PRIMARY KEY, lot TEXT NOT NULL)`);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -122,6 +133,10 @@ export function openRecordedJournal(path: string) {
       return fresh.length;
     }),
     trustedExecutions: allTrusted,
+    // The lots kept as unprotected, oldest first. A lot already kept keeps its first time and reason.
+    unprotected: () => (db.prepare('SELECT lot AS json FROM recorded_unprotected ORDER BY rowid').all() as { json: string }[]).map(row => parse<UnprotectedLot>(row)),
+    markUnprotected: (lot: UnprotectedLot) => { db.prepare('INSERT INTO recorded_unprotected (lot_id, lot) VALUES (?, ?) ON CONFLICT(lot_id) DO NOTHING').run(lot.lotId, JSON.stringify(lot)); },
+    clearUnprotected: (lotId: string) => { db.prepare('DELETE FROM recorded_unprotected WHERE lot_id = ?').run(lotId); },
     // The order-to-fill hold for when its own file cannot be written.
     flowHold: (account: string, clientId: number) => ({
       read: (): number => (db.prepare('SELECT until FROM recorded_flow_hold WHERE account = ? AND client_id = ?').get(account, clientId) as { until: number } | undefined)?.until ?? 0,
@@ -136,4 +151,5 @@ export type RecordedJournal = ReturnType<typeof openRecordedJournal>;
 export const asLotLedger = (lots: RecordedJournal): LotLedger => ({
   bindings: lots.bindings, trustedExecutions: lots.trustedExecutions, bind: lots.addBinding, intents: lots.intents, addIntents: lots.addIntents,
   reserveSale: lots.reserveSale, markSale: lots.markSale, releaseSale: lots.releaseSale, dropIntents: lots.dropIntents, appendTrusted: lots.appendTrustedExecutions,
+  unprotected: lots.unprotected, markUnprotected: lots.markUnprotected, clearUnprotected: lots.clearUnprotected,
 });

@@ -28,6 +28,18 @@ The label is `weekly-reauthentication` when the outage began on the weekly day (
 - Closes are never held by this gate. A close is still sent only over a confirmed connection and is never assumed to have gone through until IBKR confirms it.
 - Buys resume only after the account is reconfirmed.
 
+### A lot left without its stop or target
+
+A close cancels the lot's target, then its stop, and only then sends the sale, so a stop and a sale never both sell the same shares. If the connection drops, the kill switch is turned on or IBKR refuses a request partway through, the close can end after a cancel with no sale sent. The program checks the connection and the close's own conditions (kill switch, halt, trading hours, flatten and approval) right before each cancel, as it does before the sale, so a close that would be refused cancels nothing, and one stopped between the two cancels keeps its stop. Nothing re-places a cancelled stop or target by itself: a stop and target with no buy attached is an order shape this program has not shown IBKR accepts.
+
+Instead, the lot is recorded as unprotected:
+
+- A close that may have sent a cancel and then ends without handing its sale to IBKR records the lot at once, before the connection is back.
+- Every confirmed reading records any lot with shares left whose stop or target IBKR does not show working, unless a sale of it works or has filled, and drops the record once the lot has both orders working, is being sold or is sold.
+- The record survives a restart. The engine status lists each such lot in its `unprotected` field (position, contract, since when and why), read from the lot record so it shows while the connection is down, and the log gets one line per lot. The trading loop adds one error for each lot to its activity, which the desktop's status line shows as the last loop error.
+
+A later close that sends the lot's sale clears the record once a reading shows the sale working; a stop set by hand at IBKR is not the program's own order and does not clear it. The desktop screen for this engine is a later part; today the status and the loop's activity carry the alert.
+
 ## Use a second IBKR username for the bot
 
 One IBKR username holds one session: logging in on your phone or the web with the same username while Gateway is signed in ends Gateway's session, and the program then reads that as a lapse. Create a second username for the bot under your account's user settings, give it only the permissions the bot needs, and sign Gateway in with that username. Keep your own username for the app and the web.

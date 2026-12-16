@@ -148,7 +148,7 @@ test('Approved offline paper plan: a filled buy becomes one journal-owned lot, r
   const portfolio = await engine.standIn!.broker.portfolio();
   assert.deepEqual(portfolio.positions, [{ positionId: parent.orderId, instrument: proposal.instrument, units, openRate: null, stopLossRate: null, takeProfitRate: null }]);
   const sale = await engine.standIn!.broker.close(parent.orderId, proposal.instrument, 'close-1');
-  assert.deepEqual(cancelled, [parent.orderId + 1, parent.orderId + 2]);
+  assert.deepEqual(cancelled, [parent.orderId + 2, parent.orderId + 1], 'the target is cancelled before the stop');
   assert.equal(placed.at(-1)!.orders[0].totalQuantity, units);
   assert.ok(sale.orderId > parent.orderId);
   assert.deepEqual(engine.standIn!.lots.bindings().map(item => item.side), ['BOT', 'SLD', 'SLD']);
@@ -232,7 +232,7 @@ test('Approved offline paper plan: a real connection stays read-only, cannot be 
   assert.throws(() => createIbkrPaperEngine({ dataDir: join(dir, 'a'), gateway: real, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified' }), /only a stand-in gateway/);
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'b'), gateway: real, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW });
   assert.equal(engine.standIn, null);
-  assert.deepEqual(Object.keys(engine).sort(), ['buy', 'close', 'orderFlow', 'readAccount', 'reconcile', 'session', 'settle', 'spend', 'standIn', 'tick']);
+  assert.deepEqual(Object.keys(engine).sort(), ['buy', 'close', 'orderFlow', 'readAccount', 'reconcile', 'session', 'settle', 'spend', 'standIn', 'tick', 'unprotected']);
   engine.close();
 });
 

@@ -214,7 +214,7 @@ test('Approved offline paper plan: a sale takes only the asked lot of a shared c
   await assert.rejects(() => t.broker.close(999, order.instrument, 'c'), /owns no such lot/);
   assert.deepEqual(t.ledger.bindings().map(item => [item.orderId, item.side, item.lotId]).filter(item => Number(item[0]) < 103), [[100, 'BOT', 'lot-100'], [101, 'SLD', 'lot-100'], [102, 'SLD', 'lot-100']]);
   const sale = await t.broker.close(100, order.instrument, 'c');
-  assert.deepEqual(t.cancelled, [101, 102]);
+  assert.deepEqual(t.cancelled, [102, 101], 'the target is cancelled before the stop');
   const last = t.placed[t.placed.length - 1].orders[0];
   assert.deepEqual([last.action, last.orderType, last.totalQuantity], ['SELL', 'MKT', 4]);
   await assert.rejects(() => t.broker.close(100, order.instrument, 'c2'), /already open/);
@@ -720,12 +720,15 @@ test('Approved offline paper plan: a protective order replaced after the first c
   t = await heldLot({ afterCall: call => {
     if (call !== 'cancel') return;
     // Another order now carries the second child's number, under another permanent id.
-    t.state.statuses = t.state.statuses.map(item => item.orderId === 102 ? { ...item, permId: 9102 } : item);
+    t.state.statuses = t.state.statuses.map(item => item.orderId === 101 ? { ...item, permId: 9101 } : item);
   } });
   await assert.rejects(() => t.broker.close(100, order.instrument, 'c'), error => error instanceof NotSentError && /not the one that was checked/.test(error.message));
-  assert.deepEqual(t.cancelled, [101], 'only the first child was cancelled');
-  assert.equal(t.state.statuses.find(item => item.orderId === 102)!.status, 'Submitted', 'the replacement is untouched');
+  assert.deepEqual(t.cancelled, [102], 'only the first child, the target, was cancelled');
+  assert.equal(t.state.statuses.find(item => item.orderId === 101)!.status, 'Submitted', 'the replacement is untouched');
   assert.equal(t.placed.filter((item: { orders: IbOrder[] }) => item.orders[0].orderType === 'MKT').length, 0);
+  // The target is gone and no sale went out, so the lot is recorded as unprotected.
+  assert.deepEqual(t.broker.unprotected().map(item => [item.lotId, item.positionId]), [['lot-100', 100]]);
+  assert.match(t.broker.unprotected()[0].reason, /sent no sale: .*not the one that was checked/);
 });
 
 // an answer read before a reconnect is not written after it, even when the reconnect lands after the last read check.

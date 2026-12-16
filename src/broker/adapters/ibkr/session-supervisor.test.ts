@@ -866,9 +866,12 @@ for (const name of ['sale', 'cancel'] as const) {
     await assert.rejects(name === 'sale' ? () => broker.close(parent, OPEN.instrument, 'late', check) : () => broker.cancel!(parent + 1, 'late', check), (error: unknown) => error instanceof NotSentError && /connection changed|not confirmed/.test(error.message));
     assert.equal(saved, true);
     assert.equal(standIn.placed.length, placed);
-    // A close ends the stop and target before it sizes the sale; the refused write is the sale alone.
-    assert.deepEqual(standIn.cancelled, name === 'sale' ? [parent + 1, parent + 2] : []);
+    // A close ends the target and then the stop before it sizes the sale; the refused write is the sale alone, so
+    // the lot is left with neither and is recorded as unprotected.
+    assert.deepEqual(standIn.cancelled, name === 'sale' ? [parent + 2, parent + 1] : []);
     assert.equal(engine.standIn!.lots.intents().filter(item => item.role === 'sale').length, 0);
+    assert.deepEqual(engine.unprotected().map(item => item.positionId), name === 'sale' ? [parent] : []);
+    if (name === 'sale') assert.match(engine.unprotected()[0].reason, /sent no sale: .*connection changed/);
   });
 }
 
