@@ -35,7 +35,7 @@ import type { FillRow, Intent, Journal, Lookups } from '../orders/journal.ts';
 import { isFeedPlan, runSessionPlan } from '../planner/agents.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
-import type { PlanTrigger, SessionPlan } from '../planner/schema.ts';
+import type { PlannedStock, PlanTrigger, SessionPlan } from '../planner/schema.ts';
 import { admitEscalation, nextScheduledPlan, planEntry, planningTime, scheduledPlansDue } from '../planner/scheduler.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
@@ -118,9 +118,11 @@ interface Signal {
   observations: string[];
 }
 
-// Everything a signed rule's chart screen asks: a screen cached for any other wording answers nothing.
-function signedQuestion(signal: Signal, invalidation: string): string {
-  return JSON.stringify([attributedStrategy(signal.entry), signedEntryText(signal.entry), signal.observations, invalidation]);
+// A signed rule replaces only the entry. Both kinds of screen also answer the plan's invalidation.
+export function chartQuestion(planned: PlannedStock, signal?: Signal | null): string {
+  return signal
+    ? JSON.stringify([attributedStrategy(signal.entry), signedEntryText(signal.entry), signal.observations, planned.invalidation])
+    : JSON.stringify(['plan', planned.entryCondition, planned.invalidation]);
 }
 
 export interface RealDashboard {
@@ -956,7 +958,7 @@ export function createTradingService(options: TradingServiceOptions) {
       if (!snapshot?.buckets || snapshot.session !== 'open') continue;
       if (!signed && !evaluateChartCondition(planned.entryCondition, snapshot)) continue;
 
-      const question = signed ? signedQuestion(signed, planned.invalidation) : null;
+      const question = chartQuestion(planned, signed);
       const existing = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS, question);
       if (existing) continue;
 
@@ -1585,6 +1587,8 @@ export function createTradingService(options: TradingServiceOptions) {
               loopStore.logEvent(at, 'decision', stock.symbol, `Scheduled decision for the ${due.fireAt} run, on the 5-minute bar closed at ${due.snapshot.pricedAt}`);
             }
             const plan = stock.market === 'UK' ? plans.uk : plans.us;
+            const planned = plan?.stocks[stock.symbol];
+            if (!planned) continue;
             const snapshot = due.snapshot;
             const instrumentId = snapshot?.instrumentId ?? marketStore.instrumentId(stock.symbol);
             if (instrumentId === null) continue;
@@ -1601,7 +1605,7 @@ export function createTradingService(options: TradingServiceOptions) {
             const found = registrySignals.get(stock.symbol);
             const signalled = found && !heldBack(found.entry, stock) ? found : null;
             const registryStrategyId = signalled ? attributedStrategy(signalled.entry) : null;
-            const question = signalled ? signedQuestion(signalled, plan?.stocks[stock.symbol]?.invalidation ?? '') : null;
+            const question = chartQuestion(planned, signalled);
             const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS, question);
             const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
 
@@ -1615,9 +1619,7 @@ export function createTradingService(options: TradingServiceOptions) {
               eligibility: elig && elig.instrument !== null
                 ? { instrument: elig.instrument, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
                 : null,
-              chartCondition: registryStrategyId !== null || (plan?.stocks[stock.symbol]
-                ? evaluateChartCondition(plan.stocks[stock.symbol].entryCondition, snapshot)
-                : false),
+              chartCondition: registryStrategyId !== null || evaluateChartCondition(planned.entryCondition, snapshot),
               entryMatch: chartScreen?.entryMatch ?? null,
               invalidated: chartScreen?.invalidated ?? null,
               chartScreenedAt: chartScreen?.screenedAt ?? null,

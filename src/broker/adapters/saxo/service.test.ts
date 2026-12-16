@@ -16,7 +16,7 @@ import { openPlannerStore } from '../../../planner/store.ts';
 import type { SessionPlan } from '../../../planner/schema.ts';
 import { loadRiskConfig, DEFAULT_CONFIG_PATH } from '../../../risk/config.ts';
 import { openRiskStore } from '../../../risk/store.ts';
-import { createTradingService } from '../../../loop/service.ts';
+import { chartQuestion, createTradingService } from '../../../loop/service.ts';
 import { buildRecordedBars } from '../../../loop/test-fixtures.ts';
 import { openLoopStore } from '../../../loop/store.ts';
 import { parseOpsConfig } from '../../../ops/monitor.ts';
@@ -118,7 +118,7 @@ test('Spec saxo e2e: src/loop/service.ts runs on Saxo OpenAPI against stand-in.t
     rmSync(dir, { recursive: true, force: true });
   });
 
-  // Pre-seed a non-Saxo deterministic plan & chart verdict so code strategy executes while model calls stay 0.
+  // The stand-in supplies a matching plan and chart verdict without sending Saxo data to a model.
   const plan: SessionPlan = {
     version: 'tradingagents-v0.7.1',
     date: '2026-12-07',
@@ -145,6 +145,7 @@ test('Spec saxo e2e: src/loop/service.ts runs on Saxo OpenAPI against stand-in.t
   plannerStore.savePlan(plan);
   jevStore.recordChartScreen({
     symbol: 'AAPL',
+    question: chartQuestion(plan.stocks.AAPL),
     at: new Date(nowMs - 60_000),
     result: { entryMatch: 0.92, invalidated: 0.05, model: 'jev-latest', inputTokens: 100, outputTokens: 5, costMicros: 4 },
   });

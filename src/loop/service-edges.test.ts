@@ -9,11 +9,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { BrokerAdapter } from '../broker/adapter.ts';
+import type { BrokerAdapter, Candle } from '../broker/adapter.ts';
 import { ETORO_VENUE, etoroKey } from '../broker/adapters/etoro/venue.ts';
 import { NotSentError } from '../broker/errors.ts';
 import { createJevScreener } from '../jev/client.ts';
 import { openJevStore } from '../jev/store.ts';
+import { tradingHours } from '../market/calendar.ts';
 import { openMarketStore, type MarketStore } from '../market/store.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { openJournal } from '../orders/journal.ts';
@@ -730,6 +731,76 @@ const chartJev = (sent: { state: { buckets: { quote: string } } }[] = []) => cre
       };
     },
   },
+});
+
+// A replan must not inherit either score for a different chart question. At 10:00 New York the
+// opening gap still holds and the price is above Friday's high, so either entry can reach Jev.
+test('Plan-only chart cache: every pair of two entries and two invalidations one minute apart', async () => {
+  const questions = (['breakout_above_prior_high', 'gap_holding_after_30_minutes'] as const).flatMap(entry =>
+    ['Break below prior-day low', 'Close below the opening price'].map(invalidation => ({ entry, invalidation })));
+  const history: Candle[] = [];
+  for (let day = Date.parse('2026-11-10'); day < Date.parse('2026-12-04'); day += 86_400_000) {
+    const fromDate = new Date(day).toISOString();
+    if (tradingHours('US', fromDate.slice(0, 10))) history.push({ fromDate, open: 199, high: 202, low: 197, close: 200, volume: 41_000_000 });
+  }
+  for (const first of questions) for (const next of questions) {
+    const clock = { nowMs: Date.parse('2026-12-07T15:00:00.000Z') };
+    const orders: { limitRate: number }[] = [];
+    const broker = timedBroker({ clock, delay: () => 0, ask: () => 205, isOpen: () => true, priorHigh: () => 202, orders });
+    const asked: { entry: string; invalidation: string }[] = [];
+    const jevScreener = chartJev();
+    jevScreener.screenChart = async ({ entry, invalidation }) => {
+      asked.push({ entry, invalidation });
+      const scores = asked.length === 1 ? { entryMatch: 0.1, invalidated: 0.95 } : { entryMatch: 0.9, invalidated: 0.05 };
+      return { ...scores, model: 'jev-latest', inputTokens: 80, outputTokens: 5, costMicros: 4 };
+    };
+    await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null,
+      extra: { jevScreener } }, async ({ service, plannerStore, marketStore }) => {
+      marketStore.putCandles(1001, 'OneDay', history, AAPL_BREAKOUT_PLAN.generatedAt);
+      for (const [i, question] of [first, next].entries()) {
+        const stock = { ...AAPL_BREAKOUT_PLAN.stocks.AAPL, entryCondition: question.entry, invalidation: question.invalidation };
+        plannerStore.savePlan({ ...AAPL_BREAKOUT_PLAN, stocks: { AAPL: stock }, generatedAt: new Date(clock.nowMs).toISOString(),
+          trigger: i === 0 ? 'scheduled' : 'manual' });
+        await service.tick();
+        clock.nowMs += 60_000;
+      }
+      const same = first === next;
+      assert.deepEqual(asked, same ? [first] : [first, next]);
+      assert.equal(orders.length, same ? 0 : 1, JSON.stringify({ first, next }));
+    });
+  }
+});
+
+// A failed re-screen cannot fall back to a favourable verdict for the old veto or a legacy row.
+test('Plan-only chart cache: a failed replan screen blocks the buy until the matching question returns', async () => {
+  const clock = { nowMs: Date.parse('2026-12-07T15:00:00.000Z') };
+  const orders: { limitRate: number }[] = [];
+  const broker = timedBroker({ clock, delay: () => 0, ask: () => 205, isOpen: () => true, priorHigh: () => 202, orders });
+  const jevScreener = chartJev();
+  await withService({ nowMs: () => clock.nowMs, broker, stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], gbpUsd: () => null,
+    extra: { jevScreener } }, async ({ service, plannerStore, jevStore, loopStore }) => {
+    jevStore.recordChartScreen({ symbol: 'AAPL', at: new Date(clock.nowMs - 60_000),
+      result: { entryMatch: 0.99, invalidated: 0.01, model: 'jev-latest', inputTokens: 80, outputTokens: 5, costMicros: 4 } });
+    // The first plan allocates nothing, so the passing screen doesn't already open a position.
+    const stock = AAPL_BREAKOUT_PLAN.stocks.AAPL;
+    plannerStore.savePlan({ ...AAPL_BREAKOUT_PLAN, stocks: { AAPL: { ...stock, positionSharePct: 0 } } });
+    await service.tick();
+    assert.equal(jevStore.recentChartScreens().length, 2);
+    assert.equal(orders.length, 0);
+
+    jevScreener.screenChart = async () => { throw new Error('chart unavailable'); };
+    clock.nowMs += 60_000;
+    plannerStore.savePlan({ ...AAPL_BREAKOUT_PLAN, trigger: 'manual', generatedAt: new Date(clock.nowMs).toISOString(),
+      stocks: { AAPL: { ...stock, invalidation: 'Close below the opening price' } } });
+    await service.tick();
+    assert.ok(loopStore.events(20).some(event => event.detail === 'chart unavailable'));
+    assert.equal(orders.length, 0);
+
+    clock.nowMs += 60_000;
+    plannerStore.savePlan({ ...AAPL_BREAKOUT_PLAN, trigger: 'manual', generatedAt: new Date(clock.nowMs).toISOString() });
+    await service.tick();
+    assert.equal(orders.length, 1);
+  });
 });
 
 test('Spec tick moment: a breakout first seen by a tick\'s own poll is bought in that tick, at the ask that poll read', async () => {
