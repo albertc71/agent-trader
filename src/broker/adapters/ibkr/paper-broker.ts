@@ -115,8 +115,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       whatIf: (contract, order) => read(() => gateway.whatIf(contract, order)),
     };
     // The journal as this request sees it: every write checks the connection first, in the same synchronous
-    // step as the write, so an answer that arrived before a reconnect is never recorded after it. Releasing a
-    // reservation or dropping an unsent intent stays open, since a request that ended must still clean up.
+    // step as the write, so an answer that arrived before a reconnect is never recorded after it. Releasing the
+    // reservation of a sale never sent, or dropping an unsent intent, stays open, since a request that ended must
+    // still clean up; freeing a lot whose sent sale Gateway reports ended rests on that report, so it is checked.
     const guarded = <A extends unknown[], R>(write: (...args: A) => R) => (...args: A): R => { session.assertCurrent(token); return write(...args); };
     const ledgerOf: LotLedger = {
       bindings: () => ledger.bindings(), trustedExecutions: () => ledger.trustedExecutions(), intents: () => ledger.intents(),
@@ -302,8 +303,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       if (firstLot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
       const contract = await contractOf(r, instrument);
       // The first reservation is the lot's one durable owner, so a second close, or a restart, cannot sell it
-      // twice. Whoever holds it releases it on every path that ends before a sale intent is written; once the sale is
-      // written, only its own lookup frees the lot, when IBKR shows that sale ended with nothing filled.
+      // twice. Whoever holds it releases it on every path that ends before the sale can have been sent; once it may
+      // have been sent, only its own lookup frees the lot, when IBKR shows that sale ended with nothing filled.
       try { r.ledger.reserveSale(opened.lotId); } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open'); }
       let orderId: number;
       let sale: OwnIntent;
