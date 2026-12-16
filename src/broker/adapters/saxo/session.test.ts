@@ -1718,12 +1718,14 @@ test('Writers: a refused grant retried over a milder pause stored meanwhile stop
 });
 
 test('Akamai: a block stored while the browser sign-in is open is not answered by it, first or repeated, in the record or a marker', async t => {
-  for (const source of ['first', 'repeated', 'marker'] as const) {
+  for (const source of ['first', 'repeated', 'marker', 'then reset'] as const) {
     let blocked = false;
+    let reset = false;
     let duringBrowser: (() => Promise<void>) | null = null;
     let h!: Awaited<ReturnType<typeof harness>>;
     h = await harness(t, {
-      saxo: { onRequest: req => (blocked && req.path === '/port/v1/balances/me' ? { status: 403, body: 'Access Denied', headers: { 'content-type': 'text/html', 'x-akamai-request-id': '1' } } : null) },
+      saxo: { onRequest: req => (blocked && req.path === '/port/v1/balances/me' ? { status: 403, body: 'Access Denied', headers: { 'content-type': 'text/html', 'x-akamai-request-id': '1' } }
+        : reset && req.path === '/port/v1/clients/me' ? { status: 403, body: { ErrorInfo: { ErrorCode: 'SessionReset' } } } : null) },
       session: { present: url => { const run = duringBrowser; duringBrowser = null; void Promise.resolve(run?.()).then(() => h.present(url)); } },
     });
     await h.signInAndConfirm();
@@ -1740,6 +1742,15 @@ test('Akamai: a block stored while the browser sign-in is open is not answered b
       h.clock.advance(1000);
       if (source === 'first') await meetBlock();
       else if (source === 'marker') h.guard.markPaused({ reason: 'akamai', signIn: 'another' });
+      else if (source === 'then reset') {
+        // A sign-in begun after the block meets a session reset, which must not rename the block.
+        await meetBlock();
+        await peer.signIn();
+        await h.drive();
+        reset = true;
+        assert.equal((await peer.confirm()).ok, false);
+        reset = false;
+      }
       else {
         h.oauth.replyNext({ status: 403, body: {} });
         await assert.rejects(peer.signIn());
