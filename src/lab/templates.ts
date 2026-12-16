@@ -146,6 +146,8 @@ export interface Signals {
   exit: boolean[];
   // The ATR at each bar, which sets the stop and target of an entry signalled there.
   atr: Series;
+  // The comparisons the entry rule makes at bar i, in words; they give ratios and indicator values, never prices.
+  compare(i: number): string[];
 }
 
 function highestBefore(bars: readonly SignalBar[], i: number, lookback: number): number | null {
@@ -158,17 +160,48 @@ function highestBefore(bars: readonly SignalBar[], i: number, lookback: number):
 const above = (value: number, level: number | null) => level !== null && value > level;
 const below = (value: number | null, level: number) => value !== null && value < level;
 
+// Three significant figures, or as many more as keep the value on its own side of each threshold.
+function figure(value: number, ...thresholds: number[]): string {
+  let shown = value;
+  for (let digits = 3; digits <= 17; digits++) {
+    shown = Number(value.toPrecision(digits));
+    if (thresholds.every(threshold => Math.sign(shown - threshold) === Math.sign(value - threshold))) break;
+  }
+  return String(shown);
+}
+
+function against(name: string, value: number, level: number | null, levelName: string): string {
+  if (level === null) return `no ${levelName} yet`;
+  if (value === level) return `${name} equals ${levelName}`;
+  return `${name} is ${figure(Math.abs(value / level - 1) * 100)}% ${value > level ? 'above' : 'below'} ${levelName}`;
+}
+
+// The entry rule `signals` applies with these settings, in words for a reader that sees no bars.
+export function describeEntry(kind: TemplateKind, p: Params): string {
+  const breakout = `the daily close is above the highest high of the ${p.lookback} sessions before it`;
+  const dip = `the ${p.rsiPeriod}-day RSI is under ${p.rsiBelow}`;
+  if (kind === 'breakout') return `Breakout: ${breakout}${p.trendPeriod > 0 ? `, and above its ${p.trendPeriod}-day exponential average` : ''}`;
+  if (kind === 'pullback') return `Pullback: the daily close is above its ${p.trendPeriod}-day exponential average, and ${dip}`;
+  if (kind === 'gap-hold') return `Gap that held: the session opened at least ${p.gapAtr} times the prior session's ${p.atrPeriod}-day average true range above the prior close, closed at or above its open, and never traded back to the prior close`;
+  return `Regime: the daily close is above its ${p.trendPeriod}-day exponential average; while the stock is trending (${p.adxPeriod}-day ADX from ${p.adxEnter}, until under ${p.adxExit}) ${breakout}, and otherwise ${dip}`;
+}
+
 // Each bar's signals, worked out from that bar and the ones before it only.
 export function signals(kind: TemplateKind, p: Params, bars: readonly SignalBar[]): Signals {
   const closes = bars.map(bar => bar.close);
   const ranges = atr(bars, p.atrPeriod);
   const entry = new Array<boolean>(bars.length).fill(false);
   const exit = new Array<boolean>(bars.length).fill(false);
+  const close = (i: number, level: number | null, levelName: string) => against('the close', bars[i].close, level, levelName);
+  const high = (i: number) => close(i, highestBefore(bars, i, p.lookback), `the highest high of the ${p.lookback} sessions before it`);
+  const rsiLine = (value: number | null) => `the ${p.rsiPeriod}-day RSI is ${value === null ? 'not known' : figure(value, p.rsiBelow)}; the rule needs under ${p.rsiBelow}`;
+  let compare: Signals['compare'];
   if (kind === 'breakout') {
     const trend = p.trendPeriod > 0 ? ema(closes, p.trendPeriod) : null;
     bars.forEach((bar, i) => {
       entry[i] = above(bar.close, highestBefore(bars, i, p.lookback)) && (trend === null || above(bar.close, trend[i]));
     });
+    compare = i => [high(i), ...(trend === null ? [] : [close(i, trend[i], `its ${p.trendPeriod}-day exponential average`)])];
   } else if (kind === 'pullback') {
     const trend = ema(closes, p.trendPeriod);
     const strength = rsi(closes, p.rsiPeriod);
@@ -176,6 +209,7 @@ export function signals(kind: TemplateKind, p: Params, bars: readonly SignalBar[
       entry[i] = above(bar.close, trend[i]) && below(strength[i], p.rsiBelow);
       exit[i] = strength[i] !== null && strength[i]! > p.exitRsiAbove;
     });
+    compare = i => [close(i, trend[i], `its ${p.trendPeriod}-day exponential average`), rsiLine(strength[i])];
   } else if (kind === 'gap-hold') {
     bars.forEach((bar, i) => {
       if (i === 0) return;
@@ -183,17 +217,38 @@ export function signals(kind: TemplateKind, p: Params, bars: readonly SignalBar[
       const range = ranges[i - 1];
       entry[i] = range !== null && bar.open - prior >= p.gapAtr * range && bar.close >= bar.open && bar.low > prior;
     });
+    compare = i => {
+      const prior = bars[i - 1].close;
+      const range = ranges[i - 1];
+      const rise = bars[i].open - prior;
+      // The quotient can round to the other side of gapAtr from the product the rule compares.
+      const times = range ? (rise >= p.gapAtr * range ? Math.max(rise / range, p.gapAtr) : rise / range) : null;
+      return [
+        range === 0
+          ? `the prior session's ${p.atrPeriod}-day average true range is zero, so ${p.gapAtr} times it is zero; ${against('the open', bars[i].open, prior, 'the prior close')}`
+          : `the open less the prior close is ${times === null ? 'not measurable' : figure(times, p.gapAtr)} times the prior session's ${p.atrPeriod}-day average true range; the rule needs at least ${p.gapAtr}`,
+        close(i, bars[i].open, 'the open'),
+        against('the low', bars[i].low, prior, 'the prior close'),
+      ];
+    };
   } else {
     const trend = ema(closes, p.trendPeriod);
     const strength = rsi(closes, p.rsiPeriod);
     const { adx } = directional(bars, p.adxPeriod);
     let trending = false;
+    const trendingAt: boolean[] = [];
     bars.forEach((bar, i) => {
       const level = adx[i];
       if (level !== null) trending = trending ? level >= p.adxExit : level >= p.adxEnter;
+      trendingAt[i] = trending;
       if (level === null || !above(bar.close, trend[i])) return;
       entry[i] = trending ? above(bar.close, highestBefore(bars, i, p.lookback)) : below(strength[i], p.rsiBelow);
     });
+    compare = i => [
+      close(i, trend[i], `its ${p.trendPeriod}-day exponential average`),
+      `the ${p.adxPeriod}-day ADX is ${adx[i] === null ? 'not known' : figure(adx[i]!, p.adxEnter, p.adxExit)}, so the ${trendingAt[i] ? 'trending' : 'non-trending'} branch applies`,
+      trendingAt[i] ? high(i) : rsiLine(strength[i]),
+    ];
   }
-  return { entry, exit, atr: ranges };
+  return { entry, exit, atr: ranges, compare };
 }

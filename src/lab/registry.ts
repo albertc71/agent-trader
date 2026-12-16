@@ -2,8 +2,8 @@
 // gates it passed. The whole list is signed with the operator's Ed25519 key, kept in the system's
 // key store beside this app's other keys and never in the repository. The signature shows
 // only that whoever holds that key signed this exact list: any later change to an entry, the order
-// or the length is refused when the registry is read. The trading loop does not read the registry
-// yet, so an approval does not let or stop a strategy trading.
+// or the length is refused when the registry is read. The trading loop reads it (src/lab/live.ts), and an
+// approved strategy trades only at a ladder stage that trades the engine's account.
 
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -42,6 +42,12 @@ export function canonical(value: unknown): string {
   if (typeof value === 'number' && !Number.isFinite(value)) throw new Error('The registry cannot hold a number that is not finite');
   return JSON.stringify(value);
 }
+
+// What an order's attribution, a Real approval and the parity replay name a strategy by: the id plus
+// the approved trial's digest. The id alone is template name and journal sequence, so two registries
+// can give it to different trials; only the full name keeps one trial's fills, approvals and
+// promotions from counting for another's.
+export const attributedStrategy = (entry: Pick<ApprovedEntry, 'strategyId' | 'journal'>) => `${entry.strategyId}#${entry.journal.sha256}`;
 
 const signedBytes = (entries: readonly ApprovedEntry[]) => Buffer.from(canonical({ format: 1, entries }), 'utf8');
 

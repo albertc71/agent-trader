@@ -113,13 +113,22 @@ test('Spec ladder drift: two days out of tolerance in the latest five lower the 
   promote({ ...request, days: days(0, Array(30).fill(true)), now: new Date('2026-10-22T18:00:00Z') }, OPERATOR);
   const pilotDays = TRADING_DAYS.filter(d => d > '2026-10-22');
   const oneBad: ParityDay[] = pilotDays.map((day, i) => (i === pilotDays.length - 2 ? { day, ok: false, why: 'AAPL: live entry 75 bps from the backtest\'s' } : { day, ok: true, why: null }));
-  assert.equal(demoteForDrift({ path, strategyId: 'pullback@3', now: new Date('2026-12-04T21:00:00Z'), days: oneBad }, OPERATOR.publicKeyPem()), null);
+  assert.equal(demoteForDrift({ path, strategyId: 'pullback@3', trial: 'a'.repeat(64), now: new Date('2026-12-04T21:00:00Z'), days: oneBad }, OPERATOR.publicKeyPem()), null);
   const twoBad = oneBad.map((d, i) => (i === pilotDays.length - 4 ? { ...d, ok: false, why: 'AAPL: live entered and the backtest did not' } : d));
-  const event = demoteForDrift({ path, strategyId: 'pullback@3', now: new Date('2026-12-04T21:00:00Z'), days: twoBad }, OPERATOR.publicKeyPem());
+  const event = demoteForDrift({ path, strategyId: 'pullback@3', trial: 'a'.repeat(64), now: new Date('2026-12-04T21:00:00Z'), days: twoBad }, OPERATOR.publicKeyPem());
   assert.deepEqual([event?.kind, event?.from, event?.to, event?.signature], ['demote', 'pilot', 'paper', null]);
   assert.equal(event!.reason, `drift: 2 of the latest 5 trading days out of parity tolerance (${pilotDays.at(-4)} AAPL: live entered and the backtest did not; ${pilotDays.at(-2)} AAPL: live entry 75 bps from the backtest's)`);
-  assert.equal(demoteForDrift({ path, strategyId: 'pullback@3', now: new Date('2026-12-05T21:00:00Z'), days: twoBad }, OPERATOR.publicKeyPem()), null, 'the same bad days do not lower it again');
+  assert.equal(demoteForDrift({ path, strategyId: 'pullback@3', trial: 'a'.repeat(64), now: new Date('2026-12-05T21:00:00Z'), days: twoBad }, OPERATOR.publicKeyPem()), null, 'the same bad days do not lower it again');
   assert.equal(loadLadder(path, OPERATOR.publicKeyPem()).stages.get('pullback@3')!.stage, 'paper');
+});
+
+test('Spec ladder drift: fills of another trial under the same id cannot lower the stage, and the ladder file is left as it was', t => {
+  const path = tempLadder(t);
+  const request = { path, strategyId: 'pullback@3', operator: 'operator', registry: REGISTRY };
+  promote({ ...request, days: [], now: new Date('2026-09-10T18:00:00Z') }, OPERATOR);
+  const before = readFileSync(path, 'utf8');
+  assert.throws(() => demoteForDrift({ path, strategyId: 'pullback@3', trial: 'e'.repeat(64), now: new Date('2026-12-04T21:00:00Z'), days: days(0, [false, false, false, false, false]) }, OPERATOR.publicKeyPem()), /drift cannot be judged/);
+  assert.equal(readFileSync(path, 'utf8'), before);
 });
 
 test('Spec ladder tampering: an edited, removed or reordered event refuses the whole ladder', t => {
@@ -127,7 +136,7 @@ test('Spec ladder tampering: an edited, removed or reordered event refuses the w
   const request = { path, strategyId: 'pullback@3', operator: 'operator', registry: REGISTRY };
   promote({ ...request, days: [], now: new Date('2026-09-10T18:00:00Z') }, OPERATOR);
   promote({ ...request, days: days(0, Array(30).fill(true)), now: new Date('2026-10-22T18:00:00Z') }, OPERATOR);
-  demoteForDrift({ path, strategyId: 'pullback@3', now: new Date('2026-12-04T21:00:00Z'), days: days(42, [true, true, true, false, false]) }, OPERATOR.publicKeyPem());
+  demoteForDrift({ path, strategyId: 'pullback@3', trial: 'a'.repeat(64), now: new Date('2026-12-04T21:00:00Z'), days: days(42, [true, true, true, false, false]) }, OPERATOR.publicKeyPem());
   const file = JSON.parse(readFileSync(path, 'utf8')) as { format: 1; events: LadderEvent[] };
   const tampered = (events: LadderEvent[]) => { writeFileSync(path, JSON.stringify({ format: 1, events })); return () => loadLadder(path, OPERATOR.publicKeyPem()); };
   assert.throws(tampered([{ ...file.events[0], reason: 'approved' }, ...file.events.slice(1)]), /ladder event 1 promotes pullback@3 without the operator's signature/);
@@ -141,7 +150,7 @@ test('Spec ladder tampering: an edited, removed or reordered event refuses the w
   // An unsigned demotion edited in the middle is caught by the event after it.
   const again = tempLadder(t);
   promote({ ...request, path: again, days: [], now: new Date('2026-09-10T18:00:00Z') }, OPERATOR);
-  demoteForDrift({ path: again, strategyId: 'pullback@3', now: new Date('2026-09-18T21:00:00Z'), days: days(0, [true, false, true, false, true]) }, OPERATOR.publicKeyPem());
+  demoteForDrift({ path: again, strategyId: 'pullback@3', trial: 'a'.repeat(64), now: new Date('2026-09-18T21:00:00Z'), days: days(0, [true, false, true, false, true]) }, OPERATOR.publicKeyPem());
   promote({ ...request, path: again, days: [], now: new Date('2026-09-21T18:00:00Z') }, OPERATOR);
   const chain = (JSON.parse(readFileSync(again, 'utf8')) as { events: LadderEvent[] }).events;
   assert.deepEqual(chain.map(e => `${e.from}>${e.to}`), ['none>paper', 'paper>none', 'none>paper']);

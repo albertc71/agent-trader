@@ -51,6 +51,9 @@ export interface ChartScreenInput {
   buckets: Buckets;
   entry: string;
   invalidation: string;
+  // Set when `entry` is an operator-signed rule on daily bars: the comparisons that rule makes at the
+  // last finished session.
+  signalSession?: readonly string[];
 }
 
 export interface ChartScreenResult {
@@ -273,9 +276,12 @@ export function createJevScreener({ client, model = JEV_MODEL }: { client: Syste
           entry: input.entry,
           invalidation: input.invalidation,
         },
+        ...(input.signalSession === undefined ? {} : { last_finished_session: [...input.signalSession] }),
       },
       questions: {
-        entry_match: noul('Do the current chart buckets match the plan entry text?'),
+        entry_match: noul(input.signalSession === undefined
+          ? 'Do the current chart buckets match the plan entry text?'
+          : 'The entry text is a signed rule on daily bars. Do the comparisons from the last finished session show that this rule holds?'),
         invalidated: noul('Do the current chart buckets trigger the plan invalidation text?'),
       },
     }, budget, `jev chart screen ${input.symbol}`);

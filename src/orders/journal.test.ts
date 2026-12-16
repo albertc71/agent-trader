@@ -309,7 +309,7 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
     history = [];
     partial.positions[0].units = units;
     await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
-      { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
+      { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 }, { strategyId: 'breakout-20@1' });
     await journal.reconcile(lookups);
     await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
     await journal.reconcile(lookups);
@@ -359,6 +359,7 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
   await journal.reconcile(lookups);
   assert.deepEqual(journal.fills().map(row => [row.kind, row.units, row.realizedPnlCents]), [['close', 0.13, -10], ['close', 0.12, -9], ['open', 0.25, null]]);
   assert.equal(journal.realizedPnlCents(), -19);
+  assert.deepEqual(journal.strategyBuys('breakout-20@1', 'AAPL').map(buy => buy.pnlCents), [-19]);
   assert.deepEqual([...journal.heldUnits()].map(([id, units]) => [id, Math.round(units! * 1e6) / 1e6]), [[RECORDED_POSITION_ID, 0]]);
   assert.deepEqual(journal.awaitingCloseRecord(), []);
   assert.equal(listed(realDir), false);
@@ -371,6 +372,8 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
   await demo.reconcile(lookups);
   assert.equal(demo.realizedPnlCents(), null);
   assert.equal(demo.fills().length, 2);
+  // Demo never reads the rest's close, so the strategy's cooldown is not told the partial sale's result for the whole buy.
+  assert.deepEqual(demo.strategyBuys('breakout-20@1', 'AAPL').map(buy => [buy.mayHaveFilled, buy.pnlCents]), [[true, null]]);
   demo.close();
 
   // The bot closes 0.2499995 of the 0.25 units: the 0.0000005 left are real units, not roundoff, so
@@ -1077,4 +1080,48 @@ test('an IBKR close stopped between its fill and its state is looked up again af
     assert.deepEqual(closeFills(), [[5, 235]], `${name}: the rerun saved nothing twice`);
     journal.close();
   }
+});
+
+// Rule: a buy's attribution is saved with its intent before anything is sent, so a stop after the venue
+// accepts it, or an unknown answer, still leaves the strategy for the parity replay to read.
+test('Spec journal: an attribution given with an open is saved before the order leaves, and survives an unknown answer', async t => {
+  const path = join(tempDir(t), 'journal.sqlite');
+  const journal = openJournal(path);
+  t.after(() => journal.close());
+  let seenWhenSent: unknown = 'not sent';
+  const sends = { async open(_order: OpenOrder, requestId: string): Promise<{ orderId: number }> {
+    seenWhenSent = journal.attributionOf(requestId);
+    throw new Error('network timeout');
+  } };
+  const intent = await journal.submitOpen(sends, AAPL, { strategyId: 'breakout-20@1', planSeq: 4, entryCondition: 'pullback_to_20_avg', conviction: 0.8 });
+  assert.equal(intent.state, 'unknown');
+  const expected = { strategyId: 'breakout-20@1', planSeq: 4, entryCondition: 'pullback_to_20_avg', conviction: 0.8, exitReason: null, gitHead: null, riskConfigSha256: null, plannerConfigSha256: null };
+  assert.deepEqual(seenWhenSent, expected);
+  assert.deepEqual(journal.attributionOf(intent.id), expected);
+  // A refused open saves no attribution for an intent that was never saved.
+  await assert.rejects(journal.submitOpen(sends, { ...AAPL, instrument: 'not-a-key' as never }, { strategyId: 'x@1' }));
+});
+
+// Intent: a strategy's loss cooldown does not start at a partial sale's date when the rest went later.
+test('Spec strategy buys: a partial sale followed by the position closing unseen is an unknown result dated by the check that found it closed', async t => {
+  let now = '2026-12-02T15:00:00.000Z';
+  const journal = openJournal(join(tempDir(t), 'orders.sqlite'), () => new Date(now));
+  t.after(() => journal.close());
+  let gone = false;
+  const broker = {
+    async open() { return { orderId: 77001 }; },
+    async close() { return { orderId: 77002 }; },
+    async lookupOpen() { return { state: gone ? 'filled-closed' : 'filled', orderId: 77001, positionId: 88001, fill: { price: 200, units: 0.25, at: '2026-12-02T15:00:05.000Z', conversionRate: 1, feesUsd: 0 } }; },
+    async lookupClose() { return { state: 'filled', positionId: 88001, remainingUnits: 0.13, fill: { price: 210, units: 0.12, at: '2026-12-02T16:00:00.000Z', conversionRate: 1, feesUsd: 0 } }; },
+    async portfolio() { return { cashCents: 0, heldOrders: [], positions: gone ? [] : [{ positionId: 88001 }] }; },
+    async closedPositions() { return []; },
+  } as unknown as Parameters<typeof journal.submitOpen>[0] & Parameters<typeof journal.submitClose>[0] & Lookups;
+  await journal.submitOpen(broker, { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 200, stopLossRate: 190, takeProfitRate: 220 }, { strategyId: 'breakout-20@1' });
+  await journal.reconcile(broker);
+  await journal.submitClose(broker, 88001, 'etoro:1001');
+  await journal.reconcile(broker);
+  gone = true;
+  now = '2026-12-04T15:00:00.000Z';
+  await journal.reconcile(broker);
+  assert.deepEqual(journal.strategyBuys('breakout-20@1', 'AAPL').map(buy => [buy.pnlCents, buy.closedAt]), [[null, '2026-12-04T15:00:00.000Z']]);
 });

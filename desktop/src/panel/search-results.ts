@@ -1,6 +1,6 @@
 import { time, type HistoryRows, type SearchKind, type SearchQuery, type SearchResults } from "./model.ts"
 import type { Target } from "./panel-state"
-import { activitySummary, entries, events, exits, fillKey, gateName, modes, orderKinds, orderStates, planText, riskKinds, searchWords, stockName, stockText, triggers } from "./words.ts"
+import { activitySummary, entries, events, exits, fillKey, gateName, modes, orderKinds, orderStates, planText, riskKinds, searchWords, signedSignal, stockName, stockText, triggers } from "./words.ts"
 
 export const groups: Record<SearchKind, string> = {
   positions: "Positions", plans: "Plans", orders: "Orders", fills: "Fills", risk: "Risk gates", events: "Events",
@@ -62,7 +62,8 @@ export function searchResults(answer: SearchResults, query: string) {
       [time(i.updatedAt, true), i.orderId && `Order ${i.orderId}`, i.detail].filter(Boolean).join(" · "), `${i.kind} · ${i.state} · ${i.subject}`)
   }
   for (const f of answer.fills.rows) {
-    const reason = f.entryCondition ? entries[f.entryCondition as keyof typeof entries] : exits[f.exitReason as keyof typeof exits]
+    const signal = signedSignal(f.strategyId)
+    const reason = signal !== null && f.kind === "open" ? `Signal ${signal}` : f.entryCondition ? entries[f.entryCondition as keyof typeof entries] : exits[f.exitReason as keyof typeof exits]
     add({ kind: "fills", key: fillKey(f) }, `${stockName(f.symbol)} · ${orderKinds[f.kind]} · ${f.units} at ${f.price}`,
       [time(f.executedAt, true), f.orderId && `Order ${f.orderId}`, `Position ${f.positionId}`, reason].filter(Boolean).join(" · "),
       [f.kind, f.instrument, f.entryCondition, f.exitReason, f.strategyId].filter(Boolean).join(" · "))

@@ -9,6 +9,7 @@ import type { Security } from './data.ts';
 import { backtest } from './backtest.ts';
 import type { CostLegs, Trade } from './backtest.ts';
 import type { TemplateKind } from './templates.ts';
+import { attributedStrategy } from './registry.ts';
 import type { ApprovedEntry } from './registry.ts';
 
 export interface LiveTrade {
@@ -43,12 +44,12 @@ export interface ParityReport {
   rows: ParityRow[];
 }
 
-// The strategy's live round trips: each buy attributed to it, with the close fill of its position
+// The strategy's live round trips: each buy attributed to it (`attributedTo`, id and trial digest), with the close fill of its position
 // when the journal has one. A position the venue closed by its own stop or target gets its close row
 // once the venue's history lists it, and has none until then.
-export function liveTrades(fills: readonly FillRow[], strategyId: string): LiveTrade[] {
+export function liveTrades(fills: readonly FillRow[], attributedTo: string): LiveTrade[] {
   const closes = new Map(fills.filter(fill => fill.kind === 'close').map(fill => [fill.positionId, fill]));
-  return fills.filter(fill => fill.kind === 'open' && fill.strategyId === strategyId && fill.symbol !== null)
+  return fills.filter(fill => fill.kind === 'open' && fill.strategyId === attributedTo && fill.symbol !== null)
     .map(fill => {
       const close = closes.get(fill.positionId) ?? null;
       return { symbol: fill.symbol!, positionId: fill.positionId, entryDate: fill.executedAt.slice(0, 10), entryPrice: fill.price,
@@ -60,7 +61,7 @@ export function liveTrades(fills: readonly FillRow[], strategyId: string): LiveT
 const bps = (actual: number, expected: number) => Math.round(((actual - expected) / expected) * 1_000_000) / 100;
 
 export function parityReplay(entry: ApprovedEntry, securities: readonly Security[], fills: readonly FillRow[], legsFor: (market: string) => CostLegs): ParityReport {
-  const live = liveTrades(fills, entry.strategyId);
+  const live = liveTrades(fills, attributedStrategy(entry));
   const dates = securities.flatMap(security => security.bars.map(bar => bar.date)).sort();
   if (live.length === 0 || dates.length === 0) {
     return { strategyId: entry.strategyId, status: 'no-live-trades', from: null, to: null, matched: 0, liveOnly: 0, backtestOnly: 0, meanAbsEntryDiffBps: null, rows: [] };

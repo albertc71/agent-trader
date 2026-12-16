@@ -30,7 +30,7 @@ import { acquireEngineLock, createRuntime, EngineLockedError, launchLockPort, re
 import { openPlannerStore } from '../planner/store.ts';
 import { openJournal } from '../orders/journal.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig, parseRealRiskConfig } from './config.ts';
-import { judgeCosts, createRealGuard } from './guard.ts';
+import { approvalSource, askedForDecision, boundApproval, judgeCosts, createRealGuard } from './guard.ts';
 import { openRealStore } from './store.ts';
 import { createRiskEngine } from '../risk/engine.ts';
 import { openRiskStore } from '../risk/store.ts';
@@ -124,6 +124,26 @@ const BUY_TARGET = { kind: 'buy' as const, instrument: BUY.instrument };
 const fits = () => null;
 const AT = new Date('2026-12-04T15:00:00Z');
 const later = (ms: number) => new Date(AT.getTime() + ms);
+
+// Rule (VISION.md): an approval covers only the decision that asked for it. A strategy's buy is its own
+// decision: at the same fire and terms, another strategy's buy or a plan-only buy cannot spend its approval.
+test('Spec approvals: a buy approved for one strategy is not the approval of another strategy or of a plan-only buy', t => {
+  const { dir, keep } = scratch(t);
+  const store = keep(openRealStore(join(dir, 'real.sqlite')));
+  const fire = 'fire 2026-12-04T11:00:00.000Z';
+  const asked = store.request(AT, 600_000, { ...BUY, decision: approvalSource(fire, 'breakout-20@1') })!;
+  assert.equal(store.decide(later(1000), asked.approval.id, asked.token, true, 'dashboard').ok, true);
+  const open = store.openFor(later(2000), BUY_TARGET);
+  assert.equal(boundApproval(open, approvalSource(fire, 'breakout-20@1'))?.id, asked.approval.id);
+  assert.equal(boundApproval(open, approvalSource(fire, 'breakout-20@2')), null);
+  assert.equal(boundApproval(open, approvalSource(fire, null)), null);
+  assert.equal(boundApproval(open, approvalSource('fire 2026-12-04T15:00:00.000Z', 'breakout-20@1')), null);
+  // A resumed fire is admitted on the schedule's decision whoever asked; its buy then checks the source.
+  assert.equal(askedForDecision(open, fire)?.id, asked.approval.id);
+  assert.equal(askedForDecision(open, 'fire 2026-12-04T15:00:00.000Z'), null);
+  assert.equal(askedForDecision(open, 'fire 2026-12-04T11:00:00'), null);
+  assert.equal(askedForDecision(null, fire), null);
+});
 
 test('Spec approvals: a request\'s token answers it once, and a wrong token or an expired request is refused', t => {
   const { dir, keep } = scratch(t);

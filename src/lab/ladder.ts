@@ -3,8 +3,10 @@
 // same Ed25519 key that signs registry/approved.json, one stage at a time, and only with the parity
 // evidence the rules ask for. The weekly drift check runs unattended and can only lower a stage. Each
 // event carries the SHA-256 of the one before it, so an edited, removed or reordered event is refused
-// when the ladder is read. The trading loop does not read the ladder yet, so no stage lets or stops a
-// strategy trading, and a pilot promotion does not get past the Real route's own switch and caps.
+// when the ladder is read. The trading loop reads the ladder (src/lab/live.ts): a Demo engine trades a
+// strategy from paper, a Real engine from pilot, and a demotion that takes it below the account's stage
+// stops it at the next check. A pilot
+// promotion does not get past the Real route's own switch and caps.
 
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -46,6 +48,11 @@ export interface LadderEvent {
   to: Stage;
   reason: string;
   evidence: ParityEvidence | null;
+  // The journal digest of the approved trial a promotion was signed for (the registry entry's journal
+  // sha256). A strategy id is only template name and journal sequence, so another registry could reuse
+  // it for different settings; the loop trades a stage only when every promotion carries the digest of
+  // the entry it reads. Absent on promotions written before this field, which then never trade.
+  trial?: string;
   operator: string | null;
   // SHA-256 of the previous event's canonical JSON; empty for the first.
   prev: string;
@@ -62,9 +69,17 @@ const rank = (stage: unknown) => STAGES.indexOf(stage as Stage);
 // Each strategy's stage after replaying every event, refusing the whole ladder at the first event
 // that breaks the chain or a rule: a promotion must be signed by the operator and climb one stage, a
 // demotion must drop one.
-export function replayLadder(events: readonly LadderEvent[], publicKeyPem: string): Map<string, { stage: Stage; since: string }> {
+export interface StageAt {
+  stage: Stage;
+  since: string;
+  // The one trial digest every promotion so far was signed for; null when one named none or two named
+  // different trials, which the loop reads as no permission and promote refuses to build on.
+  trial: string | null;
+}
+
+export function replayLadder(events: readonly LadderEvent[], publicKeyPem: string): Map<string, StageAt> {
   const key = createPublicKey(publicKeyPem);
-  const stages = new Map<string, { stage: Stage; since: string }>();
+  const stages = new Map<string, StageAt>();
   events.forEach((event, i) => {
     const where = `ladder event ${i + 1}`;
     if (event.seq !== i + 1) throw new LadderTamperedError(`${where} is numbered ${event.seq}: an event was removed or moved`);
@@ -79,12 +94,15 @@ export function replayLadder(events: readonly LadderEvent[], publicKeyPem: strin
     } else if (event.kind === 'demote') {
       if (rank(event.from) < 1 || rank(event.to) !== rank(event.from) - 1) throw new LadderTamperedError(`${where} moves ${event.strategyId} from ${event.from} to ${event.to}; a demotion drops one stage`);
     } else throw new LadderTamperedError(`${where} is neither a promotion nor a demotion`);
-    stages.set(event.strategyId, { stage: event.to, since: event.at });
+    const before = stages.get(event.strategyId);
+    const named = typeof event.trial === 'string' && event.trial !== '' ? event.trial : null;
+    const trial = event.kind !== 'promote' ? before?.trial ?? null : before === undefined ? named : before.trial === named ? named : null;
+    stages.set(event.strategyId, { stage: event.to, since: event.at, trial });
   });
   return stages;
 }
 
-export function loadLadder(path: string, publicKeyPem: string): { events: LadderEvent[]; stages: Map<string, { stage: Stage; since: string }> } {
+export function loadLadder(path: string, publicKeyPem: string): { events: LadderEvent[]; stages: Map<string, StageAt> } {
   if (!existsSync(path)) return { events: [], stages: new Map() };
   let parsed: { format?: unknown; events?: unknown };
   try { parsed = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new LadderTamperedError('registry/ladder.json is not JSON'); }
@@ -138,7 +156,14 @@ export interface PromoteRequest {
   registry: readonly ApprovedEntry[];
   // The strategy's parity days, from the replay of its live fills; unused for the paper entry.
   days: readonly ParityDay[];
+  // The stage whose account's fills `days` replays.
+  judged?: Stage;
   rules?: LadderRules;
+}
+
+// The ladder is read again to decide, and days from one stage's account say nothing about another's.
+function assertJudged(strategyId: string, judged: Stage | undefined, stage: Stage): void {
+  if (judged !== undefined && judged !== stage) throw new Error(`${strategyId} moved from ${judged} to ${stage} on the ladder while its fills were replayed; run the command again`);
 }
 
 // Moves a strategy up one stage under the operator's signature. Paper needs the strategy in the
@@ -152,6 +177,7 @@ export function promote(request: PromoteRequest, keys: OperatorKeys): LadderEven
   if (!request.registry.some(entry => entry.strategyId === request.strategyId)) throw new Error(`${request.strategyId} is not in the signed registry; only an approved strategy goes on the ladder`);
   const at = stages.get(request.strategyId);
   const from = at?.stage ?? 'none';
+  assertJudged(request.strategyId, request.judged, from);
   if (from === 'scale') throw new Error(`${request.strategyId} is already at scale, the top stage`);
   const to = STAGES[rank(from) + 1];
   let evidence: ParityEvidence | null = null;
@@ -162,8 +188,12 @@ export function promote(request: PromoteRequest, keys: OperatorKeys): LadderEven
       throw new Error(`${request.strategyId} has ${evidence?.okDays ?? 0} trading days in parity tolerance at ${from} among its latest ${evidence?.observedDays ?? 0}; ${to} needs ${rules.minDays} among the latest ${rules.windowDays}`);
     }
   }
+  const approved = request.registry.find(entry => entry.strategyId === request.strategyId)!;
+  // A stage earned for another trial, or for none, cannot be built on: the loop would read the mixed
+  // history as no permission at all, so the promotion is refused before it is signed.
+  if (at && at.trial !== approved.journal.sha256) throw new Error(`${request.strategyId} reached ${from} on promotions not all signed for this approved trial; promoting it would leave it unable to trade`);
   const event: LadderEvent = {
-    seq: events.length + 1, at: request.now.toISOString(), strategyId: request.strategyId, kind: 'promote', from, to,
+    seq: events.length + 1, at: request.now.toISOString(), strategyId: request.strategyId, kind: 'promote', from, to, trial: approved.journal.sha256,
     reason: from === 'none' ? 'approved in the signed registry' : `${evidence!.okDays} of ${evidence!.observedDays} trading days in parity tolerance`,
     evidence, operator: request.operator, prev: events.length === 0 ? '' : eventHash(events[events.length - 1]), signature: null,
   };
@@ -177,7 +207,10 @@ export interface DriftRequest {
   path: string;
   strategyId: string;
   now: Date;
+  // The approved trial's digest whose live fills `days` replays; the stage must have been earned for it.
+  trial: string;
   days: readonly ParityDay[];
+  judged?: Stage;
   rules?: LadderRules;
 }
 
@@ -188,7 +221,10 @@ export function demoteForDrift(request: DriftRequest, publicKeyPem: string): Lad
   const rules = request.rules ?? LADDER_RULES;
   const { events, stages } = loadLadder(request.path, publicKeyPem);
   const at = stages.get(request.strategyId);
+  assertJudged(request.strategyId, request.judged, at?.stage ?? 'none');
   if (!at || at.stage === 'none') return null;
+  // Fills of another trial under the same id cannot show this trial's stage drifting, nor excuse it.
+  if (at.trial !== request.trial) throw new Error(`${request.strategyId} reached ${at.stage} on promotions not all signed for the trial whose fills were replayed; its drift cannot be judged from them`);
   const latest = request.days.filter(d => d.day > at.since.slice(0, 10)).slice(-rules.driftDays);
   const bad = latest.filter(d => !d.ok);
   if (bad.length < rules.driftBad) return null;

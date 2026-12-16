@@ -23,6 +23,8 @@ const FREE: CostLegs = { buyBps: 0, sellBps: 0, financingBpsPerDay: 0, weekendMu
 const chosen = { atrPeriod: 14, stopAtr: 1, targetAtr: 1.5, maxHoldBars: 3, cooldownLosses: 0, cooldownBars: 0, lookback: 5, trendPeriod: 0 };
 const entry: ApprovedEntry = { strategyId: 'aapl-breakout@1', approvedAt: '2026-10-01T09:00:00.000Z', operator: 'Operator One', journal: { seq: 1, sha256: 'b'.repeat(64) },
   template: { id: 'aapl-breakout', kind: 'breakout' }, chosen, dataDigest: 'a'.repeat(64), costs: {} };
+// Fills carry the strategy's id and its trial's digest; the same id under another trial is another strategy.
+const NAMED = `aapl-breakout@1#${'b'.repeat(64)}`;
 const replayed = backtest(securities, { kind: 'breakout', params: chosen, from: bars[0].date, to: bars.at(-1)!.date, legsFor: () => FREE }).trades;
 
 const fill = (kind: 'open' | 'close', positionId: number, date: string, price: number, strategyId: string | null, exitReason: string | null = null): FillRow => ({
@@ -39,11 +41,13 @@ test('Spec lab parity: a live trade on the backtest\'s entry date is paired with
   const twin = replayed[0];
   const fills = [
     // Bought 5 bps over the backtest's open and sold 10 bps under its exit.
-    fill('open', 1, twin.entryDate, twin.entryPrice * 1.0005, entry.strategyId),
+    fill('open', 1, twin.entryDate, twin.entryPrice * 1.0005, NAMED),
     fill('close', 1, twin.exitDate, twin.exitPrice * 0.999, null, 'planner'),
     // A buy on a day the backtest did not enter, still open.
-    fill('open', 2, '2026-09-15', 231.2, entry.strategyId),
-    // Another strategy's buy is not this strategy's.
+    fill('open', 2, '2026-09-15', 231.2, NAMED),
+    // Another strategy's buy, or the same id under another trial, is not this strategy's.
+    fill('open', 4, replayed[0].entryDate, replayed[0].entryPrice, `${entry.strategyId}#${'c'.repeat(64)}`),
+    fill('open', 5, replayed[1].entryDate, replayed[1].entryPrice, entry.strategyId),
     fill('open', 3, replayed[1].entryDate, replayed[1].entryPrice, 'other@4'),
   ];
   const report = parityReplay(entry, securities, fills, () => FREE);

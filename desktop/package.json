@@ -11,7 +11,7 @@
   "scripts": {
     "build": "node build.mjs",
     "postinstall": "node scripts/apply-dependency-patches.mjs",
-    "test": "node --test test/requests.test.ts test/private-display.test.ts",
+    "test": "node --test test/requests.test.ts test/private-display.test.ts test/fill-reason.test.ts",
     "test:dependencies": "node --test test/dependency-alerts.test.mjs",
     "desktop": "node build.mjs && electron .",
     "dist": "node build.mjs && electron-builder --win --publish never",
