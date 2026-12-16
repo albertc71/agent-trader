@@ -1633,6 +1633,33 @@ test('Confirm: a deadline passing or a peer stop stored while the confirmation i
     assert.equal(h.clears(), 0, label);
   }
 
+  for (const [label, seconds, reason] of [['refresh', 3000, 'refresh-expired'], ['access', 1300, 'persist-failed']] as const) {
+    const g = await harness(t);
+    await freshSignIn(g);
+    const { clearPaused } = g.guard;
+    g.guard.clearPaused = ids => { clearPaused(ids); g.clock.advance(seconds * 1000); };
+    assert.equal((await g.session.confirm()).ok, false, `${label} during marker removal`);
+    g.guard.clearPaused = clearPaused;
+    assert.equal(g.session.pauseReason(), reason, label);
+    assert.equal(readSaxoSession(g.Entry, 'sim')!.confirmedAt, null, `the published confirmation is revoked, ${label}`);
+    assert.deepEqual(g.alerts.map(alert => alert.reason), [reason], label);
+    assert.equal(g.clears(), 0, label);
+  }
+
+  const r = await harness(t);
+  await freshSignIn(r);
+  const locked = r.guard.exclusive;
+  r.guard.exclusive = fn => {
+    const result = locked(fn);
+    const stored = readSaxoSession(r.Entry, 'sim')!;
+    if (stored.confirmedAt !== null) writeSaxoSession(r.Entry, 'sim', { ...stored, revision: stored.revision + 1, codeVerifier: 'v'.repeat(43), confirmedAt: null, confirmedIdentity: null, signInPending: true });
+    return result;
+  };
+  assert.equal((await r.session.confirm()).ok, false, 'a replacement met on the last reading is not this confirmation');
+  assert.equal(r.session.pauseReason(), null);
+  assert.equal(r.session.status(), 'unconfirmed');
+  assert.equal(r.clears(), 0);
+
   const h = await harness(t);
   await freshSignIn(h);
   const { exclusive } = h.guard;
@@ -1688,4 +1715,105 @@ test('Writers: a refused grant retried over a milder pause stored meanwhile stop
   await assert.rejects(reading);
   assert.equal(h.session.pauseReason(), 'invalid-grant');
   await assert.rejects(h.session.vault.read(), /invalid-grant/);
+});
+
+test('Akamai: a block stored while the browser sign-in is open is not answered by it, first or repeated, in the record or a marker', async t => {
+  for (const source of ['first', 'repeated', 'marker'] as const) {
+    let blocked = false;
+    let duringBrowser: (() => Promise<void>) | null = null;
+    let h!: Awaited<ReturnType<typeof harness>>;
+    h = await harness(t, {
+      saxo: { onRequest: req => (blocked && req.path === '/port/v1/balances/me' ? { status: 403, body: 'Access Denied', headers: { 'content-type': 'text/html', 'x-akamai-request-id': '1' } } : null) },
+      session: { present: url => { const run = duringBrowser; duringBrowser = null; void Promise.resolve(run?.()).then(() => h.present(url)); } },
+    });
+    await h.signInAndConfirm();
+    const peer = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock, present: h.present });
+    const meetBlock = async () => {
+      blocked = true;
+      await assert.rejects(peer.guardSend(h.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: await peer.vault.read() }));
+      blocked = false;
+    };
+    if (source === 'repeated') await meetBlock();
+    let exchanges = 0;
+    const codes = () => h.oauth.requests.filter(r => r.form.grant_type === 'authorization_code').length;
+    duringBrowser = async () => {
+      h.clock.advance(1000);
+      if (source === 'first') await meetBlock();
+      else if (source === 'marker') h.guard.markPaused({ reason: 'akamai', signIn: 'another' });
+      else {
+        h.oauth.replyNext({ status: 403, body: {} });
+        await assert.rejects(peer.signIn());
+        await h.drive();
+      }
+      exchanges = codes();
+    };
+    await assert.rejects(h.session.signIn(), /blocked during this sign-in/, source);
+    await h.drive();
+    assert.equal(codes(), exchanges, `no code is exchanged after the block, ${source}`);
+    assert.equal(h.session.pauseReason(), 'akamai', source);
+    assert.equal((await h.signInAndConfirm()).ok, true, `a later sign-in answers it, ${source}`);
+  }
+});
+
+test('Shared stop: an Akamai block held only by a marker stays on the session that signs in after it, until it confirms', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  h.guard.markPaused({ reason: 'akamai', signIn: 'another' });
+  await h.session.signIn();
+  await h.drive();
+  assert.equal(h.session.pauseReason(), 'akamai');
+  await assert.rejects(h.session.vault.read(), /paused: akamai/);
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  await h.session.maintain();
+  assert.equal(h.refreshRequests().length, 0);
+  assert.equal((await h.session.confirm()).ok, true);
+});
+
+test('Refresh authority: a write gets the bearer of the reading that passed it, whenever a peer rotates', async t => {
+  for (let from = 1; from <= 8; from++) {
+    const h = await harness(t);
+    await h.signInAndConfirm();
+    const old = readSaxoSession(h.Entry, 'sim')!;
+    const rotated = JSON.stringify({ ...old, revision: old.revision + 1, accessToken: 'rotated-access', refreshToken: 'rotated-refresh' });
+    const proto = h.Entry.prototype;
+    const { getPassword } = proto;
+    let reads = 0;
+    let seen = false;
+    proto.getPassword = function () {
+      if (!this.key.endsWith('saxo-sim-session') || ++reads < from) return getPassword.call(this);
+      seen = true;
+      return rotated;
+    };
+    const { accessToken } = await h.session.vault.write();
+    Object.assign(proto, { getPassword });
+    assert.equal(accessToken, seen ? 'rotated-access' : old.accessToken, `rotation from read ${from}`);
+  }
+});
+
+test('Account reads: a retry waiting out a 429 never leaves once the refresh token expired or the sign-in was replaced', async t => {
+  for (const [method, change] of [['verifyAccount', 'expiry'], ['verifyAccount', 'replacement'], ['confirm', 'expiry'], ['confirm', 'replacement']] as const) {
+    const label = `${method}, ${change}`;
+    let busy = false;
+    let rounds = 0;
+    const h = await harness(t, {
+      reconcile: async () => { rounds++; return true; },
+      saxo: { onRequest: req => (busy && req.path === '/port/v1/accounts/me' ? { status: 429, body: {}, headers: { 'retry-after': '5' } } : null) },
+    });
+    await freshSignIn(h);
+    const reads = () => h.saxo.state.requests.filter(r => r.path === '/port/v1/accounts/me').length;
+    busy = true;
+    const answer = h.session[method]();
+    await until(() => h.clock.sleeping > 0);
+    busy = false;
+    if (change === 'replacement') {
+      const old = readSaxoSession(h.Entry, 'sim')!;
+      writeSaxoSession(h.Entry, 'sim', { ...old, revision: old.revision + 1, codeVerifier: 'v'.repeat(43) });
+    }
+    h.clock.advance(change === 'expiry' ? 3_000_000 : 6_000);
+    assert.equal((await answer).ok, false, label);
+    assert.equal(reads(), 1, label);
+    assert.equal(rounds, 0, label);
+    assert.equal(h.session.pauseReason(), change === 'expiry' ? 'refresh-expired' : null, label);
+    assert.deepEqual(h.alerts.map(alert => alert.reason), change === 'expiry' ? ['refresh-expired'] : [], label);
+  }
 });

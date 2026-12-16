@@ -768,7 +768,7 @@ export function createSaxoBroker({
       const closedList = historyRows(closedRaw);
       if (closedList.some(c => {
         const cc = record(c.ClosedPosition) ?? c;
-        return parseSaxoIntId(cc.ClosedPositionId ?? cc.PositionId ?? c.PositionId ?? cc.OpeningPositionId) === closedPosId ||
+        return closedPositionId(c) === closedPosId ||
           parseSaxoIntId(cc.SourceOrderId ?? c.SourceOrderId) === activityOrderId;
       })) {
         return { state: 'filled-closed', orderId: activityOrderId, positionId: closedPosId, ...(fill ? { fill } : {}) };

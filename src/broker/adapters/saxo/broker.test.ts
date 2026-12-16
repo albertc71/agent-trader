@@ -514,6 +514,11 @@ test('Spec saxo broker: an unidentifiable position row is not a closed position,
     answers['/port/v1/closedpositions/me'] = { Data: rows };
     assert.equal((await broker.lookupOpen({ orderId: 7, instrument: 'saxo:211' })).state, 'filled-closed');
   }
+  // A row is the position it opened as; the id of its closing names no open position.
+  for (const [opening, closing, state] of [[9, 31, 'filled-closed'], [8, 9, 'filled']] as const) {
+    answers['/port/v1/closedpositions/me'] = { Data: [{ ClosedPosition: { OpeningPositionId: opening, ClosedPositionId: closing } }] };
+    assert.equal((await broker.lookupOpen({ orderId: 7, instrument: 'saxo:211' })).state, state);
+  }
   answers['/port/v1/orders/me'] = { Data: [{}] };
   await assert.rejects(broker.editStops(9, { stopLossRate: 39 }, reqId(50)), NotSentError);
 });

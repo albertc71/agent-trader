@@ -288,10 +288,11 @@ export function createSaxoSession(options: SaxoSessionOptions) {
         if (rec) persistPause({ ...rec, pause });
         return;
       }
-      if (!upgrade && !pending()) return;
+      if (!upgrade && !pending() && reason !== 'akamai') return;
       // An Akamai block is news even where traffic already stopped: it is against this computer.
       const news = upgrade || (reason === 'akamai' && pause.reason !== 'akamai');
-      if (news || reason === 'session-reset') pause = { reason, at: clock.now() };
+      // Each Akamai block is dated, and keeps its name: a sign-in begun before it must not answer it.
+      if (news || reason === 'akamai' || (reason === 'session-reset' && pause.reason !== 'akamai')) pause = { reason, at: clock.now() };
       generation++;
       if (rec && !persistPause({ ...rec, signInPending: false, pause })) return;
       if (news) { try { options.notifier?.alert({ environment, title: SIGN_IN_TITLE, reason, at: pause!.at }); } catch { /* the pause stands without the alert */ } }
@@ -472,16 +473,23 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     // after any refresh it waits for.
     async write(): Promise<SaxoCredentials> {
       requireActive();
-      const token = await accessToken();
-      requireActive();
-      return { accessToken: token };
+      await accessToken();
+      // The bearer of the reading that passed, which another process may have rotated meanwhile.
+      const current = requireActive();
+      if (clock.now() >= current.accessExpiresAt) throw new Error('Saxo access token expired');
+      return { accessToken: current.accessToken };
     },
   });
 
-  function requireActive(): void {
-    if (read().status === 'expired') raisePause('refresh-expired');
-    const { status, stop } = read();
+  function requireActive(): SaxoStoredSession {
+    let now = read();
+    if (now.status === 'expired') {
+      raisePause('refresh-expired');
+      now = snapshot();
+    }
+    const { status, stop } = now;
     if (status !== 'active') throw new NotSentError(`Saxo trading is ${status === 'paused' ? `paused (${stop!.reason})` : status}; sign in and confirm the account`);
+    return now.rec!;
   }
 
   // The code_verifier names the sign-in a request belongs to; a rejection of an older sign-in's token
@@ -556,8 +564,10 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     const clientId = appKey();
     if (environment === 'live') checkSaxoLiveSeparate(Entry);
     // Unreadable and Akamai markers already there are answered by this browser sign-in, which comes after them.
-    readMarks();
+    read();
     const before = new Set(marks.map(stop => stop.id));
+    const blockedAt = () => pause?.reason === 'akamai' ? pause.at : null;
+    const blockedBefore = blockedAt();
     const verifier = newCodeVerifier();
     const state = newState();
     const listener = await startLoopbackListener(state, options.signInTimeoutMs);
@@ -568,9 +578,13 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     } finally {
       await listener.close();
     }
-    // A pause raised during the browser step is what this sign-in answers; one raised during the exchange,
-    // a later attempt or another process's sign-in overtakes it.
+    // A pause raised during the browser step is what this sign-in answers, except an Akamai block, which
+    // only a browser sign-in begun after it answers. One raised during the exchange, a later attempt or
+    // another process's sign-in overtakes it.
     read();
+    if ((blockedAt() !== null && blockedAt() !== blockedBefore) || marks.some(stop => stop.reason === 'akamai' && !stop.publishing && !before.has(stop.id))) {
+      throw new SupersededError('Saxo traffic was blocked during this sign-in; sign in again');
+    }
     const started = { generation, verifier: rec?.codeVerifier };
     const overtaken = () => {
       const now = read();
@@ -596,9 +610,12 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     if (overtaken()) throw new SupersededError();
     try {
       // The pause stays in the record until confirm() passes.
+      // A stop read from a marker is carried into this process too: the marker is removed below.
+      const carried = effective();
       persist(recordFrom(tokens, rec, {
-        codeVerifier: verifier, accountKey, confirmedIdentity: null, confirmedAt: null, rotating: false, pause: effective(), signInPending: true,
+        codeVerifier: verifier, accountKey, confirmedIdentity: null, confirmedAt: null, rotating: false, pause: carried, signInPending: true,
       }));
+      pause = carried;
     } catch (error) {
       if (!(error instanceof SupersededError)) raisePause('persist-failed');
       throw error;
@@ -707,9 +724,16 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     }
     pause = null;
     generation++;
-    // Another process may have stored a stop, or a deadline passed, since the lock was released.
-    if (read().stop) return { ok: false, reason: 'trading was stopped during confirmation; sign in again' };
-    if (lapsed()) return { ok: false, reason: 'the signed-in access token has expired; sign in again' };
+    // Another process may have stored a stop or a newer sign-in, or a deadline passed, since the lock was
+    // released. A newer sign-in is left as it is.
+    const published = read();
+    if (signInOf(published.rec) !== run.signIn) return { ok: false, reason: 'the session changed during confirmation; sign in again' };
+    if (published.stop) return { ok: false, reason: 'trading was stopped during confirmation; sign in again' };
+    if (lapsed()) {
+      // The confirmed record is already stored, so it is revoked; a refresh deadline has paused it already.
+      if (!pause) raisePause('persist-failed');
+      return { ok: false, reason: 'the signed-in access token has expired; sign in again' };
+    }
     try { options.notifier?.clear(environment); } catch { /* nothing to clear */ }
     scheduleRefresh();
     return { ok: true };
