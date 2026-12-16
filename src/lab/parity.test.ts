@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { backtest } from './backtest.ts';
 import type { CostLegs } from './backtest.ts';
-import { parityReplay } from './parity.ts';
+import { liveTrades, parityReplay } from './parity.ts';
 import type { ApprovedEntry } from './registry.ts';
 import type { DailyBar } from './data.ts';
 import type { Candle } from '../broker/adapter.ts';
@@ -28,7 +28,7 @@ const NAMED = `aapl-breakout@1#${'b'.repeat(64)}`;
 const replayed = backtest(securities, { kind: 'breakout', params: chosen, from: bars[0].date, to: bars.at(-1)!.date, legsFor: () => FREE }).trades;
 
 const fill = (kind: 'open' | 'close', positionId: number, date: string, price: number, strategyId: string | null, exitReason: string | null = null): FillRow => ({
-  intentId: `intent-${kind}-${positionId}`, kind, symbol: 'AAPL', orderId: positionId * 10 + (kind === 'open' ? 1 : 2), positionId, instrument: { venue: 'etoro', id: '1001' } as never,
+  intentId: `intent-${kind}-${positionId}`, kind, symbol: 'AAPL', orderId: positionId * 10 + (kind === 'open' ? 1 : 2), positionId, instrument: 'etoro:1001',
   price, units: 0.14, conversionRate: 1, feesUsd: 0, executedAt: `${date}T14:30:05.000Z`, slippageBps: null, realizedPnlCents: null, strategyId,
   planSeq: 1, entryCondition: null, conviction: null, exitReason, gitHead: null, riskConfigSha256: null, plannerConfigSha256: null,
 });
@@ -60,6 +60,49 @@ test('Spec lab parity: a live trade on the backtest\'s entry date is paired with
   // Every replayed trade entered from the first live entry on, other than the paired one.
   assert.equal(report.backtestOnly, replayed.filter(trade => trade.entryDate >= '2026-09-15').length - 1);
   assert.equal(report.meanAbsEntryDiffBps, 5);
+});
+
+// Intent: parity must distinguish the journal's 0.12-unit partial sale from a completed 0.25-unit
+// exit. Vary the price and day of the venue's sale so neither fill alone can stand for both.
+const buy = { ...fill('open', 1, '2026-10-07', 203.43, NAMED), units: 0.25 };
+const partial = { ...fill('close', 1, '2026-10-07', 204, null, 'planner'), units: 0.12, executedAt: '2026-10-07T16:30:05.000Z' };
+const rest = { ...fill('close', 1, '2026-10-08', 226, NAMED, 'venue-other'), units: 0.13, intentId: null, orderId: null, conversionRate: null };
+
+test('Lab parity: an incomplete sale keeps the matched entry but gives no exit comparison', () => {
+  const unrelated = { ...rest, positionId: 2 };
+  for (const units of [0.12, 0.2499995]) {
+    const report = parityReplay(entry, securities, [unrelated, { ...partial, units }, buy], () => FREE);
+    const row = report.rows.find(row => row.live)!;
+    assert.deepEqual([report.matched, row.entryDiffBps], [1, 0]);
+    assert.deepEqual([row.live!.exitPrice, row.live!.exitDate, row.live!.exitReason, row.exitDiffBps, row.sameExitDate],
+      [null, null, null, null, null]);
+  }
+});
+
+test('Lab parity: a split exit compares the unit-weighted price and the final sale day', () => {
+  const report = parityReplay(entry, securities, [rest, partial, buy], () => FREE);
+  const row = report.rows.find(row => row.live)!;
+  // The sales bring in 24.48 + 29.38 for a quarter share, versus the 7 October target of 212.0172575.
+  assert.deepEqual([row.live!.exitPrice, row.live!.exitDate, row.live!.exitReason, row.exitDiffBps, row.sameExitDate],
+    [215.44, '2026-10-08', 'venue-other', 161.44, false]);
+});
+
+// Bounded check of the split-exit rule: every subset and order of three sales of the same buy.
+// In some orders 0.12 + 0.11 + 0.02 falls just short of 0.25 in floating point.
+test('Lab parity: only a complete set of closes prices the exit, in any order', () => {
+  const second = { ...partial, units: 0.11, price: 220, executedAt: '2026-10-07T18:30:05.000Z', intentId: 'close-2', orderId: 13 };
+  function check(sales: FillRow[], remaining: FillRow[]) {
+    const [trade] = liveTrades([...sales, buy], NAMED);
+    if (remaining.length === 0) {
+      // 24.48 + 24.20 + 4.52 = 53.20 for a quarter share.
+      assert.ok(trade.exitPrice !== null && Math.abs(trade.exitPrice - 212.8) < 1e-10);
+      assert.deepEqual([trade.exitDate, trade.exitReason], ['2026-10-08', 'venue-other']);
+    } else {
+      assert.deepEqual([trade.exitPrice, trade.exitDate, trade.exitReason], [null, null, null]);
+    }
+    for (const next of remaining) check([...sales, next], remaining.filter(sale => sale !== next));
+  }
+  check([], [partial, second, { ...rest, units: 0.02 }]);
 });
 
 test('Spec lab parity: a strategy with no live fills reports none, not a match', () => {
