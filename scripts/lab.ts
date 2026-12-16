@@ -221,7 +221,7 @@ switch (command) {
       const dataset = loadDataset(values.dataset);
       days = stageDays(at.stage, folders(), fills => parityOf(entry, dataset, fills), tradingDays(dataset));
     }
-    const event = promote({ path: values.ladder as string, strategyId, operator: values.operator.trim(), now: new Date(), registry, days }, keys);
+    const event = promote({ path: values.ladder as string, strategyId, operator: values.operator.trim(), now: new Date(), registry, days, judged: at?.stage ?? 'none' }, keys);
     console.log(`PROMOTED ${strategyId} from ${event.from} to ${event.to} by ${event.operator}: ${event.reason}`);
     if (event.to === 'pilot') console.log('Pilot trades real money only through the Real route, whose own switch, caps and first-order approvals still apply.');
     break;
@@ -238,7 +238,7 @@ switch (command) {
       let event: ReturnType<typeof demoteForDrift>;
       try {
         const days = stageDays(at.stage, folders(), fills => parityOf(entry, dataset, fills), tradingDays(dataset));
-        event = demoteForDrift({ path: values.ladder as string, strategyId, now: new Date(), trial: entry.journal.sha256, days }, keys.publicKeyPem());
+        event = demoteForDrift({ path: values.ladder as string, strategyId, now: new Date(), trial: entry.journal.sha256, days, judged: at.stage }, keys.publicKeyPem());
       } catch (error) {
         console.log(`${strategyId}: NOT CHECKED: ${error instanceof Error ? error.message : 'the drift check failed'}`);
         process.exitCode = 1;

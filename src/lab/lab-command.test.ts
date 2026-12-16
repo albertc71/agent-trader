@@ -74,13 +74,23 @@ async function lab(t: { after(fn: () => void): void }) {
 
   const folders = { demo: join(dir, 'demo-orders'), real: join(dir, 'real-orders') };
   const accounts: Record<string, string> = { 'lab-operator-public-key': KEYS.pub, 'lab-operator-signing-key': KEYS.priv };
-  const standIn = `const keys = ${JSON.stringify(accounts)}; export class Entry { constructor(service, account) { this.account = account; } getPassword() { return keys[this.account]; } }`;
+  // LAB_SWAP replaces the ladder at the given read of the public key, which a command makes just before
+  // each read of the registry or ladder.
+  const standIn = `import { copyFileSync } from 'node:fs'; const keys = ${JSON.stringify(accounts)}; let reads = 0; export class Entry { constructor(service, account) { this.account = account; } getPassword() { if (this.account === 'lab-operator-public-key' && ++reads === Number(process.env.LAB_SWAP_AT)) copyFileSync(process.env.LAB_SWAP_FROM, ${JSON.stringify(paths.ladder)}); return keys[this.account]; } }`;
   const loader = join(dir, 'keyring-loader.mjs');
   writeFileSync(loader, `import { registerHooks } from 'node:module';\nregisterHooks({ resolve(specifier, context, next) { if (specifier === '@napi-rs/keyring') return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(standIn))}, shortCircuit: true }; return next(specifier, context); } });\n`);
-  const invoke = (args: string[]) => spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, 'scripts/lab.ts', ...args,
-    '--registry', paths.registry, '--ladder', paths.ladder, '--data', folders.demo, '--real-data', folders.real], { encoding: 'utf8' });
+  const invoke = (args: string[], swap?: { at: number; from: string }) => spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, 'scripts/lab.ts', ...args,
+    '--registry', paths.registry, '--ladder', paths.ladder, '--data', folders.demo, '--real-data', folders.real],
+    { encoding: 'utf8', env: { ...process.env, ...(swap && { LAB_SWAP_AT: String(swap.at), LAB_SWAP_FROM: swap.from }) } });
+  // Another validly signed ladder with both strategies at pilot since before the fills.
+  const bothPilot = () => {
+    const other = { registry: paths.registry, ladder: join(dir, 'other-ladder.json') };
+    climb(other, [PAPER, PILOT], PILOT.strategyId, 'pilot');
+    climb(other, [PAPER, PILOT], PAPER.strategyId, 'pilot');
+    return other.ladder;
+  };
   const stages = () => Object.fromEntries([...loadLadder(paths.ladder, KEYS.pub).stages].map(([id, at]) => [id, at.stage]));
-  return { dir, dataset, folders, invoke, stages };
+  return { dir, dataset, folders, invoke, stages, bothPilot };
 }
 
 test('Lab command: parity refuses a mistyped strategy or an unimported dataset without creating a journal', async t => {
@@ -133,4 +143,30 @@ test('Lab command: drift reports a pilot strategy it cannot check, still checks 
   assert.match(run.stdout, /^DEMOTED breakout-20@1 from paper to none/m);
   assert.deepEqual(at.stages(), { 'breakout-20@2': 'pilot', 'breakout-20@1': 'none' });
   assert.equal(existsSync(join(at.folders.real, 'orders.sqlite')), false);
+});
+
+// Intent: paper is judged on Demo alone, so fills read for paper must never move a pilot stage.
+test('Lab command: promote and drift refuse a ladder whose stage changed while the fills were replayed', async t => {
+  const at = await lab(t);
+  await writeJournal(at.folders.demo, 'demo', 1.02);
+  await writeJournal(at.folders.real, 'real', 1);
+  const pilot = at.bothPilot();
+  const moved = /breakout-20@1 moved from paper to pilot on the ladder while its fills were replayed/;
+
+  // The third key read is the one promote's own decision follows.
+  const promoted = at.invoke(['promote', PAPER.strategyId, '--operator', 'operator', '--confirm', '--dataset', at.dataset], { at: 3, from: pilot });
+  assert.equal(promoted.status, 2, promoted.stdout);
+  assert.match(promoted.stderr, moved);
+  assert.deepEqual(at.stages(), { 'breakout-20@2': 'pilot', 'breakout-20@1': 'pilot' });
+});
+
+test('Lab command: drift does not lower a pilot on fills read for the paper stage it replaced', async t => {
+  const at = await lab(t);
+  await writeJournal(at.folders.demo, 'demo', 1.02);
+  await writeJournal(at.folders.real, 'real', 1);
+  // Reads: the registry, the ladder, the pilot strategy's decision, then the paper one's.
+  const run = at.invoke(['drift', '--dataset', at.dataset], { at: 4, from: at.bothPilot() });
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stdout, /^breakout-20@1: NOT CHECKED: breakout-20@1 moved from paper to pilot on the ladder/m);
+  assert.deepEqual(at.stages(), { 'breakout-20@2': 'pilot', 'breakout-20@1': 'pilot' });
 });

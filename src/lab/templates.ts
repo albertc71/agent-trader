@@ -160,7 +160,15 @@ function highestBefore(bars: readonly SignalBar[], i: number, lookback: number):
 const above = (value: number, level: number | null) => level !== null && value > level;
 const below = (value: number | null, level: number) => value !== null && value < level;
 
-const figure = (value: number) => String(Number(value.toPrecision(3)));
+// Three significant figures, or as many more as keep the value on its own side of each threshold.
+function figure(value: number, ...thresholds: number[]): string {
+  let shown = value;
+  for (let digits = 3; digits <= 17; digits++) {
+    shown = Number(value.toPrecision(digits));
+    if (thresholds.every(threshold => Math.sign(shown - threshold) === Math.sign(value - threshold))) break;
+  }
+  return String(shown);
+}
 
 function against(name: string, value: number, level: number | null, levelName: string): string {
   if (level === null) return `no ${levelName} yet`;
@@ -186,7 +194,7 @@ export function signals(kind: TemplateKind, p: Params, bars: readonly SignalBar[
   const exit = new Array<boolean>(bars.length).fill(false);
   const close = (i: number, level: number | null, levelName: string) => against('the close', bars[i].close, level, levelName);
   const high = (i: number) => close(i, highestBefore(bars, i, p.lookback), `the highest high of the ${p.lookback} sessions before it`);
-  const rsiLine = (value: number | null) => `the ${p.rsiPeriod}-day RSI is ${value === null ? 'not known' : figure(value)}; the rule needs under ${p.rsiBelow}`;
+  const rsiLine = (value: number | null) => `the ${p.rsiPeriod}-day RSI is ${value === null ? 'not known' : figure(value, p.rsiBelow)}; the rule needs under ${p.rsiBelow}`;
   let compare: Signals['compare'];
   if (kind === 'breakout') {
     const trend = p.trendPeriod > 0 ? ema(closes, p.trendPeriod) : null;
@@ -212,8 +220,13 @@ export function signals(kind: TemplateKind, p: Params, bars: readonly SignalBar[
     compare = i => {
       const prior = bars[i - 1].close;
       const range = ranges[i - 1];
+      const rise = bars[i].open - prior;
+      // The quotient can round to the other side of gapAtr from the product the rule compares.
+      const times = range ? (rise >= p.gapAtr * range ? Math.max(rise / range, p.gapAtr) : rise / range) : null;
       return [
-        `the open less the prior close is ${range === null ? 'not measurable' : figure((bars[i].open - prior) / range)} times the prior session's ${p.atrPeriod}-day average true range; the rule needs at least ${p.gapAtr}`,
+        range === 0
+          ? `the prior session's ${p.atrPeriod}-day average true range is zero, so ${p.gapAtr} times it is zero; ${against('the open', bars[i].open, prior, 'the prior close')}`
+          : `the open less the prior close is ${times === null ? 'not measurable' : figure(times, p.gapAtr)} times the prior session's ${p.atrPeriod}-day average true range; the rule needs at least ${p.gapAtr}`,
         close(i, bars[i].open, 'the open'),
         against('the low', bars[i].low, prior, 'the prior close'),
       ];
@@ -233,7 +246,7 @@ export function signals(kind: TemplateKind, p: Params, bars: readonly SignalBar[
     });
     compare = i => [
       close(i, trend[i], `its ${p.trendPeriod}-day exponential average`),
-      `the ${p.adxPeriod}-day ADX is ${adx[i] === null ? 'not known' : figure(adx[i]!)}, so the ${trendingAt[i] ? 'trending' : 'non-trending'} branch applies`,
+      `the ${p.adxPeriod}-day ADX is ${adx[i] === null ? 'not known' : figure(adx[i]!, p.adxEnter, p.adxExit)}, so the ${trendingAt[i] ? 'trending' : 'non-trending'} branch applies`,
       trendingAt[i] ? high(i) : rsiLine(strength[i]),
     ];
   }

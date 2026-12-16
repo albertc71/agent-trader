@@ -241,8 +241,8 @@ function shaped(count: number, price: (i: number) => { open: number; high: numbe
 const flat = { open: 200, high: 201, low: 199, close: 200 };
 const rising = (i: number) => ({ open: 100 + i, high: 101 + i, low: 99 + i, close: 100 + i });
 
-// Intent: the captain's choice that Jev and code both check the signed rule - Jev is asked whether the
-// rule holds and given the comparisons it makes, worked out here from the bars.
+// Intent: Jev and code both check the signed rule - Jev is asked whether it holds and given the
+// comparisons it makes, worked out here from the bars, each on the same side of its threshold.
 test('Signed rule request: each template sends its rule and the finished session comparisons it rests on, and asks Jev whether it holds', async () => {
   const cases: { kind: string; chosen: Record<string, number>; bars: FinishedBar[]; entry: string; session: string[] }[] = [
     { kind: 'breakout', chosen: { atrPeriod: 3, lookback: 5, trendPeriod: 0 },
@@ -265,6 +265,20 @@ test('Signed rule request: each template sends its rule and the finished session
       bars: shaped(40, i => ({ open: 100 + 3 * i, high: 101 + 3 * i, low: 99 + 3 * i, close: 100 + 3 * i })),
       entry: 'Regime: the daily close is above its 3-day exponential average; while the stock is trending (3-day ADX from 25, until under 20) the daily close is above the highest high of the 5 sessions before it, and otherwise the 2-day RSI is under 30',
       session: ['the close is 1.4% above its 3-day exponential average', 'the 3-day ADX is 100, so the trending branch applies', 'the close is 0.93% above the highest high of the 5 sessions before it'] },
+    // RSI is 100 / (1 + 5.672) = 14.988, under 15 where three figures would read 15.
+    { kind: 'pullback', chosen: { atrPeriod: 3, trendPeriod: 21, rsiPeriod: 2, rsiBelow: 15, exitRsiAbove: 70 },
+      bars: shaped(50, i => (i === 49 ? { open: 148, high: 149, low: 142, close: 142.328 } : rising(i))),
+      entry: 'Pullback: the daily close is above its 21-day exponential average, and the 2-day RSI is under 15',
+      session: ['the close is 2.84% above its 21-day exponential average', 'the 2-day RSI is 14.99; the rule needs under 15'] },
+    // A rise of 3.001 over a true range of 2 is 1.5005 ranges, where three figures would read the 1.5 needed.
+    { kind: 'gap-hold', chosen: { atrPeriod: 3, gapAtr: 1.5 },
+      bars: shaped(10, i => (i === 9 ? { open: 203.001, high: 206, low: 202, close: 205 } : flat)),
+      entry: 'Gap that held: the session opened at least 1.5 times the prior session\'s 3-day average true range above the prior close, closed at or above its open, and never traded back to the prior close',
+      session: ['the open less the prior close is 1.501 times the prior session\'s 3-day average true range; the rule needs at least 1.5', 'the close is 0.985% above the open', 'the low is 1% above the prior close'] },
+    { kind: 'gap-hold', chosen: { atrPeriod: 3, gapAtr: 1 },
+      bars: shaped(10, i => (i === 9 ? { open: 203, high: 206, low: 202, close: 205 } : { open: 200, high: 200, low: 200, close: 200 })),
+      entry: 'Gap that held: the session opened at least 1 times the prior session\'s 3-day average true range above the prior close, closed at or above its open, and never traded back to the prior close',
+      session: ['the prior session\'s 3-day average true range is zero, so 1 times it is zero; the open is 1.5% above the prior close', 'the close is 0.985% above the open', 'the low is 1% above the prior close'] },
   ];
   for (const expected of cases) {
     const signed: ApprovedEntry = { ...entryOf('x@1', 'd', expected.chosen), template: { id: 'x', kind: expected.kind } };

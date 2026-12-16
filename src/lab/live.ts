@@ -78,15 +78,15 @@ function priorSession(market: Market, today: string): string | null {
   return null;
 }
 
-// True when the strategy's entry rule holds at the close of the stock's last finished session, the bar
+// The comparisons the strategy's entry rule made at the close of the stock's last finished session when
+// it holds there, else null. That session is the bar
 // the backtest decides on before buying at the next open. `bars` are the stock's daily bars oldest
 // first. A bar counts only when it is dated before today and the request that read it was sent after it
 // ended (a forming version of a past day is not a close), and the signal is worked out on the newest
 // unbroken run of exchange sessions ending at the session just before today, so a missing day is never
 // bridged. That run must be at least twice the longest period the strategy takes, a warm-up floor that
 // does not make its averages equal the backtest's, whose values depend on where its history starts. A shorter
-// run, or a last bar that is not the prior session, gives no signal. A signal comes with the
-// comparisons the rule made at that bar; null is no signal.
+// run, or a last bar that is not the prior session, gives no signal.
 export function entrySignalNow(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], today: string): string[] | null {
   const finished = bars.filter(bar => bar.date < today && tradingHours(market, bar.date) !== null
     && Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS);

@@ -1101,3 +1101,27 @@ test('Spec journal: an attribution given with an open is saved before the order 
   // A refused open saves no attribution for an intent that was never saved.
   await assert.rejects(journal.submitOpen(sends, { ...AAPL, instrument: 'not-a-key' as never }, { strategyId: 'x@1' }));
 });
+
+// Intent: a strategy's loss cooldown does not start at a partial sale's date when the rest went later.
+test('Spec strategy buys: a partial sale followed by the position closing unseen is an unknown result dated by the check that found it closed', async t => {
+  let now = '2026-12-02T15:00:00.000Z';
+  const journal = openJournal(join(tempDir(t), 'orders.sqlite'), () => new Date(now));
+  t.after(() => journal.close());
+  let gone = false;
+  const broker = {
+    async open() { return { orderId: 77001 }; },
+    async close() { return { orderId: 77002 }; },
+    async lookupOpen() { return { state: gone ? 'filled-closed' : 'filled', orderId: 77001, positionId: 88001, fill: { price: 200, units: 0.25, at: '2026-12-02T15:00:05.000Z', conversionRate: 1, feesUsd: 0 } }; },
+    async lookupClose() { return { state: 'filled', positionId: 88001, remainingUnits: 0.13, fill: { price: 210, units: 0.12, at: '2026-12-02T16:00:00.000Z', conversionRate: 1, feesUsd: 0 } }; },
+    async portfolio() { return { cashCents: 0, heldOrders: [], positions: gone ? [] : [{ positionId: 88001 }] }; },
+    async closedPositions() { return []; },
+  } as unknown as Parameters<typeof journal.submitOpen>[0] & Parameters<typeof journal.submitClose>[0] & Lookups;
+  await journal.submitOpen(broker, { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: 200, stopLossRate: 190, takeProfitRate: 220 }, { strategyId: 'breakout-20@1' });
+  await journal.reconcile(broker);
+  await journal.submitClose(broker, 88001, 'etoro:1001');
+  await journal.reconcile(broker);
+  gone = true;
+  now = '2026-12-04T15:00:00.000Z';
+  await journal.reconcile(broker);
+  assert.deepEqual(journal.strategyBuys('breakout-20@1', 'AAPL').map(buy => [buy.pnlCents, buy.closedAt]), [[null, '2026-12-04T15:00:00.000Z']]);
+});

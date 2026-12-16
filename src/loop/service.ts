@@ -1528,13 +1528,15 @@ export function createTradingService(options: TradingServiceOptions) {
         // decides the chart in place of the plan's named condition, for code and for Jev, and tags the order,
         // so the fill is the evidence the ladder's parity replay reads.
         // eToro's values may reach a model from a Real engine only with its written permission, and a signed
-        // buy needs the model's screen, so without it the registry is not read for one.
+        // buy needs the model's screen, so without it no strategy read from the registry is used; why the
+        // registry could not be trusted is still logged.
+        const read = options.approvedStrategies?.() ?? { strategies: [], problem: null };
         const withheld = real !== null && real !== undefined && real.etoroModelPermission !== true;
-        if (withheld && !signedWithheldLogged && options.approvedStrategies && options.approvedStrategies().strategies.length > 0) {
+        if (withheld && !signedWithheldLogged && read.strategies.length > 0) {
           signedWithheldLogged = true;
           loopStore.logEvent(at, 'registry', null, 'No approved strategy trades the Real account: eToro\'s written permission to send its values to a model is not recorded');
         }
-        const approved = (!withheld && options.approvedStrategies?.()) || { strategies: [], problem: null };
+        const approved = withheld ? { strategies: [], problem: read.problem } : read;
         if (approved.problem !== lastRegistryProblem) {
           lastRegistryProblem = approved.problem;
           if (approved.problem !== null) loopStore.logEvent(at, 'registry', null, 'No approved strategy trades: the registry or ladder could not be trusted', approved.problem);

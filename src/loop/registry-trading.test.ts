@@ -84,11 +84,12 @@ interface Setup {
   planScreen?: boolean;
   // An earlier buy of the strategy in the journal the engine starts on, closed by the venue.
   earlier?: { boughtAt: string; closedAt: string; netProfitUsd: number };
-  // eToro's written permission on a Real engine; given unless said otherwise.
-  permission?: boolean;
+  // eToro's written permission on a Real engine; given unless said otherwise. 'omitted' leaves the
+  // setting out, as the runtime does.
+  permission?: boolean | 'omitted';
   // An earlier buy still unanswered in the journal, which reconciliation closes at the venue at the
   // point named: before the engine's first check, or while Jev is asked about the signed rule.
-  late?: { point: 'before the check' | 'during the screen' | 'after the run'; netProfitUsd: number };
+  late?: { point: 'before the check' | 'during the screen' | 'between two checks' | 'never'; netProfitUsd: number };
   // Runs on the journal's file inside the broker's open, ahead of the engine's last guard.
   atWrite?: (file: string) => void;
   // The plan's veto is replaced after the two checks, and one more check runs a minute later.
@@ -221,7 +222,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     return plan;
   };
   seedScheduledPlan(plannerStore, 'uk', '2026-12-07');
-  const realOptions = realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: true, etoroModelPermission: setup.permission ?? true } : null;
+  const realOptions: { limits: NonNullable<typeof realConfig>['real']; store: NonNullable<typeof realStore>; ordersArmed: boolean; etoroModelPermission?: boolean } | null = realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: true, ...(setup.permission === 'omitted' ? {} : { etoroModelPermission: setup.permission ?? true }) } : null;
   const service = createTradingService({
     broker, journal, riskStore, riskConfig: realConfig ? realConfig.risk : loadRiskConfig(DEFAULT_CONFIG_PATH), marketStore, jevStore, plannerStore,
     plannerConfig: { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const }, loopStore, finnhub: null, edgar, jevScreener: jev,
@@ -234,6 +235,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     if (!real) service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: real ? 500_000 : 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
     await service.start();
     await service.flush();
+    if (setup.late?.point === 'between two checks') await lateClose?.();
     if (real) {
       nowMs = Date.parse('2026-12-07T14:45:00.000Z');
       await real({ service, opens, setApproved: list => { approvedNow = list; }, permit: permitted => { realOptions!.etoroModelPermission = permitted; }, tick: async () => { await service.tick(); await service.flush(); }, setNow: iso => { nowMs = Date.parse(iso); } });
@@ -395,13 +397,14 @@ function cooling(t: { after(fn: () => void): void }) {
 }
 
 // Rule: no signed buy is sent over an earlier buy that is still unanswered or whose recorded loss holds
-// the stock, wherever in the check reconciliation records its close. Bounded check of the real loop
-// over every point it can be recorded and both results.
-test('Formal signed cooldown (bounded, 3 points x 2 results = 6 cases): reconciliation recording the earlier close before, during or after a check never lets a held stock be bought', async t => {
+// the stock, wherever reconciliation records its close. The real loop replays each point and result,
+// and the buy that is never answered.
+test('Formal signed cooldown (bounded, 3 points x 2 results and never recorded = 7 cases): reconciliation recording the earlier close before a check, during its screen or between two checks never lets a held stock be bought', async t => {
   const expected = [
     ['before the check', -2, 0], ['before the check', 2, 1],
     ['during the screen', -2, 0], ['during the screen', 2, 1],
-    ['after the run', -2, 0], ['after the run', 2, 0],
+    ['between two checks', -2, 0], ['between two checks', 2, 1],
+    ['never', 2, 0],
   ] as const;
   for (const [point, netProfitUsd, opens] of expected) {
     const result = await run(cooling(t), true, undefined, undefined, undefined, { late: { point, netProfitUsd } });
@@ -441,6 +444,19 @@ test('Registry trading, Real: without eToro\'s written permission no signed rule
     assert.doesNotMatch(decisions(d)[0], / via /);
   }, undefined, { permission: false });
   assert.equal(blocked.asked.some(question => question.signalSession !== undefined || question.entry === SIGNED_RULE), false);
+
+  // As the runtime starts it, with no setting at all, and a plan that names no chart setup: anything
+  // asked or requested could only come from the signed rule.
+  const omitted = await run(signed(t, 'pilot', 'real'), true, undefined, async d => {
+    await d.tick();
+    assert.equal(d.opens.length, 0);
+    assert.deepEqual(decisions(d), []);
+  }, undefined, { permission: 'omitted', planEntry: 'none' });
+  assert.deepEqual(omitted.asked, []);
+
+  // A registry that cannot be trusted is still reported.
+  const untrusted = await run(() => ({ strategies: [], problem: 'registry/ladder.json does not follow the event before it' }), true, undefined, async d => { await d.tick(); }, undefined, { permission: 'omitted' });
+  assert.deepEqual(untrusted.events.filter(e => e.kind === 'registry').map(e => e.detail), ['registry/ladder.json does not follow the event before it']);
   assert.deepEqual(blocked.events.filter(e => e.kind === 'registry').map(e => e.summary), ['No approved strategy trades the Real account: eToro\'s written permission to send its values to a model is not recorded']);
 
   // A permitted check caches the signed screen and asks for the approval; the permission then goes.

@@ -156,7 +156,14 @@ export interface PromoteRequest {
   registry: readonly ApprovedEntry[];
   // The strategy's parity days, from the replay of its live fills; unused for the paper entry.
   days: readonly ParityDay[];
+  // The stage whose account's fills `days` replays.
+  judged?: Stage;
   rules?: LadderRules;
+}
+
+// The ladder is read again to decide, and days from one stage's account say nothing about another's.
+function assertJudged(strategyId: string, judged: Stage | undefined, stage: Stage): void {
+  if (judged !== undefined && judged !== stage) throw new Error(`${strategyId} moved from ${judged} to ${stage} on the ladder while its fills were replayed; run the command again`);
 }
 
 // Moves a strategy up one stage under the operator's signature. Paper needs the strategy in the
@@ -170,6 +177,7 @@ export function promote(request: PromoteRequest, keys: OperatorKeys): LadderEven
   if (!request.registry.some(entry => entry.strategyId === request.strategyId)) throw new Error(`${request.strategyId} is not in the signed registry; only an approved strategy goes on the ladder`);
   const at = stages.get(request.strategyId);
   const from = at?.stage ?? 'none';
+  assertJudged(request.strategyId, request.judged, from);
   if (from === 'scale') throw new Error(`${request.strategyId} is already at scale, the top stage`);
   const to = STAGES[rank(from) + 1];
   let evidence: ParityEvidence | null = null;
@@ -202,6 +210,7 @@ export interface DriftRequest {
   // The approved trial's digest whose live fills `days` replays; the stage must have been earned for it.
   trial: string;
   days: readonly ParityDay[];
+  judged?: Stage;
   rules?: LadderRules;
 }
 
@@ -212,6 +221,7 @@ export function demoteForDrift(request: DriftRequest, publicKeyPem: string): Lad
   const rules = request.rules ?? LADDER_RULES;
   const { events, stages } = loadLadder(request.path, publicKeyPem);
   const at = stages.get(request.strategyId);
+  assertJudged(request.strategyId, request.judged, at?.stage ?? 'none');
   if (!at || at.stage === 'none') return null;
   // Fills of another trial under the same id cannot show this trial's stage drifting, nor excuse it.
   if (at.trial !== request.trial) throw new Error(`${request.strategyId} reached ${at.stage} on promotions not all signed for the trial whose fills were replayed; its drift cannot be judged from them`);
