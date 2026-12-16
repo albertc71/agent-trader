@@ -33,6 +33,7 @@ import { reconcileGateway } from './own-orders.ts';
 import type { LotLedger } from './own-orders.ts';
 import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker } from './paper-broker.ts';
+import { NotSentError } from '../../errors.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
 import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
@@ -81,6 +82,10 @@ export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBr
       try { options.onUnprotected?.(inner.unprotected()); } catch {}
     }
   }
+  // Ahead of a write nothing has been sent yet, so a failed read is a refusal, never an unknown order.
+  const reconcileBeforeWrite = () => reconcileNow().catch((error: unknown) => {
+    throw error instanceof NotSentError ? error : new NotSentError(error instanceof Error ? error.message : 'IBKR could not be read');
+  });
 
   return Object.freeze({
     venue: inner.venue,
@@ -105,7 +110,7 @@ export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBr
       return inner.lookupOpen(expected);
     },
     close: (...args: Parameters<PaperBroker['close']>) => reported(async () => {
-      await reconcileNow();
+      await reconcileBeforeWrite();
       return inner.close(...args);
     }),
     async lookupClose(orderId: number) {
@@ -118,7 +123,7 @@ export function createIbkrLoopBroker(options: IbkrLoopBrokerOptions): IbkrLoopBr
     },
     cancel: inner.cancel,
     async editStops(...args: Parameters<PaperBroker['editStops']>) {
-      await reconcileNow();
+      await reconcileBeforeWrite();
       return inner.editStops(...args);
     },
     search: inner.search,

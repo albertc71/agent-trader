@@ -493,14 +493,17 @@ export function createTradingService(options: TradingServiceOptions) {
       } catch { /* handled below via valuationComplete */ }
     }
 
+    const markMaxAgeMs = real?.venue?.markMaxAgeMs;
     const unpricedIds = portfolio.positions
       .map(p => broker.native(p.instrument))
-      .filter((id): id is number => id !== null && marketStore.latestRate(id, at) === null);
+      .filter((id): id is number => id !== null && (markMaxAgeMs !== undefined || marketStore.latestRate(id, at) === null));
     const fallbackPrices = new Map<number, number>();
     if (unpricedIds.length > 0) {
       try {
         const rates = await broker.rates(unpricedIds);
         for (const r of rates) {
+          const age = nowDate().getTime() - Date.parse(r.date ?? '');
+          if (markMaxAgeMs !== undefined && !(age >= 0 && age <= markMaxAgeMs)) continue;
           const p = r.lastExecution ?? (r.ask > 0 && r.bid > 0 ? (r.ask + r.bid) / 2 : null);
           if (typeof p === 'number' && Number.isFinite(p) && p > 0) fallbackPrices.set(r.instrumentId, p);
         }
@@ -516,7 +519,7 @@ export function createTradingService(options: TradingServiceOptions) {
       const isUk = symbol.toUpperCase().endsWith('.L');
       const isUs = stock?.market === 'US' || (!isUnknownSymbol && !symbol.includes('.'));
       const unitRate = isUnknownSymbol ? null : isUk ? usdPerQuoteUnitFor({ market: 'UK' }, gbpUsd) : isUs ? 1 : null;
-      const storedRate = nativeId ? marketStore.latestRate(nativeId, at) : null;
+      const storedRate = nativeId && markMaxAgeMs === undefined ? marketStore.latestRate(nativeId, at) : null;
       const currentPrice = storedRate
         ? observe(storedRate).price
         : (nativeId ? fallbackPrices.get(nativeId) ?? null : null);

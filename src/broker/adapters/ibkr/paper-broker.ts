@@ -83,7 +83,8 @@ export interface PaperReading {
   // one holds buys, and neither stops an exit of a lot that is corroborated.
   cashError: string | null;
   shortfall: string | null;
-  // The source time of the pound rate the ISA's cash was turned at, or null when none was needed.
+  // The source time of the oldest quote the cash left rests on (the ISA's pound rate and each working buy's), or
+  // null when none was needed.
   cashAsOfMs: number | null;
 }
 
@@ -106,7 +107,6 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   // after it began reading order statuses, since those statuses may be from before that close's cancels.
   const closeCounts = new Map<string, number>();
   const countClose = (lotId: string) => { closeCounts.set(lotId, (closeCounts.get(lotId) ?? 0) + 1); };
-  const clock = options.clock ?? systemClock;
 
   // One request, one connection: reads answer only while the epoch the request began in still stands, so a
   // reconnect between two steps ends the request instead of letting it finish on the new connection.
@@ -320,6 +320,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     if (reason !== null) throw new NotSentError(`${reason}; nothing is sold`);
   }
 
+  const unsent = (error: unknown) => error instanceof NotSentError ? error : new NotSentError(error instanceof Error ? error.message : 'IBKR could not be read');
+
   async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: (orderId?: number) => void) {
     refuseUnverified();
     const r = begin();
@@ -338,6 +340,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const cancelled: ProtectiveLeg[] = [];
     let endedBefore: ProtectiveLeg[] = [];
     const legOf = (intent: OwnIntent): ProtectiveLeg => intent.role === 'stop' ? 'stop' : 'target';
+    // Set ahead of the first cancel or sale: until then a failed read has sent nothing.
+    let writing = false;
     try {
       let statuses = await allStatuses(r);
       const first = await lotsNow(r, statuses);
@@ -389,7 +393,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
           let passed = false;
           try {
             await withPreSend(
-              () => { beforeWrite?.(); r.check(); passed = true; },
+              () => { beforeWrite?.(); r.check(); passed = true; writing = true; },
               () => gateway.cancel(guard.orderId, clientId, { permId: status.permId, conId, account: session.account, action: 'SELL' }),
               () => { beforeWrite?.(); r.check(); },
             );
@@ -411,12 +415,14 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         if (lot && lot.remaining < 1) { cancelled.length = 0; r.ledger.clearUnprotected(opened.lotId); }
         if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
         await assertHeld(r, after.lots, conId);
+        // Every own lot of the stock must still be held at the dispatch itself, after any paced wait.
+        const holding = real ? { account: session.account, conId, units: after.lots.filter(item => item.contractId === conId).reduce((sum, item) => sum + item.remaining, 0) } : undefined;
         sale = { clientId, orderId, role: 'sale', lotId: opened.lotId, account: session.account, contractId: conId, side: 'SLD', units: lot.remaining };
         r.ledger.markSale(opened.lotId, sale);
         // The dispatch is held to what this sizing rested on: the orders as corroborated just now (the buy and
         // both protective orders ended, each with the fill count checked) and the lot's validated executions, trusted ones included.
         const members = [opened, ...guards];
-        expectation = { lot: {
+        expectation = { holding, lot: {
           units: lot.remaining,
           orders: ended.map(({ item, status }) => ({ clientId: item.clientId, orderId: item.orderId, permId: status!.permId, filled: status!.filled, conId, account: session.account, action: item.side === 'BOT' ? 'BUY' as const : 'SELL' as const })),
           executions: after.trusted.filter(item => members.some(entry => entry.clientId === item.clientId && entry.orderId === item.orderId)),
@@ -424,6 +430,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       } catch (error) { ledger.releaseSale(opened.lotId); throw error; }
       const lotUnits = sale.units;
       let prePassed = false;
+      writing = true;
       try {
         await withPreSend(
           () => { beforeWrite?.(orderId); r.check(); prePassed = true; },
@@ -437,7 +444,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       return { orderId };
     } catch (error) {
       if (cancelled.length > 0) noteUnprotected(opened, cancelled, (['stop', 'target'] as const).filter(leg => cancelled.includes(leg) || endedBefore.includes(leg)), error);
-      throw error;
+      throw writing ? error : unsent(error);
     } finally {
       closingLots.delete(opened.lotId);
       countClose(opened.lotId);
@@ -494,7 +501,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const r = begin();
     const intent = ownIntent(ledger, clientId, orderId);
     if (!intent || intent.account !== session.account) throw new NotSentError('IBKR order is not one this engine sent');
-    const row = statusOf(ledger, await allStatuses(r), intent);
+    const row = statusOf(ledger, await allStatuses(r).catch((error: unknown) => { throw unsent(error); }), intent);
     if (!row) throw new NotSentError('IBKR order is not one this engine sent');
     // The cancel names the order that was checked, and the gateway refuses it if another now carries the number.
     await withPreSend(
@@ -808,17 +815,18 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
 
   // What one working buy will still take from the live engine's cash, in whole cents: its limit value and the
   // charges IBKR quotes for it. An order that cannot be priced this way throws, and buys wait for it to end.
-  async function commitmentCents(r: Request, conId: number | undefined, units: number, limit: number | undefined): Promise<number> {
+  async function commitmentCents(r: Request, conId: number | undefined, units: number, limit: number | undefined): Promise<{ cents: number; asOfMs: number }> {
     if (conId === undefined || !(units >= 0) || limit === undefined || !(limit > 0)) throw new Error('A working buy at IBKR names no contract, size or limit price, so the cash it takes is unknown');
-    if (units === 0) return 0;
+    if (units === 0) return { cents: 0, asOfMs: Infinity };
     const contract = await contractOf(r, ibkrKey(conId));
     if (contract.secType !== 'STK') throw new Error('A working buy at IBKR is not a stock order, so the cash it takes is unknown');
-    const { charges } = await dollarCosts({ symbol: loopSymbolOf(contract), instrument: ibkrKey(conId), units, limitRate: limit, stopLossRate: 0, takeProfitRate: 0 });
+    const { charges, asOfMs } = await dollarCosts({ symbol: loopSymbolOf(contract), instrument: ibkrKey(conId), units, limitRate: limit, stopLossRate: 0, takeProfitRate: 0 });
     const magnifier = contract.priceMagnifier && contract.priceMagnifier > 0 ? contract.priceMagnifier : 1;
     const value = units * limit / magnifier;
     if (contract.currency !== 'USD' && contract.currency !== 'GBP') throw new Error(`A working buy at IBKR is priced in ${contract.currency}, which this engine cannot turn into dollars`);
-    const dollars = contract.currency === 'USD' ? value : value * (await sterlingRate(r)).ask;
-    return Math.ceil((dollars + charges.reduce((sum, charge) => sum + charge.amount, 0)) * 100 - 1e-9);
+    const rate = contract.currency === 'GBP' ? await sterlingRate(r) : null;
+    const dollars = value * (rate?.ask ?? 1);
+    return { cents: Math.ceil((dollars + charges.reduce((sum, charge) => sum + charge.amount, 0)) * 100 - 1e-9), asOfMs: Math.min(asOfMs, rate?.asOfMs ?? asOfMs) };
   }
 
   async function reading(): Promise<PaperReading> {
@@ -845,9 +853,19 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     if (real) {
       try {
         heldOrders = [];
+        let quotedMs = money.cashAsOfMs ?? Infinity;
+        const commit = async (conId: number | undefined, units: number, limit: number | undefined) => {
+          const { cents, asOfMs } = await commitmentCents(r, conId, units, limit);
+          quotedMs = Math.min(quotedMs, asOfMs);
+          return cents;
+        };
         for (const item of ownBuys) {
-          const units = statusOf(ledger, statuses, item)?.remaining ?? item.units;
-          heldOrders.push({ orderId: item.orderId, cents: await commitmentCents(r, item.contractId, units, item.limitCents! / 100 / item.units) });
+          const row = statusOf(ledger, statuses, item);
+          // The cash reserved rests on what this engine saved, so a row reporting another size or limit is not explained.
+          if (row && (row.filled + row.remaining !== item.units || row.lmtPrice === undefined || Math.round(row.lmtPrice * item.units * 100) !== item.limitCents)) {
+            throw new Error('A working buy of this engine reports another size or limit at IBKR, so the cash it takes is unknown');
+          }
+          heldOrders.push({ orderId: item.orderId, cents: await commit(item.contractId, row?.remaining ?? item.units, item.limitCents! / 100 / item.units) });
         }
         held = heldOrders.reduce((sum, item) => sum + item.cents, 0);
         const ownRows = new Set(ownBuys.map(item => statusOf(ledger, statuses, item)?.permId).filter(id => id !== undefined && id > 0));
@@ -855,8 +873,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
           !ownRows.has(row.permId) && !ownBuys.some(item => item.clientId === row.clientId && item.orderId === row.orderId));
         for (const row of others) {
           if (row.action !== 'BUY') throw new Error('A working order at IBKR names no side, so the cash it takes is unknown');
-          held += await commitmentCents(r, row.conId, row.remaining, row.lmtPrice);
+          held += await commit(row.conId, row.remaining, row.lmtPrice);
         }
+        if (Number.isFinite(quotedMs)) money.cashAsOfMs = quotedMs;
       } catch (error) { unreadable(error); }
     }
     const remaining = lots.filter(lot => lot.remaining > 0);

@@ -47,6 +47,8 @@ export type IbOrderStatusName = 'PendingSubmit' | 'PendingCancel' | 'PreSubmitte
 // What the caller corroborated about the lot it sized a sale to: each order's full identity and fill count, and the
 // validated executions (full rows, trusted ones Gateway no longer lists included) behind the units.
 export interface IbPlaceExpectation {
+  // What the account must still report of the stock when the sale is dispatched: one holding of at least units.
+  holding?: { account: string; conId: number; units: number };
   lot: {
     orders: readonly { clientId: number; orderId: number; permId: number; filled: number; conId: number; account: string; action: IbSide }[];
     executions: readonly RecordedExecution[];

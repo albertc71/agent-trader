@@ -14,7 +14,7 @@ Options: `--script <json>` sets the stand-in's answers (without it, a made-up ac
 - Its own data folder (`data-ibkr-real`), dashboard port (3003), engine lock on the folder and a computer-wide lock, so one live IBKR engine runs per computer.
 - Its stores are stamped `ibkr-real-recorded`, so the paper, Demo and eToro Real engines refuse them, and it refuses theirs.
 - It takes only a live account id (`U` and digits); a paper id (`DU…`) is refused.
-- A folder stays with the account and the mode (ISA or not) it was first started for, so an approval given for one cannot be spent by another.
+- A folder stays with the account, the mode (ISA or not) and the API client id it was first started for, so an approval given for one cannot be spent by another and every order can still be found.
 
 ## Held until armed
 
@@ -27,11 +27,11 @@ The caps are the `real` block of `config/risk-ibkr-real.json`, the engine's own 
 ## What it buys and sells
 
 - **Only dollar stocks.** A fill in another currency is not valued, so its loss could not be measured. A London stock is shown as not tradable.
-- **Never on borrowed money.** A buy is written only when its value plus the spread, IBKR's what-if commission and, in an ISA, the 0.03% conversion are within the cash held. Every buy still working in the account, its own or one placed by hand, is taken out of that cash first with its charges; one that cannot be priced, such as a market order, holds buys until it ends.
+- **Never on borrowed money.** A buy is written only when its value plus the spread, IBKR's what-if commission and, in an ISA, the 0.03% conversion are within the cash held. Every buy still working in the account, its own or one placed by hand, is taken out of that cash first with its charges; one that cannot be priced, such as a market order, holds buys until it ends, as does one of the engine's own that IBKR reports at another price or size.
 - **Costs within limits.** Spread is held to 0.5% and total cost to 1%, judged by the guard and again on the costs read just before the write. A missing or unreadable commission or quote refuses the buy, as does a commission in a currency other than dollars.
-- **Fresh quotes only.** The stock quote and the pound rate must each name a source time within the last 60 seconds, still so at the moment of the write.
+- **Fresh quotes only.** Every quote a buy rests on (the stock's, the pound rate, each held stock's and each working buy's) must name a source time within the last 60 seconds, still so at the moment of the write. Without one for a held stock the book is not valued, and the US$250 open cap is checked again at those quotes just before the write.
 - **Exits do not wait for cash.** When cash or the pound rate cannot be read, buys are refused and holdings are still valued and closed.
-- **Only its own lots.** It values and closes what it bought. Other holdings in the account are left out of its caps and are never sold. When IBKR reports fewer shares of a stock than the engine's lots, or reports the stock twice, it buys nothing, does not value the lot and sells nothing. The holding is checked before the stop and target are cancelled and again before the sale.
+- **Only its own lots.** It values and closes what it bought. Other holdings in the account are left out of its caps and are never sold. When IBKR reports fewer shares of a stock than the engine's lots, or reports the stock twice, it buys nothing, does not value the lot and sells nothing. The holding is checked before the stop and target are cancelled, again before the sale and as the sale is dispatched.
 - **No buys of its own yet.** It gives no model any IBKR value, and no signed strategy or approved session plan is wired to it, so its loop proposes no buy.
 
 ### ISA

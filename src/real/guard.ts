@@ -27,6 +27,9 @@ const STAMP_DUTY_KIND = 'sdrt';
 export interface GuardVenue {
   name: string;
   answered(intent: Intent): boolean;
+  // When set, a held stock is valued only at a quote whose source time is this recent; without one the book
+  // is not valued, which holds buys and no exit.
+  markMaxAgeMs?: number;
 }
 
 // Turns eToro's quoted charges for a buy costing costCents into whole basis points of that cost,

@@ -93,6 +93,10 @@ export function createGatewayStandIn(script: {
       // different row under the same id, or a new one, is a refusal and never a replacement.
       if (expect && 'lot' in expect) {
         const stale = (why: string): never => { calls.push('place-refused'); throw new NotSentError(`The lot changed after the sale was sized: ${why}`); };
+        if (expect.holding) {
+          const rows = (script.positions ?? []).filter(item => item.account === expect.holding!.account && item.conId === expect.holding!.conId);
+          if (rows.length !== 1 || !(rows[0].pos >= expect.holding.units)) stale('the account no longer holds the shares');
+        }
         for (const order of expect.lot.orders) {
           const rows = namedRows(order);
           if (rows.length === 0 || rows.some(row => !isTheOrder(row, order) || row.filled !== order.filled)) stale('an order of the lot reports another identity or fill');

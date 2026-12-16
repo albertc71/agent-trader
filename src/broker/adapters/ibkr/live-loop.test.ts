@@ -1,10 +1,13 @@
-// The live IBKR engine, as AGT-257's approved plan asks for it (part ibkr-live-engine): built like the eToro
-// Real engine, held until armed, with the Real caps, its own positions only, costs judged from IBKR's what-if,
-// and an ISA mode that is cash only. Every check runs the real engine over a stand-in Gateway.
+// The live IBKR engine: built like the eToro Real engine, held until armed, with the Real caps, its own
+// positions only, costs judged from IBKR's what-if, and an ISA mode that is cash only, as VISION.md and
+// docs/ibkr-live-engine.md state them. Every check runs the real engine over a stand-in Gateway.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { storeOwner } from '../../../environment.ts';
 import { createDashboardServer } from '../../../loop/dashboard.ts';
 import { createIbkrLiveLoop, IBKR_LIVE_DEFAULTS } from './live-loop.ts';
@@ -14,6 +17,9 @@ import { createOrderFlowMonitor } from './order-flow.ts';
 import type { Setup, Stand } from './live-test-engine.ts';
 import { ibkrKey } from './venue.ts';
 
+// A buy of F placed by hand at IBKR and still working.
+const byHand = (extra: { lmtPrice?: number }) =>
+  ({ orderId: 900, permId: 999, clientId: 0, conId: FORD.conId, account: ACCOUNT, action: 'BUY' as const, status: 'Submitted' as const, filled: 0, remaining: 4, avgFillPrice: 0, ...extra });
 // Four F at 12, or another stock or size of it, with the stop and target the engine would set.
 const order = (extra: { units?: number } = {}, contract = FORD) =>
   ({ symbol: contract.symbol, instrument: ibkrKey(contract.conId), units: 4, limitRate: 12, stopLossRate: 11.76, takeProfitRate: 12.48, ...extra });
@@ -235,11 +241,19 @@ test('three positions: two held and one buy still unfilled leave no room for a f
     const engine = await stand.start();
     await ownLot(stand, engine, 1, FORD);
     await ownLot(stand, engine, 1, ATT);
-    if (pending) assert.equal((await engine.journal.submitOpen(engine.broker, order({ units: 1 }, GM))).state, 'accepted');
+    if (pending) {
+      stand.clock.nowMs += 60_000;
+      await permitBuy(stand, engine, 'GM');
+      await engine.service.tick();
+      approveAll(engine);
+      await engine.service.tick();
+      assert.equal(stand.standIn.placed.length, 3, 'the third buy is sent and left unfilled');
+    }
     stand.clock.nowMs += 60_000;
     await permitBuy(stand, engine, 'KO');
     await engine.service.tick();
-    assert.deepEqual(engine.service.getState().real!.approvals.map(item => item.symbol), pending ? [] : ['KO']);
+    assert.equal(engine.service.getState().real!.approvals.some(item => item.symbol === 'KO'), !pending);
+    if (pending) assert.ok(engine.service.getState().loopEvents.some(event => event.symbol === 'KO' && /3 positions open, the most is 3/.test(event.summary)));
     await engine.close();
   }
 });
@@ -286,6 +300,8 @@ test('one account and mode a folder: an approval given in it cannot be spent by 
   await assert.rejects(() => stand.start({ account: 'U7654321' }), /belongs to the engine for account U1234567 margin/);
   stand.summary.splice(0, stand.summary.length, ...money('GBP', '1000'));
   await assert.rejects(() => stand.start({ isa: true }), /belongs to the engine for account U1234567 margin/);
+  // Another API client would find none of this one's orders.
+  await assert.rejects(() => stand.start({ clientId: CLIENT + 1 }), /belongs to the engine for account U1234567 margin client 4/);
   assert.equal(stand.standIn.placed.length, 0);
 });
 
@@ -300,27 +316,45 @@ test('folders apart: the paper engine refuses the live folder, and the live engi
 });
 
 test('cash already promised: the charges of a working buy of its own, and a buy placed by hand, come out of the cash', async t => {
-  // Each buy is US$48 and US$0.39 of charges: two need US$96.78.
-  for (const [cash, second] of [['96.50', false], ['96.78', true]] as const) {
-    const own = await setup(t, { cash });
-    const engine = await own.start();
-    await engine.broker.open(order(), 'first');
-    const outcome = await engine.broker.open(order(), 'second').then(() => 'sent', (error: Error) => error.message);
-    assert.match(outcome, second ? /sent/ : /does not borrow/, cash);
-    await engine.close();
+  // Each buy is US$48 and US$0.39 of charges, so two need US$96.78. In an ISA each also pays US$0.0144 to convert,
+  // two need US$96.82, and £77.46 and £77.45 are US$96.82 and US$96.81 at a bid of 1.25.
+  const accounts = [{ isa: false, enough: '96.78', short: '96.50' }, { isa: true, enough: '77.46', short: '77.45' }];
+  for (const { isa, enough, short } of accounts) {
+    for (const [cash, second] of [[short, false], [enough, true]] as const) {
+      const note = `${isa ? 'ISA' : 'margin'} ${cash}`;
+      const own = await setup(t, { isa, cash });
+      const engine = await own.start();
+      await engine.broker.open(order(), 'first');
+      const outcome = await engine.broker.open(order(), 'second').then(() => 'sent', (error: Error) => error.message);
+      assert.match(outcome, second ? /sent/ : /does not borrow/, note);
+      await engine.close();
 
-    const hand = await setup(t, { cash });
-    const beside = await hand.start();
-    hand.standIn.state.statuses.push({ orderId: 900, permId: 999, clientId: 0, conId: FORD.conId, account: ACCOUNT, action: 'BUY', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, lmtPrice: 12 });
-    const placed = await beside.broker.open(order(), 'beside').then(() => 'sent', (error: Error) => error.message);
-    assert.match(placed, second ? /sent/ : /does not borrow/, cash);
-    await beside.close();
+      const hand = await setup(t, { isa, cash });
+      const beside = await hand.start();
+      hand.standIn.state.statuses.push(byHand({ lmtPrice: 12 }));
+      const placed = await beside.broker.open(order(), 'beside').then(() => 'sent', (error: Error) => error.message);
+      assert.match(placed, second ? /sent/ : /does not borrow/, note);
+      await beside.close();
+    }
   }
   const market = await setup(t);
   const engine = await market.start();
-  market.standIn.state.statuses.push({ orderId: 900, permId: 999, clientId: 0, conId: FORD.conId, account: ACCOUNT, action: 'BUY', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0 });
+  market.standIn.state.statuses.push(byHand({}));
   await assert.rejects(() => engine.broker.open(order(), 'unpriced'), /names no contract, size or limit price/);
   assert.equal(market.standIn.placed.length, 0);
+});
+
+test('cash already promised: a working buy of its own that IBKR reports at another price or size holds buys', async t => {
+  for (const changed of [{ lmtPrice: 12.25 }, { remaining: 5 }]) {
+    const stand = await setup(t);
+    const engine = await stand.start();
+    await engine.broker.open(order(), 'first');
+    const [parent] = stand.standIn.placed[0].orders;
+    stand.standIn.state.statuses.push({ orderId: parent.orderId, permId: 7000 + parent.orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT, action: 'BUY', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, lmtPrice: 12, ...changed });
+    await assert.rejects(() => engine.broker.open(order({}, ATT), 'second'), /another size or limit/, JSON.stringify(changed));
+    assert.equal(stand.standIn.placed.length, 1);
+    await engine.close();
+  }
 });
 
 test('refreshed costs: the broker judges the costs it reads itself before it writes', async t => {
@@ -354,6 +388,13 @@ test('fresh quotes: an old or undated stock quote or pound rate buys nothing, an
   const engine = await stand.start();
   stand.quotes[FORD.conId] = { ...live(FORD.conId, 11.99, 12), sourceTimeMs: stand.clock.nowMs - 59_000 };
   await assert.rejects(() => engine.broker.open(order(), 'aged'), /too old to send it/);
+  assert.equal(stand.standIn.placed.length, 0);
+  // The reservation for a buy placed by hand rests on that stock's quote, which ages the same way.
+  delete stand.quotes[FORD.conId];
+  stand.quotes[FORD.conId] = { ...live(FORD.conId, 11.99, 12), sourceTimeMs: stand.clock.nowMs };
+  stand.standIn.state.statuses.push({ ...byHand({ lmtPrice: 12 }), conId: ATT.conId });
+  stand.quotes[ATT.conId] = { ...live(ATT.conId, 11.99, 12), sourceTimeMs: stand.clock.nowMs - 59_000 };
+  await assert.rejects(() => engine.broker.open(order(), 'aged-reservation'), /too old to send it/);
   assert.equal(stand.standIn.placed.length, 0);
 });
 
@@ -428,4 +469,74 @@ test('what a launcher gets: no broker or journal to order through, and a page th
   assert.match(page, /IBKR stand-in: a scripted stand-in\. No order leaves this computer/);
   assert.match(page, /Send this order to the IBKR stand-in once it passes every check again\?/);
   assert.doesNotMatch(page, /this real-money order/);
+});
+
+test('held marks: a held stock with no current quote leaves the book unvalued, and the open cap holds at the write', async t => {
+  const stand = await setup(t);
+  const engine = await stand.start();
+  await ownLot(stand, engine);
+  await engine.service.tick();
+  stand.clock.nowMs += 120_000;
+  stand.quotes[FORD.conId] = { ...live(FORD.conId, 11.99, 12), sourceTimeMs: stand.clock.nowMs - 61_000 };
+  await permitBuy(stand, engine, 'T');
+  await engine.service.tick();
+  assert.deepEqual(engine.service.getState().real!.approvals, []);
+  await assert.rejects(() => engine.broker.open(order({}, ATT), 'old-mark'), /no current price/);
+  // Four shares now worth US$252, over the cap whatever the guard marked them at.
+  stand.quotes[FORD.conId] = { ...live(FORD.conId, 63, 63.01), sourceTimeMs: stand.clock.nowMs };
+  await assert.rejects(() => engine.broker.open(order({}, ATT), 'moved'), /over its US\$250\.00 open cap/);
+  assert.equal(stand.standIn.placed.length, 1);
+});
+
+test('shares sold elsewhere during the wait for the sale: the dispatch refuses it', async t => {
+  const stand = await setup(t);
+  const engine = await stand.start();
+  const lot = await ownLot(stand, engine);
+  await assert.rejects(() => engine.broker.close(lot.positionId, FORD_KEY, 'late', orderId => { if (orderId !== undefined) stand.positions[0].pos = 2; }), /no longer holds the shares/);
+  assert.equal(stand.standIn.placed.length, 1);
+});
+
+test('a later read that fails before the first cancel is a refusal too', async t => {
+  // Each read of executions a close makes before it cancels anything.
+  for (const failing of [1, 2, 3]) {
+    const stand = await setup(t);
+    let reads = Infinity;
+    const { executions } = stand.standIn.gateway;
+    stand.standIn.gateway.executions = () => --reads === 0 ? Promise.reject(new Error('Gateway timed out')) : executions();
+    const engine = await stand.start();
+    const lot = await ownLot(stand, engine);
+    reads = failing;
+    const closed = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
+    assert.equal(closed.state, 'refused', `read ${failing}: ${closed.detail}`);
+    assert.deepEqual(stand.standIn.cancelled, []);
+    await engine.close();
+  }
+});
+
+test('the loaded limits cannot be changed through what a launcher gets', async t => {
+  const stand = await setup(t);
+  const engine = await createIbkrLiveLoop(stand.loopOptions);
+  t.after(() => engine.close());
+  const state = engine.service.getState();
+  for (const limits of [engine.limits, state.real!.limits]) assert.throws(() => { (limits as { approvalsRequired: number }).approvalsRequired = 0; }, TypeError);
+  assert.throws(() => { (state.limits as { maxPositions: number }).maxPositions = 10; }, TypeError);
+  assert.throws(() => { (state.limits.buyRatings as string[]).push('Sell'); }, TypeError);
+});
+
+test('its own limits: with the two files apart, the engine follows config/risk-ibkr-real.json', async t => {
+  // A copy of the program whose IBKR file is tighter than eToro's, run with no --risk-config.
+  const copy = mkdtempSync(join(tmpdir(), 'ibkr-own-limits-'));
+  t.after(() => rmSync(copy, { recursive: true, force: true }));
+  const root = fileURLToPath(new URL('../../../../', import.meta.url));
+  for (const name of ['src', 'config', 'package.json']) cpSync(join(root, name), join(copy, name), { recursive: true });
+  symlinkSync(join(root, 'node_modules'), join(copy, 'node_modules'), 'junction');
+  const file = join(copy, 'config', 'risk-ibkr-real.json');
+  writeFileSync(file, readFileSync(file, 'utf8').replace('"maxOrderCents": 5000', '"maxOrderCents": 2500'));
+  const harness = await import(pathToFileURL(join(copy, 'src/broker/adapters/ibkr/live-test-engine.ts')).href) as typeof import('./live-test-engine.ts');
+  const stand = await harness.setup(t);
+  const engine = await stand.start();
+  await harness.permitBuy(stand, engine);
+  await engine.service.tick();
+  // US$25 buys two shares at US$12; eToro's US$50 would buy four.
+  assert.deepEqual(engine.service.getState().real!.approvals.map(item => item.units), [2]);
 });

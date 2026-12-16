@@ -12,13 +12,13 @@ import { openRealStore } from '../../../real/store.ts';
 import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../../../schedule/config.ts';
 import type { IntentState } from '../../../orders/journal.ts';
 import { BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
-import type { CostQuote, Eligibility, InstrumentKey, OpenOrder } from '../../adapter.ts';
+import type { CostQuote, Eligibility, InstrumentKey, OpenOrder, Portfolio } from '../../adapter.ts';
 import { systemClock } from '../../budget.ts';
 import type { Clock } from '../../budget.ts';
 import type { IbGateway } from './gateway.ts';
 import { isGatewayStandIn, preserveStandIn } from './gateway-stand-in.ts';
 import { createIbkrLoop } from './paper-loop.ts';
-import type { IbkrLoopBroker, IbkrPaperLoopOptions } from './paper-loop.ts';
+import type { IbkrLoopBroker, IbkrLoopEngine, IbkrPaperLoopOptions } from './paper-loop.ts';
 import type { DatedCostQuote } from './paper-broker.ts';
 import { createLiveSession } from './paper-session.ts';
 import { ibkrContractId } from './venue.ts';
@@ -49,7 +49,7 @@ function holdWrites(gateway: IbGateway): IbGateway {
 
 // Fills are valued only in dollars, so a lot bought in another currency would leave the engine's book and
 // its day-loss pause unmeasured: only dollar stocks are bought.
-function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number, judge: (order: OpenOrder, costCents: number, quote: CostQuote) => string | null): IbkrLoopBroker {
+function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number, maxOpenCents: number, judge: (order: OpenOrder, costCents: number, quote: CostQuote) => string | null): IbkrLoopBroker {
   const currencyOf = async (instrument: InstrumentKey): Promise<unknown> => {
     const conId = ibkrContractId(instrument);
     return conId === null ? null : (await broker.instruments([conId]))[0]?.currency ?? null;
@@ -68,6 +68,22 @@ function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number
       ? row : { ...row, canOpen: false, allowOpenPosition: false, allowEntryOrders: false }));
   }
 
+  // What the lots held are worth at quotes read now, in cents, and the source time of the oldest of them. The
+  // guard's figure may rest on a mark that has moved since, and the open cap holds at the write.
+  async function heldNow(positions: Portfolio['positions']): Promise<{ cents: number; asOfMs: number }> {
+    const ids = [...new Set(positions.map(position => ibkrContractId(position.instrument)!))];
+    const rates = ids.length === 0 ? [] : await broker.rates(ids);
+    let cents = 0, asOfMs = Infinity;
+    for (const position of positions) {
+      const rate = rates.find(item => item.instrumentId === ibkrContractId(position.instrument));
+      const at = Date.parse(rate?.date ?? '');
+      if (!rate || position.units === null || !(clock.now() - at >= 0 && clock.now() - at <= quoteMaxAgeMs)) throw new NotSentError('A held stock has no current price, so the open cap cannot be checked');
+      cents += Math.round(position.units * (rate.lastExecution ?? (rate.ask + rate.bid) / 2) * 100);
+      asOfMs = Math.min(asOfMs, at);
+    }
+    return { cents, asOfMs };
+  }
+
   // The last check before a buy is written. The costs read here are judged again, since they may differ from the
   // ones the guard saw, and the same charges with the value come out of the cash held, so it never borrows.
   async function open(order: OpenOrder, requestId: string, beforeWrite?: (orderId?: number) => void) {
@@ -77,10 +93,12 @@ function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number
       const refused = judge(order, Math.ceil(order.units * order.limitRate * 100 - 1e-9), quote);
       if (refused !== null) throw new NotSentError(refused);
       const cost = Math.ceil((order.units * order.limitRate + quote.charges.reduce((sum, charge) => sum + charge.amount, 0)) * 100 - 1e-9);
-      const { cashCents, cashError, shortfall, cashAsOfMs } = await broker.reading();
+      const { cashCents, cashError, shortfall, cashAsOfMs, positions, heldOrders } = await broker.reading();
       if (cashError !== null || shortfall !== null) throw new NotSentError((cashError ?? shortfall)!);
       if (!(cost <= cashCents)) throw new NotSentError('The buy and its charges are more than the cash held; the engine does not borrow');
-      return Math.min(quote.asOfMs, cashAsOfMs ?? quote.asOfMs);
+      const held = await heldNow(positions);
+      if (held.cents + heldOrders.reduce((sum, item) => sum + item.cents, 0) + cost > maxOpenCents) throw new NotSentError(`The buy would bring the book over its US$${(maxOpenCents / 100).toFixed(2)} open cap`);
+      return Math.min(quote.asOfMs, cashAsOfMs ?? quote.asOfMs, held.asOfMs);
     });
     // The quotes must still be fresh at the moment of the write, after every paced read the broker makes.
     const fresh = (orderId?: number) => {
@@ -94,12 +112,7 @@ function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number
     }
   }
 
-  async function close(...args: Parameters<IbkrLoopBroker['close']>) {
-    await beforeWriting(() => broker.reconcileNow());
-    return broker.close(...args);
-  }
-
-  return Object.freeze({ ...broker, eligibility, open, close });
+  return Object.freeze({ ...broker, eligibility, open });
 }
 
 export interface IbkrLiveLoopOptions extends Pick<IbkrPaperLoopOptions, 'dataDir' | 'gateway' | 'account' | 'clientId' | 'clock' | 'stocks' | 'tickIntervalMs' | 'reconcileIntervalMs' |
@@ -113,64 +126,77 @@ export interface IbkrLiveLoopOptions extends Pick<IbkrPaperLoopOptions, 'dataDir
   machineLockPort?: number;
 }
 
-// The whole engine, its raw broker and stores included, which write past the guard, the approvals and the
-// journal. Only createIbkrLiveLoop and the checks' harness take it.
-export async function assembleIbkrLiveLoop(options: IbkrLiveLoopOptions) {
+// The loaded limits are shared with the guard and shown on the dashboard, so nothing may change them.
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+// How the shared loop is set up as the live engine, and the port of its lock. It builds nothing: whoever
+// builds a loop from it holds that lock first.
+export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
   if (!isGatewayStandIn(options.gateway)) throw new NotSentError('No live IBKR connection is wired yet; the live engine runs only over a stand-in Gateway');
   const armed = options.armRealOrders === true;
   const clock = options.clock ?? systemClock;
   const isa = options.isa === true;
   const session = createLiveSession(options.account);
-  const { risk, real } = loadRealRiskConfig(options.riskConfigPath ?? IBKR_LIVE_DEFAULTS.riskConfigPath);
+  const { risk, real } = deepFreeze(loadRealRiskConfig(options.riskConfigPath ?? IBKR_LIVE_DEFAULTS.riskConfigPath));
+  const quoteMaxAgeMs = risk.quoteMaxAgeSeconds * 1000;
   const schedule = options.schedule ?? loadScheduleConfig(DEFAULT_REAL_SCHEDULE_CONFIG_PATH);
   // No model is given to this engine: a live buy may come only from a signed strategy or an approved session
   // plan, and neither is wired to it, so its own loop only plans in code.
   const plannerConfig = { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const };
-  const machine = await acquireMachineLock(options.machineLockPort ?? IBKR_LIVE_DEFAULTS.lockPort, 'A live IBKR engine');
-  try {
-    const loop = createIbkrLoop({
-      dataDir: options.dataDir, gateway: armed ? options.gateway : holdWrites(options.gateway), account: options.account, clientId: options.clientId,
-      baseCurrency: isa ? 'GBP' : 'USD', protection: 'verified', clock: options.clock, riskConfig: risk, plannerConfig, schedule,
-      stocks: options.stocks, tickIntervalMs: options.tickIntervalMs, reconcileIntervalMs: options.reconcileIntervalMs,
-      refreshMetadataIntervalMs: options.refreshMetadataIntervalMs, maxOrderCents: options.maxOrderCents, buyGates: options.buyGates,
-      orderFlow: options.orderFlow, supervisor: options.supervisor, readGbpUsdRate: options.readGbpUsdRate,
-    }, {
-      owner: IBKR_LIVE_DEFAULTS.owner,
-      session,
-      stores: ['real.sqlite'],
-      broker: { venueAccount: 'real', isa, quoteMaxAgeMs: risk.quoteMaxAgeSeconds * 1000 },
-      serve: ({ broker, keep, path }) => {
-        const store = keep(openRealStore(path('real.sqlite')));
-        // An approval is for one account and mode, so the folder stays with the first it was started for.
-        const bound = `${options.account} ${isa ? 'isa' : 'margin'}`;
-        const saved = store.getState('ibkr.account');
-        if (saved === null) store.setState('ibkr.account', bound);
-        else if (saved !== bound) throw new Error(`${options.dataDir} belongs to the engine for account ${saved}; use another data folder`);
-        const judge = (order: OpenOrder, costCents: number, quote: CostQuote): string | null => {
-          // Only dollar stocks reach this, so no stamp duty is owed by law.
-          const verdict = judgeCosts(quote, order.symbol, costCents, real, { uk: 0, us: 0 }, IBKR_GUARD_VENUE.name);
-          store.recordCosts({ at: new Date(clock.now()).toISOString(), symbol: order.symbol, instrument: order.instrument, costCents, spreadBps: verdict.spreadBps, totalBps: verdict.totalBps,
-            verdict: verdict.reason ?? 'within limits', answer: quote });
-          return verdict.reason;
-        };
-        return {
-          broker: dollarsOnly(broker, clock, risk.quoteMaxAgeSeconds * 1000, judge),
-          real: { limits: real, store, ordersArmed: armed, venue: IBKR_GUARD_VENUE },
-        };
-      },
-    });
-    const close = async () => {
-      try { await loop.close(); } finally { machine.release(); }
-    };
-    return Object.freeze({ ...loop, limits: real, ordersArmed: armed, isa, close });
-  } catch (error) {
-    machine.release();
-    throw error;
-  }
+  const loop: IbkrPaperLoopOptions = {
+    dataDir: options.dataDir, gateway: armed ? options.gateway : holdWrites(options.gateway), account: options.account, clientId: options.clientId,
+    baseCurrency: isa ? 'GBP' : 'USD', protection: 'verified', clock: options.clock, riskConfig: risk, plannerConfig, schedule,
+    stocks: options.stocks, tickIntervalMs: options.tickIntervalMs, reconcileIntervalMs: options.reconcileIntervalMs,
+    refreshMetadataIntervalMs: options.refreshMetadataIntervalMs, maxOrderCents: options.maxOrderCents, buyGates: options.buyGates,
+    orderFlow: options.orderFlow, supervisor: options.supervisor, readGbpUsdRate: options.readGbpUsdRate,
+  };
+  const engine: IbkrLoopEngine = {
+    owner: IBKR_LIVE_DEFAULTS.owner,
+    session,
+    stores: ['real.sqlite'],
+    broker: { venueAccount: 'real', isa, quoteMaxAgeMs },
+    serve: ({ broker, keep, path }) => {
+      const store = keep(openRealStore(path('real.sqlite')));
+      // An approval is for one account and mode, and lookups, exits and the order pause know only the orders
+      // of one API client, so the folder stays with the first of each it was started for.
+      const bound = `${options.account} ${isa ? 'isa' : 'margin'} client ${options.clientId}`;
+      const saved = store.getState('ibkr.account');
+      if (saved === null) store.setState('ibkr.account', bound);
+      else if (saved !== bound) throw new Error(`${options.dataDir} belongs to the engine for account ${saved}; use another data folder`);
+      const judge = (order: OpenOrder, costCents: number, quote: CostQuote): string | null => {
+        // Only dollar stocks reach this, so no stamp duty is owed by law.
+        const verdict = judgeCosts(quote, order.symbol, costCents, real, { uk: 0, us: 0 }, IBKR_GUARD_VENUE.name);
+        store.recordCosts({ at: new Date(clock.now()).toISOString(), symbol: order.symbol, instrument: order.instrument, costCents, spreadBps: verdict.spreadBps, totalBps: verdict.totalBps,
+          verdict: verdict.reason ?? 'within limits', answer: quote });
+        return verdict.reason;
+      };
+      return {
+        broker: dollarsOnly(broker, clock, quoteMaxAgeMs, real.maxOpenCents, judge),
+        real: { limits: real, store, ordersArmed: armed, venue: Object.freeze({ ...IBKR_GUARD_VENUE, markMaxAgeMs: quoteMaxAgeMs }) },
+      };
+    },
+  };
+  return { loop, engine, limits: real, ordersArmed: armed, isa, lockPort: options.machineLockPort ?? IBKR_LIVE_DEFAULTS.lockPort };
 }
 
 // What a launcher gets: the trading service, whose every order passes the guard, and no broker to order through.
 export async function createIbkrLiveLoop(options: IbkrLiveLoopOptions) {
-  const { owner, service, limits, ordersArmed, isa, close } = await assembleIbkrLiveLoop(options);
-  return Object.freeze({ owner, service, limits, ordersArmed, isa, close });
+  const { loop, engine, limits, ordersArmed, isa, lockPort } = ibkrLiveEngine(options);
+  const machine = await acquireMachineLock(lockPort, 'A live IBKR engine');
+  try {
+    const { owner, service, close: closeLoop } = createIbkrLoop(loop, engine);
+    const close = async () => {
+      try { await closeLoop(); } finally { machine.release(); }
+    };
+    return Object.freeze({ owner, service, limits, ordersArmed, isa, close });
+  } catch (error) {
+    machine.release();
+    throw error;
+  }
 }

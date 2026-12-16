@@ -1,5 +1,5 @@
 // Formal checks of the rules the live IBKR engine must never break, each against the real engine over a
-// stand-in Gateway. The rules come from AGT-257's approved plan (part ibkr-live-engine) and VISION.md.
+// stand-in Gateway. The rules come from VISION.md and docs/ibkr-live-engine.md.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

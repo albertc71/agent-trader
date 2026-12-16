@@ -11,9 +11,11 @@ import { createPoller } from '../../../market/poller.ts';
 import { londonDate } from '../../../risk/store.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
 import type { IbContract, IbExecution, IbGateway, IbOrderStatus, IbQuote } from './gateway.ts';
-import { assembleIbkrLiveLoop } from './live-loop.ts';
+import { ibkrLiveEngine } from './live-loop.ts';
 import type { IbkrLiveLoopOptions } from './live-loop.ts';
+import { createIbkrLoop } from './paper-loop.ts';
 import { ibkrKey } from './venue.ts';
+import { acquireMachineLock } from '../../../loop/runtime.ts';
 
 export const ACCOUNT = 'U1234567';
 export const CLIENT = 4;
@@ -55,6 +57,22 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+// The whole engine as createIbkrLiveLoop builds it, with the raw broker and stores a check reads and drives.
+async function wholeEngine(options: IbkrLiveLoopOptions) {
+  const parts = ibkrLiveEngine(options);
+  const machine = await acquireMachineLock(parts.lockPort, 'A live IBKR engine');
+  try {
+    const loop = createIbkrLoop(parts.loop, parts.engine);
+    const close = async () => {
+      try { await loop.close(); } finally { machine.release(); }
+    };
+    return Object.freeze({ ...loop, limits: parts.limits, ordersArmed: parts.ordersArmed, close });
+  } catch (error) {
+    machine.release();
+    throw error;
+  }
+}
+
 export async function setup(t: { after(fn: () => unknown): void }, options: Setup = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ibkr-live-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -91,7 +109,7 @@ export async function setup(t: { after(fn: () => unknown): void }, options: Setu
   const open: { close(): Promise<void> }[] = [];
   t.after(async () => { for (const engine of open.splice(0)) await engine.close(); });
   const start = async (extra: Partial<IbkrLiveLoopOptions> = {}) => {
-    const engine = await assembleIbkrLiveLoop({ ...loopOptions, ...extra });
+    const engine = await wholeEngine({ ...loopOptions, ...extra });
     standIn.managedAccounts(ACCOUNT);
     let closed = false;
     const handle = { ...engine, close: async () => { if (!closed) { closed = true; await engine.close(); } } };
