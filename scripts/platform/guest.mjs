@@ -9,21 +9,30 @@ import { setTimeout as delay } from 'node:timers/promises';
 // Replies arrive in request order; QMP also sends events, which carry no reply and are skipped.
 async function open(file, signal) {
   const socket = net.connect(file);
-  await once(socket, 'connect', { signal });
+  try { await once(socket, 'connect', { signal }); }
+  catch (error) { socket.destroy(); throw error; }
   socket.setNoDelay(true);
   let buffer = '';
   const lines = [];
   let wake;
   let failure;
   socket.setEncoding('latin1');
-  socket.on('data', chunk => {
-    buffer += chunk;
+  const take = () => {
     for (let at = buffer.indexOf('\n'); at >= 0; at = buffer.indexOf('\n')) {
-      // The agent writes 0xFF before its reply to a delimited sync, to reset a reader mid-line.
-      const line = buffer.slice(0, at).replace(/^\xff+/, '').trim();
+      const line = buffer.slice(0, at).trim();
       buffer = buffer.slice(at + 1);
       if (line) lines.push(line);
     }
+  };
+  socket.on('data', chunk => {
+    // The agent writes 0xFF, which UTF-8 never contains, before its reply to a delimited sync: whatever
+    // part of a line came before it is left over from an earlier client and is dropped.
+    const [first, ...after] = chunk.split('\xff');
+    buffer += first;
+    take();
+    for (const part of after) { buffer = part; take(); }
+    // The longest reply is one 4 MiB file read in base64; anything longer is not a reply.
+    if (buffer.length > 16 * 1024 * 1024) socket.destroy(new Error('reply too long'));
     wake?.();
   });
   const end = error => { failure ??= error ?? new Error('channel closed'); wake?.(); };
@@ -49,6 +58,13 @@ async function open(file, signal) {
   return { socket, next, write, close: () => socket.destroy() };
 }
 
+// Both sockets take one client at a time: a client that fails its handshake must let go of the socket, or
+// every later attempt waits behind it.
+async function handshake(channel, steps) {
+  try { await steps(); }
+  catch (error) { channel.close(); throw error; }
+}
+
 export async function monitor(file, signal) {
   const channel = await open(file, signal);
   const reply = async ms => {
@@ -57,27 +73,32 @@ export async function monitor(file, signal) {
       if (!('event' in message)) return message;
     }
   };
-  assert('QMP' in await reply(30_000));
   const execute = async (command, args, ms = 30_000) => {
     channel.write(JSON.stringify({ execute: command, ...(args && { arguments: args }) }) + '\n');
     const message = await reply(ms);
     if ('error' in message) throw new Error(`QMP ${command} refused`);
     return message.return;
   };
-  await execute('qmp_capabilities');
+  await handshake(channel, async () => {
+    assert('QMP' in await reply(30_000));
+    await execute('qmp_capabilities');
+  });
   return { execute, close: channel.close };
 }
 
-export async function agent(file, signal) {
+export async function agent(file, signal, ms = 30_000) {
   const channel = await open(file, signal);
   // A previous client may have left a reply unread; only the reply carrying our own number ends the sync.
-  const id = randomInt(1, 2 ** 31);
-  channel.socket.write(Buffer.of(0xff));
-  channel.write(JSON.stringify({ execute: 'guest-sync-delimited', arguments: { id } }) + '\n');
-  for (;;) {
-    const message = await channel.next(30_000);
-    if (message.return === id) break;
-  }
+  await handshake(channel, async () => {
+    const id = randomInt(1, 2 ** 31);
+    channel.socket.write(Buffer.of(0xff));
+    channel.write(JSON.stringify({ execute: 'guest-sync-delimited', arguments: { id } }) + '\n');
+    for (const deadline = Date.now() + ms; ;) {
+      if (Date.now() >= deadline) throw new Error('channel timeout');
+      const message = await channel.next(deadline - Date.now());
+      if (message.return === id) break;
+    }
+  });
   const execute = async (command, args, ms = 60_000) => {
     channel.write(JSON.stringify({ execute: command, ...(args && { arguments: args }) }) + '\n');
     const message = await channel.next(ms);

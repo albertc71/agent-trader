@@ -22,7 +22,7 @@ import { evidence } from './evidence.mjs';
 import { agent, monitor } from './guest.mjs';
 import { digest } from './results.mjs';
 import { snapshot } from './snapshot.mjs';
-import { auditWindows, parseEvents } from './windows-audit.mjs';
+import { auditWindows, readEvents } from './windows-audit.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const home = os.homedir();
@@ -99,14 +99,18 @@ async function stagePayload(work, payload, scope) {
 }
 
 // One round at a time per VM folder, across every project that uses it: flock(1) holds the lock for as
-// long as this process keeps the pipe open, and drops it if the process dies.
+// long as this process keeps the pipe open, and drops it if the process dies. The command it runs prints
+// only once the lock is held; exit status 75 alone means another round holds it.
 async function hold(vm) {
-  const holder = spawn('flock', ['--nonblocking', '--conflict-exit-code', '75', path.join(vm, '.platform.lock'), 'head', '-c', '1'],
-    { stdio: ['pipe', 'ignore', 'ignore'] });
+  const holder = spawn('flock', ['--nonblocking', '--conflict-exit-code', '75', path.join(vm, '.platform.lock'),
+    'sh', '-c', 'echo held && exec head -c 1'], { stdio: ['pipe', 'pipe', 'ignore'] });
   const exited = once(holder, 'exit');
-  const settled = await Promise.race([exited, delay(500, 'held')]);
-  if (settled !== 'held') return null;
-  return () => { holder.stdin.end(); return exited; };
+  const held = new Promise(resolve => holder.stdout.once('data', () => resolve('held')));
+  const settled = await Promise.race([exited, held]).catch(() => null);
+  if (settled === 'held') return () => { holder.stdin.end(); return exited; };
+  if (settled?.[0] === 75) return null;
+  holder.kill();
+  throw Object.assign(new Error('lock'), { reason: 'lock-failed' });
 }
 
 // Only status is read: the programs start leaves running in the background would hold a pipe open.
@@ -169,7 +173,8 @@ $gitDir = 'C:\\Program Files\\Git\\cmd'
 
 // Read the guest from outside, as the agent's own account, before anything of the tested commit is inside.
 function checkGuest(raw, user) {
-  const facts = JSON.parse(raw);
+  let facts;
+  try { facts = JSON.parse(raw); } catch { assert.fail('guest-not-ready'); }
   assert(/^Microsoft Windows 11 (?:Pro|Enterprise|Education|Home)\b/.test(facts.caption), 'not-windows-11');
   assert(Number.isInteger(facts.build) && facts.build >= 22000 && /^64/.test(facts.arch), 'not-windows-11');
   assert(facts.enabled === true && facts.admin === false, 'user-not-standard');
@@ -177,11 +182,16 @@ function checkGuest(raw, user) {
   assert.equal(facts.locked, false, 'session-locked');
   assert(Array.isArray(facts.connected) && Array.isArray(facts.up) && Array.isArray(facts.listening) && facts.listening.every(Number.isInteger), 'missing-guest-tools');
   assert(/^v24\.\d+\.\d+$/.test(facts.node) && /^\d+\.\d+\.\d+$/.test(facts.npm) && facts.git === true, 'missing-guest-tools');
-  assert(typeof facts.home === 'string' && new RegExp(`^C:\\\\Users\\\\${user}$`, 'i').test(facts.home), 'no-interactive-session');
+  assert(typeof facts.home === 'string' && facts.home.toLowerCase() === `c:\\users\\${user.toLowerCase()}`, 'no-interactive-session');
   return facts;
 }
 
 const ps = text => `'${text.replace(/'/g, "''")}'`;
+// A fixed reason is an assertion's own message; Node adds the compared values on the lines after it.
+const reasonOf = error => {
+  const first = error instanceof assert.AssertionError ? error.message.split('\n')[0] : '';
+  return /^[a-z-]+$/.test(first) ? first : null;
+};
 
 async function round(scope, vm, user, summary, signal) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'platform-windows-'));
@@ -211,7 +221,11 @@ async function round(scope, vm, user, summary, signal) {
     started = true;
     launcher(vm, 'start', '--headless');
     summary.stage = 'isolation';
-    qmp = await monitor(path.join(vm.dir, 'run/qmp.sock'), signal);
+    // start returns once QEMU runs in the background; its monitor may take a moment to accept a client.
+    for (const end = Date.now() + 60_000; ;) {
+      try { qmp = await monitor(path.join(vm.dir, 'run/qmp.sock'), signal); break; }
+      catch (error) { if (signal.aborted || Date.now() > end) throw error; await delay(1000); }
+    }
     await devices(qmp, path.join(vm.dir, 'run'));
 
     summary.stage = 'guest';
@@ -226,11 +240,11 @@ async function round(scope, vm, user, summary, signal) {
     }
     // Automatic sign-in finishes after the agent answers; wait for the user's own desktop shell.
     let facts;
-    for (let tries = 0; ; tries++) {
-      const answer = await qga.powershell(guestScript(user), 120_000);
+    for (const end = Date.now() + 5 * 60_000; ;) {
+      const answer = await qga.powershell(guestScript(user), 120_000).catch(() => ({ out: '' }));
       try { facts = checkGuest(answer.out, user); break; }
       catch (error) {
-        if (tries === 40 || !['no-interactive-session', 'session-locked'].includes(error.message)) throw error;
+        if (Date.now() > end || !['guest-not-ready', 'no-interactive-session', 'session-locked'].includes(reasonOf(error))) throw error;
         await delay(5000);
       }
     }
@@ -279,7 +293,8 @@ async function round(scope, vm, user, summary, signal) {
           & auditpol.exe /set /subcategory:$guid /success:enable /failure:enable | Out-Null
           if ($LASTEXITCODE) { throw 'auditpol' }
         }
-        & wevtutil.exe sl Security /ms:1073741824 /rt:false
+        & wevtutil.exe sl Security /ms:1073741824 /rt:false | Out-Null
+        if ($LASTEXITCODE) { throw 'wevtutil' }
         (Get-WinEvent -LogName Security -MaxEvents 1).RecordId`);
       assert.equal(audit.code, 0, 'audit-unavailable');
       const marker = Number(audit.out.trim());
@@ -315,8 +330,11 @@ async function round(scope, vm, user, summary, signal) {
         signal.throwIfAborted();
         await delay(5000);
       }
-      const code = JSON.parse(done).code;
-      const text = (await qga.read(`${base}\\out\\result.json`, 16385) ?? Buffer.alloc(0)).toString('utf8');
+      // Everything in out\ is the test user's to write: a malformed answer is invalid evidence, never a reason
+      // to skip the audit below.
+      let code = null, text = '';
+      try { code = JSON.parse(done).code; } catch {}
+      try { text = (await qga.read(`${base}\\out\\result.json`, 16385) ?? Buffer.alloc(0)).toString('utf8'); } catch {}
       // Give the task's last processes time to exit before the log is read for leftovers.
       for (const end = Date.now() + 120_000; ;) {
         const state = await qga.powershell(`(Get-ScheduledTask -TaskName ${ps(task)}).State`);
@@ -341,10 +359,11 @@ async function round(scope, vm, user, summary, signal) {
           Get-WinEvent -LogName Security -FilterXPath ${ps(query)} -Oldest | ForEach-Object { $writer.WriteLine($_.ToXml()) }
           $writer.WriteLine('</Events>')
         } finally { $writer.Close() }`, 900_000);
-      const xml = exported.code === 0 ? (await qga.read(dump, 1024 * 1024 * 1024))?.toString('utf8') : null;
       let violation;
-      try { violation = xml ? auditWindows(parseEvents(xml), pid, probe.address().port) : 'audit-unavailable'; }
-      catch { violation = 'audit-unavailable'; }
+      try {
+        const xml = exported.code === 0 ? await qga.read(dump, 1024 * 1024 * 1024) : null;
+        violation = xml ? auditWindows(readEvents(xml), pid, probe.address().port) : 'audit-unavailable';
+      } catch { violation = 'audit-unavailable'; }
       if (attempted) return { result: 'failed', stage: 'audit', reason: 'credential-attempt' };
       if (violation && violation !== 'audit-unavailable') return { result: 'failed', stage: 'audit', reason: violation };
       const report = evidence(text, code, scope, undefined, { windows: true, node: facts.node });
@@ -354,7 +373,7 @@ async function round(scope, vm, user, summary, signal) {
   } catch (error) {
     if (signal.aborted) throw error;
     const reason = typeof error?.reason === 'string' ? error.reason
-      : error instanceof assert.AssertionError && /^[a-z-]+$/.test(error.message) ? error.message : `${summary.stage}-failed`;
+      : reasonOf(error) ?? `${summary.stage}-failed`;
     const blocked = ['preflight', 'cache', 'vm', 'isolation', 'guest'].includes(summary.stage);
     return { result: blocked ? 'blocked' : 'failed', reason };
   } finally {
@@ -374,18 +393,26 @@ async function prepare() {
   try {
     const repo = git('rev-parse', '--show-toplevel');
     builderVersion(repo);
+    // A clean npm configuration without tokens: none of the host's npm settings, only the public registry.
+    const empty = path.join(root, 'npmrc');
+    fs.writeFileSync(empty, '');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^npm_|^(?:NODE_AUTH|NPM)_TOKEN$/i.test(name)));
+    Object.assign(env, { npm_config_userconfig: empty, npm_config_globalconfig: empty, npm_config_registry: 'https://registry.npmjs.org/', npm_config_cache: caches.npm });
     // Only the manifests and lockfiles, no install scripts: npm fetches the Windows x64 tarballs into the cache.
     for (const name of ['.', 'desktop']) {
-      const cwd = path.join(root, name);
+      const cwd = path.join(root, 'stage', name);
       fs.mkdirSync(cwd, { recursive: true });
+      // The same source rule as the hosted workflow: every package from the public registry, by integrity.
+      for (const [key, pkg] of Object.entries(lock(path.join(repo, name)).packages)) {
+        if (key && !(pkg.inBundle && !pkg.resolved)) assert(/^https:\/\/registry\.npmjs\.org\//.test(pkg.resolved) && pkg.integrity, 'unapproved package source');
+      }
       for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(repo, name, file), path.join(cwd, file));
-      execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--os=win32', '--cpu=x64'],
-        { cwd, stdio: 'ignore', env: { ...process.env, npm_config_cache: caches.npm } });
+      execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--os=win32', '--cpu=x64'], { cwd, stdio: 'ignore', env });
     }
     for (const file of tarballs(repo)) assert(fs.existsSync(path.join(caches.npm, file)), 'npm cache incomplete');
     // Electron's own package carries the checksums of its release archives.
     const archive = electronArchive(repo);
-    const sums = JSON.parse(fs.readFileSync(path.join(root, 'desktop/node_modules/electron/checksums.json')));
+    const sums = JSON.parse(fs.readFileSync(path.join(root, 'stage/desktop/node_modules/electron/checksums.json')));
     const fetch = async (url, target, hash) => {
       if (fs.existsSync(target) && await sha256(target) === hash) return;
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -394,8 +421,8 @@ async function prepare() {
       fs.renameSync(`${target}.part`, target);
     };
     await fetch(`${electronUrl(archive.version)}/${archive.file}`, path.join(caches.electron, archive.dir, archive.file), sums[archive.file]);
-    const source = fs.readdirSync(path.join(root, 'desktop/node_modules/app-builder-lib/out/toolsets'))
-      .map(file => fs.readFileSync(path.join(root, 'desktop/node_modules/app-builder-lib/out/toolsets', file), 'utf8')).join('\n');
+    const toolsets = path.join(root, 'stage/desktop/node_modules/app-builder-lib/out/toolsets');
+    const source = fs.readdirSync(toolsets).map(file => fs.readFileSync(path.join(toolsets, file), 'utf8')).join('\n');
     for (const [release, file, hash] of builderTools) {
       assert(source.includes(hash), `electron-builder no longer pins ${file}`);
       await fetch(`${builderUrl}/${release}/${file}`, path.join(caches.builder, release, file), hash);
@@ -435,9 +462,9 @@ try {
       }
     }
   }
-} catch {
+} catch (error) {
   if (summary.scope === 'prepare') Object.assign(summary, { result: 'failed', reason: 'prepare-failed' });
-  else summary.reason ??= 'unsupported-host-or-setting';
+  else summary.reason ??= typeof error?.reason === 'string' ? error.reason : 'unsupported-host-or-setting';
 } finally {
   if (controller.signal.aborted) { summary.result = 'failed'; summary.reason = 'interrupted'; }
   if (!['passed', 'prepared'].includes(summary.result)) process.exitCode = 1;

@@ -7,7 +7,7 @@ const forbiddenPorts = new Set([53, 4001, 4002, 7496, 7497]);
 const programs = /^(?:codex|claude|agy|antigravity|grok|secret-tool|keyctl|kwallet-query|pass|git-credential.*|cmdkey|vaultcmd)$/i;
 // npm installs a command line tool on Windows as a .cmd shim that cmd.exe runs, so a forbidden program can
 // appear as a script on the command line rather than as the process's own image.
-const scripts = /(?:^|[\\/"\s])([^\\/"\s]+)\.(?:cmd|bat|ps1)(?=["\s]|$)/gi;
+const scripts = /(?:^|[\\/"'\s&|<>(),;=^])([^\\/"'\s&|<>(),;=^]+)\.(?:cmd|bat|ps1)(?![\w.-])/gi;
 const outbound = '%%14593';
 
 // Process numbers are hexadecimal in process events and decimal in network and credential events.
@@ -40,6 +40,24 @@ export function parseEvents(xml) {
   return events.sort((a, b) => a.record - b.record);
 }
 
+// A long run's export can be longer than the longest string V8 holds, so it is read in pieces that each end
+// with a whole event. Values are escaped in the XML, so the closing tag never appears inside one.
+export function readEvents(buffer, piece = 64 * 1024 * 1024) {
+  const close = Buffer.from('</Event>');
+  const events = [];
+  for (let at = 0; at < buffer.length;) {
+    let end = buffer.length;
+    if (end - at > piece) {
+      const found = buffer.lastIndexOf(close, at + piece - close.length);
+      if (found < at) throw new Error('unreadable event');
+      end = found + close.length;
+    }
+    for (const event of parseEvents(buffer.subarray(at, end).toString('utf8'))) events.push(event);
+    at = end;
+  }
+  return events.sort((a, b) => a.record - b.record);
+}
+
 // root is the process the scheduled task started; probe is the outside listener's port, which the worker's
 // boundary check connects to once and must find refused. Returns null or one fixed reason code: the first
 // violation in log order; otherwise audit-unavailable when the root never started, the probe connection is
@@ -58,6 +76,8 @@ export function auditWindows(events, root, probe) {
       if (child === null || parent === null || tree.has(child)) return unreadable();
       if (child === root && !started) started = true;
       else if (!tree.has(parent)) continue;
+      // Both are always present once command-line auditing is on; without them the checks below see nothing.
+      if (!data.NewProcessName || !data.CommandLine) return unreadable();
       tree.add(child);
       if (programs.test(program(data.NewProcessName))) flag('forbidden-program');
       for (const [, name] of (data.CommandLine ?? '').matchAll(scripts)) if (programs.test(name)) flag('forbidden-program');

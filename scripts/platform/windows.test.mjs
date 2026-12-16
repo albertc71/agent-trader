@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import { evidence } from './evidence.mjs';
-import { journeys, linuxKeyring, packages, windowsDesktop, windowsOnly, windowsRoot } from './results.mjs';
-import { auditWindows, parseEvents } from './windows-audit.mjs';
+import { failedSuite, journeys, linuxKeyring, packages, results, sourceOnly, windowsDesktop, windowsOnly, windowsRequests, windowsRoot } from './results.mjs';
+import { auditWindows, parseEvents, readEvents } from './windows-audit.mjs';
 
 // The guide's package rows: record the setup hash, compare the installed executable with the unpacked build,
 // load the unpacked keyring binding and run the window tests against the installed executable.
@@ -13,12 +13,12 @@ test('Windows guest evidence needs the guest Node, the installer, the installed 
   const complete = {
     stage: 'complete', boundary: 'outside denied, private loopback available', node: guestNode, npm: '11.21.3',
     guards: { passed: 3, skipped: 0, exceptions: [] }, rootInstall: true, desktopInstall: true, rootCheck: true,
-    root: { passed: 989, skipped: 4, exceptions: [...windowsRoot, ...linuxKeyring] }, desktopCheck: true, electron: '45.6.1',
+    root: { passed: 985, skipped: 8, exceptions: [...windowsRoot, ...linuxKeyring] }, desktopCheck: true, electron: '45.6.1',
     dashboard: 'recorded AAPL 0.0487 at 205.02, clean shutdown and lock reuse', paper: 'confirmed stand-in',
-    requests: { passed: 13, skipped: 0, exceptions: [] }, dependencies: { passed: 9, skipped: 0, exceptions: [] },
+    requests: { passed: 9, skipped: 4, exceptions: windowsRequests }, dependencies: { passed: 9, skipped: 0, exceptions: [] },
     source: { passed: 11, skipped: 3, exceptions: [...packages, ...windowsDesktop], journeys }, cleanup: true,
     distribution: true, installer: 'a'.repeat(64), executable: 'b'.repeat(64), native: 'loaded',
-    installed: { passed: 13, skipped: 1, exceptions: windowsDesktop, journeys: [...journeys, ...packages] },
+    installed: { passed: 12, skipped: 2, exceptions: [...sourceOnly, ...windowsDesktop], journeys: [...journeys, ...packages] },
   };
   const read = (fields, scope = 'full', code = 0) => evidence(JSON.stringify(fields), code, scope, undefined, { windows: true, node: guestNode });
   assert.deepEqual(read({ ...complete, platform: 'win32', privateText: 'not public' }), complete);
@@ -41,6 +41,37 @@ test('Windows guest evidence needs the guest Node, the installer, the installed 
   assert.equal(read({ ...complete, root: { passed: 989, skipped: 1, exceptions: [windowsOnly[0]] } }).result, 'failed');
   // The Linux launcher still refuses the Windows skips.
   assert.equal(evidence(JSON.stringify(source), 0, 'source', undefined, { node: guestNode }).result, 'failed');
+  assert.equal(evidence(JSON.stringify({ ...source, root: { passed: 989, skipped: 0, exceptions: [] } }), 0, 'source', undefined, { node: guestNode }).result, 'failed');
+});
+
+// The same skips as the guest's own test runner prints them: only the request tests that need a POSIX user or
+// Linux displays may skip there, and the installed app may skip only the test that needs the source build.
+test('the Windows request and installed suites accept only their own skips', () => {
+  const tap = (passed, skippedNames) => [
+    ...passed.map((name, i) => `ok ${i + 1} - ${name}`),
+    ...skippedNames.map((name, i) => `ok ${passed.length + i + 1} - ${name} # SKIP reason`),
+    `# tests ${passed.length + skippedNames.length}`, `# pass ${passed.length}`, `# skipped ${skippedNames.length}`, '# fail 0', '# cancelled 0', '# todo 0',
+  ].join('\n');
+  const others = ['a request test that runs everywhere'];
+  assert.deepEqual(results(tap(others, windowsRequests), 'requests', true).exceptions, windowsRequests);
+  assert.throws(() => results(tap(others, windowsRequests), 'requests', false), assert.AssertionError);
+  assert.throws(() => results(tap(others, [windowsRoot[0]]), 'requests', true), assert.AssertionError);
+  const installed = [...journeys, ...packages];
+  assert.deepEqual(results(tap(installed, [...sourceOnly, ...windowsDesktop]), 'installed', true).exceptions, [...sourceOnly, ...windowsDesktop]);
+  assert.deepEqual(results(tap(installed, sourceOnly), 'installed', false).exceptions, sourceOnly);
+  assert.throws(() => results(tap([...journeys, packages[1]], [...sourceOnly, packages[0]]), 'installed', true), assert.AssertionError);
+  assert.throws(() => results(tap(journeys, [...sourceOnly, ...windowsDesktop]), 'source', true), assert.AssertionError);
+});
+
+// Node's reporter writes each backslash of a Windows location twice; the failed root test still names its area.
+test('a failed root test in the Windows guest names its area from its Windows location', () => {
+  const tap = `not ok 1 - a journal test
+  ---
+  location: 'C:\\\\Users\\\\tester\\\\platform-run\\\\work\\\\src\\\\orders\\\\journal.test.ts:151:1'
+  name: 'AssertionError'
+  ...`;
+  assert.deepEqual(failedSuite('root', tap, 1), { ids: ['journal'], errors: ['AssertionError'], exit: 1 });
+  assert.deepEqual(failedSuite('root', tap.replace('orders\\\\journal', 'loop\\\\route-settings'), 1).ids, []);
 });
 
 // Values as the guest's security log writes them (see the reading in fixtures/): process numbers in
@@ -153,6 +184,21 @@ test('typed Windows audit examples: a clean run, each violation and a lost exit 
   assert.equal(auditWindows(log(['start', 'spawn', 'probe', 'bindBroker', 'broker', 'exitChild', 'exitRoot']), ROOT, PROBE), 'forbidden-network');
   assert.equal(auditWindows(log(['start', 'spawn', 'probe', 'vault', 'exitChild', 'exitRoot']), ROOT, PROBE), 'credential-attempt');
   assert.equal(auditWindows(log(['start', 'shim', 'probe', 'exitChild', 'exitRoot']), ROOT, PROBE), 'forbidden-program');
+  // A shim named in single quotes, after a command separator, in brackets or as a PowerShell file.
+  const shimmed = line => [entry.start, { id: 4688, data: { ...entry.shim.data, CommandLine: line } }, entry.probe, entry.exitChild, entry.exitRoot]
+    .map((event, record) => ({ ...event, record }));
+  for (const line of [`cmd.exe /c 'claude.cmd'`, 'cmd.exe /c echo&claude.cmd', 'cmd.exe /c (codex.bat)', 'powershell.exe -File C:\\x\\agy.ps1;exit']) {
+    assert.equal(auditWindows(shimmed(line), ROOT, PROBE), 'forbidden-program', line);
+  }
+  assert.equal(auditWindows(shimmed('cmd.exe /c type claude.cmdline'), ROOT, PROBE), null);
+  // Without command-line auditing, or without the image, a process of the run cannot be checked.
+  for (const missing of ['CommandLine', 'NewProcessName']) {
+    for (const at of [0, 1]) {
+      const events = log(['start', 'spawn', 'probe', 'exitChild', 'exitRoot']);
+      events[at] = { ...events[at], data: { ...events[at].data, [missing]: '' } };
+      assert.equal(auditWindows(events, ROOT, PROBE), 'audit-unavailable', `${missing} ${at}`);
+    }
+  }
   assert.equal(auditWindows(log(['start', 'spawn', 'spawn', 'probe', 'exitChild', 'exitRoot']), ROOT, PROBE), 'audit-unavailable');
   // A blocked connection (5157) and a listen (5154) count as a connection and a bind.
   const blocked = { id: 5157, data: { ...entry.broker.data } };
@@ -181,6 +227,9 @@ test('a real guest reading passes the clean run, flags the credential lookup and
   const reading = fs.readFileSync(new URL('./fixtures/windows-security-events.xml', import.meta.url), 'utf8');
   const events = parseEvents(reading);
   assert.equal(events.length, 64);
+  // Read in pieces, as a long run's export is, the reading gives the same entries.
+  for (const piece of [4096, 16384, 1 << 20]) assert.deepEqual(readEvents(Buffer.from(reading), piece), events);
+  assert.throws(() => readEvents(Buffer.from(reading), 64), /unreadable event/);
   const [script, lookup, probe] = [7880, 7368, 50123];
   assert.equal(auditWindows(events, script, probe), null);
   assert.equal(auditWindows(events, lookup, probe), 'credential-attempt');

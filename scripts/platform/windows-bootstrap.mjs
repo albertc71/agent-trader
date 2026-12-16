@@ -51,9 +51,11 @@ Object.assign(env, {
 const child = spawn(process.execPath, ['scripts/platform/worker.mjs'], {
   cwd: path.join(base, 'work'), env, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
 });
-let text = '';
-child.stdout.on('data', data => { if (text.length <= 16384) text += data; });
+// The launcher reads at most 16 KiB and one byte more, so a longer answer reads as too long, never as cut short.
+const chunks = [];
+let size = 0;
+child.stdout.on('data', data => { if (size <= 16384) { chunks.push(data); size += data.length; } });
 child.on('close', code => {
-  fs.writeFileSync(path.join(out, 'result.json'), text.slice(0, 16385));
+  fs.writeFileSync(path.join(out, 'result.json'), Buffer.concat(chunks).subarray(0, 16385));
   finish(code);
 });

@@ -43,12 +43,24 @@ export const linuxKeyring = [
   'Linux keyring: with no Secret Service to reach, storing the Demo keys fails, prints no key and leaves nothing in the kernel keyring',
 ];
 const keyringReason = windows => windows ? 'Linux only' : 'dbus-run-session is not installed';
-// Tests that skip on Windows itself, in the root suite and in each desktop window suite.
+// Tests that skip on Windows itself, in the root suite, the desktop request tests and each desktop window suite.
 export const windowsRoot = [
   'an update whose answer cannot be kept is still saved and answered with the error, and a keep that cannot be kept stays offered',
   'a keep whose write is refused after its file was created leaves no answer, and the offer can be answered again',
+  'a HALT path that is a link to nothing is refused, since the engine reads it as HALT off',
+  'Ctrl+C stops npm start and its engine once, gracefully, and the watchdog with them',
+  "a Ctrl+C reaching the engine while the launcher's stop of it is under way does not force it",
+  'an engine stopped on its own ends npm start with it, and is not started again',
+];
+export const windowsRequests = [
+  'a HALT that cannot be saved is answered at once, while the frozen engine has not answered, saying closing the app first loses it; it is still kept for the engine Restart engine starts in its place',
+  "a saved HALT that cannot be read holds the engine's start, and the panel's polling is answered why until Restart engine starts it, with that HALT on, once it can be read",
+  'a test display answers X clients, makes no socket in the shared /tmp/.X11-unix and is gone once stopped',
+  'two test displays started at the same moment both answer, on different numbers',
 ];
 export const windowsDesktop = ['a saved update whose answer cannot be kept still asks for the restart that applies it'];
+// Needs a scratch copy of the index thread, which only the source build has; the installed app skips it.
+export const sourceOnly = ['HALT pressed in the window while an index batch is held is saved before the batch ends'];
 
 export function results(tap, suite, windows = process.platform === 'win32') {
   const count = key => {
@@ -60,11 +72,12 @@ export function results(tap, suite, windows = process.platform === 'win32') {
   assert(passed > 0 && count('tests') === passed + skipped);
   for (const key of ['fail', 'cancelled', 'todo']) assert.equal(count(key), 0);
   const desktop = suite === 'installed' || suite === 'source';
-  const allowed = suite === 'root' ? windows ? windowsRoot : windowsOnly : [];
+  const allowed = suite === 'root' ? windows ? windowsRoot : windowsOnly : suite === 'requests' && windows ? windowsRequests : [];
   const skips = [...allowed];
   if (suite === 'root') skips.push(...linuxKeyring);
   if (desktop && windows) skips.push(...windowsDesktop);
   if (suite === 'source') skips.push(...packages);
+  if (suite === 'installed') skips.push(...sourceOnly);
   const rows = [...tap.matchAll(/^\s*ok \d+ - (.+?)\s*$/gm)].map(m => m[1]);
   const skippedRows = rows.filter(row => row.includes(' # SKIP')).map(row => {
     const at = row.indexOf(' # SKIP');
@@ -122,10 +135,13 @@ export function failedSuite(stage, tap, exit) {
     ids.add(desktopIds.get(title));
     for (const line of lines) {
       if (line === '  ...' || /^ok \d+ - /.test(line)) break;
-      const location = /^  location: '(\/work\/src\/[a-z/-]+)\.test\.ts:\d+:\d+'$/.exec(line);
+      // The checkout is /work in the Linux sandbox and a work folder in the Windows guest, where the reporter
+      // writes each backslash of the path twice.
+      const file = /^  location: '(.+)\.test\.ts:\d+:\d+'$/.exec(line)?.[1].replace(/\\\\/g, '/');
+      const location = file && /(?:^|\/)work(\/src\/[a-z/-]+)$/.exec(file);
       if (location) {
         for (const [prefix, id] of rootIds) {
-          if (location[1] === prefix || location[1].startsWith(`${prefix}-`)) ids.add(id);
+          if (`/work${location[1]}` === prefix || `/work${location[1]}`.startsWith(`${prefix}-`)) ids.add(id);
         }
       }
       const startup = /^  code: '(electron-[a-z-]+)'$/.exec(line);
