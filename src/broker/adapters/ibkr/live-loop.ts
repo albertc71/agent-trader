@@ -196,7 +196,7 @@ export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
       return {
         signedStrategies,
         broker: dollarsOnly(broker, clock, quoteMaxAgeMs, real.maxOpenCents, judge, marks => { atWrite = marks; }),
-        real: { limits: real, store, ordersArmed: armed, venue: Object.freeze({ ...IBKR_GUARD_VENUE, markMaxAgeMs: quoteMaxAgeMs, heldAtWrite: () => atWrite }) },
+        real: { limits: real, store, ordersArmed: armed, liveBuySource: 'approved-plan', venue: Object.freeze({ ...IBKR_GUARD_VENUE, markMaxAgeMs: quoteMaxAgeMs, heldAtWrite: () => atWrite }) },
       };
     },
   };

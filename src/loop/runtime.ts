@@ -43,6 +43,7 @@ import type { Finnhub } from '../news/finnhub.ts';
 import { createJsonGetter } from '../news/http.ts';
 import { openJournal } from '../orders/journal.ts';
 import { loadPlannerConfig } from '../planner/config.ts';
+import { draftLiveCodexPlan } from '../planner/live-codex.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import { loadRiskConfig } from '../risk/config.ts';
@@ -307,10 +308,10 @@ export async function createRuntime(options: RuntimeOptions) {
         feedScreens: feedScreens ?? undefined,
         clock: customClock,
         runPlanner: customRunPlanner,
-        runLivePlanner: fixturesPath ? null : undefined,
+        runLivePlanner: environment === 'real' && !fixturesPath ? draftLiveCodexPlan : null,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
-        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders } : null,
+        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders, liveBuySource: 'approved-plan' } : null,
         // A recorded run reads no key, so it reads no registry and no strategy trades in it.
         approvedStrategies: fixturesPath ? undefined : () => readLiveStrategies(
           { registry: registryPath ?? join('registry', 'approved.json'), ladder: ladderPath ?? join('registry', 'ladder.json') },

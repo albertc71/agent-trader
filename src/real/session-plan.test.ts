@@ -4,6 +4,9 @@ import { etoroKey } from '../broker/adapters/etoro/venue.ts';
 import { openJournal } from '../orders/journal.ts';
 import { emptyUsage, parseSessionPlan } from '../planner/schema.ts';
 import { openPlannerStore } from '../planner/store.ts';
+import { createRiskEngine } from '../risk/engine.ts';
+import { openRiskStore } from '../risk/store.ts';
+import { AAPL_BUY, inputs } from '../risk/test-inputs.ts';
 import { loadRealRiskConfig, DEFAULT_REAL_CONFIG_PATH } from './config.ts';
 import { createRealGuard } from './guard.ts';
 import { livePlanGate } from './session-plan.ts';
@@ -81,4 +84,47 @@ test('Real buy guard rereads the live plan after the venue answers costs', async
     limitRate: 235.1, stopLossRate: 230, takeProfitRate: 249 }, 4000, undefined, () => gate.permits('us', id, 'AAPL'));
   assert.match(String(verdict), /no matching approved live session plan/);
   assert.equal(gate.review('us')?.review.status, 'closed');
+});
+
+// AGT-257 Part 6: no live plan buy reaches the venue without matching journal attribution and current approval.
+test('The approved plan variant reaches the stand-in only with its matching saved ID', async t => {
+  for (const riskAllowsPlan of [false, true]) for (const phase of ['missing source', 'wrong attribution', 'changed at write', 'unchanged'] as const) {
+    const plans = openPlannerStore(':memory:');
+    const approvals = openRealStore(':memory:');
+    const journal = openJournal(':memory:');
+    const store = openRiskStore(':memory:');
+    try {
+      let at = new Date(preOpen);
+      const now = () => at;
+      plans.savePlan(draft());
+      const gate = livePlanGate(plans, approvals, now);
+      const planId = gate.review('us')!.review.id;
+      assert.equal(gate.approve('us', planId), true);
+      at = new Date(trading);
+      const { risk, real } = loadRealRiskConfig(DEFAULT_REAL_CONFIG_PATH);
+      const engine = createRiskEngine({ config: risk, store, haltFile: 'unused', statHalt: () => { throw Object.assign(new Error('no HALT'), { code: 'ENOENT' }); }, now,
+        real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: { uk: 0, us: 0 } },
+        allowedLiveBuySources: riskAllowsPlan ? ['approved-plan'] : [], sessionOpen: () => true });
+      const source = { kind: 'approved-plan' as const, planId, symbol: 'AAPL', verify: () => gate.permits('us', planId, 'AAPL') };
+      const given = inputs();
+      given.stock.entryMatch = given.stock.invalidated = given.stock.chartScreenedAt = null;
+      const writes: string[] = [];
+      const reply = await engine.placeBuy(journal, { open: async (_order, requestId, authorize) => {
+        if (phase === 'changed at write') plans.savePlan(draft(true));
+        authorize?.();
+        assert.equal(journal.attributionOf(requestId)?.planId, planId);
+        writes.push(requestId);
+        return { orderId: 13_902_598 };
+      } }, { ...AAPL_BUY, notionalCents: 4000 }, { account: given.account, stock: given.stock, plan: given.plan,
+        liveBuySource: phase === 'missing source' ? undefined : source }, undefined, undefined,
+      { attribution: { planId: phase === 'wrong attribution' ? 'f'.repeat(64) : planId } });
+      const label = `${riskAllowsPlan} ${phase}`;
+      assert.equal(writes.length, riskAllowsPlan && phase === 'unchanged' ? 1 : 0, label);
+      if (riskAllowsPlan && phase === 'changed at write') assert.equal(reply.intent?.state, 'refused', label);
+      if (riskAllowsPlan && phase === 'unchanged') assert.equal(reply.intent?.state, 'accepted', label);
+    } finally {
+      store.close(); journal.close(); approvals.close(); plans.close();
+    }
+  }
+  t.diagnostic('Eight composition and attribution paths checked through reservation, journal and stand-in dispatch');
 });

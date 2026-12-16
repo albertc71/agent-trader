@@ -6,6 +6,10 @@ import type { Snapshot } from '../market/snapshot.ts';
 import { ENTRY_CONDITIONS } from '../planner/schema.ts';
 import type { EntryCondition, SessionPlan } from '../planner/schema.ts';
 import { evaluateBuyCandidate, evaluateChartCondition, sizeProposalCents } from './strategy.ts';
+import { approvedPlanBuy } from './approved-plan-buy.ts';
+import { livePlanGate } from '../real/session-plan.ts';
+import { openRealStore } from '../real/store.ts';
+import { openPlannerStore } from '../planner/store.ts';
 
 const riskConfig = loadRiskConfig(DEFAULT_CONFIG_PATH);
 
@@ -106,6 +110,31 @@ const stockInputs: StockInputs = {
   chartScreenedAt: '2026-12-07T14:58:00.000Z',
   news: [],
 };
+
+// AGT-257 Part 6: the approved plan sets the limits, but a fresh code chart must independently qualify the buy.
+test('A live plan candidate keeps its own identity and requires a matching code chart', t => {
+  const plans = openPlannerStore(':memory:');
+  const approvals = openRealStore(':memory:');
+  t.after(() => { plans.close(); approvals.close(); });
+  const plan: SessionPlan = { ...makePlan('breakout_above_prior_high'), mode: 'providers', liveCodexDraft: '4e76dbb1-d480-43c1-9a47-2196fd80f3cc' };
+  plans.savePlan(plan);
+  let at = new Date('2026-12-07T14:25:00.000Z');
+  let current = makeSnapshot();
+  const gate = livePlanGate(plans, approvals, () => at);
+  const id = gate.review('us')!.review.id;
+  assert.equal(gate.approve('us', id), true);
+  at = new Date('2026-12-07T15:00:00.000Z');
+  const input = { gate, stock: { symbol: 'AAPL', market: 'US' as const }, plan, snapshot: current, latestChart: () => current,
+    account, marketInput: stockInputs, risk: riskConfig, maxOrderCents: 4000 };
+  const idea = approvedPlanBuy(input);
+  assert.deepEqual(idea?.proposal, { side: 'buy', symbol: 'AAPL', instrument: 'etoro:1001', notionalCents: 4000, limitRate: 205 });
+  assert.equal(idea?.source.planId, id);
+  assert.equal(idea?.source.verify(), true);
+  current = makeSnapshot({ priorHigh: 'below prior-day high' });
+  assert.equal(idea?.source.verify(), false);
+  assert.equal(approvedPlanBuy({ ...input, snapshot: current }), null);
+  assert.equal(approvedPlanBuy({ ...input, plan: { ...plan, marketView: 'Different draft' } }), null);
+});
 
 test('Spec sizer: conviction times 5% per-stock cap', () => {
   assert.equal(sizeProposalCents({ equityCents: 1_000_000, perStockPct: 5, conviction: 1 }), 50_000);
