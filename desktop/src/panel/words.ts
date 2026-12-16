@@ -111,6 +111,7 @@ export const events: Record<LoopEventKind, string> = {
   proposal: "Proposed buy",
   "kill-switch": terms["Kill switch"],
   "dashboard-refused": "Request refused",
+  registry: "Strategy list",
 }
 
 export const directions: Record<Direction, string> = {
