@@ -7,7 +7,8 @@ import type { Observation, StoredCandle } from './store.ts';
 // Numbers worked out in code from eToro candles, because Jev reads numbers and dates poorly.
 //
 // Daily bars are dated by eToro at midnight UTC of their session, so a daily bar dated today is the
-// session in progress and every earlier bar is complete. eToro's US 5-minute bars run almost round
+// session in progress and every earlier bar given is taken as complete: the market snapshot passes
+// only earlier days read once they had ended (snapshot.ts). eToro's US 5-minute bars run almost round
 // the clock (extended hours), while the open, the gap and volume mean the exchange's regular session,
 // so intraday figures use only 5-minute bars inside each exchange's hours for that day (calendar.ts),
 // in its own time zone: on an early close the session ends at 13:00 New York or 12:30 London and counts

@@ -1,9 +1,9 @@
-import { computeIndicators, VOLUME_DAYS } from './indicators.ts';
+import { computeIndicators, localTime, VOLUME_DAYS } from './indicators.ts';
 import type { Indicators } from './indicators.ts';
 import { ageBucket, ageMinutes, bucketize } from './buckets.ts';
 import type { Buckets, SessionState } from './buckets.ts';
 import { inRegularHours, sessionState } from './sessions.ts';
-import { tradingHours } from './calendar.ts';
+import { REGULAR_SESSION, tradingHours } from './calendar.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { isCodeOnlyMarketStore, observe } from './store.ts';
 import type { MarketStore, SavedSnapshot, StoredCandle } from './store.ts';
@@ -44,9 +44,12 @@ export const UK_NEWS_NOTE = 'no licensed news feed; chart and plan only';
 //    bars a US snapshot reads are 300 sessions.
 // 10: a London daily bar dated a weekend or an LSE holiday is left out the same way, and the calendar
 //    knows the closures since 2022 that no recurring rule gives, such as NYSE's on 9 Jan 2025.
-export const SNAPSHOT_RULES = 10;
+// 11: a day before today whose newest daily read was asked for before its full day ended gives no prior
+//    day, averages or ATR, and neither does any day before it.
+export const SNAPSHOT_RULES = 11;
 // The daily bars a snapshot reads: the sessions of the stock's exchange.
 const DAILY_HISTORY = 300;
+const DAY_MS = 24 * 60 * 60_000;
 
 export interface TaggedItem {
   headline: string;
@@ -101,6 +104,22 @@ function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedS
     sessions = [...page.filter(opened), ...sessions];
   }
   return sessions;
+}
+
+// A daily bar is a finished day only when the request that read its newest version was sent once a whole
+// day from its actual start had passed, as the store and the lab count it. A day before today read only
+// while it was forming, as when the poller stopped at Friday noon and Monday's snapshot is built before
+// the next daily read, holds a partial close and range. It is kept out of the prior day, the averages
+// and the ATR, and so are the days before it, so no older session stands in for it: those values come
+// only from the finished days after it, and with none, as on that Monday, they are unknown until a read
+// finds it finished. A request time that cannot be read counts as forming. Today's bar, the session in
+// progress, is kept whenever it was read.
+function finishedHistory(daily: StoredCandle[], market: WatchedStock['market'], now: Date): StoredCandle[] {
+  const today = localTime(now, REGULAR_SESSION[market].zone).date;
+  const forming = daily.filter(bar => bar.fromDate.slice(0, 10) < today && !(Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS));
+  if (forming.length === 0) return daily;
+  const newest = Math.max(...forming.map(bar => Date.parse(bar.fromDate)));
+  return daily.filter(bar => Date.parse(bar.fromDate) > newest);
 }
 
 const codeOnlySnapshots = new WeakSet<object>();
@@ -163,7 +182,7 @@ export function buildSnapshot(store: MarketStore, stock: WatchedStock, now: Date
   const quote = rate && !barEnd ? observe(rate) : null;
   const observations = store.observations(instrumentId, at, SESSION_QUOTES_MS).filter(seen => !barEnd || Date.parse(seen.at) < barEnd.getTime());
   const session = sessionState(store, stock.market, instrumentId, at);
-  const daily = dailyHistory(store, instrumentId, stock.market, at);
+  const daily = finishedHistory(dailyHistory(store, instrumentId, stock.market, at), stock.market, pricedAt);
   let asked = FIVE_MINUTE_HISTORY;
   let fiveMinute = store.candles(instrumentId, 'FiveMinutes', at, asked);
   let got = fiveMinute.length;
