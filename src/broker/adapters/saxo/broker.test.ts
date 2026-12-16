@@ -505,7 +505,7 @@ test('Spec saxo broker: an unidentifiable position row is not a closed position,
   answers['/port/v1/positions/me'] = { Data: [] };
   assert.equal((await broker.lookupClose(7)).state, 'filled');
   // The close history concludes too, nested or flat.
-  for (const rows of [[null], [{}], [{ ClosedPosition: { Uic: 211 } }]]) {
+  for (const rows of [[null], [{}], [{ ClosedPosition: { Uic: 211 } }], [{ ClosedPosition: { ClosedPositionId: 9, Uic: 211 } }]]) {
     answers['/port/v1/closedpositions/me'] = { Data: rows };
     await assert.rejects(broker.lookupOpen({ orderId: 7, instrument: 'saxo:211' }), /usable identity/);
     await assert.rejects(broker.closedPositions('2026-12-01'), /usable identity/);
@@ -516,7 +516,8 @@ test('Spec saxo broker: an unidentifiable position row is not a closed position,
   }
   // A row is the position it opened as; the id of its closing names no open position.
   for (const [opening, closing, state] of [[9, 31, 'filled-closed'], [8, 9, 'filled']] as const) {
-    answers['/port/v1/closedpositions/me'] = { Data: [{ ClosedPosition: { OpeningPositionId: opening, ClosedPositionId: closing } }] };
+    // The order named on the row does not outweigh the position it opened.
+    answers['/port/v1/closedpositions/me'] = { Data: [{ ClosedPosition: { OpeningPositionId: opening, ClosedPositionId: closing, SourceOrderId: 7 } }] };
     assert.equal((await broker.lookupOpen({ orderId: 7, instrument: 'saxo:211' })).state, state);
   }
   answers['/port/v1/orders/me'] = { Data: [{}] };

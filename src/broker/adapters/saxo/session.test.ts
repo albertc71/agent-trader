@@ -1828,3 +1828,103 @@ test('Account reads: a retry waiting out a 429 never leaves once the refresh tok
     assert.deepEqual(h.alerts.map(alert => alert.reason), change === 'expiry' ? ['refresh-expired'] : [], label);
   }
 });
+
+test('Deadlines: an expiry met as another process signs in never confirms or pauses the newer sign-in', async t => {
+  for (const met of ['account read', 'before publication', 'journal guard', 'during publication'] as const) {
+    let expire = () => {};
+    let guardThrew = false;
+    const h = await harness(t, {
+      saxo: { onRequest: req => { if (met === 'account read' && req.path === '/port/v1/accounts/me') expire(); return null; } },
+      reconcile: async stillCurrent => {
+        if (met === 'before publication' || met === 'journal guard') expire();
+        if (met === 'journal guard') assert.throws(() => { try { stillCurrent(); } finally { guardThrew = true; } });
+        return true;
+      },
+    });
+    await freshSignIn(h);
+    const old = readSaxoSession(h.Entry, 'sim')!;
+    const { exclusive, clearPaused } = h.guard;
+    let replace = false;
+    h.guard.exclusive = fn => {
+      if (replace) {
+        replace = false;
+        const stored = readSaxoSession(h.Entry, 'sim')!;
+        writeSaxoSession(h.Entry, 'sim', {
+          ...old, revision: stored.revision + 1, codeVerifier: 'v'.repeat(43),
+          accessExpiresAt: h.clock.now() + 1_200_000, refreshExpiresAt: h.clock.now() + 2_400_000,
+        });
+      }
+      return exclusive(fn);
+    };
+    expire = () => { h.clock.advance(3_000_000); replace = true; };
+    if (met === 'during publication') h.guard.clearPaused = ids => { clearPaused(ids); expire(); };
+    assert.equal((await h.session.confirm()).ok, false, met);
+    if (met === 'journal guard') assert.equal(guardThrew, true);
+    const stored = readSaxoSession(h.Entry, 'sim')!;
+    assert.equal(stored.codeVerifier, 'v'.repeat(43), met);
+    assert.equal(stored.confirmedAt, null, `the newer sign-in awaits its own checks, ${met}`);
+    assert.equal(stored.pause, null, met);
+    assert.equal(h.session.status(), 'unconfirmed', met);
+  }
+});
+
+test('Akamai: a block met before any session is stored stops another browser already signing in', async t => {
+  let during: (() => Promise<void>) | null = null;
+  let h!: Awaited<ReturnType<typeof harness>>;
+  h = await harness(t, { session: { present: url => { const run = during; during = null; void Promise.resolve(run?.()).then(() => h.present(url)); } } });
+  const peer = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock, present: h.present });
+  during = async () => {
+    h.oauth.replyNext({ status: 403, body: {} });
+    await assert.rejects(peer.signIn());
+    await h.drive();
+  };
+  await assert.rejects(h.session.signIn(), /blocked during this sign-in/);
+  await h.drive();
+  assert.equal(h.oauth.requests.filter(r => r.form.grant_type === 'authorization_code').length, 1);
+  assert.equal(h.session.pauseReason(), 'akamai');
+  assert.equal((await h.signInAndConfirm()).ok, true);
+});
+
+test('Akamai: a browser left open while another sign-in recovers from a block exchanges nothing over it', async t => {
+  let during: (() => Promise<void>) | null = null;
+  let blocked = false;
+  let h!: Awaited<ReturnType<typeof harness>>;
+  h = await harness(t, {
+    saxo: { onRequest: req => (blocked && req.path === '/port/v1/balances/me' ? { status: 403, body: 'Access Denied', headers: { 'content-type': 'text/html', 'x-akamai-request-id': '1' } } : null) },
+    session: { present: url => { const run = during; during = null; void Promise.resolve(run?.()).then(() => h.present(url)); } },
+  });
+  await h.signInAndConfirm();
+  const peer = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock, present: h.present, reconcile: async () => true });
+  let recovered = '';
+  during = async () => {
+    blocked = true;
+    await assert.rejects(peer.guardSend(h.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: await peer.vault.read() }));
+    blocked = false;
+    await peer.signIn();
+    await h.drive();
+    assert.equal((await peer.confirm()).ok, true);
+    recovered = readSaxoSession(h.Entry, 'sim')!.codeVerifier;
+  };
+  await assert.rejects(h.session.signIn(), /signed in again during this sign-in/);
+  await h.drive();
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.codeVerifier, recovered);
+  assert.equal(h.session.status(), 'active');
+});
+
+test('Akamai: a block reported at the headers and again at the end of one answer is stored once', async t => {
+  let blocked = '';
+  const h = await harness(t, { saxo: { onRequest: req => (req.path === blocked ? { status: 403, body: 'Access Denied', headers: { 'content-type': 'text/html', 'x-akamai-request-id': '1' } } : null) } });
+  await h.signInAndConfirm();
+  const credentials = await h.session.vault.read();
+  let before = readSaxoSession(h.Entry, 'sim')!.revision;
+  blocked = '/port/v1/balances/me';
+  await assert.rejects(h.session.guardSend(h.transport)({ method: 'GET', path: blocked, credentials }));
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.revision, before + 1, 'a trading request');
+
+  blocked = '';
+  await freshSignIn(h);
+  before = readSaxoSession(h.Entry, 'sim')!.revision;
+  blocked = '/port/v1/clients/me';
+  assert.equal((await h.session.verifyAccount()).ok, false);
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.revision, before + 1, 'an account read');
+});

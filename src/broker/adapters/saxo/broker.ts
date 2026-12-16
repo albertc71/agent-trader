@@ -80,10 +80,10 @@ function listRows(answer: unknown, id?: 'OrderId' | 'PositionId'): any[] {
   return data;
 }
 
-// History rows come nested under ClosedPosition or flat.
+// History rows come nested under ClosedPosition or flat. The id of the closing names no position.
 function closedPositionId(row: Record<string, any>): number | null {
   const closed = record(row.ClosedPosition) ?? row;
-  return parseSaxoIntId(closed.OpeningPositionId ?? row.PositionId ?? closed.PositionId ?? closed.ClosedPositionId);
+  return parseSaxoIntId(closed.OpeningPositionId ?? row.PositionId ?? closed.PositionId);
 }
 
 // A row that names no position could be the one asked about, so it fails the read.
@@ -766,11 +766,7 @@ export function createSaxoBroker({
     if (closedPosId !== null) {
       const closedRaw = record(await send({ ...saxoRoutes.closedPositionsMe(accountKey), credentials: creds }));
       const closedList = historyRows(closedRaw);
-      if (closedList.some(c => {
-        const cc = record(c.ClosedPosition) ?? c;
-        return closedPositionId(c) === closedPosId ||
-          parseSaxoIntId(cc.SourceOrderId ?? c.SourceOrderId) === activityOrderId;
-      })) {
+      if (closedList.some(c => closedPositionId(c) === closedPosId)) {
         return { state: 'filled-closed', orderId: activityOrderId, positionId: closedPosId, ...(fill ? { fill } : {}) };
       }
       return {
