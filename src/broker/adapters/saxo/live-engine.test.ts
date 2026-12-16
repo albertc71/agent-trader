@@ -13,6 +13,7 @@ import { claimStores, EnvironmentMismatchError, ForeignStoreOwnerError, storeOwn
 import { openJevStore } from '../../../jev/store.ts';
 import { DEFAULT_LLM_CONFIG_PATH, loadLlmConfig, type LlmConfig, type Route } from '../../../llm/config.ts';
 import { createTradingService, type TradingServiceOptions } from '../../../loop/service.ts';
+import { sizeProposalCents } from '../../../loop/strategy.ts';
 import { createRuntime, EngineLockedError, REAL_LOCK_PORT, SAXO_LIVE_LOCK_PORT } from '../../../loop/runtime.ts';
 import { createDashboardServer } from '../../../loop/dashboard.ts';
 import { openLoopStore } from '../../../loop/store.ts';
@@ -422,7 +423,7 @@ test('Spec saxo-live arming & Real caps: holds all order writes unless started a
     judgeCostOptions: () => ({ venue: 'saxo', usdPerCurrency: { USD: 1, GBP: 1.27, GBX: 0.0127 }, minCommissionBps: 8, fxFeeBps: { uk: 0, us: 60 } }),
   });
 
-  // Missing availableCash() fails closed instead of skipping EstimatedCashRequired (F8).
+  // Missing availableCash() fails closed instead of skipping EstimatedCashRequired.
   const reqMissingCash = realStore.request(new Date(LONDON_OPEN), 10 * 60_000, {
     kind: 'buy', symbol: 'VOD.L', instrument: 'saxo:2568', costCents: 2500, units: 30, limitRate: 70, decision: 'every-check',
   })!;
@@ -430,10 +431,16 @@ test('Spec saxo-live arming & Real caps: holds all order writes unless started a
   const cashNullVerdict = await guard.beforeSend({ symbol: 'VOD.L', instrument: 'saxo:2568', units: 30, limitRate: 70, stopLossRate: 67, takeProfitRate: 74 }, 2500, reqMissingCash.approval.id);
   assert.match(String(cashNullVerdict), /available cash could not be read/i);
 
-  // $50 max-order cap rejects a $60 order (F4).
+  // Real maxOrderCents ($50) clamps an oversized proposal from Saxo Live's sizer before any order leaves.
   cashAvailableNow = { cashCents: 100_000, pendingCents: 0, cashCurrency: 'GBP', cashAvailableNative: 1000, gbpUsd: 1.27 };
-  assert.equal(2500 <= realLimits.maxOrderCents, true);
-  assert.equal(6000 > realLimits.maxOrderCents, true);
+  assert.equal(
+    sizeProposalCents({ equityCents: 100_000, perStockPct: 25, conviction: 1, maxOrderCents: realLimits.maxOrderCents }),
+    realLimits.maxOrderCents,
+  );
+  assert.equal(
+    sizeProposalCents({ equityCents: 100_000, perStockPct: 25, conviction: 1, maxOrderCents: realLimits.maxOrderCents }),
+    5000,
+  );
 
   // Present cash + missing approval within first 10 -> refused.
   const unapprovedVerdict = await guard.beforeSend({ symbol: 'VOD.L', instrument: 'saxo:2568', units: 30, limitRate: 70, stopLossRate: 67, takeProfitRate: 74 }, 2500);
@@ -484,7 +491,7 @@ test('Spec saxo-live ISA cash-only mode: allows funded CollateralAvailable, enfo
   const marginBroker = createSaxoBroker({ send: createSaxoTransport({ environment: 'live', liveOrdersArmed: true, standInOrigin: marginOrigin }), vault, environment: 'live', accountMode: 'isa', accountKey: TEST_ACCOUNT, clientKey: TEST_CLIENT });
   await assert.rejects(() => marginBroker.verifyConnection(), /margin/i);
 
-  // 4) Funded UKISA with realistic non-zero CollateralAvailable succeeds (F1); held order with unresolvable currency flags cashValuationMissing (F10).
+  // Funded UKISA with non-zero CollateralAvailable succeeds; held order with unresolvable currency flags cashValuationMissing.
   const balOverride: Record<string, any> = { CashBalance: 5000, CashAvailableForTrading: 20, CollateralAvailable: 5000, InitialMargin: {}, Currency: 'GBP' };
   let injectUnknownHeldOrder = false;
   const cashCapStandIn = createSaxoStandIn({
@@ -615,7 +622,7 @@ test('Spec saxo-live costs, PreTradeDisclaimers & own-book: converts GBP/USD cha
     { venue: 'saxo', usdPerCurrency: { USD: 1, GBP: 1.27, GBX: 0.0127 }, minCommissionBps: 8, fxFeeBps: { uk: saxoCosts.markets.uk.fxSpreadBps ?? 0, us: saxoCosts.markets.us.fxSpreadBps ?? 60 } },
   ).ok, true);
 
-  // PreTradeDisclaimers + own-book during actual reconcile and flatten tick (F4).
+  // PreTradeDisclaimers plus own-book exclusion during reconcile and active dashboard flatten.
   const bars = makeBars(LONDON_OPEN, 70);
   const standIn = createSaxoStandIn({
     accountKey: TEST_ACCOUNT,
@@ -637,14 +644,23 @@ test('Spec saxo-live costs, PreTradeDisclaimers & own-book: converts GBP/USD cha
   assert.ok(standIn.state.requests.some(r => r.method === 'GET' && r.path === '/dm/v2/disclaimers'));
   assert.equal((await h.broker.eligibility(['AAPL']))[0].canOpen, false);
 
-  // Inject foreign position NOT in this engine's journal -> reconcile & flatten tick leave it untouched!
+  // Inject foreign position NOT in this engine's journal -> reconcile & CSRF-authenticated flatten tick leave it untouched!
   standIn.state.positions.push({ PositionId: 999001, PositionBase: { AccountKey: TEST_ACCOUNT, Uic: 2568, AssetType: 'Stock', Amount: 100, OpenPrice: 70, SourceOrderId: 999000 } });
   const dashboard = createDashboardServer(h.service, { environment: 'real', broker: 'saxo' });
   const addr = await dashboard.listen(0);
   t.after(() => dashboard.close());
+  const dashHtml = await fetch(addr.url).then(r => r.text());
+  const csrfToken = dashHtml.match(/const CSRF_TOKEN = "([^"]+)"/)?.[1];
+  assert.ok(csrfToken, 'Dashboard serves CSRF token for flatten requests');
   await h.journal.reconcile({ portfolio: () => h.broker.portfolio(), lookupOpen: expected => h.broker.lookupOpen(expected), lookupClose: orderId => h.broker.lookupClose(orderId), closedPositions: since => h.broker.closedPositions(since) });
-  await fetch(`${addr.url}/api/flatten`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ on: true, reason: 'test-own-book' }) });
+  const flattenRes = await fetch(`${addr.url}/api/flatten`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-csrf-token': csrfToken! },
+    body: JSON.stringify({ on: true, reason: 'test-own-book' }),
+  });
+  assert.equal(flattenRes.status, 200, 'Flatten request with CSRF token succeeds');
   await h.service.tick();
+  assert.equal(h.service.getState().flatten.on, true, 'Flatten is active during the own-book tick');
   assert.equal(h.journal.ownedPositions().length, 0);
   assert.equal(h.service.getState().account.positions.length, 0, 'Foreign position is excluded from own-book state');
   assert.equal(standIn.state.positions.length, 1, 'Foreign position stays untouched on broker');
@@ -665,7 +681,7 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     manager: { role: 'manager', provider: 'openai', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: true, rates: null },
   })), true);
 
-  // Reach the actual evaluateBuyCandidate -> isSaxoLive buy-source gate inside service.tick() (F3, F4, F9)!
+  // Reach evaluateBuyCandidate -> Saxo Live buy-source gate inside service.tick().
   const usOpenMs = Date.parse('2026-12-07T14:45:00.000Z');
   const usBars = makeBars(usOpenMs, 8, 7);
   const standIn = createSaxoStandIn({
@@ -689,7 +705,7 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     h.jevStore.recordChartScreen({ symbol: 'AAPL', result: { entryMatch: 0.92, invalidated: 0.05, model: 'test-model', inputTokens: 10, outputTokens: 20, costMicros: 1 }, at: new Date(usOpenMs - 60_000) });
   };
 
-  // A) Grok planner even with liveCodexPlanApproved = true MUST be refused at the buy-source gate (F3, F9).
+  // A) Grok planner even with liveCodexPlanApproved = true is refused at the buy-source gate without leaking task keys.
   const hGrok = openSaxoLiveHarness({
     standInOrigin: origin, nowMs: () => usOpenMs, armRealOrders: true, plannerMode: 'grok', schedule: { mode: 'every-check' },
     stocks: [{ symbol: 'AAPL', market: 'US' }], liveCodexPlanApproved: () => true,
@@ -699,7 +715,7 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   await hGrok.service.tick();
   const grokBlocked = hGrok.loopStore.events(20).find(e => e.kind === 'blocked');
   assert.ok(grokBlocked, `Expected blocked event, got: ${JSON.stringify(hGrok.loopStore.events(20))}`);
-  assert.ok(!grokBlocked!.summary.includes('AGT-'), 'Refusal message contains no internal task key (F9)');
+  assert.ok(!grokBlocked!.summary.includes('AGT-'), 'Refusal message contains no internal task key');
   assert.equal(hGrok.realStore.pending(new Date(usOpenMs)).length, 0);
 
   // B) Codex planner WITHOUT operator approval MUST be refused at the buy-source gate.
@@ -745,7 +761,7 @@ test('Spec saxo-live CLI & recorded fixtures: rejects live start-engine and bare
   assert.equal(summary.ordersArmed, false);
   assert.equal(summary.sessionStatus, 'active');
 
-  // Recorded fixture path (--broker saxo, F5): exercises Saxo quoteCosts, fxRate, lookupOpen, lookupClose, closedPositions & saxo-live-recorded stamp.
+  // Recorded Saxo Live fixture path exercises quoteCosts, fxRate, lookupOpen, lookupClose, closedPositions, and saxo-live-recorded stamp.
   const fxPath = join(dir, 'fixtures.json');
   writeFileSync(fxPath, JSON.stringify({
     now: new Date(LONDON_OPEN).toISOString(),

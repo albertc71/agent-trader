@@ -348,7 +348,7 @@ test('Formal verification (property, seed 202612163, 500 cases): judgeCosts conv
   assert.ok(okCount > 0 && rejCount > 0);
 });
 
-test('Formal verification (bounded, 42 combinations): zero Saxo fields leak through model fence and non-Codex/Claude/Antigravity routes are refused', async t => {
+test('Formal verification (bounded, 13 checks): zero Saxo fields leak through model fence and non-Codex/Claude/Antigravity routes are refused', async t => {
   const basePlanner: PlannerConfig = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   const baseLlm = loadLlmConfig(DEFAULT_LLM_CONFIG_PATH);
   const makeLlm = (override: Partial<Record<string, Route>>): LlmConfig => {
@@ -415,32 +415,34 @@ test('Formal verification (bounded, 42 combinations): zero Saxo fields leak thro
   const cleanSnap = buildSnapshot(cleanMkt, { symbol: 'VOD.L', market: 'UK' }, new Date(NOW_MS + 60_000));
   assert.equal(isCodeOnlySnapshot(cleanSnap), false);
 
-  let checks = 0;
+  let checkedFields = 0;
   for (const key of sensitiveKeys) {
-    for (const cfg of routeCases) {
-      checks++;
-      const payload = key.startsWith('saxo:') ? { instrument: key } : { nested: { [key]: 'val' } };
-      assert.throws(() => assertNoSaxoDataForModel(payload, 'prompt'), /Saxo/i);
-      assert.equal(hasClaudePlannerRoute(cfg.planner, cfg.llm) !== null, cfg.expectClaudeRefused);
-      assert.equal(isCodexPlanner(cfg.planner, cfg.llm), cfg.expectCodexAllowed);
+    checkedFields++;
+    const payload = key.startsWith('saxo:') ? { instrument: key } : { nested: { [key]: 'val' } };
+    assert.throws(() => assertNoSaxoDataForModel(payload, 'prompt'), /Saxo/i);
+  }
+  let checkedRoutes = 0;
+  for (const cfg of routeCases) {
+    checkedRoutes++;
+    assert.equal(hasClaudePlannerRoute(cfg.planner, cfg.llm) !== null, cfg.expectClaudeRefused);
+    assert.equal(isCodexPlanner(cfg.planner, cfg.llm), cfg.expectCodexAllowed);
+    await assert.rejects(
+      () => runSessionPlan({ market: 'uk', trigger: 'manual', snapshots: [codeOnlySnap], config: cfg.planner, llmConfig: cfg.llm }),
+      /Saxo/i,
+    );
+    if (cfg.expectClaudeRefused) {
       await assert.rejects(
-        () => runSessionPlan({ market: 'uk', trigger: 'manual', snapshots: [codeOnlySnap], config: cfg.planner, llmConfig: cfg.llm }),
-        /Saxo/i,
+        () => runSessionPlan({
+          market: 'uk',
+          trigger: 'manual',
+          snapshots: [cleanSnap],
+          config: cfg.planner,
+          llmConfig: cfg.llm,
+          refuseClaudeRoutes: true,
+        }),
+        /Claude|Antigravity/i,
       );
-      if (cfg.expectClaudeRefused) {
-        await assert.rejects(
-          () => runSessionPlan({
-            market: 'uk',
-            trigger: 'manual',
-            snapshots: [cleanSnap],
-            config: cfg.planner,
-            llmConfig: cfg.llm,
-            refuseClaudeRoutes: true,
-          }),
-          /Claude|Antigravity/i,
-        );
-      }
     }
   }
-  assert.equal(checks, 42);
+  assert.equal(checkedFields + checkedRoutes, 13);
 });
