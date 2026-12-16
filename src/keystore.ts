@@ -21,6 +21,55 @@ export interface EntryLike {
 }
 export type EntryConstructor = new (service: string, account: string) => EntryLike;
 
+// The key store module (@napi-rs/keyring) loads when a command or an engine first asks for the key
+// store, never when a recorded run starts: a recorded run reads no key, and on a Windows PC without the
+// Microsoft Visual C++ runtime the module cannot load at all. It is imported, not required, so a test's
+// module hooks can stand in for it. When it cannot load, every entry fails with the reason on its first
+// read or write, as an unreachable keyring's do, and nothing else stops.
+export async function loadKeyStore(): Promise<EntryConstructor> {
+  let Native: typeof import('@napi-rs/keyring').Entry;
+  try {
+    ({ Entry: Native } = await import('@napi-rs/keyring'));
+  } catch (error) {
+    const reason = keyStoreLoadFailure(error);
+    return class {
+      getPassword(): string | null { throw reason; }
+      setPassword(): void { throw reason; }
+    };
+  }
+  // On Linux, @napi-rs/keyring falls back to the kernel keyring when no Secret Service answers on the
+  // session bus. That keyring lives in memory only, so a key stored there would be gone after the next
+  // restart while its store command still said it was stored, and a later read could find that copy
+  // instead of the keyring's. Entries are pinned to the Secret Service, so a missing or unreachable
+  // keyring fails instead. Windows and macOS ignore the option and keep using Credential Manager and the
+  // Keychain.
+  return class Entry extends Native {
+    constructor(service: string, account: string) {
+      super(service, account, { linux: { store: 'secret-service' } });
+    }
+  };
+}
+
+// Windows' text for a library that LoadLibrary cannot find (ERROR_MOD_NOT_FOUND), which libuv asks for in
+// English. Said of the module's own .node file, which exists, it means a library that file imports is
+// missing: the module's Windows build imports VCRUNTIME140.dll, which only the Microsoft Visual C++
+// Redistributable installs, as neither Node nor Electron ships it. napi-rs keeps only the message of each
+// failed load in the chain of causes it throws, not their error codes.
+const LIBRARY_MISSING = 'The specified module could not be found.';
+export const VC_REDIST_PAGE = 'https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist';
+
+export function keyStoreLoadFailure(error: unknown, platform: NodeJS.Platform = process.platform): unknown {
+  let cause = error;
+  for (let depth = 0; platform === 'win32' && cause instanceof Error && depth < 16; depth++, cause = cause.cause) {
+    if (cause.message.startsWith(LIBRARY_MISSING) && cause.message.includes('.node')) {
+      return new Error('agent-trader reaches Credential Manager through a module that needs the Microsoft Visual C++ '
+        + `Redistributable, and this computer does not have it (VCRUNTIME140.dll was not found). Install it from ${VC_REDIST_PAGE}, `
+        + 'then try again.', { cause: error });
+    }
+  }
+  return error;
+}
+
 export function usable(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '' && value === value.trim();
 }

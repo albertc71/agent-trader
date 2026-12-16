@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import type { BrokerAdapter } from '../broker/adapter.ts';
 import { instrumentKey, parseInstrumentKey } from '../broker/adapter.ts';
 import { ETORO_CAPABILITIES, ETORO_VENUE } from '../broker/adapters/etoro/venue.ts';
@@ -627,8 +628,14 @@ test('Spec safety: incomplete UK valuation never marks bogus zero equity, and bl
 });
 
 // Intent: npm start runs the trader on recorded answers, without keys, and serves its dashboard on 127.0.0.1 (README).
+// It also starts where the key store module cannot load, as on a Windows PC without the Microsoft Visual C++
+// runtime, which could not start agent-trader at all (defect found on a clean Windows 11 install).
 test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.0.0.1 dashboard', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-cli-'));
+  // Every process the start makes inherits this hook, which refuses the key store module and notes the attempt.
+  const attempt = join(dir, 'key-store-attempt');
+  const refuse = join(dir, 'refuse-key-store.mjs');
+  writeFileSync(refuse, `import { writeFileSync } from 'node:fs';\nimport { registerHooks } from 'node:module';\nregisterHooks({ resolve(specifier, context, next) { if (specifier !== '@napi-rs/keyring') return next(specifier, context); writeFileSync(${JSON.stringify(attempt)}, 'loaded'); throw new Error('Cannot find native binding'); } });\n`);
   const fxPath = join(dir, 'fixtures.json');
   const dataDir = join(dir, 'data');
   const nowIso = '2026-12-07T14:15:00.000Z';
@@ -676,7 +683,7 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
     },
   }));
 
-  const child = spawn(process.execPath, ['scripts/start.ts', '--port', '0', '--data', dataDir, '--fixtures', fxPath, '--max-order-cents', '1000'], {
+  const child = spawn(process.execPath, ['--import', pathToFileURL(refuse).href, 'scripts/start.ts', '--port', '0', '--data', dataDir, '--fixtures', fxPath, '--max-order-cents', '1000'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   // Taken at the spawn, so the cleanup below also sees an exit that came first, such as an engine whose keyring
@@ -714,6 +721,7 @@ test('Spec cli: npm start entrypoint runs with recorded fixtures and serves 127.
     const state = await res.json() as any;
     assert.equal(state.status.running, true);
     assert.equal(state.account.equityCents, 1_000_000);
+    assert.equal(existsSync(attempt), false, 'a recorded run loaded the key store module');
   } catch (error) {
     failure = { error };
   } finally {

@@ -27,7 +27,9 @@ const hooks = registerHooks({
   },
 });
 const { createRuntime } = await import('../loop/runtime.ts');
-hooks.deregister();
+// The engine imports the key store module as it starts, not with runtime.ts, so the stand-in stays in
+// place for every start below and no start reaches this computer's own key store.
+after(() => hooks.deregister());
 
 test('approved licensed feed: a valid-looking key without recorded storage rights starts no persistent feed', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'feed-storage-runtime-'));

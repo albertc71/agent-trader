@@ -12,6 +12,8 @@ The clips below come from the desktop app running on recorded eToro answers, not
 
 Requirements: Node 22.18 or newer, on Windows or Linux. The desktop app runs on Windows; on Linux, run the engine with `npm start`, which keeps its keys in the desktop's keyring (see Keys and commands below).
 
+On Windows, storing or reading keys also needs the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist), which many PCs already have. Without it, `npm start` on recorded answers and the desktop app still start; a key command stops with a message naming what to install.
+
 ```
 git clone https://github.com/albertc71/agent-trader.git
 cd agent-trader
@@ -92,6 +94,8 @@ npm run desktop           # the desktop app
 ## Keys and commands
 
 Each key command writes its entries to the key store and prints entry names only, never a key. On Windows the store is Credential Manager; on Linux it is the desktop session's Secret Service keyring (such as GNOME Keyring or KWallet) under the service `agent-trader`. The keyring must be running and unlocked when a key is stored and while the engine runs. Without one, a store command fails and the engine sends nothing.
+
+On Windows the module that reaches Credential Manager needs the Microsoft Visual C++ Redistributable. On a PC without it, a key command stores nothing and exits with a message naming the redistributable and Microsoft's download page, and an engine that needs keys shows that message and sends nothing.
 
 - `npm run keys:store` writes the Demo eToro keys from `ETORO_APPLICATION_KEY`, `ETORO_DEMO_READ_KEY`, `ETORO_DEMO_WRITE_PUBLIC_KEY` and `ETORO_DEMO_WRITE_PRIVATE_KEY`. It writes nothing when a value is missing.
 - `npm run keys:store -- --env real` writes the Real eToro pairs from `ETORO_REAL_READ_PUBLIC_KEY`, `ETORO_REAL_READ_PRIVATE_KEY`, `ETORO_REAL_WRITE_PUBLIC_KEY` and `ETORO_REAL_WRITE_PRIVATE_KEY`. It refuses a Real value equal to a stored Demo value, and a Real engine refuses to start on such keys.

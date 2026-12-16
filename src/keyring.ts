@@ -1,13 +1,5 @@
-// The key store entry every command and the engine use. On Linux, @napi-rs/keyring falls back to the
-// kernel keyring when no Secret Service answers on the session bus. That keyring lives in memory only,
-// so a key stored there would be gone after the next restart while its store command still said it
-// was stored, and a later read could find that copy instead of the keyring's. Entries are pinned to
-// the Secret Service, so a missing or unreachable keyring fails instead. Windows and macOS ignore the
-// option and keep using Credential Manager and the Keychain.
-import { Entry as PlatformEntry } from '@napi-rs/keyring';
+// The key store entry every key command uses, loaded as the command starts. The engine loads its own only
+// when its run reads keys (src/loop/runtime.ts); see loadKeyStore for both.
+import { loadKeyStore } from './keystore.ts';
 
-export class Entry extends PlatformEntry {
-  constructor(service: string, account: string) {
-    super(service, account, { linux: { store: 'secret-service' } });
-  }
-}
+export const Entry = await loadKeyStore();
