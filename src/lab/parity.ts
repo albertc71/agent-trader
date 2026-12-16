@@ -4,7 +4,7 @@
 // live fills ran from the backtest's next-open and stop or target prices, and a trade only one side
 // took says the live path and the lab disagree about the rules.
 
-import type { FillRow } from '../orders/journal.ts';
+import { type FillRow, UNITS_ROUNDOFF } from '../orders/journal.ts';
 import type { Security } from './data.ts';
 import { backtest } from './backtest.ts';
 import type { CostLegs, Trade } from './backtest.ts';
@@ -44,16 +44,33 @@ export interface ParityReport {
   rows: ParityRow[];
 }
 
-// The strategy's live round trips: each buy attributed to it (`attributedTo`, id and trial digest), with the close fill of its position
-// when the journal has one. A position the venue closed by its own stop or target gets its close row
-// once the venue's history lists it, and has none until then.
+// A venue can report the rest of a partial sale later, or not at all. Only a full set of fills
+// prices the round trip; the last execution supplies its day and reason, not its price alone.
+function completedExit(buy: FillRow, sales: FillRow[] | undefined) {
+  if (!sales) return null;
+  // Sum in execution order even when the journal is newest first. Break ties as the journal does.
+  sales.sort((a, b) => Date.parse(a.executedAt) - Date.parse(b.executedAt)
+    || (a.intentId ?? `venue:${a.positionId}`).localeCompare(b.intentId ?? `venue:${b.positionId}`));
+  const units = sales.reduce((sum, sale) => sum + sale.units, 0);
+  if (Math.abs(buy.units - units) > UNITS_ROUNDOFF) return null;
+  const last = sales.at(-1)!;
+  const price = sales.length === 1 ? last.price : sales.reduce((sum, sale) => sum + sale.units * sale.price, 0) / units;
+  return { date: last.executedAt.slice(0, 10), price, reason: last.exitReason };
+}
+
 export function liveTrades(fills: readonly FillRow[], attributedTo: string): LiveTrade[] {
-  const closes = new Map(fills.filter(fill => fill.kind === 'close').map(fill => [fill.positionId, fill]));
+  const closes = new Map<number, FillRow[]>();
+  for (const fill of fills) {
+    if (fill.kind !== 'close') continue;
+    const sales = closes.get(fill.positionId);
+    if (sales) sales.push(fill);
+    else closes.set(fill.positionId, [fill]);
+  }
   return fills.filter(fill => fill.kind === 'open' && fill.strategyId === attributedTo && fill.symbol !== null)
     .map(fill => {
-      const close = closes.get(fill.positionId) ?? null;
+      const exit = completedExit(fill, closes.get(fill.positionId));
       return { symbol: fill.symbol!, positionId: fill.positionId, entryDate: fill.executedAt.slice(0, 10), entryPrice: fill.price,
-        exitDate: close ? close.executedAt.slice(0, 10) : null, exitPrice: close ? close.price : null, exitReason: close?.exitReason ?? null };
+        exitDate: exit?.date ?? null, exitPrice: exit?.price ?? null, exitReason: exit?.reason ?? null };
     })
     .sort((a, b) => a.entryDate.localeCompare(b.entryDate) || a.symbol.localeCompare(b.symbol));
 }

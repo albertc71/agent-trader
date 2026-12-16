@@ -54,12 +54,13 @@ export interface Intent {
 
 export type Lookups = Pick<BrokerAdapter, 'lookupOpen' | 'lookupClose' | 'portfolio' | 'closedPositions'> & Pick<Partial<BrokerAdapter>, 'lookupOpenByRequestId'>;
 
+// Units within this of each other differ only by floating-point roundoff in sums of eToro's fractional
+// units; any larger gap, however small, is real units left unvalued.
+export const UNITS_ROUNDOFF = 1e-9;
+
 // The states of a close the app sent, with an order number, that a lookup can still settle: such a
 // close may still bring its own fill. An unknown close without an order number and a terminal-partial
 // close are never looked up again (stuckReason), so they are not among them.
-// Units within this of each other differ only by floating-point roundoff in sums of eToro's fractional
-// units; any larger gap, however small, is real units left unvalued.
-const UNITS_ROUNDOFF = 1e-9;
 const CLOSE_SETTLES_BY_LOOKUP = UNRESOLVED.filter(state => state !== 'saved' && state !== 'terminal-partial');
 
 // eToro's closed-trade history reaches back less than a year.
