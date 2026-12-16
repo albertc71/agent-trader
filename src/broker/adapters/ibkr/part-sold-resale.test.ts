@@ -2,7 +2,8 @@
 // rest, sized from the units left, once the journal's terminal-partial close is resolved, including on a halt or a
 // flatten. The bounded checks own which sale endings free the lot (sale-release-formal.test.ts) and when IBKR's
 // position lets the rest be sold (part-sold-resale-formal.test.ts); these follow it through the order journal and the
-// risk engine of the trading loop.
+// risk engine of the trading loop. The live engine shares the sale code and reads the holding with its own check, so
+// one example follows it there too.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,6 +15,7 @@ import { loadPlannerConfig } from '../../../planner/config.ts';
 import { loadRiskConfig } from '../../../risk/config.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
 import type { IbExecution, IbOrderStatus } from './gateway.ts';
+import { ACCOUNT as LIVE_ACCOUNT, CLIENT, FORD, FORD_KEY, ownLot, setup } from './live-test-engine.ts';
 import { createIbkrPaperLoop } from './paper-loop.ts';
 import { ibkrKey } from './venue.ts';
 
@@ -128,4 +130,34 @@ test('a part-sold lot\'s rest is not sold while IBKR shows the account holds few
   const rest = await t.loop.service.riskEngine.placeClose(t.loop.journal, t.loop.broker, POSITION, MARKET, 'flatten');
   assert.equal(rest.intent?.state, 'accepted');
   assert.deepEqual(t.sales(), [[t.firstSale, 4], [rest.intent!.orderId!, 3]]);
+});
+
+test('on the live engine, a part-sold lot\'s rest is sold once its close is resolved, and not while IBKR holds fewer shares than it', async t => {
+  const stand = await setup(t);
+  const engine = await stand.start();
+  const lot = await ownLot(stand, engine);
+  const first = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
+  assert.equal(first.state, 'accepted', first.detail ?? '');
+  const [sale] = stand.standIn.placed.at(-1)!.orders;
+  // IBKR fills 1 of the 4 shares and cancels the rest.
+  stand.standIn.state.statuses.push({ orderId: sale.orderId, permId: 7000 + sale.orderId, clientId: CLIENT, conId: FORD.conId, account: LIVE_ACCOUNT, action: 'SELL',
+    status: 'Cancelled', filled: 1, remaining: 3, avgFillPrice: 12 });
+  stand.standIn.state.executions.push({ execId: `0001.${sale.orderId}.01`, orderId: sale.orderId, permId: 7000 + sale.orderId, clientId: CLIENT, conId: FORD.conId,
+    account: LIVE_ACCOUNT, side: 'SLD', shares: 1, price: 12, at: new Date(stand.clock.nowMs).toISOString(), commission: 0.35, commissionCurrency: 'USD' });
+  stand.positions[0].pos = 3;
+  await engine.journal.reconcile(engine.broker);
+  assert.equal(engine.journal.get(first.id)!.state, 'terminal-partial');
+  await assert.rejects(() => engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY), /An unresolved intent already covers position/);
+  engine.journal.operatorResolve(first.id, 'tester', 'IBKR shows 1 of 4 sold and the rest cancelled; the engine sells the rest');
+  const sales = () => stand.standIn.placed.filter(item => item.orders[0].orderType === 'MKT').map(item => item.orders[0].totalQuantity);
+  // A person sold the rest by hand.
+  stand.positions[0].pos = 0;
+  const refused = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
+  assert.equal(refused.state, 'refused');
+  assert.match(refused.detail!, /IBKR holds 0 shares of contract 9599491, fewer than the 3 this engine bought; nothing is sold/);
+  assert.deepEqual(sales(), [4]);
+  stand.positions[0].pos = 3;
+  const rest = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
+  assert.equal(rest.state, 'accepted', rest.detail ?? '');
+  assert.deepEqual(sales(), [4, 3]);
 });
