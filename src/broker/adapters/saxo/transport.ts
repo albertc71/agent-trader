@@ -36,21 +36,51 @@ export interface SaxoSendInput {
   credentials: SaxoCredentials;
   requestId?: string;
   beforeWrite?: () => void;
+  // Called as soon as the response headers show a denial, before its body arrives.
+  onDenial?: (denial: SaxoDenial) => void;
 }
 
 export type SaxoSend = (input: SaxoSendInput) => Promise<unknown>;
 
+// Why Saxo or the edge in front of it refused a request, beyond the bare status: each one means
+// the session cannot go on trading until a person signs in again or fixes the app's rights.
+export type SaxoDenial = 'unauthorized' | 'session-reset' | 'read-only' | 'akamai';
+
+// A 403 from the Akamai edge is an HTML or plain-text page, not Saxo's JSON ErrorInfo. Akamai marks its
+// answers with a header; a JSON answer is Saxo's own permission error even when it came through the
+// edge, so only a non-JSON 403 counts. text is null when the body never arrived whole: the status and
+// headers alone still carry a 401 and an Akamai page.
+export function classifyDenial(status: number, text: string | null, headers: IncomingHttpHeaders): SaxoDenial | null {
+  const type = headerFirst(headers['content-type']) ?? '';
+  const jsonType = /json/i.test(type);
+  const edgeHeader = headers['x-akamai-request-id'] !== undefined || headers['akamai-grn'] !== undefined || /akamai/i.test(headerFirst(headers.server) ?? '');
+  if (text !== null) {
+    if (status === 403 && /not\s*enabled\s*for\s*trading|NotEnabledForTrading/i.test(text)) return 'read-only';
+    if ((status === 401 || status === 403) && /session[\s_-]*reset|SessionReset/i.test(text)) return 'session-reset';
+  }
+  if (status === 403) {
+    const trimmed = text?.trimStart() ?? null;
+    const json = jsonType || (trimmed !== null && (trimmed.startsWith('{') || trimmed.startsWith('[')));
+    if (!json && (edgeHeader || (text !== null && /access denied|reference\s*#|akamai/i.test(text)))) return 'akamai';
+  }
+  if (status === 401) return 'unauthorized';
+  return null;
+}
+
 export class SaxoStatusError extends BrokerStatusError {
   readonly disclaimerContext: string | null;
   readonly disclaimerTokens: readonly string[];
+  readonly denial: SaxoDenial | null;
   constructor(
     status: number,
     retryAfter: number | null,
     code: unknown = null,
     disclaimerContext: string | null = null,
     disclaimerTokens: readonly string[] = [],
+    denial: SaxoDenial | null = null,
   ) {
     super(status, retryAfter, 'Saxo', code);
+    this.denial = denial;
     this.disclaimerContext = disclaimerContext;
     this.disclaimerTokens = Object.freeze([...disclaimerTokens]);
   }
@@ -251,10 +281,16 @@ export function createSaxoTransport({
     return null;
   }
 
-  function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, group: SaxoServiceGroup, orderWrite: boolean): Promise<unknown> {
+  function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, group: SaxoServiceGroup, orderWrite: boolean, onDenial?: (denial: SaxoDenial) => void): Promise<unknown> {
     return new Promise((resolve, reject) => {
       let settled = false;
+      let headerDenial: SaxoDenial | null = null;
+      let headerStatus = 0;
       let req: ReturnType<RequestFn> | undefined;
+      // A response that ends badly after its headers is still a refusal when the headers say so.
+      const incomplete = (reason: string) => headerDenial
+        ? new SaxoStatusError(headerStatus, null, null, null, [], headerDenial)
+        : unconfirmed(reason);
       const finish = (error: Error | null, value?: unknown) => {
         if (settled) return;
         settled = true;
@@ -266,10 +302,16 @@ export function createSaxoTransport({
           resolve(value);
         }
       };
-      const timer = setTimeout(() => finish(unconfirmed('no answer within the deadline')), deadlineMs);
+      const timer = setTimeout(() => finish(incomplete('no answer within the deadline')), deadlineMs);
       try {
         req = requester(url, { method, headers }, res => {
           const status = res.statusCode;
+          if (Number.isInteger(status) && (status === 401 || status === 403)) {
+            headerStatus = status!;
+            headerDenial = classifyDenial(status!, null, res.headers);
+            // Told at once, so other requests stop without waiting for this body.
+            if (headerDenial) onDenial?.(headerDenial);
+          }
           const rateWait = Number.isInteger(status) ? applyRateLimitHeaders(res.headers, group, orderWrite, status!) : null;
           const chunks: Buffer[] = [];
           let size = 0;
@@ -277,12 +319,12 @@ export function createSaxoTransport({
             size += chunk.length;
             if (size > MAX_BODY_BYTES) {
               res.destroy();
-              finish(unconfirmed('answer larger than 1 MB'));
+              finish(incomplete('answer larger than 1 MB'));
               return;
             }
             chunks.push(chunk);
           });
-          res.on('error', () => finish(unconfirmed('answer interrupted')));
+          res.on('error', () => finish(incomplete('answer interrupted')));
           res.on('end', () => {
             const text = Buffer.concat(chunks).toString('utf8');
             if (!Number.isInteger(status)) {
@@ -291,7 +333,7 @@ export function createSaxoTransport({
             }
             if (status! < 200 || status! >= 300) {
               const parsed = parseErrorPayload(text);
-              finish(new SaxoStatusError(status!, status === 429 ? rateWait : null, parsed.code, parsed.disclaimerContext, parsed.disclaimerTokens));
+              finish(new SaxoStatusError(status!, status === 429 ? rateWait : null, parsed.code, parsed.disclaimerContext, parsed.disclaimerTokens, classifyDenial(status!, text, res.headers)));
               return;
             }
             if (text.trim() === '') {
@@ -305,7 +347,7 @@ export function createSaxoTransport({
             }
           });
         });
-        req.on('error', () => finish(unconfirmed('connection failed')));
+        req.on('error', () => finish(incomplete('connection failed')));
         req.end(payload);
       } catch {
         finish(unconfirmed('request could not start'));
@@ -313,7 +355,7 @@ export function createSaxoTransport({
     });
   }
 
-  return async function send({ method, path, query, body, credentials, requestId = randomUUID(), beforeWrite }: SaxoSendInput): Promise<unknown> {
+  return async function send({ method, path, query, body, credentials, requestId = randomUUID(), beforeWrite, onDenial }: SaxoSendInput): Promise<unknown> {
     const match = matchRoute({ method, path, query }, environment);
     if (!match) throw new NotSentError(`Saxo route not allowed: ${method} ${path}`);
     if (match.orderWrite) {
@@ -345,7 +387,7 @@ export function createSaxoTransport({
       noteRequestStart(at);
       onRequestStart?.({ method, path: url.pathname, attempt: attempt + 1, at });
       try {
-        return await once(url, method, headers, payload, match.group, match.orderWrite);
+        return await once(url, method, headers, payload, match.group, match.orderWrite, onDenial);
       } catch (error) {
         if (method === 'GET' && attempt === 0 && error instanceof BrokerStatusError && error.status === 429) {
           continue;

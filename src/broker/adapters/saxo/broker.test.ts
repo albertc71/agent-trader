@@ -120,7 +120,6 @@ test('Spec saxo broker: safe close guards DELETE with beforeWrite, leaves foreig
     now: () => simTime,
     sleep: async (ms: number) => { simTime += ms; },
   };
-  let blockPostCancelSell = false;
   const standIn = createSaxoStandIn({ now: () => simTime });
   const origin = await standIn.start();
   t.after(() => standIn.close());
@@ -159,9 +158,7 @@ test('Spec saxo broker: safe close guards DELETE with beforeWrite, leaves foreig
   );
   assert.equal(standIn.state.openOrders.length, 3);
 
-  const closed = await broker.close(state.positionId, 'saxo:211', reqId(11), () => {
-    if (blockPostCancelSell) throw new NotSentError('HALT during Sell');
-  });
+  const closed = await broker.close(state.positionId, 'saxo:211', reqId(11), () => undefined);
   assert.ok(Number.isSafeInteger(closed.orderId));
 
   const deleteReq = standIn.state.requests.find(r => r.method === 'DELETE');
@@ -190,8 +187,30 @@ test('Spec saxo broker: safe close guards DELETE with beforeWrite, leaves foreig
     }),
     error => error instanceof BrokerUnconfirmedError && /protection cancelled/i.test(error.message),
   );
-  blockPostCancelSell = false;
-  void blockPostCancelSell;
+});
+
+// Intent: once close() has cancelled a position's protection, a refused Sell leaves it unprotected and must say so.
+test('Spec saxo broker: a Sell Saxo refuses after the protection cancel is reported as unprotected, not as a plain refusal', async t => {
+  let simTime = Date.parse('2026-12-15T10:00:00.000Z');
+  const clock = { now: () => simTime, sleep: async (ms: number) => { simTime += ms; } };
+  const standIn = createSaxoStandIn({
+    now: () => simTime,
+    onRequest: req => (req.method === 'POST' && req.path === '/trade/v2/orders' && (req.body as any).BuySell === 'Sell'
+      ? { status: 400, body: { ErrorInfo: { ErrorCode: 'OrderRejected', Message: 'rejected' } } } : null),
+  });
+  const origin = await standIn.start();
+  t.after(() => standIn.close());
+  const broker = createSaxoBroker({ send: createSaxoTransport({ standInOrigin: origin, environment: 'sim', clock }), vault, environment: 'sim', now: () => simTime });
+  const opened = await broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 2, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(14));
+  const state = await broker.lookupOpen({ orderId: opened.orderId, instrument: 'saxo:211' });
+  assert.equal(state.state, 'filled');
+  if (state.state !== 'filled') return;
+
+  await assert.rejects(
+    broker.close(state.positionId, 'saxo:211', reqId(15)),
+    error => error instanceof BrokerUnconfirmedError && !(error instanceof NotSentError) && /protection cancelled .* and Sell refused/i.test(error.message),
+  );
+  assert.deepEqual(standIn.state.openOrders, []);
 });
 
 test('Spec saxo broker: PreTradeDisclaimers (DisclaimerContext/DisclaimerTokens) blocks order, fetches GET /dm/v2/disclaimers, never auto-accepts, and blocks unattended buys', async t => {
@@ -394,4 +413,113 @@ test('Spec saxo broker: pre-write failures throw NotSentError, while 409/408/5xx
     badBroker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(41)),
     BrokerUnconfirmedError,
   );
+});
+
+// Intent: Saxo session guard - a refusal of the second stop-edit PATCH after the first was accepted
+// leaves the edit half done, so the journal must be told the outcome is unconfirmed, not "not sent".
+for (const refusal of ['not-sent', 'status'] as const) test(`Spec saxo broker: a ${refusal} refusal of the second stop-edit PATCH after an accepted first is unconfirmed`, async t => {
+  const standIn = createSaxoStandIn();
+  const origin = await standIn.start();
+  t.after(() => standIn.close());
+  const transport = createSaxoTransport({ standInOrigin: origin, environment: 'sim' });
+  let patches = 0;
+  const broker = createSaxoBroker({
+    send: input => {
+      if (input.method === 'PATCH' && ++patches === 2) throw (refusal === 'status' ? new BrokerStatusError(401, null, 'Saxo') : new NotSentError('session paused'));
+      return transport(input);
+    },
+    vault,
+    environment: 'sim',
+  });
+  const opened = await broker.open({ symbol: 'AAPL', instrument: 'saxo:211', units: 1, limitRate: 40, stopLossRate: 38, takeProfitRate: 42 }, reqId(40));
+  const lookup = await broker.lookupOpen({ orderId: opened.orderId, instrument: 'saxo:211' });
+  assert.equal(lookup.state, 'filled');
+  if (lookup.state !== 'filled') return;
+  await assert.rejects(broker.editStops(lookup.positionId, { stopLossRate: 39, takeProfitRate: 43 }, reqId(41)), BrokerUnconfirmedError);
+  assert.equal(patches, 2);
+  assert.equal(standIn.state.requests.filter(r => r.method === 'PATCH').length, 1);
+});
+
+// Intent: Saxo session pause on a delayed LIVE quote must also fire when polling rates, not only on a buy.
+test('Spec saxo broker: a delayed LIVE quote seen by rates reports once per quote and SIM stays silent', async t => {
+  const standIn = createSaxoStandIn({ quotes: { 211: { ask: 40, bid: 39.95, lastTraded: 40, delayedByMinutes: 15 } } });
+  const origin = await standIn.start();
+  t.after(() => standIn.close());
+  const seen: { env: string; uic: number; minutes: number | null }[] = [];
+  for (const environment of ['sim', 'live'] as const) {
+    const broker = createSaxoBroker({
+      send: createSaxoTransport({ standInOrigin: origin, environment }),
+      vault,
+      environment,
+      onDelayedQuote: (uic, minutes) => seen.push({ env: environment, uic, minutes }),
+    });
+    await broker.rates([211]);
+  }
+  assert.deepEqual(seen, [{ env: 'live', uic: 211, minutes: 15 }]);
+});
+
+// Intent: a delayed LIVE quote reports even when its bid or ask is unusable.
+test('Spec saxo broker: a delayed LIVE quote with a zero bid still reports the delay', async t => {
+  const standIn = createSaxoStandIn({ quotes: { 211: { ask: 40, bid: 0, lastTraded: 40, delayedByMinutes: 15 } } });
+  const origin = await standIn.start();
+  t.after(() => standIn.close());
+  const seen: number[] = [];
+  const broker = createSaxoBroker({ send: createSaxoTransport({ standInOrigin: origin, environment: 'live' }), vault, environment: 'live', onDelayedQuote: uic => seen.push(uic) });
+  assert.deepEqual(await broker.rates([211]), []);
+  assert.deepEqual(seen, [211]);
+});
+
+// Intent: a delay stated on the item reaches the pause even without a Quote, and a list answer without Data is not empty.
+test('Spec saxo broker: rates reports a delayed LIVE item that has no quote, and a malformed list is a failed lookup', async t => {
+  const standIn = createSaxoStandIn();
+  const origin = await standIn.start();
+  t.after(() => standIn.close());
+  const transport = createSaxoTransport({ standInOrigin: origin, environment: 'live' });
+  const seen: number[] = [];
+  const broker = createSaxoBroker({
+    send: input => input.path.includes('infoprices') ? Promise.resolve({ Data: [{ Uic: 211, DelayedByMinutes: 15 }] })
+      : input.path.includes('positions') ? Promise.resolve({}) : transport(input),
+    vault, environment: 'live', onDelayedQuote: uic => seen.push(uic),
+  });
+  assert.deepEqual(await broker.rates([211]), []);
+  assert.deepEqual(seen, [211]);
+  await assert.rejects(broker.portfolio(), /Incomplete Saxo list/);
+});
+
+// Intent: absence from a list concludes a close, so a row that cannot be identified is a failed lookup; and
+// an edit that never sent a PATCH is refused, not left unknown.
+test('Spec saxo broker: an unidentifiable position row is not a closed position, and a malformed orders answer before any edit sends nothing', async t => {
+  const standIn = createSaxoStandIn();
+  const origin = await standIn.start();
+  t.after(() => standIn.close());
+  const transport = createSaxoTransport({ standInOrigin: origin, environment: 'sim' });
+  const answers: Record<string, unknown> = {
+    '/port/v1/orders/me': { Data: [] },
+    '/cs/v1/audit/orderactivities': { Data: [{ OrderId: 7, Status: 'FinalFill', PositionId: 9, FilledAmount: 1, ExecutionPrice: 10 }] },
+  };
+  const broker = createSaxoBroker({ send: input => input.path in answers ? Promise.resolve(answers[input.path]) : transport(input), vault, environment: 'sim' });
+  for (const rows of [[null], [{}]]) {
+    answers['/port/v1/positions/me'] = { Data: rows };
+    await assert.rejects(broker.lookupClose(7), /usable PositionId/);
+  }
+  answers['/port/v1/positions/me'] = { Data: [] };
+  assert.equal((await broker.lookupClose(7)).state, 'filled');
+  // The close history concludes too, nested or flat.
+  for (const rows of [[null], [{}], [{ ClosedPosition: { Uic: 211 } }], [{ ClosedPosition: { ClosedPositionId: 9, Uic: 211 } }]]) {
+    answers['/port/v1/closedpositions/me'] = { Data: rows };
+    await assert.rejects(broker.lookupOpen({ orderId: 7, instrument: 'saxo:211' }), /usable identity/);
+    await assert.rejects(broker.closedPositions('2026-12-01'), /usable identity/);
+  }
+  for (const rows of [[{ ClosedPosition: { OpeningPositionId: 9 } }], [{ PositionId: 9 }]]) {
+    answers['/port/v1/closedpositions/me'] = { Data: rows };
+    assert.equal((await broker.lookupOpen({ orderId: 7, instrument: 'saxo:211' })).state, 'filled-closed');
+  }
+  // A row is the position it opened as; the id of its closing names no open position.
+  for (const [opening, closing, state] of [[9, 31, 'filled-closed'], [8, 9, 'filled']] as const) {
+    // The order named on the row does not outweigh the position it opened.
+    answers['/port/v1/closedpositions/me'] = { Data: [{ ClosedPosition: { OpeningPositionId: opening, ClosedPositionId: closing, SourceOrderId: 7 } }] };
+    assert.equal((await broker.lookupOpen({ orderId: 7, instrument: 'saxo:211' })).state, state);
+  }
+  answers['/port/v1/orders/me'] = { Data: [{}] };
+  await assert.rejects(broker.editStops(9, { stopLossRate: 39 }, reqId(50)), NotSentError);
 });

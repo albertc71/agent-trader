@@ -58,6 +58,8 @@ export interface SaxoBrokerOptions {
   accountKey?: string;
   clientKey?: string;
   now?: () => number;
+  // Called when LIVE returns a delayed quote, which the session treats as a lost market-data entitlement.
+  onDelayedQuote?: (uic: number, delayedByMinutes: number | null) => void;
 }
 
 const PRICE_SCALE = 10;
@@ -67,6 +69,29 @@ const nonNegNumber = (value: unknown): value is number => typeof value === 'numb
 const record = (value: unknown): Record<string, any> | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null;
 const isoTime = (value: unknown): string | null => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(Date.parse(value)).toISOString() : null;
 const unconfirmed = (reason: string) => new BrokerUnconfirmedError(reason, 'Saxo');
+
+// A list answer without its Data array is a failed lookup, never an empty list: an empty list would let
+// reconciliation conclude that a position or order is gone.
+// id: where absence from the list concludes something, a row that cannot be identified fails it too.
+function listRows(answer: unknown, id?: 'OrderId' | 'PositionId'): any[] {
+  const data = answer && typeof answer === 'object' ? (answer as { Data?: unknown }).Data : undefined;
+  if (!Array.isArray(data)) throw new TypeError('Incomplete Saxo list answer');
+  if (id && !data.every(row => parseSaxoIntId((row as Record<string, unknown> | null)?.[id]) !== null)) throw new TypeError(`Saxo list row without a usable ${id}`);
+  return data;
+}
+
+// History rows come nested under ClosedPosition or flat. The id of the closing names no position.
+function closedPositionId(row: Record<string, any>): number | null {
+  const closed = record(row.ClosedPosition) ?? row;
+  return parseSaxoIntId(closed.OpeningPositionId ?? row.PositionId ?? closed.PositionId);
+}
+
+// A row that names no position could be the one asked about, so it fails the read.
+function historyRows(answer: unknown): Record<string, any>[] {
+  const rows = listRows(answer).map(record);
+  if (!rows.every((row): row is Record<string, any> => !!row && closedPositionId(row) !== null)) throw new TypeError('Saxo closed position without a usable identity');
+  return rows;
+}
 
 // Rejects fractional, zero, negative, or non-numeric Saxo order/position ids.
 export function parseSaxoIntId(value: unknown): number | null {
@@ -268,6 +293,7 @@ export function createSaxoBroker({
   accountKey: initialAccountKey,
   clientKey: initialClientKey,
   now = Date.now,
+  onDelayedQuote,
 }: SaxoBrokerOptions) {
   let cachedAccountKey: string | null = initialAccountKey ?? null;
   let cachedClientKey: string | null = initialClientKey ?? null;
@@ -275,7 +301,10 @@ export function createSaxoBroker({
   const blockedByDisclaimer = new Set<number>();
 
   async function writeCredentials(): Promise<SaxoCredentials> {
-    try { return await vault.write(); } catch { throw new NotSentError('Saxo write credentials unavailable'); }
+    try { return await vault.write(); } catch (error) {
+      // A session refusal names its own state (paused, unconfirmed) so the journal shows why.
+      throw error instanceof NotSentError ? error : new NotSentError('Saxo write credentials unavailable');
+    }
   }
 
   // Every failure before the first order write is guaranteed not sent, so the journal records refused rather than stuck unknown.
@@ -366,6 +395,7 @@ export function createSaxoBroker({
     const quote = record(match.Quote);
     const delayed = quote?.DelayedByMinutes ?? match.DelayedByMinutes;
     if (typeof delayed !== 'number' || !Number.isFinite(delayed) || delayed > 0) {
+      onDelayedQuote?.(uic, typeof delayed === 'number' && Number.isFinite(delayed) ? delayed : null);
       throw new NotSentError(`Live buy rejected: Saxo quote for saxo:${uic} is delayed (${String(delayed)} min)`);
     }
   }
@@ -383,7 +413,7 @@ export function createSaxoBroker({
     if (typeof available !== 'number' || !Number.isFinite(available)) throw new TypeError('Incomplete Saxo balances');
     const cashCents = decimalCents(Math.max(0, available));
 
-    const posRows = Array.isArray(record(positionsRaw)?.Data) ? record(positionsRaw)!.Data : [];
+    const posRows = listRows(positionsRaw);
     const positions: Portfolio['positions'] = [];
     const seenPosIds = new Set<number>();
     for (const raw of posRows) {
@@ -409,7 +439,7 @@ export function createSaxoBroker({
       });
     }
 
-    const orderRows = Array.isArray(record(ordersRaw)?.Data) ? record(ordersRaw)!.Data : [];
+    const orderRows = listRows(ordersRaw);
     const heldOrders: HeldOrder[] = [];
     for (const raw of orderRows) {
       const row = record(raw);
@@ -665,7 +695,7 @@ export function createSaxoBroker({
       ...saxoRoutes.ordersMe({ accountKey, ...(query.orderId !== undefined ? { orderId: query.orderId } : {}) }),
       credentials: creds,
     }));
-    const openOrders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const openOrders = listRows(ordersRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r);
     const working = openOrders.find(row =>
       (query.orderId !== undefined && parseSaxoIntId(row.OrderId) === query.orderId) ||
       (query.externalReference !== undefined && row.ExternalReference === query.externalReference)
@@ -687,7 +717,7 @@ export function createSaxoBroker({
       }),
       credentials: creds,
     }));
-    const activities = (Array.isArray(auditRaw?.Data) ? auditRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [])
+    const activities = (listRows(auditRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r))
       .filter(a =>
         (query.orderId !== undefined && parseSaxoIntId(a.OrderId) === query.orderId) ||
         (query.externalReference !== undefined && a.ExternalReference === query.externalReference)
@@ -715,7 +745,7 @@ export function createSaxoBroker({
     }
 
     const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-    const openPositions = Array.isArray(positionsRaw?.Data) ? positionsRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const openPositions = listRows(positionsRaw, 'PositionId').map(record).filter((r): r is Record<string, any> => !!r);
     const matchedOpenPos = openPositions.find(pos => {
       const base = record(pos.PositionBase) ?? pos;
       return parseSaxoIntId(base.SourceOrderId) === activityOrderId ||
@@ -735,12 +765,8 @@ export function createSaxoBroker({
     const closedPosId = activities.map(a => parseSaxoIntId(a.PositionId ?? a.RelatedPositionId)).find((id): id is number => id !== null) ?? null;
     if (closedPosId !== null) {
       const closedRaw = record(await send({ ...saxoRoutes.closedPositionsMe(accountKey), credentials: creds }));
-      const closedList = Array.isArray(closedRaw?.Data) ? closedRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
-      if (closedList.some(c => {
-        const cc = record(c.ClosedPosition) ?? c;
-        return parseSaxoIntId(cc.ClosedPositionId ?? cc.PositionId ?? c.PositionId ?? cc.OpeningPositionId) === closedPosId ||
-          parseSaxoIntId(cc.SourceOrderId ?? c.SourceOrderId) === activityOrderId;
-      })) {
+      const closedList = historyRows(closedRaw);
+      if (closedList.some(c => closedPositionId(c) === closedPosId)) {
         return { state: 'filled-closed', orderId: activityOrderId, positionId: closedPosId, ...(fill ? { fill } : {}) };
       }
       return {
@@ -784,7 +810,7 @@ export function createSaxoBroker({
 
     const readPosition = async () => {
       const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-      const list = Array.isArray(positionsRaw?.Data) ? positionsRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+      const list = listRows(positionsRaw, 'PositionId').map(record).filter((r): r is Record<string, any> => !!r);
       return list.find(p => parseSaxoIntId(p.PositionId) === posId) ?? null;
     };
 
@@ -801,7 +827,7 @@ export function createSaxoBroker({
 
     const readRelatedWorking = async (): Promise<number[]> => {
       const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }));
-      const orders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+      const orders = listRows(ordersRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r);
       const relatedIds: number[] = [];
       for (const ord of orders) {
         const oid = parseSaxoIntId(ord.OrderId);
@@ -851,7 +877,7 @@ export function createSaxoBroker({
         }
         for (const oid of toCancel) {
           const auditRaw = record(await send({ ...saxoRoutes.orderActivities({ accountKey, orderId: oid }), credentials: creds }));
-          const acts = (Array.isArray(auditRaw?.Data) ? auditRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [])
+          const acts = (listRows(auditRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r))
             .filter(a => parseSaxoIntId(a.OrderId) === oid);
           const terminal = acts.some(a => {
             const s = lowerStr(a.Status);
@@ -900,8 +926,8 @@ export function createSaxoBroker({
       if (orderId === null) throw unconfirmed('close accepted without an integer OrderId');
       return { orderId };
     } catch (error) {
-      if (protectionCancelled && error instanceof NotSentError) {
-        throw unconfirmed(`protection cancelled (${toCancel.join(', ')}) and Sell blocked (${error.message})`);
+      if (protectionCancelled && !(error instanceof BrokerUnconfirmedError)) {
+        throw unconfirmed(`protection cancelled (${toCancel.join(', ')}) and Sell refused (${error instanceof Error ? error.message : 'failed'})`);
       }
       throw error;
     }
@@ -913,7 +939,7 @@ export function createSaxoBroker({
     const creds = await vault.read();
     const { accountKey } = await ensureAccount(creds);
     const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey, orderId: id }), credentials: creds }));
-    const openOrders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const openOrders = listRows(ordersRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r);
     const working = openOrders.find(o => parseSaxoIntId(o.OrderId) === id);
     if (working) {
       const filled = nonNegNumber(working.FilledAmount) ? working.FilledAmount as number : 0;
@@ -921,7 +947,7 @@ export function createSaxoBroker({
     }
 
     const auditRaw = record(await send({ ...saxoRoutes.orderActivities({ accountKey, orderId: id }), credentials: creds }));
-    const activities = (Array.isArray(auditRaw?.Data) ? auditRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [])
+    const activities = (listRows(auditRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r))
       .filter(a => parseSaxoIntId(a.OrderId) === id);
     if (activities.length === 0) return { state: 'unknown' };
 
@@ -940,7 +966,7 @@ export function createSaxoBroker({
     const positionId = activities.map(a => parseSaxoIntId(a.PositionId ?? a.RelatedPositionId)).find((pid): pid is number => pid !== null) ?? null;
     if (positionId === null) return { state: 'unknown' };
     const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
-    const openPositions = Array.isArray(positionsRaw?.Data) ? positionsRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const openPositions = listRows(positionsRaw, 'PositionId').map(record).filter((r): r is Record<string, any> => !!r);
     const remains = openPositions.some(p => parseSaxoIntId(p.PositionId) === positionId);
     return {
       state: 'filled',
@@ -955,14 +981,10 @@ export function createSaxoBroker({
     const creds = await vault.read();
     const { accountKey } = await ensureAccount(creds);
     const raw = record(await send({ ...saxoRoutes.closedPositionsMe(accountKey), credentials: creds }));
-    if (!raw || !Array.isArray(raw.Data)) throw new TypeError('Incomplete Saxo closed positions');
-
     const out: ClosedPosition[] = [];
-    for (const item of raw.Data) {
-      const row = record(item);
-      if (!row) continue;
+    for (const row of historyRows(raw)) {
       const closed = record(row.ClosedPosition) ?? row;
-      const positionId = parseSaxoIntId(closed.OpeningPositionId ?? row.PositionId ?? closed.ClosedPositionId);
+      const positionId = closedPositionId(row);
       const uic = parseSaxoIntId(closed.Uic);
       const units = positiveNumber(closed.Amount) ? closed.Amount : null;
       const closeRate = positiveNumber(closed.ClosingPrice ?? closed.ClosePrice) ? (closed.ClosingPrice ?? closed.ClosePrice) as number : null;
@@ -1015,9 +1037,8 @@ export function createSaxoBroker({
 
     const creds = await writeCredentials();
     const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
-    const ordersRaw = await preWriteStep('working orders lookup', async () =>
-      record(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds })));
-    const orders = Array.isArray(ordersRaw?.Data) ? ordersRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+    const orders = await preWriteStep('working orders lookup', async () =>
+      listRows(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }), 'OrderId').map(record).filter((r): r is Record<string, any> => !!r));
     const related = orders.filter(o => parseSaxoIntId(o.RelatedPositionId ?? o.PositionId) === posId);
 
     const buildPatchBody = async (ord: Record<string, any> | undefined, newPrice: number, roundDir: 'up' | 'down', kindLabel: string) => {
@@ -1058,12 +1079,19 @@ export function createSaxoBroker({
     }
 
     for (let i = 0; i < patches.length; i++) {
-      await send({
-        ...saxoRoutes.editOrder(),
-        credentials: creds,
-        requestId: i === 0 ? requestId : randomUUID(),
-        body: patches[i],
-      });
+      try {
+        await send({
+          ...saxoRoutes.editOrder(),
+          credentials: creds,
+          requestId: i === 0 ? requestId : randomUUID(),
+          body: patches[i],
+        });
+      } catch (error) {
+        // Once one PATCH was accepted the edit is half done, so a refusal of the next leg must not read as
+        // "nothing sent": the journal settles it against the working orders instead.
+        if (i > 0 && !(error instanceof BrokerUnconfirmedError)) throw unconfirmed(`stop edit partly applied: ${error instanceof Error ? error.message : 'failed'}`);
+        throw error;
+      }
     }
     return { accepted: true };
   }
@@ -1120,13 +1148,17 @@ export function createSaxoBroker({
       const uic = item ? parseSaxoIntId(item.Uic) : null;
       const quote = item ? record(item.Quote) : null;
       const priceDetails = item ? record(item.PriceInfoDetails) : null;
-      if (!item || uic === null || !quote || !positiveNumber(quote.Ask) || !positiveNumber(quote.Bid)) continue;
+      if (!item || uic === null) continue;
 
-      // Reject delayed quotes on LIVE buys/quotes so delayed prices never enter live decisions.
-      const delayed = quote.DelayedByMinutes ?? item.DelayedByMinutes;
-      if (environment === 'live' && (typeof delayed !== 'number' || !Number.isFinite(delayed) || delayed > 0)) {
+      // Reject delayed quotes on LIVE buys/quotes so delayed prices never enter live decisions. A stated
+      // delay is reported whatever else the item lacks, so it is read before the quote and its prices.
+      const delayed = quote?.DelayedByMinutes ?? item.DelayedByMinutes;
+      const known = typeof delayed === 'number' && Number.isFinite(delayed);
+      if (environment === 'live' && (known ? delayed > 0 : !!quote)) {
+        onDelayedQuote?.(uic, known ? delayed : null);
         continue;
       }
+      if (!quote || !positiveNumber(quote.Ask) || !positiveNumber(quote.Bid)) continue;
 
       const rawTime = item.LastUpdated ?? quote.PriceTime ?? quote.Time;
       const date = rawTime === undefined || rawTime === null ? null : typeof rawTime === 'string' ? rawTime : '';
