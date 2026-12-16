@@ -9,6 +9,7 @@ import { etoroKey } from '../broker/adapters/etoro/venue.ts';
 import { scriptedRequest } from '../broker/test-request.ts';
 import { openJevStore } from '../jev/store.ts';
 import { chartQuestion } from '../loop/service.ts';
+import { QUOTE_CLOCK_SLACK_MS } from '../market/store.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { seedScheduledPlan } from '../planner/test-plans.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig } from './config.ts';
@@ -81,7 +82,8 @@ async function book(t: Parameters<typeof scratch>[0], source: 'stored' | 'direct
 
 const times = [
   [iso(NOW), true], [iso(NOW - limit + 1), true], [iso(NOW - limit), false], [iso(NOW - limit - 1), false],
-  [null, false], ['', false], [iso(NOW + 1), false],
+  [null, false], ['', false], [iso(NOW + 1), true],
+  [iso(NOW + QUOTE_CLOCK_SLACK_MS), true], [iso(NOW + QUOTE_CLOCK_SLACK_MS + 1), false],
 ] as const;
 test('Bounded: only current eToro Real marks permit a new buy, for both price sources and either FX age', async t => {
   for (const source of ['stored', 'direct'] as const) for (const [stockAt, stockFresh] of times) for (const fxFresh of [true, false]) {
@@ -94,6 +96,19 @@ test('Bounded: only current eToro Real marks permit a new buy, for both price so
     assert.equal(riskStore.lossState().lastCents, fresh ? 25_000 : null, label);
     assert.deepEqual(result.real!.approvals.map(a => a.symbol), fresh ? ['AAPL'] : [], label);
     if (!fresh) assert.match(result.status.lastError ?? '', /Incomplete position valuation.*VOD.L/, label);
+  }
+});
+
+test('The market store clock allowance starts at receipt, without extra life for a held price or conversion', async t => {
+  for (const expired of ['stockAt', 'fxAt'] as const) {
+    const { state, tick, riskStore } = await book(t, 'stored');
+    state.stockAt = state.fxAt = iso(NOW + QUOTE_CLOCK_SLACK_MS);
+    assert.deepEqual((await tick()).real!.approvals.map(a => a.symbol), ['AAPL']);
+    state.nowMs += limit;
+    state.stockAt = state.fxAt = iso(state.nowMs);
+    state[expired] = iso(state.nowMs + QUOTE_CLOCK_SLACK_MS + 1);
+    assert.match((await tick()).status.lastError ?? '', /Incomplete position valuation/, expired);
+    assert.equal(riskStore.lossState().lastAt, iso(NOW), expired);
   }
 });
 

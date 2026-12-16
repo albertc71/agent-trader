@@ -16,7 +16,7 @@ import { feedPlanningState, scheduledFeedState } from '../market/feed-plan-sched
 import { isRestoredFeedPlan } from '../market/feed-plan-receipts.ts';
 import { buildSnapshot } from '../market/snapshot.ts';
 import type { Snapshot } from '../market/snapshot.ts';
-import { isCodeOnlyMarketStore, observe } from '../market/store.ts';
+import { isCodeOnlyMarketStore, observe, QUOTE_CLOCK_SLACK_MS } from '../market/store.ts';
 import type { MarketStore } from '../market/store.ts';
 import { buyApprovalDecision } from '../market/feed-policy.ts';
 import type { FeedPolicy } from '../market/feed-policy.ts';
@@ -438,11 +438,12 @@ export function createTradingService(options: TradingServiceOptions) {
     return symbolByInstrumentId.get(instrumentId) ?? `ID:${instrumentId}`;
   };
 
-  // The market store can substitute the fetch time for an absent timestamp. That is not
-  // evidence of a current price for a Real holding, nor is a quote dated after its receipt.
+  // Allow the market store's eToro clock difference without giving a quote extra life.
+  // Unlike a market snapshot, a Real valuation cannot substitute receipt for a missing date.
   function markTime(date: string | null, receivedMs: number): number {
     const quotedMs = Date.parse(date ?? '');
-    return quotedMs <= receivedMs ? quotedMs : NaN;
+    const slackMs = etoroReal ? QUOTE_CLOCK_SLACK_MS : 0;
+    return quotedMs <= receivedMs + slackMs ? Math.min(quotedMs, receivedMs) : NaN;
   }
 
   async function getGbpUsdRate(forHeldStock: boolean) {
