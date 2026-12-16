@@ -436,14 +436,21 @@ test('holdings must cover the own book: a short or doubled report buys nothing a
   assert.equal(stand.standIn.placed.length, 1);
 });
 
-test('flatten: only the engine\'s own shares are sold and only its protective orders cancelled, though the cash cannot be read', async t => {
+// AGT-257 Part 6: no plan approval is needed to hold orders with HALT or close the strategy's own lots with Flatten.
+test('flatten: without an approved plan, HALT holds orders and Flatten sells only the engine\'s own shares after HALT clears', async t => {
   const stand = await setup(t);
   const engine = await stand.start();
   const lot = await ownLot(stand, engine);
   // A holding the engine did not buy, a short, and cash IBKR no longer reports.
   stand.positions.push({ account: ACCOUNT, conId: VOD.conId, pos: 500, avgCost: 1 }, { account: ACCOUNT, conId: ATT.conId, pos: -100, avgCost: 12 });
   stand.summary.find(row => row.tag === 'TotalCashValue')!.value = '';
+  assert.equal(engine.service.getState().plans.liveReview?.us, null);
+  engine.service.setKillSwitch(true, 'test');
   engine.service.setFlatten(true, 'test');
+  await engine.service.tick();
+  assert.equal(stand.standIn.placed.length, 1);
+  assert.deepEqual(stand.standIn.cancelled, []);
+  engine.service.setKillSwitch(false, 'test');
   await engine.service.tick();
   approveAll(engine);
   await engine.service.tick();

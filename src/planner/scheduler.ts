@@ -108,7 +108,7 @@ export function nextScheduledPlan(
     ready?: (market: 'uk' | 'us', catchUp: boolean, at: Date) => boolean;
     retries?: number[];
   } = {},
-): { market: 'uk' | 'us'; at: string | null } {
+): { market: 'uk' | 'us'; at: string | null } | null {
   function dueAt(at: Date, includeCatchUp: boolean) {
     if (feed) {
       const state = feed(at);
@@ -121,7 +121,8 @@ export function nextScheduledPlan(
   if (due) return { market: due, at: null };
 
   const { schedule } = config;
-  for (let from = now.getTime(); ; from += WEEK_MS) {
+  // Readiness can reject every future window, for example a live schedule set after the opening bell.
+  for (let week = 0, from = now.getTime(); week < 8; week++, from += WEEK_MS) {
     // A window can straddle a change of saved-plan date or, on the licensed feed, of exchange date.
     const candidates = new Set(windowStarts('Europe/London', 0, from, true));
     for (const retry of retries) candidates.add(retry);
@@ -138,6 +139,7 @@ export function nextScheduledPlan(
       if (market) return { market, at: at.toISOString() };
     }
   }
+  return null;
 }
 
 // A scheduled plan needs a trading session on the London date it will be saved under.

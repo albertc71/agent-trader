@@ -58,11 +58,11 @@ export function livePlanGate(plans: Pick<PlannerStore, 'latestPlanEntry'>, store
     return { entry, id, approved, key, session };
   }
 
-  function review(market: PlanMarket): { plan: SessionPlan; review: LivePlanReview } | null {
+  function review(market: PlanMarket): { seq: number; plan: SessionPlan; review: LivePlanReview } | null {
     try {
       const current = read(market, now());
       if (!current) return null;
-      return { plan: current.entry.plan, review: { id: current.id, deadline: current.session.deadline,
+      return { seq: current.entry.seq, plan: current.entry.plan, review: { id: current.id, deadline: current.session.deadline,
         status: current.approved ? 'approved' : current.session.beforeOpen ? 'pending' : 'closed' } };
     } catch { return null; }
   }

@@ -11,6 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import type { SessionPlan } from "../../../src/planner/schema.ts"
+import type { LivePlanReview } from "../../../src/real/session-plan.ts"
 import { PriceChart } from "./chart"
 import { HistoryTable } from "./history"
 import { displayStatus, engineStatus, fixed, microsUsd, planTime, request, signedUsd, time, usd, type Routes, type TraderState, type View } from "./model"
@@ -103,13 +104,14 @@ function Overview({ t, go, engineError, target }: ScreenProps) {
   )
 }
 
-function PlanCard({ label, plan, symbol }: { label: string; plan: SessionPlan | null; symbol?: string }) {
+function PlanCard({ label, plan, symbol, review }: { label: string; plan: SessionPlan | null; symbol?: string; review?: LivePlanReview | null }) {
+  const { actions, ui } = usePanel()
   return (
     <Section
       title={label}
       testId={`plan-${label.slice(0, 2).toLowerCase()}`}
       description={plan ? plan.marketView : "No plan for today yet."}
-      action={plan ? <Badge variant="brand"><span title={plan.mode}>{modes[plan.mode]}</span> · <span title={plan.trigger}>{triggers[plan.trigger]}</span></Badge> : undefined}
+      action={plan ? <Badge variant="brand"><span title={plan.mode}>{plan.liveCodexDraft ? "Codex CLI" : modes[plan.mode]}</span> · <span title={plan.trigger}>{triggers[plan.trigger]}</span></Badge> : undefined}
     >
       <div hidden={!plan} className="flex flex-col gap-2">
         <DataTable
@@ -124,6 +126,12 @@ function PlanCard({ label, plan, symbol }: { label: string; plan: SessionPlan | 
           cells={(s) => [<Mono>{s.symbol}</Mono>, s.rating, fixed(s.conviction), <span title={s.entryCondition}>{entries[s.entryCondition]}</span>, `${s.positionSharePct}%`, s.thesis]}
         />
         {plan?.noTradeReasons.length ? <p className="text-xs text-muted-foreground">No trade: {plan.noTradeReasons.join("; ")}</p> : null}
+        {plan && review && <div className="flex flex-wrap items-center gap-3" aria-label={`${label} live plan approval`}>
+          <p className="text-sm" role="status">{review.status === "approved" ? "Approved for this session. Order checks still apply."
+            : review.status === "closed" ? "Not approved. This session plan cannot place buys." : `Approval closes at ${review.deadline}, before the session starts.`}</p>
+          {review.status === "pending" && <Button variant="outline" size="sm" disabled={ui.busy !== null}
+            onClick={() => void actions.approvePlan(plan.market, review.id)}>Approve {plan.market.toUpperCase()} session plan</Button>}
+        </div>}
         {plan && <p className="text-xs text-muted-foreground">Generated {time(plan.generatedAt, true)} · {plan.usage.calls} calls · {microsUsd(plan.usage.costMicros)}</p>}
       </div>
     </Section>
@@ -156,8 +164,8 @@ function Plans({ t, target, go }: ScreenProps) {
     <>
       <div hidden={!!target} className="flex flex-col gap-3">
         <Cap>Plans for {t.plans.today}</Cap>
-        <PlanCard label="UK session" plan={t.plans.uk} />
-        <PlanCard label="US session" plan={t.plans.us} />
+        <PlanCard label="UK session" plan={t.plans.uk} review={t.plans.liveReview?.uk} />
+        <PlanCard label="US session" plan={t.plans.us} review={t.plans.liveReview?.us} />
       </div>
       {target && <StoredPlan key={`${t.engine.startedAt}:${target.visit}`} target={target} back={() => go("plans")} />}
     </>

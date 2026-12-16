@@ -117,14 +117,14 @@ test('A live plan candidate keeps its own identity and requires a matching code 
   const approvals = openRealStore(':memory:');
   t.after(() => { plans.close(); approvals.close(); });
   const plan: SessionPlan = { ...makePlan('breakout_above_prior_high'), mode: 'providers', liveCodexDraft: '4e76dbb1-d480-43c1-9a47-2196fd80f3cc' };
-  plans.savePlan(plan);
+  const planSeq = plans.savePlan(plan);
   let at = new Date('2026-12-07T14:25:00.000Z');
   let current = makeSnapshot();
   const gate = livePlanGate(plans, approvals, () => at);
   const id = gate.review('us')!.review.id;
   assert.equal(gate.approve('us', id), true);
   at = new Date('2026-12-07T15:00:00.000Z');
-  const input = { gate, stock: { symbol: 'AAPL', market: 'US' as const }, plan, snapshot: current, latestChart: () => current,
+  const input = { gate, stock: { symbol: 'AAPL', market: 'US' as const }, planSeq, snapshot: current, latestChart: () => current,
     account, marketInput: stockInputs, risk: riskConfig, maxOrderCents: 4000 };
   const idea = approvedPlanBuy(input);
   assert.deepEqual(idea?.proposal, { side: 'buy', symbol: 'AAPL', instrument: 'etoro:1001', notionalCents: 4000, limitRate: 205 });
@@ -133,7 +133,8 @@ test('A live plan candidate keeps its own identity and requires a matching code 
   current = makeSnapshot({ priorHigh: 'below prior-day high' });
   assert.equal(idea?.source.verify(), false);
   assert.equal(approvedPlanBuy({ ...input, snapshot: current }), null);
-  assert.equal(approvedPlanBuy({ ...input, plan: { ...plan, marketView: 'Different draft' } }), null);
+  const nextSeq = plans.savePlan({ ...plan, marketView: 'Different draft' });
+  assert.equal(approvedPlanBuy({ ...input, planSeq: nextSeq }), null);
 });
 
 test('Spec sizer: conviction times 5% per-stock cap', () => {

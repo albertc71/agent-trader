@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { londonDate } from '../risk/store.ts';
 import type { Snapshot, TaggedItem } from '../market/snapshot.ts';
 import { RATINGS } from '../risk/config.ts';
+import { PLANNER_ROLES } from './config.ts';
 import type { LlmPlannerMode, PlannerConfig, PlannerMode } from './config.ts';
 import { loadLlmConfig, requireRoutes } from '../llm/config.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
@@ -253,8 +254,6 @@ export interface RunSessionPlanOptions {
   licensedFeed?: { binding: BoundDeployment; generation: string; datasets: readonly FeedDataset[]; snapshots: readonly ReturnType<typeof buildFeedSnapshot>[] };
   venue?: string;
 }
-
-const PLANNER_ROLES = ['analyst', 'researcher', 'manager'] as const;
 
 async function readyClaude(options: RunSessionPlanOptions): Promise<ClaudeProgram> {
   const program = options.claudeProgram === undefined ? installedClaude() : options.claudeProgram;

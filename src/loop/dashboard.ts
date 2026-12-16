@@ -334,6 +334,13 @@ function render(state) {
 
 let realEngine = false;
 
+function approvalBuyLabel(decision) {
+  const source = (decision || '').split(' via ')[1];
+  if (!source) return 'Buy on the plan alone';
+  if (/^plan:[0-9a-f]{64}$/.test(source)) return 'Buy on approved plan <span class="mono">' + esc(source.slice(5, 17)) + '</span>';
+  return 'Buy on signal <span class="mono">' + esc(source.replace(/#([0-9a-f]{12})[0-9a-f]*$/, '#$1')) + '</span>';
+}
+
 function renderReal(real) {
   const section = document.getElementById('real-section');
   realEngine = !!real;
@@ -348,7 +355,7 @@ function renderReal(real) {
   document.getElementById('approvals-container').innerHTML = real.approvals.length === 0
     ? '<p class="empty">No order is waiting for approval.</p>'
     : '<table><thead><tr><th>Order</th><th>Symbol</th><th>Value</th><th>Units</th><th>Limit</th><th>Expires</th><th></th></tr></thead><tbody>' +
-      real.approvals.map(a => '<tr><td>' + (a.kind === 'close' ? 'Close position ' + a.positionId : 'Buy' + (a.decision && a.decision.indexOf(' via ') >= 0 ? ' on signal <span class="mono">' + esc(a.decision.split(' via ')[1].replace(/#([0-9a-f]{12})[0-9a-f]*$/, '#$1')) + '</span>' : ' on the plan alone')) + '</td><td class="mono">' + esc(a.symbol) + '</td><td>' + usd(a.costCents) + '</td><td>' + (a.units ?? '--') + '</td><td>' + (a.limitRate ?? '--') +
+      real.approvals.map(a => '<tr><td>' + (a.kind === 'close' ? 'Close position ' + a.positionId : approvalBuyLabel(a.decision)) + '</td><td class="mono">' + esc(a.symbol) + '</td><td>' + usd(a.costCents) + '</td><td>' + (a.units ?? '--') + '</td><td>' + (a.limitRate ?? '--') +
         '</td><td class="mono">' + shortTime(a.expiresAt) + '</td><td>' + (a.state === 'approved' ? '<span class="pill ok">approved, sending after a fresh check</span>'
         : a.token ? '<button class="ok" data-approve="' + a.id + '" data-token="' + esc(a.token) + '">Approve</button> <button data-decline="' + a.id + '" data-token="' + esc(a.token) + '">Decline</button>'
         : '<span class="pill warn">asked before a restart; waits to expire</span>') + '</td></tr>').join('') + '</tbody></table>';

@@ -8,21 +8,22 @@ import type { livePlanGate } from '../real/session-plan.ts';
 
 type Chart = Pick<Snapshot, 'buckets' | 'indicators'>;
 
-export function approvedPlanBuy({ gate, stock, plan, snapshot, latestChart, account, marketInput, risk, maxOrderCents }: {
+export function approvedPlanBuy({ gate, stock, planSeq, snapshot, latestChart, account, marketInput, risk, maxOrderCents }: {
   gate: Pick<ReturnType<typeof livePlanGate>, 'review' | 'permits'>;
   stock: Pick<WatchedStock, 'symbol' | 'market'>;
-  plan: SessionPlan;
+  planSeq: number;
   snapshot: Chart | null;
   latestChart: () => Chart | null;
   account: Pick<AccountInputs, 'equityCents'>;
   marketInput: Pick<StockInputs, 'instrument' | 'quote'>;
   risk: Pick<RiskConfig, 'buyRatings' | 'perStockPct'>;
   maxOrderCents?: number | null;
-}): { source: ApprovedPlanBuy; proposal: Proposal } | null {
+}): { source: ApprovedPlanBuy; planSeq: number; plan: SessionPlan; proposal: Proposal } | null {
   const market = stock.market === 'UK' ? 'uk' : 'us';
   const current = gate.review(market);
-  if (!current || current.review.status !== 'approved' || JSON.stringify(current.plan) !== JSON.stringify(plan)) return null;
+  if (!current || current.seq !== planSeq || current.review.status !== 'approved') return null;
   const { id } = current.review;
+  const { plan } = current;
   const planned = Object.hasOwn(plan.stocks, stock.symbol) ? plan.stocks[stock.symbol] : null;
   if (!planned || !risk.buyRatings.includes(planned.rating) || !gate.permits(market, id, stock.symbol)) return null;
   if (!evaluateChartCondition(planned.entryCondition, snapshot)) return null;
@@ -33,6 +34,7 @@ export function approvedPlanBuy({ gate, stock, plan, snapshot, latestChart, acco
   if (notionalCents <= 0) return null;
   const entry = planned.entryCondition;
   return {
+    planSeq: current.seq, plan,
     proposal: { side: 'buy', symbol: stock.symbol, instrument: marketInput.instrument, notionalCents, limitRate: ask },
     source: { kind: 'approved-plan', planId: id, symbol: stock.symbol, verify: () => gate.permits(market, id, stock.symbol) && evaluateChartCondition(entry, latestChart()) },
   };

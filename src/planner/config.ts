@@ -7,6 +7,8 @@ export const DEFAULT_PLANNER_CONFIG_PATH = fileURLToPath(new URL('../../config/p
 
 // providers routes each role by config/llm.json to any provider; claude-cli and claude-api keep
 // every role on one Claude route.
+export const PLANNER_ROLES = ['analyst', 'researcher', 'manager'] as const;
+
 export const PLANNER_MODES = ['claude-cli', 'claude-api', 'providers', 'jev-only'] as const;
 export type PlannerMode = typeof PLANNER_MODES[number];
 export type LlmPlannerMode = Exclude<PlannerMode, 'jev-only'>;

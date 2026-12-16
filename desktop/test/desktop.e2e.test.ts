@@ -20,6 +20,9 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
+import { claimStores } from "../../src/environment.ts";
+import { openPlannerStore } from "../../src/planner/store.ts";
+import type { SessionPlan } from "../../src/planner/schema.ts";
 import { openJournal } from "../../src/orders/journal.ts";
 import { loadRiskConfig } from "../../src/risk/config.ts";
 import { createRiskEngine } from "../../src/risk/engine.ts";
@@ -930,6 +933,39 @@ test("the Overview error opens the recorded failure in Activity", { timeout: 120
 // Intent: the captain's ask that the decision schedule is twice a day by default and the user's to change,
 // with the Demo keeping its own cadence. A Real window reads and saves the schedule file it is given,
 // named here as the app would never name it itself, and leaves the Demo's file alone.
+test("the Real Plans screen reviews and approves the exact draft before the opening bell", { timeout: 120_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-live-plan-review-"));
+  const run = recordedRun(root);
+  const fixture = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixture.now = "2026-12-07T14:20:00.000Z";
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixture));
+  const data = path.join(root, "real-recorded");
+  fs.mkdirSync(data);
+  const plannerFile = path.join(data, "planner.sqlite");
+  claimStores([plannerFile], "real-recorded");
+  const planner = openPlannerStore(plannerFile);
+  try {
+    planner.savePlan({ ...fixture.plan, generatedAt: "2026-12-07T14:05:00.000Z", trigger: "scheduled", market: "us",
+      mode: "providers", liveCodexDraft: "23aae214-13cf-406e-ba18-5ba99cb053a5" } satisfies SessionPlan);
+  } finally { planner.close(); }
+  const riskFile = path.join(run.config, "risk-real.json");
+  fs.copyFileSync(path.join(repo, "config", "risk-real.json"), riskFile);
+  const { page } = await launch(t, root, ["--env", "real", "--data", data, "--risk-config", riskFile,
+    "--planner-config", path.join(run.config, "planner.json"), "--schedule-config", path.join(run.config, "schedule.json"), "--fixtures", run.fixturesPath]);
+  await screen(page, "Plans");
+  const plan = page.getByTestId("plan-us");
+  await plan.getByRole("cell", { name: "AAPL", exact: true }).waitFor();
+  assert.match(await plan.innerText(), /Codex CLI.*Buy.*prior.*high/is);
+  const button = plan.getByRole("button", { name: "Approve US session plan" });
+  await button.waitFor();
+  assert.match(await plan.getByRole("status").innerText(), /09:30 New York/);
+  await shot(page, "live-plan-before-approval");
+  await button.click();
+  await plan.getByText("Approved for this session. Order checks still apply.", { exact: true }).waitFor();
+  assert.equal(await button.count(), 0);
+  await shot(page, "live-plan-approved");
+});
+
 test("a Real window reads and saves the schedule file it is given and leaves the Demo's file alone", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-real-schedule-"));
   const run = recordedRun(root);
