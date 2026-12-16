@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { exportMarket } from './market-export.ts';
 import { importDataset, loadDataset } from './data.ts';
 import { openMarketStore } from '../market/store.ts';
@@ -49,6 +50,62 @@ test('Spec lab market export: the session forming on the export day is left out,
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Operator reference, market data: a daily close needs a request sent once the whole interval ended.
+// On Monday, check both Friday starts against a noon read and the three milliseconds around the end.
+// The latter replies all arrive after the boundary, even the one requested just before it.
+test('Formal lab market export: a past session last requested while forming is not a close', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lab-export-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const monday = new Date('2026-12-07T14:00:00Z');
+  for (const start of ['00:00', '14:30']) {
+    const friday = { ...forming, fromDate: `2026-12-04T${start}:00.000Z` };
+    const end = Date.parse(`2026-12-05T${start}:00.000Z`);
+    const reply = new Date(end + 2).toISOString();
+    for (const [asked, fetched, finished] of [
+      [now, now, false],
+      [new Date(end - 1).toISOString(), reply, false],
+      [new Date(end).toISOString(), reply, true],
+      [new Date(end + 1).toISOString(), reply, true],
+    ] as const) {
+      const store = openMarketStore(':memory:');
+      try {
+        store.putInstrument('AAPL', 1001, 'Apple', now);
+        store.putCandles(1001, 'OneDay', daily.slice(-1), now);
+        store.putCandles(1001, 'OneDay', [friday], fetched, asked);
+        const folder = mkdtempSync(join(dir, 'case-'));
+        exportMarket(store, [{ symbol: 'AAPL', market: 'US' }], monday, folder);
+        const rows = readFileSync(join(folder, 'bars', 'AAPL.csv'), 'utf8').trimEnd().split('\n').slice(1);
+        const expected = finished ? ['2026-12-03', '2026-12-04'] : ['2026-12-03'];
+        assert.deepEqual(rows.map(row => row.split(',')[0]), expected, `${start}, requested ${asked}`);
+      } finally { store.close(); }
+    }
+  }
+});
+
+// Files that predate request timestamps record only the answer. Only a new, timed read can confirm
+// one of those closes, even when the prices and volume are unchanged.
+test('Spec lab market export: an old file needs a recorded post-end request before a bar qualifies', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lab-export-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'market.sqlite');
+  const old = new DatabaseSync(file);
+  try {
+    old.exec('BEGIN');
+    old.exec(readFileSync(new URL('../fixtures/market-before-rule-versions.sql', import.meta.url), 'utf8'));
+    old.exec('COMMIT');
+  } finally { old.close(); }
+  const store = openMarketStore(file);
+  try {
+    const at = new Date('2026-12-07T14:00:00Z');
+    const stocks: WatchedStock[] = [{ symbol: 'AAPL', market: 'US' }];
+    assert.deepEqual(exportMarket(store, stocks, at, dir), []);
+    assert.equal(existsSync(join(dir, 'bars', 'AAPL.csv')), false);
+    store.putCandles(1001, 'OneDay', daily.slice(-1), at.toISOString(), '2026-12-07T13:59:59Z');
+    assert.deepEqual(exportMarket(store, stocks, at, dir), [{ symbol: 'AAPL', bars: 1 }]);
+    assert.equal(importDataset(dir).firstDate, '2026-12-03');
+  } finally { store.close(); }
 });
 
 // Intent (the decision to reject exports holding bars before 2022): the exchange calendar knows which days
@@ -116,7 +173,7 @@ test('Formal lab market export: on every day of 2022 to 2028 a daily bar dated a
       stocks.forEach(({ stock, id, holidays }, s) => {
         const close = 100 + s * 50 + (k % 37) * 0.5 + (k % 11) * 0.25;
         const bar: Candle = { fromDate: `${date}T00:00:00.000Z`, open: close - 0.25, high: close + 1 + (k % 5), low: close - 1 - (k % 3), close, volume: 1000 + k };
-        store.putCandles(id, 'OneDay', [bar], `${date}T22:00:00.000Z`);
+        store.putCandles(id, 'OneDay', [bar], new Date(at + 86_400_000).toISOString());
         if (opens(holidays, date)) expected.get(stock.symbol)!.push(`${date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume}`);
       });
       days++;

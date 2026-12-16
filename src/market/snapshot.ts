@@ -88,7 +88,7 @@ export function replayOutcome(store: MarketStore, stock: WatchedStock, saved: Sa
 // serve a daily bar dated a day the exchange did not open, a weekend or a holiday (its Demo daily bars read
 // on 5 Dec 2026 held an AAPL bar dated Thanksgiving, 26 Nov 2026). The history leaves such a bar out, so it
 // is not taken as today's session in progress, the prior day or a day of the averages and the ATR, and
-// reads an older session in its place. The lab's market export keeps the same days. A short page means the
+// reads an older session in its place. The lab uses the same exchange calendar. A short page means the
 // history has run out; each page reads only bars older than the last.
 function dailyHistory(store: MarketStore, instrumentId: number, market: WatchedStock['market'], at: string): StoredCandle[] {
   let page = store.candles(instrumentId, 'OneDay', at, DAILY_HISTORY);
