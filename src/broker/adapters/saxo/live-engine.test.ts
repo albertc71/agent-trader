@@ -9,12 +9,12 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { claimStores, EnvironmentMismatchError, ForeignStoreOwnerError, storeOwner } from '../../../environment.ts';
+import { claimStores, ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, ForeignStoreOwnerError, storeOwner } from '../../../environment.ts';
 import { openJevStore } from '../../../jev/store.ts';
 import { DEFAULT_LLM_CONFIG_PATH, loadLlmConfig, type LlmConfig, type Route } from '../../../llm/config.ts';
 import { chartQuestion, createTradingService, type TradingServiceOptions } from '../../../loop/service.ts';
 import { sizeProposalCents } from '../../../loop/strategy.ts';
-import { createRuntime, EngineLockedError, REAL_LOCK_PORT, SAXO_LIVE_LOCK_PORT } from '../../../loop/runtime.ts';
+import { acquireMachineLock, createRuntime, EngineLockedError, REAL_LOCK_PORT, SAXO_LIVE_LOCK_PORT } from '../../../loop/runtime.ts';
 import { createDashboardServer } from '../../../loop/dashboard.ts';
 import { openLoopStore } from '../../../loop/store.ts';
 import { buildRecordedBars } from '../../../loop/test-fixtures.ts';
@@ -43,6 +43,7 @@ import { createSaxoSession } from './session.ts';
 import { createSaxoStandIn } from './stand-in.ts';
 import { createSaxoTransport, SAXO_REAL_WRITES_ENABLED } from './transport.ts';
 import { SAXO_LIVE_DEFAULTS, saxoCostsFor } from './venue.ts';
+import { IBKR_LIVE_DEFAULTS } from '../ibkr/live-loop.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -362,6 +363,27 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
   assert.equal(apiState.real?.accountMode, 'isa');
   assert.ok(html.includes('<h3 id="costs-title">Saxo\'s quoted costs</h3>'), 'Dashboard static heading shows Saxo');
   assert.ok(!html.includes("eToro's quoted costs"), 'Dashboard static HTML does not leave eToro heading in Saxo mode');
+});
+
+test('Spec saxo-live coexistence: eToro Real, IBKR Live, and Saxo Live defaults are distinct and concurrent broker locks allow coexistence while refusing same-broker duplicates', async t => {
+  assert.equal(new Set([ENVIRONMENT_DEFAULTS.real.dataDir, IBKR_LIVE_DEFAULTS.dataDir, SAXO_LIVE_DEFAULTS.dataDir]).size, 3, 'Live broker dataDirs must be distinct');
+  assert.equal(new Set([ENVIRONMENT_DEFAULTS.real.port, IBKR_LIVE_DEFAULTS.port, SAXO_LIVE_DEFAULTS.port]).size, 3, 'Live broker dashboard ports must be distinct');
+  assert.equal(
+    new Set([REAL_LOCK_PORT, IBKR_LIVE_DEFAULTS.lockPort, SAXO_LIVE_LOCK_PORT]).size,
+    3,
+    `Live broker lock ports must be distinct (real=${REAL_LOCK_PORT}, ibkr=${IBKR_LIVE_DEFAULTS.lockPort}, saxo=${SAXO_LIVE_LOCK_PORT})`,
+  );
+
+  const realLock = await acquireMachineLock(REAL_LOCK_PORT, 'eToro Real');
+  t.after(() => realLock.release());
+  const ibkrLock = await acquireMachineLock(IBKR_LIVE_DEFAULTS.lockPort, 'IBKR Live');
+  t.after(() => ibkrLock.release());
+  const saxoLock = await acquireMachineLock(SAXO_LIVE_LOCK_PORT, 'Saxo Live');
+  t.after(() => saxoLock.release());
+
+  await assert.rejects(() => acquireMachineLock(REAL_LOCK_PORT, 'eToro Real'), EngineLockedError);
+  await assert.rejects(() => acquireMachineLock(IBKR_LIVE_DEFAULTS.lockPort, 'IBKR Live'), EngineLockedError);
+  await assert.rejects(() => acquireMachineLock(SAXO_LIVE_LOCK_PORT, 'Saxo Live'), EngineLockedError);
 });
 
 test('Spec saxo-live arming & Real caps: holds all order writes unless started armed, enforces $50 cap, first-10 approval, 5-rejection halt, and fails closed when cash is missing', async t => {
