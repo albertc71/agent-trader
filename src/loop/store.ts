@@ -1,7 +1,7 @@
 import { historyIndex, sequenceRows } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
-import { initializeLegacyStore } from '../environment.ts';
+import { initializeLegacyStore, type IsolatedOwner } from '../environment.ts';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -75,7 +75,7 @@ function toEvent(row: Record<string, any>): LoopEvent {
   };
 }
 
-export function openLoopStore(dbPath: string, owner?: 'ibkr-recorded' | 'saxo-sim') {
+export function openLoopStore(dbPath: string, owner?: IsolatedOwner) {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   cacheStatements(db);

@@ -1,7 +1,7 @@
 import { historyIndex, sequenceRows } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
-import { initializeLegacyStore } from '../environment.ts';
+import { initializeLegacyStore, type IsolatedOwner } from '../environment.ts';
 import type { InstrumentKey } from '../broker/adapter.ts';
 
 // The risk engine's own SQLite record: the dashboard's kill switch, the loss-rule state, the clamp
@@ -86,7 +86,7 @@ CREATE INDEX IF NOT EXISTS equity_readings_day ON equity_readings (day, at);
 // blocks instead of reading it as off or clear.
 export class UnreadableStateError extends Error {}
 
-export function openRiskStore(path: string, owner?: 'ibkr-recorded' | 'saxo-sim') {
+export function openRiskStore(path: string, owner?: IsolatedOwner) {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   const index = historyIndex(db, 'risk_events');

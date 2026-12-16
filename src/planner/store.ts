@@ -1,7 +1,7 @@
 import { historyIndex, sequenceRows } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
-import { initializeLegacyStore } from '../environment.ts';
+import { initializeLegacyStore, type IsolatedOwner } from '../environment.ts';
 import { londonDate } from '../risk/store.ts';
 import { TIINGO_PRODUCTS } from '../market/clearance.ts';
 import type { FeedDataset } from '../market/clearance.ts';
@@ -41,7 +41,7 @@ export function openPlannerStore(
   path: string,
   receipts?: ReturnType<typeof openFeedPlanReceipts>,
   legacyGeneration?: string | null,
-  owner?: 'ibkr-recorded' | 'saxo-sim',
+  owner?: IsolatedOwner,
 ) {
   const db = new DatabaseSync(path);
   cacheStatements(db);

@@ -2,7 +2,7 @@ import { NotSentError, BrokerUnconfirmedError } from '../../errors.ts';
 import { systemClock } from '../../budget.ts';
 import type { Clock } from '../../budget.ts';
 import type { BrokerAdapter, Candle, CandleInterval, CandleReply, CloseState, CostQuote, Eligibility, Instrument, InstrumentKey, OpenOrder, OpenState, Portfolio, Rate, VenueCapabilities } from '../../adapter.ts';
-import type { IbContract, IbEditExpectation, IbExecution, IbGateway, IbHistoricalRequest, IbOrder, IbOrderStatus, IbPlaceExpectation, IbPriceIncrement } from './gateway.ts';
+import type { IbContract, IbEditExpectation, IbExecution, IbGateway, IbHistoricalRequest, IbOrder, IbOrderStatus, IbPlaceExpectation, IbPriceIncrement, IbQuote } from './gateway.ts';
 import { isGatewayStandIn } from './gateway-stand-in.ts';
 import { paceGateway, withPreSend } from './pacing.ts';
 import { IBKR, IBKR_CAPABILITIES, IBKR_COSTS, ibkrContractId, ibkrKey } from './venue.ts';
@@ -25,6 +25,11 @@ export interface PaperBrokerOptions {
   // may be given verified, since a real connection has no such run yet.
   protection?: 'unverified' | 'verified';
   clock?: Clock;
+  // Which money the adapter says it trades. The live engine says 'real', so the trading service holds it to the
+  // Real limits and refuses it without them.
+  venueAccount?: 'paper' | 'real';
+  // A UK ISA holds pounds only and lends nothing: cash is read in pounds, never more than has settled.
+  isa?: boolean;
 }
 
 // IBKR sets no minimum order value, so one whole share is the floor; the per-order share cap is this engine's own.
@@ -79,6 +84,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   const gateway = paceGateway(options.gateway, options.clock);
   const verified = options.protection === 'verified';
   if (verified && !isGatewayStandIn(gateway)) throw new Error('IBKR protection is not verified on a real connection; only a stand-in gateway may be given it');
+  if (options.isa && baseCurrency !== 'GBP') throw new Error('An IBKR ISA account holds pounds');
+  const capabilities: VenueCapabilities = Object.freeze({ ...(verified ? VERIFIED_CAPABILITIES : IBKR_CAPABILITIES), account: options.venueAccount ?? 'paper' });
   const editingLots = new Set<string>();
   const closingLots = new Set<string>();
   // Moves when a close of the lot starts and when it ends. A reading leaves alone the record of a lot whose count moved
@@ -699,15 +706,65 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     }
   }
 
-  async function reading(): Promise<PaperReading> {
-    const r = begin();
+  // The one account summary row for a tag in a currency, or NaN when it is missing, repeated or not a number.
+  const figure = (rows: readonly { tag: string; value: string; currency: string }[], tag: string, currency: string) => {
+    const found = rows.filter(row => row.tag === tag && row.currency === currency);
+    return found.length === 1 && found[0].value.trim() !== '' ? Number(found[0].value) : NaN;
+  };
+
+  async function dollarMoney(r: Request) {
     if (baseCurrency !== 'USD') throw new Error('IBKR cash is read in US dollars only');
     const rows = await r.g.accountSummary(['TotalCashValue', 'NetLiquidation']);
-    const cash = rows.filter(row => row.tag === 'TotalCashValue' && row.currency === 'USD');
-    const dollars = cash.length === 1 && cash[0].value.trim() !== '' ? Number(cash[0].value) : NaN;
-    if (!Number.isFinite(dollars) || dollars < 0) throw new Error('IBKR cash is not readable');
-    const net = rows.filter(row => row.tag === 'NetLiquidation' && row.currency === 'USD');
-    const equity = net.length === 1 && net[0].value.trim() !== '' ? Number(net[0].value) : NaN;
+    const cash = figure(rows, 'TotalCashValue', 'USD'), net = figure(rows, 'NetLiquidation', 'USD');
+    if (!Number.isFinite(cash) || cash < 0) throw new Error('IBKR cash is not readable');
+    return { cashDollars: cash, equityDollars: Number.isFinite(net) ? net : null };
+  }
+
+  // Pounds are turned into dollars at the live bid, the fewer dollars of the two sides. Sale proceeds that have
+  // not settled are left out, and an unreadable or negative figure refuses rather than reading as cash.
+  async function sterlingMoney(r: Request) {
+    const rows = await r.g.accountSummary(['TotalCashValue', 'SettledCash', 'NetLiquidation']);
+    const total = figure(rows, 'TotalCashValue', 'GBP'), settled = figure(rows, 'SettledCash', 'GBP'), net = figure(rows, 'NetLiquidation', 'GBP');
+    if (!Number.isFinite(total) || total < 0 || !Number.isFinite(settled) || settled < 0) throw new Error('IBKR cash is not readable');
+    const { bid } = await sterlingRate(r);
+    return { cashDollars: Math.min(total, settled) * bid, equityDollars: Number.isFinite(net) ? net * bid : null };
+  }
+
+  async function sterlingRate(r: Request): Promise<{ bid: number; ask: number }> {
+    const contract = await r.g.contractBySymbol('GBPUSD');
+    if (!contract || contract.secType !== 'CASH' || contract.symbol !== 'GBP' || contract.currency !== 'USD') throw new NotSentError('IBKR pound rate is not readable');
+    return liveSides(await r.g.quote(contract.conId), contract.conId, 'pound rate');
+  }
+
+  // Both sides of a live level-1 quote: a delayed, frozen, one-sided or crossed one is no rate to judge money by.
+  function liveSides(q: IbQuote, conId: number, what: string): { bid: number; ask: number } {
+    const { bid, ask } = q;
+    if (q.conId !== conId || q.marketDataType !== 1 || (q.tickType !== null && q.tickType >= 66) ||
+        bid === null || ask === null || !Number.isFinite(bid) || !Number.isFinite(ask) || !(bid > 0) || !(ask >= bid)) throw new NotSentError(`IBKR ${what} is not a live two-sided quote`);
+    return { bid, ask };
+  }
+
+  // What a buy costs on top of its price, all in dollars: the market spread, IBKR's what-if commission, the
+  // conversion charge and stamp duty. A charge in pounds is turned at the ask, the more dollars of the two sides.
+  async function dollarCosts(order: OpenOrder): Promise<CostQuote> {
+    const { charges } = await quoteCosts(order);
+    const r = begin();
+    const contract = await contractOf(r, order.instrument);
+    const magnifier = contract.priceMagnifier && contract.priceMagnifier > 0 ? contract.priceMagnifier : 1;
+    const { bid, ask } = liveSides(await r.g.quote(contract.conId), contract.conId, 'quote');
+    const all = [{ kind: 'marketSpread', amount: (ask - bid) * order.units / magnifier, currency: contract.currency }, ...charges];
+    const pounds = all.some(charge => charge.currency === 'GBP') ? (await sterlingRate(r)).ask : null;
+    return { charges: all.map(charge => {
+      if (!Number.isFinite(charge.amount) || charge.amount < 0) throw new Error(`IBKR ${charge.kind} is not readable`);
+      if (charge.currency === 'USD') return charge;
+      if (charge.currency !== 'GBP' || pounds === null) throw new Error(`IBKR quoted a charge in ${charge.currency}, which this engine cannot turn into dollars`);
+      return { kind: charge.kind, amount: charge.amount * pounds, currency: 'USD' };
+    }) };
+  }
+
+  async function reading(): Promise<PaperReading> {
+    const r = begin();
+    const { cashDollars, equityDollars } = options.isa ? await sterlingMoney(r) : await dollarMoney(r);
     const countsBefore = new Map(closeCounts);
     const statuses = await allStatuses(r);
     const { lots } = await lotsNow(r, statuses);
@@ -734,12 +791,12 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     });
     keepProtectionRecord(r, statuses, lots, countsBefore);
     r.check();
-    return { cashCents: Math.max(0, Math.floor(dollars * 100) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed), equityDollars: Number.isFinite(equity) ? equity : null };
+    return { cashCents: Math.max(0, Math.floor(cashDollars * 100 + 1e-6) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed), equityDollars };
   }
 
   return Object.freeze({
     venue: IBKR,
-    capabilities: verified ? VERIFIED_CAPABILITIES : IBKR_CAPABILITIES,
+    capabilities,
     costs: IBKR_COSTS,
     key: ibkrKey,
     native: ibkrContractId,
@@ -821,6 +878,6 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     instruments,
     rates,
     candles,
-    quoteCosts,
+    quoteCosts: options.venueAccount === 'real' ? dollarCosts : quoteCosts,
   } as PaperBroker);
 }

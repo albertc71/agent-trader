@@ -51,6 +51,6 @@ test('a mode that is neither paper nor live reaches no port, whatever else it ca
   }
 });
 
-test('an armed live engine is refused for now: the live engine is a later part', () => {
-  assert.throws(() => createGatewayConnection(NeverBuilt, { ...base, port: 4001, mode: { mode: 'live', armed: true } }), /live engine is not built yet/);
+test('an armed live engine is refused for now: no live Gateway connection is wired', () => {
+  assert.throws(() => createGatewayConnection(NeverBuilt, { ...base, port: 4001, mode: { mode: 'live', armed: true } }), /No live Gateway connection is wired yet/);
 });

@@ -10,11 +10,26 @@ const PAPER_ACCOUNT = /^DU[0-9]{4,10}$/;
 
 export const isPaperAccountId = (value: unknown): value is string => typeof value === 'string' && PAPER_ACCOUNT.test(value);
 
+// A live account id starts with U and has no D: the live engine refuses a paper one and the paper engine a live one.
+const LIVE_ACCOUNT = /^U[0-9]{4,10}$/;
+
+export const isLiveAccountId = (value: unknown): value is string => typeof value === 'string' && LIVE_ACCOUNT.test(value);
+
 // One connection's proof of which account it trades. Gateway answers its managed accounts on every
 // connect and reconnect; a disconnect revokes the proof, so a trading-capable call after a reconnect
 // waits for the new answer instead of reusing the old one.
 export function createPaperSession(expectedAccount: string) {
   if (!isPaperAccountId(expectedAccount)) throw new Error('Expected account is not a paper account id');
+  return createAccountSession(expectedAccount, 'paper');
+}
+
+export function createLiveSession(expectedAccount: string) {
+  if (!isLiveAccountId(expectedAccount)) throw new Error('Expected account is not a live account id');
+  return createAccountSession(expectedAccount, 'live');
+}
+
+function createAccountSession(expectedAccount: string, kind: 'paper' | 'live') {
+  const unconfirmed = `IBKR ${kind} account identity is not confirmed on this connection`;
   let confirmed = false;
   // Answers true while the account may not be confirmed, such as while Gateway's link to IBKR is down.
   let holdAccounts: () => boolean = () => false;
@@ -25,7 +40,7 @@ export function createPaperSession(expectedAccount: string) {
   // Each gate answers a refusal reason or null. Gates only ever hold a buy back; a close never asks them.
   const buyGates: (() => string | null)[] = [];
   const buyRefusal = (): string | null => {
-    if (!confirmed) return 'IBKR paper account identity is not confirmed on this connection';
+    if (!confirmed) return unconfirmed;
     for (const gate of buyGates) {
       let reason: string | null;
       // A gate that cannot answer holds the buy: a failure never lets one through.
@@ -51,10 +66,10 @@ export function createPaperSession(expectedAccount: string) {
       if (reason !== null) throw new NotSentError(reason);
     },
     assertConfirmed(): void {
-      if (!confirmed) throw new NotSentError('IBKR paper account identity is not confirmed on this connection');
+      if (!confirmed) throw new NotSentError(unconfirmed);
     },
     begin(): number {
-      if (!confirmed) throw new NotSentError('IBKR paper account identity is not confirmed on this connection');
+      if (!confirmed) throw new NotSentError(unconfirmed);
       return epoch;
     },
     isCurrent: (token: number): boolean => confirmed && token === epoch,

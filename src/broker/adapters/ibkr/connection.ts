@@ -24,7 +24,7 @@ export interface GatewayConnectionOptions extends Pick<SupervisorOptions, 'sched
 export function createGatewayConnection(Api: IbApiConstructor, options: GatewayConnectionOptions) {
   const host = options.host ?? '127.0.0.1';
   assertGatewayEndpoint(host, options.port, options.mode);
-  if (options.mode.mode === 'live') throw new NotSentError('The live engine is not built yet; only the endpoint rule for it exists');
+  if (options.mode.mode === 'live') throw new NotSentError('No live Gateway connection is wired yet; the live engine runs only over a stand-in');
   if (!Number.isSafeInteger(options.clientId) || options.clientId < 0) throw new NotSentError('IBKR client id is not valid');
   const api = new Api({ host, port: options.port, clientId: options.clientId });
   const gateway: IbGateway & { handshake(): void } = createStoqeyGateway(api, { account: options.account, clientId: options.clientId, timeoutMs: options.timeoutMs });

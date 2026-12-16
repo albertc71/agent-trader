@@ -1,0 +1,43 @@
+# IBKR live engine
+
+A live engine for Interactive Brokers beside the paper one, held to the Real limits and built and checked against the stand-in Gateway only. No live connection is wired: it refuses any other gateway, and nothing here has contacted an IBKR account. How a real Gateway answers is unverified.
+
+```bash
+npm run ibkr:live -- --stand-in                    # runs, orders held
+npm run ibkr:live -- --stand-in --arm-real-orders  # runs armed, against the stand-in
+```
+
+Options: `--script <json>` sets the stand-in's answers (without it, a made-up account holds 1,000 in its base currency), `--account` (default `U0000001`), `--client-id` (4), `--data` (`data-ibkr-real`), `--port` (3003), `--risk-config` (`config/risk-real.json`), `--isa` and `--once` (one tick, print the status, exit).
+
+## What keeps it apart
+
+- Its own data folder (`data-ibkr-real`), dashboard port (3003), engine lock on the folder and a computer-wide lock, so one live IBKR engine runs per computer.
+- Its stores are stamped `ibkr-real-recorded`, so the paper, Demo and eToro Real engines refuse them, and it refuses theirs.
+- It takes only a live account id (`U` and digits); a paper id (`DU…`) is refused.
+
+## Held until armed
+
+Without `--arm-real-orders` nothing is placed, changed or cancelled: the Real guard refuses, and the gateway the engine writes through refuses every place and cancel as well. Reads go on.
+
+## Limits
+
+The caps are the `real` block of `config/risk-real.json`, the file the eToro Real engine reads: US$50 an order, US$250 open, a buy pause after US$25 lost in a day, the first 10 orders (buys and closes) approved on the dashboard within 10 minutes, and the kill switch after 5 rejections in a row. The gates of the same file allow 3 positions. An order counts toward the 10 only once IBKR has answered it; one only saved, sent without an answer or refused before sending does not.
+
+## What it buys and sells
+
+- **Only dollar stocks.** A fill in another currency is not valued, so its loss could not be measured. A London stock is shown as not tradable.
+- **Never on borrowed money.** A buy is written only when its value plus the spread, IBKR's what-if commission and, in an ISA, the 0.03% conversion are within the cash held. The guard judges the same charges against 0.5% spread and 1% total cost; a missing or unreadable commission or quote refuses the buy.
+- **Only its own lots.** It values and closes what it bought. Other holdings in the account are left out of its caps and are never sold. When IBKR holds fewer shares of a stock than the engine's lots, it sells nothing and leaves the lot's stop and target in place.
+- **No buys of its own yet.** It gives no model any IBKR value, and no signed strategy or approved session plan is wired to it, so its loop proposes no buy.
+
+### ISA
+
+`--isa` reads cash in pounds, takes the smaller of total and settled cash, and turns it into dollars at the `GBPUSD` bid. No margin is used. The account must report pounds.
+
+## Cost cap and commission plan
+
+Under a US$50 order cap, a minimum commission decides what can be bought. A US$1.00 minimum (IBKR's fixed US pricing) is at least 2% of the order, so every buy is refused. A US$0.35 minimum (tiered pricing) passes the 1% limit only on an order of US$35 or more, less the spread. Shares are whole, so only a stock priced under US$50 can be bought.
+
+## Before a live connection
+
+A connection, its own store owner, a check of how Gateway reports rejections (an order IBKR refuses but shows as cancelled with nothing filled would not count toward the halt), and the consent for automated use of market data listed in [the operator reference](operator-reference.md#broker-and-model-provider-terms). Cash set aside by orders placed by hand and still working at IBKR is not subtracted from the cash read.

@@ -1,0 +1,135 @@
+// The live IBKR engine over a stand-in Gateway, for its checks: a scripted account and market, the answers
+// Gateway gives for a filled bracket, and a plan and chart screen that permit one buy.
+
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createPoller } from '../../../market/poller.ts';
+import { londonDate } from '../../../risk/store.ts';
+import { createGatewayStandIn } from './gateway-stand-in.ts';
+import type { IbContract, IbExecution, IbGateway, IbOrderStatus, IbQuote } from './gateway.ts';
+import { createIbkrLiveLoop } from './live-loop.ts';
+import type { IbkrLiveLoopOptions } from './live-loop.ts';
+import { ibkrKey } from './venue.ts';
+
+export const ACCOUNT = 'U1234567';
+export const CLIENT = 4;
+// A US share priced so that whole shares fit the US$50 cap an order.
+export const FORD: IbContract = { conId: 9599491, symbol: 'F', currency: 'USD', exchange: 'SMART', primaryExch: 'NYSE', longName: 'Ford Motor Co', secType: 'STK', orderTypes: 'LMT,STP,MKT' };
+export const VOD: IbContract = { conId: 39745213, symbol: 'VOD', currency: 'GBP', exchange: 'SMART', primaryExch: 'LSE', longName: 'Vodafone Group', priceMagnifier: 100, secType: 'STK', orderTypes: 'LMT,STP,MKT' };
+export const GBPUSD: IbContract = { conId: 12087792, symbol: 'GBP', currency: 'USD', exchange: 'IDEALPRO', longName: 'GBP.USD', secType: 'CASH' };
+export const FORD_KEY = ibkrKey(FORD.conId);
+// Monday 7 December 2026, 11:00 in New York: the US session is open.
+export const US_OPEN = Date.parse('2026-12-07T16:00:00.000Z');
+
+export const live = (conId: number, bid: number, ask: number): IbQuote => ({ conId, bid, ask, last: ask, marketDataType: 1, tickType: 2, sourceTimeMs: null });
+
+export function money(currency: string, cash: string, settled = cash) {
+  return [{ tag: 'TotalCashValue', value: cash, currency }, { tag: 'SettledCash', value: settled, currency }, { tag: 'NetLiquidation', value: cash, currency }];
+}
+
+export interface Setup {
+  cash?: string;
+  settled?: string;
+  isa?: boolean;
+  armed?: boolean;
+  commission?: number | null;
+  commissionCurrency?: string;
+  quotes?: Record<number, IbQuote>;
+}
+
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const { port } = server.address() as AddressInfo;
+  await new Promise(done => server.close(done));
+  return port;
+}
+
+export async function setup(t: { after(fn: () => unknown): void }, options: Setup = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'ibkr-live-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const clock = { nowMs: US_OPEN, now() { return this.nowMs; }, async sleep(ms: number) { this.nowMs += ms; } };
+  const currency = options.isa ? 'GBP' : 'USD';
+  const bars = (count: number, stepMs: number, close: number) => Array.from({ length: count }, (_, index) => {
+    const at = US_OPEN - (count - index) * stepMs;
+    const price = index === count - 1 ? close : close - 0.5;
+    return { time: stepMs === 86_400_000 ? new Date(at + stepMs).toISOString().slice(0, 10).replaceAll('-', '') : String(at / 1000), open: price - 0.02, high: price + 0.02, low: price - 0.05, close: price, volume: 100_000 };
+  });
+  const positions: Awaited<ReturnType<IbGateway['positions']>> = [];
+  const summary = money(currency, options.cash ?? '1000', options.settled);
+  const standIn = createGatewayStandIn({
+    positions,
+    bars: { [`${FORD.conId}:1 day`]: bars(30, 86_400_000, 12), [`${FORD.conId}:5 mins`]: bars(24, 300_000, 12) },
+    contracts: [FORD, VOD, GBPUSD],
+    quotes: options.quotes ?? { [FORD.conId]: live(FORD.conId, 11.99, 12), [VOD.conId]: live(VOD.conId, 68.1, 68.2), [GBPUSD.conId]: live(GBPUSD.conId, 1.25, 1.26) },
+    summary,
+    accountValues: [{ tag: 'TradingType-S', value: 'STKNOPT', currency: '' }],
+    whatIf: { commission: options.commission === undefined ? 0.35 : options.commission, commissionCurrency: options.commissionCurrency ?? 'USD' },
+  });
+  const dataDir = join(root, 'data-ibkr-real');
+  const loopOptions: IbkrLiveLoopOptions = { dataDir, gateway: standIn.gateway, account: ACCOUNT, clientId: CLIENT, isa: options.isa, armRealOrders: options.armed ?? true,
+    clock, stocks: [{ symbol: 'F', market: 'US' }], schedule: { mode: 'every-check' }, machineLockPort: await freePort() };
+  const open: { close(): Promise<void> }[] = [];
+  t.after(async () => { for (const engine of open.splice(0)) await engine.close(); });
+  const start = async (extra: Partial<IbkrLiveLoopOptions> = {}) => {
+    const engine = await createIbkrLiveLoop({ ...loopOptions, ...extra });
+    standIn.managedAccounts(ACCOUNT);
+    let closed = false;
+    const handle = { ...engine, close: async () => { if (!closed) { closed = true; await engine.close(); } } };
+    open.push(handle);
+    return handle;
+  };
+  return { standIn, positions, summary, clock, dataDir, start, loopOptions };
+}
+
+export type Stand = Awaited<ReturnType<typeof setup>>;
+
+// Gateway's answer that the last bracket's buy filled whole and its stop and target are working.
+export function fillLastBracket(stand: Stand, price: number) {
+  const [parent, stop, target] = stand.standIn.placed.at(-1)!.orders;
+  const units = parent.totalQuantity;
+  const row = (order: typeof parent, extra: Partial<IbOrderStatus>): IbOrderStatus => ({ orderId: order.orderId, permId: 7000 + order.orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT,
+    action: order.action, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0, ...extra });
+  stand.standIn.state.statuses.push(row(parent, { status: 'Filled', filled: units, remaining: 0, avgFillPrice: price, lmtPrice: parent.lmtPrice }),
+    row(stop, { auxPrice: stop.auxPrice }), row(target, { lmtPrice: target.lmtPrice }));
+  const execution: IbExecution = { execId: `0001.${parent.orderId}.01`, orderId: parent.orderId, permId: 7000 + parent.orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT,
+    side: 'BOT', shares: units, price, at: new Date(stand.clock.nowMs).toISOString(), commission: 0.35, commissionCurrency: 'USD' };
+  stand.standIn.state.executions.push(execution);
+  stand.positions.push({ account: ACCOUNT, conId: FORD.conId, pos: units, avgCost: price });
+  return { units, parent, stop, target };
+}
+
+// Opens one lot through the engine's own journal and broker, filled, without the service's buy path.
+export async function ownLot(stand: Stand, engine: Awaited<ReturnType<Stand['start']>>, units = 4) {
+  const intent = await engine.journal.submitOpen(engine.broker, { symbol: 'F', instrument: FORD_KEY, units, limitRate: 12, stopLossRate: 11.76, takeProfitRate: 12.48 });
+  assert.equal(intent.state, 'accepted');
+  const filled = fillLastBracket(stand, 12);
+  await engine.journal.reconcile(engine.broker);
+  return { positionId: intent.orderId!, ...filled };
+}
+
+// A buy of F decided on this check. No signed strategy or approved plan is wired to the live engine yet, so a
+// plan and a chart screen written to the engine's own stores stand in for one; market data is read through the
+// engine's broker.
+export async function permitBuy(stand: Stand, engine: Awaited<ReturnType<Stand['start']>>) {
+  const at = new Date(stand.clock.nowMs);
+  const day = londonDate(at);
+  const poller = createPoller({ broker: engine.broker, store: engine.marketStore, stocks: [{ symbol: 'F', market: 'US' }], finnhub: null, edgar: null, clock: stand.clock });
+  await poller.refreshSessions();
+  await poller.runDue();
+  engine.plannerStore.savePlan({ version: 'tradingagents-v0.7.1', date: day, market: 'us', trigger: 'scheduled', generatedAt: at.toISOString(), mode: 'jev-only', marketView: 'stand-in', noTradeReasons: [],
+    stocks: { F: { symbol: 'F', rating: 'Buy', conviction: 1, thesis: 'Breakout', entryCondition: 'breakout_above_prior_high', invalidation: 'Below 11', positionSharePct: 25 } },
+    ratings: { F: 'Buy' }, usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 } });
+  engine.jevStore.recordChartScreen({ symbol: 'F', result: { entryMatch: 0.9, invalidated: 0.05, model: 'stand-in', inputTokens: 0, outputTokens: 0, costMicros: 0 }, at });
+}
+
+// Approves every request still waiting, as a person would on the dashboard.
+export function approveAll(engine: Awaited<ReturnType<Stand['start']>>) {
+  for (const item of engine.service.getState().real!.approvals.filter(approval => approval.state === 'waiting')) {
+    assert.deepEqual(engine.service.decideApproval(item.id, item.token!, true, 'dashboard'), { ok: true });
+  }
+}

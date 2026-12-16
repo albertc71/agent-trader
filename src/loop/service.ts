@@ -60,6 +60,7 @@ import { attributedStrategy, canonical } from '../lab/registry.ts';
 import type { ApprovedEntry } from '../lab/registry.ts';
 import type { RealLimits } from '../real/config.ts';
 import { approvalSource, askedForDecision, boundApproval, createRealGuard } from '../real/guard.ts';
+import type { GuardVenue } from '../real/guard.ts';
 import type { Approval, CostRecord, RealStore } from '../real/store.ts';
 
 // The most daily bars eToro serves per read, so the most history a strategy's warm-up can use.
@@ -104,7 +105,7 @@ export interface TradingServiceOptions {
   // ordersArmed is whether this engine may write orders at all; unarmed, every buy and close is held.
   // etoroModelPermission is eToro's written permission to send its values to a model. Nothing records
   // one, so the runtime never sets it, and no signed strategy is screened or bought on a Real engine.
-  real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean; etoroModelPermission?: boolean } | null;
+  real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean; etoroModelPermission?: boolean; venue?: GuardVenue } | null;
   // The approved strategies that may trade this engine's account, read from the signed registry and the
   // ladder at each check and again at the order write, so a demotion below the account's trading stage
   // stops one at once. Without it, as in a recorded run or under the licensed feed's buy path, no
@@ -127,6 +128,8 @@ export function chartQuestion(planned: PlannedStock, signal?: Signal | null): st
 
 export interface RealDashboard {
   ordersArmed: boolean;
+  // The broker whose costs and rejections the Real panel names.
+  venueName: string;
   approvalsLeft: number;
   approvals: (Approval & { token: string | null })[];
   recentApprovals: Approval[];
@@ -330,7 +333,8 @@ export function createTradingService(options: TradingServiceOptions) {
     buyHold: real ? () => realGuard!.lossHold() : undefined,
   });
 
-  const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed }) : null;
+  const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed, venue: real.venue }) : null;
+  const venueName = real?.venue?.name ?? 'eToro';
   // Approval tokens live only in this process and on the dashboard page; the store keeps their hashes.
   const approvalTokens = new Map<number, string>();
   const spendCap = createSpendCap({
@@ -991,7 +995,7 @@ export function createTradingService(options: TradingServiceOptions) {
     try {
       const streak = realGuard!.streak();
       if (streak >= real.limits.rejectionsToHalt && !riskEngine.killSwitch().on) {
-        setKillSwitch(true, `${streak} orders rejected by eToro in a row`);
+        setKillSwitch(true, `${streak} orders rejected by ${venueName} in a row`);
       }
     } catch (error) {
       // A count that cannot be read cannot show the account is fine, so the switch goes on.
@@ -1058,6 +1062,7 @@ export function createTradingService(options: TradingServiceOptions) {
     const at = nowDate();
     return {
       ordersArmed: real.ordersArmed,
+      venueName,
       approvalsLeft: Math.max(0, real.limits.approvalsRequired - realGuard!.sentOrders()),
       approvals: real.store.pending(at).map(approval => ({ ...approval, token: approval.state === 'waiting' ? approvalTokens.get(approval.id) ?? null : null })),
       recentApprovals: real.store.recent(),
@@ -1333,7 +1338,7 @@ export function createTradingService(options: TradingServiceOptions) {
           const equity = bookEquityCents(account.positions, new Map(portfolio.positions.map(item => [item.positionId, item.units])));
           if (equity === null) {
             valuationComplete = false;
-            valuationGaps.push("the book's filled cost or a closed trade's result is not recorded, or eToro's positions and the journal's fills disagree");
+            valuationGaps.push(`the book's filled cost or a closed trade's result is not recorded, or ${venueName}'s positions and the journal's fills disagree`);
             lastAccount = lastValued;
           } else {
             account.equityCents = equity;

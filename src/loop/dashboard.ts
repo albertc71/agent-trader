@@ -138,7 +138,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <h2>Real orders waiting for your approval</h2>
     <p class="sub" id="real-line"></p>
     <div id="approvals-container"></div>
-    <h3>eToro's quoted costs</h3>
+    <h3 id="costs-title">Quoted costs</h3>
     <div id="costs-container"></div>
   </section>
 
@@ -340,10 +340,11 @@ function renderReal(real) {
   section.hidden = !real;
   if (!real) return;
   const lim = real.limits;
+  document.getElementById('costs-title').textContent = real.venueName + "'s quoted costs";
   document.getElementById('real-line').textContent = (real.ordersArmed ? '' : 'Orders are held: this engine was started without --arm-real-orders and sends nothing. ') +
     'You approve each of the first ' + lim.approvalsRequired + ' real orders, buys and closes; ' + real.approvalsLeft +
     ' left. A request expires after ' + lim.approvalExpiryMinutes + ' minutes. Caps: ' + usd(lim.maxOrderCents) + ' an order, ' + usd(lim.maxOpenCents) +
-    ' open, ' + usd(lim.dayLossPauseCents) + ' day loss pauses buys. eToro rejections in a row: ' + real.rejectionStreak + ' of ' + lim.rejectionsToHalt + '.';
+    ' open, ' + usd(lim.dayLossPauseCents) + ' day loss pauses buys. ' + real.venueName + ' rejections in a row: ' + real.rejectionStreak + ' of ' + lim.rejectionsToHalt + '.';
   document.getElementById('approvals-container').innerHTML = real.approvals.length === 0
     ? '<p class="empty">No order is waiting for approval.</p>'
     : '<table><thead><tr><th>Order</th><th>Symbol</th><th>Value</th><th>Units</th><th>Limit</th><th>Expires</th><th></th></tr></thead><tbody>' +

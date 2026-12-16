@@ -102,7 +102,7 @@ export function launchLockPort(given: string | undefined, environment: Environme
 // the same lock unless its launcher moves it (launchLockPort). The lock is a listening
 // socket on a fixed local port, one namespace for every account on the computer, which the operating
 // system frees when its holder exits, crashes included. Nothing is served on it.
-async function acquireMachineLock(port: number): Promise<EngineLock> {
+export async function acquireMachineLock(port: number, holder = 'A Real engine'): Promise<EngineLock> {
   const server = createServer(socket => socket.destroy());
   try {
     await new Promise<void>((done, fail) => {
@@ -112,7 +112,7 @@ async function acquireMachineLock(port: number): Promise<EngineLock> {
   } catch (error) {
     server.close();
     const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === 'EADDRINUSE' || code === 'EACCES') throw new EngineLockedError(`127.0.0.1:${port}`, null, 'A Real engine already runs on this computer, or another program holds its lock port');
+    if (code === 'EADDRINUSE' || code === 'EACCES') throw new EngineLockedError(`127.0.0.1:${port}`, null, `${holder} already runs on this computer, or another program holds its lock port`);
     throw error;
   }
   server.unref();

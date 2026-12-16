@@ -1,7 +1,7 @@
 import { historyIndex } from '../history-index.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
-import { initializeLegacyStore } from '../environment.ts';
+import { initializeLegacyStore, type IsolatedOwner } from '../environment.ts';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { londonDate } from '../risk/store.ts';
@@ -60,7 +60,7 @@ CREATE INDEX IF NOT EXISTS chart_screens_by_symbol_at ON chart_screens (symbol, 
 CREATE TABLE IF NOT EXISTS legacy_screen_fences (generation TEXT PRIMARY KEY, last_news INTEGER NOT NULL, last_chart INTEGER NOT NULL);
 `;
 
-export function openJevStore(dbPath: string, legacyGeneration?: string | null, owner?: 'ibkr-recorded' | 'saxo-sim') {
+export function openJevStore(dbPath: string, legacyGeneration?: string | null, owner?: IsolatedOwner) {
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   cacheStatements(db);

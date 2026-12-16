@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
-import { initializeLegacyStore } from '../environment.ts';
+import { initializeLegacyStore, type IsolatedOwner } from '../environment.ts';
 import { createHash } from 'node:crypto';
 import type { Candle, CandleInterval, Rate } from '../broker/adapter.ts';
 
@@ -289,7 +289,7 @@ const INTERVAL_MS: Record<CandleInterval, number> = {
 const codeOnlyStores = new WeakSet<object>();
 export const isCodeOnlyMarketStore = (store: unknown): boolean => typeof store === 'object' && store !== null && codeOnlyStores.has(store);
 
-export function openMarketStore(path: string, owner?: 'ibkr-recorded' | 'saxo-sim') {
+export function openMarketStore(path: string, owner?: IsolatedOwner) {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
