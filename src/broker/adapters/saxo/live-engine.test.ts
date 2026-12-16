@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { claimStores, EnvironmentMismatchError, ForeignStoreOwnerError, storeOwner } from '../../../environment.ts';
 import { openJevStore } from '../../../jev/store.ts';
 import { DEFAULT_LLM_CONFIG_PATH, loadLlmConfig, type LlmConfig, type Route } from '../../../llm/config.ts';
-import { createTradingService, type TradingServiceOptions } from '../../../loop/service.ts';
+import { chartQuestion, createTradingService, type TradingServiceOptions } from '../../../loop/service.ts';
 import { sizeProposalCents } from '../../../loop/strategy.ts';
 import { createRuntime, EngineLockedError, REAL_LOCK_PORT, SAXO_LIVE_LOCK_PORT } from '../../../loop/runtime.ts';
 import { createDashboardServer } from '../../../loop/dashboard.ts';
@@ -702,7 +702,7 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     plan.trigger = 'scheduled';
     plan.mode = mode;
     h.plannerStore.savePlan(plan);
-    h.jevStore.recordChartScreen({ symbol: 'AAPL', result: { entryMatch: 0.92, invalidated: 0.05, model: 'test-model', inputTokens: 10, outputTokens: 20, costMicros: 1 }, at: new Date(usOpenMs - 60_000) });
+    h.jevStore.recordChartScreen({ symbol: 'AAPL', question: chartQuestion(plan.stocks.AAPL), result: { entryMatch: 0.92, invalidated: 0.05, model: 'test-model', inputTokens: 10, outputTokens: 20, costMicros: 1 }, at: new Date(usOpenMs - 60_000) });
   };
 
   // A) Grok planner even with liveCodexPlanApproved = true is refused at the buy-source gate without leaking task keys.
