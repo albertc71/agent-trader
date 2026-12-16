@@ -476,7 +476,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       sameDay(approved.day);
       const age = now().getTime() - approved.quoteAt;
       if (!(age < config.quoteMaxAgeSeconds * 1000)) throw new NotSentError(`Quote is ${Math.floor(age / 1000)} s old at the write`);
-      try { beforeLossRead?.(); } catch { throw new NotSentError('The account could not be marked again; the buy needs a fresh check'); }
+      try { beforeLossRead?.(); } catch (error) { throw error instanceof NotSentError ? error : new NotSentError('The account could not be marked again; the buy needs a fresh check'); }
       let loss: LossState;
       try { loss = store.lossState(); } catch { throw new NotSentError('Saved loss state cannot be read'); }
       if (loss.halted) throw new NotSentError(`Halted after a ${config.drawdownHaltPct}% drawdown until restarted`);

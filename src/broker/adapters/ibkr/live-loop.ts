@@ -7,7 +7,7 @@ import { acquireMachineLock } from '../../../loop/runtime.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../../../planner/config.ts';
 import { loadRealRiskConfig } from '../../../real/config.ts';
 import { judgeCosts } from '../../../real/guard.ts';
-import type { GuardVenue } from '../../../real/guard.ts';
+import type { GuardVenue, HeldMark } from '../../../real/guard.ts';
 import { openRealStore } from '../../../real/store.ts';
 import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../../../schedule/config.ts';
 import type { IntentState } from '../../../orders/journal.ts';
@@ -51,7 +51,7 @@ function holdWrites(gateway: IbGateway): IbGateway {
 // Fills are valued only in dollars, so a lot bought in another currency would leave the engine's book and
 // its day-loss pause unmeasured: only dollar stocks are bought.
 function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number, maxOpenCents: number, judge: (order: OpenOrder, costCents: number, quote: CostQuote) => string | null,
-  marked: (values: ReadonlyMap<number, number> | null) => void): IbkrLoopBroker {
+  marked: (marks: readonly HeldMark[] | null) => void): IbkrLoopBroker {
   const currencyOf = async (instrument: InstrumentKey): Promise<unknown> => {
     const conId = ibkrContractId(instrument);
     return conId === null ? null : (await broker.instruments([conId]))[0]?.currency ?? null;
@@ -72,21 +72,22 @@ function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number
 
   // What each lot held is worth at quotes read now, in cents, and the source time of the oldest of them. The
   // guard's figures may rest on marks that have moved since, and the open cap and the loss rules hold at the write.
-  async function heldNow(positions: Portfolio['positions']): Promise<{ cents: number; values: Map<number, number>; asOfMs: number }> {
+  async function heldNow(positions: Portfolio['positions']): Promise<{ cents: number; marks: HeldMark[]; asOfMs: number }> {
     const ids = [...new Set(positions.map(position => ibkrContractId(position.instrument)!))];
     const rates = ids.length === 0 ? [] : await broker.rates(ids);
-    const values = new Map<number, number>();
+    const marks: HeldMark[] = [];
     let cents = 0, asOfMs = Infinity;
     for (const position of positions) {
       const rate = rates.find(item => item.instrumentId === ibkrContractId(position.instrument));
       const at = Date.parse(rate?.date ?? '');
       if (!rate || position.units === null || !(clock.now() - at >= 0 && clock.now() - at <= quoteMaxAgeMs)) throw new NotSentError('A held stock has no current price, so the open cap cannot be checked');
-      const value = Math.round(position.units * (rate.lastExecution ?? (rate.ask + rate.bid) / 2) * 100);
-      values.set(position.positionId, value);
-      cents += value;
+      const price = rate.lastExecution ?? (rate.ask + rate.bid) / 2;
+      const valueCents = Math.round(position.units * price * 100);
+      marks.push({ positionId: position.positionId, instrument: position.instrument!, units: position.units, price, valueCents });
+      cents += valueCents;
       asOfMs = Math.min(asOfMs, at);
     }
-    return { cents, values, asOfMs };
+    return { cents, marks, asOfMs };
   }
 
   // The last check before a buy is written. The costs read here are judged again, since they may differ from the
@@ -107,13 +108,13 @@ function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number
       if (!(cost <= cashCents)) throw new NotSentError('The buy and its charges are more than the cash held; the engine does not borrow');
       const held = await heldNow(positions);
       if (held.cents + heldOrders.reduce((sum, item) => sum + item.cents, 0) + cost > maxOpenCents) throw new NotSentError(`The buy would bring the book over its US$${(maxOpenCents / 100).toFixed(2)} open cap`);
-      return { funds, values: held.values, asOfMs: Math.min(quote.asOfMs, cashAsOfMs ?? quote.asOfMs, held.asOfMs) };
+      return { funds, marks: held.marks, asOfMs: Math.min(quote.asOfMs, cashAsOfMs ?? quote.asOfMs, held.asOfMs) };
     });
     // The quotes must still be fresh at the moment of the write, after every paced read the broker makes.
     const fresh = (orderId?: number) => {
       if (clock.now() - checked.asOfMs > quoteMaxAgeMs) throw new NotSentError('The quotes this buy was judged on are too old to send it');
       // The caller's guard runs synchronously, so these marks are only ever read for this buy.
-      marked(checked.values);
+      marked(checked.marks);
       try { beforeWrite?.(orderId); } finally { marked(null); }
     };
     try { return await broker.open(order, requestId, fresh, checked.funds); } catch (error) {
@@ -189,9 +190,9 @@ export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
           verdict: verdict.reason ?? 'within limits', answer: quote });
         return verdict.reason;
       };
-      let atWrite: ReadonlyMap<number, number> | null = null;
+      let atWrite: readonly HeldMark[] | null = null;
       return {
-        broker: dollarsOnly(broker, clock, quoteMaxAgeMs, real.maxOpenCents, judge, values => { atWrite = values; }),
+        broker: dollarsOnly(broker, clock, quoteMaxAgeMs, real.maxOpenCents, judge, marks => { atWrite = marks; }),
         real: { limits: real, store, ordersArmed: armed, venue: Object.freeze({ ...IBKR_GUARD_VENUE, markMaxAgeMs: quoteMaxAgeMs, heldAtWrite: () => atWrite }) },
       };
     },

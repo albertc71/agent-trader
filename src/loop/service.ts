@@ -3,6 +3,7 @@ import { engineOrderSupport } from '../broker/adapter.ts';
 import type { BrokerAdapter, Eligibility, InstrumentKey, Portfolio } from '../broker/adapter.ts';
 import { systemClock } from '../broker/budget.ts';
 import type { Clock } from '../broker/budget.ts';
+import { NotSentError } from '../broker/errors.ts';
 import { isLicensedJevScreener } from '../jev/client.ts';
 import type { JevScreener } from '../jev/client.ts';
 import { DEFAULT_CHART_MAX_AGE_MS, placeEarlyExitThroughRiskEngine } from '../jev/store.ts';
@@ -619,19 +620,31 @@ export function createTradingService(options: TradingServiceOptions) {
     // closes on; the risk engine refuses an equity of zero or below, which would stop the tick and
     // its forced closes with it.
     const equity = Math.max(1, real.limits.maxOpenCents + realized + open);
-    checkedValue = { positions, equityCents: equity };
+    checkedValue = { positions, units: unitsOf, equityCents: equity };
     return equity;
   }
 
   // The loss rules run on the book as valued at the check. A venue that reads the held lots' prices again for a
-  // write has them marked as a new reading first, so a fall since the check pauses or halts that buy.
-  let checkedValue: { positions: HeldPosition[]; equityCents: number } | null = null;
+  // write has them marked as a new reading first, so a fall since the check pauses or halts that buy. Only the
+  // same lots at the same sizes are a price move; any other difference needs a fresh check.
+  let checkedValue: { positions: HeldPosition[]; units: Map<number, number | null>; equityCents: number } | null = null;
   function markAtWrite() {
-    const values = real?.venue?.heldAtWrite?.();
-    if (!values || !checkedValue) return;
+    const marks = real?.venue?.heldAtWrite?.();
+    if (!marks) return;
+    const byId = new Map(marks.map(mark => [mark.positionId, mark]));
+    const same = (position: HeldPosition) => {
+      const mark = byId.get(position.positionId);
+      return mark !== undefined && mark.instrument === position.instrument && Math.abs(mark.units - (checkedValue!.units.get(position.positionId) ?? NaN)) <= UNITS_TOLERANCE;
+    };
+    if (!checkedValue || !lastAccount || marks.length !== checkedValue.positions.length || byId.size !== marks.length || !checkedValue.positions.every(same)) {
+      throw new NotSentError('The lots held changed since the loss check; the buy needs a fresh check');
+    }
     const { positions } = checkedValue;
-    const equityCents = Math.max(1, positions.reduce((sum, item) => sum + (values.get(item.positionId) ?? item.valueCents) - item.valueCents, checkedValue.equityCents));
-    riskEngine.markEquity({ at: nowIso(), equityCents, cashCents: 0, heldOrders: [], positions });
+    const equityCents = Math.max(1, positions.reduce((sum, item) => sum + byId.get(item.positionId)!.valueCents - item.valueCents, checkedValue.equityCents));
+    const at = nowIso();
+    riskEngine.markEquity({ at, equityCents, cashCents: 0, heldOrders: [], positions });
+    // The dashboard shows the reading the rules just ran on, beside any pause or halt it caused.
+    lastAccount = { ...lastAccount, at, equityCents, positions: lastAccount.positions.map(item => ({ ...item, currentPrice: byId.get(item.positionId)?.price ?? item.currentPrice })) };
   }
 
   function readyForPlan(market: 'uk' | 'us', catchUp: boolean, at: Date) {

@@ -550,12 +550,13 @@ test('its own limits: with the two files apart, the engine follows config/risk-i
 
 test('day loss at the write: a fall read after the buy was judged holds it by the loss rules before it is sent', async t => {
   // Four F bought at US$12 fall while IBKR is asked the costs of a buy of T: about US$10, US$14 and US$25 down of the US$250 book.
-  for (const [bid, sent, paused, halted] of [[9.5, true, false, false], [8.5, false, false, false], [5.7, false, true, true]] as const) {
+  // The book is its US$250 cap plus four shares at the ask, less their US$48.35 cost.
+  for (const [bid, sent, paused, halted, equity] of [[9.5, true, false, false, 23969], [8.5, false, false, false, 23569], [5.7, false, true, true, 22449]] as const) {
     const stand = await setup(t);
     let falling = false;
     const whatIf = stand.standIn.gateway.whatIf;
     stand.standIn.gateway.whatIf = (contract, asked) => {
-      if (falling) stand.quotes[FORD.conId] = { ...live(FORD.conId, bid, bid + 0.01), sourceTimeMs: stand.clock.nowMs };
+      if (falling) stand.quotes[FORD.conId] = { ...live(FORD.conId, bid, bid + 0.01), sourceTimeMs: (stand.clock.nowMs += 100) };
       return whatIf(contract, asked);
     };
     const engine = await stand.start();
@@ -566,10 +567,13 @@ test('day loss at the write: a fall read after the buy was judged holds it by th
     approveAll(engine);
     stand.clock.nowMs += 1_000;
     falling = true;
+    const judged = stand.clock.nowMs;
     await engine.service.tick();
     assert.equal(stand.standIn.placed.length, sent ? 2 : 1, `bid ${bid}`);
     const account = engine.service.getState().account;
     assert.deepEqual([account.dayPaused, account.drawdownHalted], [paused, halted], `bid ${bid}`);
+    // The dashboard shows the reading the rules ran on.
+    assert.deepEqual([account.equityCents, account.positions[0].currentPrice, Date.parse(account.at!) > judged], [equity, Math.round((bid + 0.01) * 100) / 100, true], `bid ${bid}`);
     await engine.close();
   }
 });
@@ -622,5 +626,55 @@ test('one account and mode a folder: options changed while the engine starts do 
   options.account = 'U7654321';
   options.clientId = CLIENT + 1;
   await (await starting).close();
-  await (await stand.start()).close();
+  await assert.rejects(() => stand.start({ account: 'U7654321', clientId: CLIENT + 1 }), /belongs to the engine for account U1234567 margin client 4/);
+  await assert.doesNotReject(async () => { await (await stand.start()).close(); });
+});
+
+test('day loss at the write: a lot sold or cut since the loss check is not a price, and the buy waits for a fresh check', async t => {
+  // A stop fills all four F, or one of them, while IBKR is asked the costs of a buy of T.
+  for (const shares of [4, 1]) {
+    const stand = await setup(t);
+    let stop: number | null = null;
+    const whatIf = stand.standIn.gateway.whatIf;
+    stand.standIn.gateway.whatIf = (contract, asked) => {
+      if (stop !== null) {
+        const row = stand.standIn.state.statuses.find(item => item.orderId === stop)!;
+        Object.assign(row, { filled: shares, remaining: 4 - shares, status: shares === 4 ? 'Filled' : 'Submitted' });
+        if (shares === 4) for (const item of stand.standIn.state.statuses) if (item.action === 'SELL' && item.orderId !== stop) item.status = 'Cancelled';
+        stand.standIn.state.executions.push({ execId: `0001.${stop}.01`, orderId: stop, permId: row.permId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT,
+          side: 'SLD', shares, price: 12, at: new Date(stand.clock.nowMs).toISOString(), commission: 0.35, commissionCurrency: 'USD' });
+        stand.positions[0].pos = 4 - shares;
+        stop = null;
+      }
+      return whatIf(contract, asked);
+    };
+    const engine = await stand.start();
+    const lot = await ownLot(stand, engine);
+    stand.clock.nowMs += 60_000;
+    await permitBuy(stand, engine, 'T');
+    await engine.service.tick();
+    approveAll(engine);
+    stop = lot.stop.orderId;
+    await engine.service.tick();
+    assert.equal(stand.standIn.placed.length, 1, `${shares} sold`);
+    assert.match(engine.journal.ordersSince(['open'], '1970-01-01T00:00:00.000Z', 10).map(intent => intent.detail).join(' '), /lots held changed since the loss check/, `${shares} sold`);
+    await engine.close();
+  }
+});
+
+test('US$250 open: a buy whose fill IBKR reports before its executions holds buys, and not exits', async t => {
+  // Filled, partly filled and working, and partly filled and cancelled.
+  for (const report of [{ status: 'Filled', filled: 4, remaining: 0 }, { status: 'Submitted', filled: 2, remaining: 2 }, { status: 'Cancelled', filled: 2, remaining: 2 }] as const) {
+    const stand = await setup(t);
+    const engine = await stand.start();
+    const lot = await ownLot(stand, engine);
+    await engine.broker.open(order({}, ATT), 'first');
+    const [parent] = stand.standIn.placed.at(-1)!.orders;
+    stand.standIn.state.statuses.push({ orderId: parent.orderId, permId: 7000 + parent.orderId, clientId: CLIENT, conId: ATT.conId, account: ACCOUNT, action: 'BUY', avgFillPrice: 12, lmtPrice: 12, ...report });
+    await assert.rejects(() => engine.broker.open(order({}, GM), 'second'), /executions do not match/, report.status);
+    assert.equal(stand.standIn.placed.length, 2, report.status);
+    await engine.broker.close(lot.positionId, FORD_KEY, 'exit');
+    assert.equal(stand.standIn.placed.length, 3, report.status);
+    await engine.close();
+  }
 });

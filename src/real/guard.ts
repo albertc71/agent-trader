@@ -24,14 +24,22 @@ const STAMP_DUTY_KIND = 'sdrt';
 
 // How one venue's orders are read: its name in every refusal, and whether an intent shows that the venue got
 // the order and answered it.
+export interface HeldMark {
+  positionId: number;
+  instrument: InstrumentKey;
+  units: number;
+  price: number;
+  valueCents: number;
+}
+
 export interface GuardVenue {
   name: string;
   answered(intent: Intent): boolean;
   // When set, a held stock is valued only at a quote whose source time is this recent; without one the book
   // is not valued, which holds buys and no exit.
   markMaxAgeMs?: number;
-  // What each held lot is worth in cents at the quotes the venue's adapter read for the write now being made.
-  heldAtWrite?: () => ReadonlyMap<number, number> | null;
+  // Every lot held, at the quotes the venue's adapter read for the write now being made.
+  heldAtWrite?: () => readonly HeldMark[] | null;
 }
 
 // Turns eToro's quoted charges for a buy costing costCents into whole basis points of that cost,

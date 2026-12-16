@@ -861,7 +861,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     try { money = options.isa ? await sterlingMoney(r) : await dollarMoney(r); } catch (error) { unreadable(error); }
     const countsBefore = new Map(closeCounts);
     const statuses = await allStatuses(r);
-    const { lots } = await lotsNow(r, statuses);
+    const { lots, trusted } = await lotsNow(r, statuses);
     const venuePositions = await ownPositions(r);
     const ownBuys = ledger.intents()
       .filter(item => item.role === 'open' && item.limitCents !== undefined && !TERMINAL.includes(statusOf(ledger, statuses, item)?.status ?? 'PendingSubmit'));
@@ -871,6 +871,14 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     // other buy working in the account, such as one placed by hand.
     if (real) {
       try {
+        // A status that reports a fill its executions do not show yet, or shows less of, leaves those shares in
+        // neither the lots nor the working buys, so the open cap cannot be judged until they agree.
+        for (const item of ledger.intents().filter(intent => intent.role === 'open')) {
+          const executed = unitsOf(trustedFor(trusted, item));
+          if (relatedRows(ledger, statuses, item).related.some(report => report.filled !== executed)) {
+            throw new Error('IBKR reports a fill of a buy that its executions do not match yet');
+          }
+        }
         heldOrders = [];
         let quotedMs = money.cashAsOfMs ?? Infinity;
         const commit = async (conId: number | undefined, units: number, limit: number | undefined) => {
