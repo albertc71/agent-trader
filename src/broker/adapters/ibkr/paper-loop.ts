@@ -35,7 +35,7 @@ import { createPaperIbkrBroker } from './paper-broker.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
 import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
-import { createOrderFlowMonitor, watchOrderFlow, creditFills } from './order-flow.ts';
+import { createOrderFlowMonitor, watchOrderFlow, creditFills, recordedFills } from './order-flow.ts';
 import type { SessionSupervisor } from './session-supervisor.ts';
 import type { OrderFlowMonitor } from './order-flow.ts';
 import type { PaperSession } from './paper-session.ts';
@@ -178,7 +178,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
     const journal = openJournal(ordersPath, now, { owner, recoverOwnBook: true }); opened.push(journal);
     const riskStore = openRiskStore(riskPath, owner); opened.push(riskStore);
     const lots = openRecordedJournal(lotsPath); opened.push(lots);
-    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(options.account, clientId));
+    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(options.account, clientId), recordedFills(lots, options.account, clientId));
     const marketStore = openMarketStore(marketPath, owner); opened.push(marketStore);
     const loopStore = openLoopStore(loopPath, owner); opened.push(loopStore);
     const plannerStore = openPlannerStore(plannerPath, undefined, undefined, owner); opened.push(plannerStore);

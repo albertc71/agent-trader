@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
@@ -753,6 +753,52 @@ test('a restarted engine keeps the rolling window: the pause stands, and a later
   await engine.tick();
   assert.equal(engine.orderFlow.counts().fills, 1);
 });
+
+for (const owner of ['engine', 'loop'] as const) {
+  for (const [change, alter] of [
+    ['another fill identity', ([id, at]: [string, number]): [string, number] => [id.replace(/\.01$/, '.02'), at]],
+    ['another fill time', ([id, at]: [string, number]): [string, number] => [id, at - 1000]],
+  ] as const) {
+    test(`a restarted ${owner} whose window names ${change} than its ledger holds buys instead of counting the fill twice`, async t => {
+      const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-replay-'));
+      const standIn = createGatewayStandIn(SCRIPT);
+      const open = () => {
+        const options = { dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, protection: 'verified' as const, clock: pacedClock() };
+        if (owner === 'engine') {
+          const engine = createIbkrPaperEngine({ ...options, baseCurrency: 'USD' });
+          return { orderFlow: engine.orderFlow, broker: engine.standIn!.broker, read: () => engine.tick(), close: () => engine.close() };
+        }
+        const loop = createIbkrPaperLoop({ ...options, stocks: [{ symbol: 'AAPL', market: 'US' }] });
+        return { orderFlow: loop.orderFlow, broker: loop.broker, read: () => loop.reconfirm(), close: () => loop.close() };
+      };
+      let running = open();
+      t.after(async () => { await running.close(); rmSync(dir, { recursive: true, force: true }); });
+      standIn.managedAccounts(ACCOUNT);
+      await running.broker.open(OPEN, 'one');
+      const parent = standIn.placed[0].orders[0].orderId;
+      standIn.state.statuses = [{ orderId: parent, permId: 7100, status: 'Filled', filled: 4, remaining: 0, avgFillPrice: 238.5, ...BUY_ROW }];
+      standIn.state.executions = [execution(parent, 7100, 'BOT', 4, new Date().toISOString(), '06')];
+      await running.read();
+      assert.equal(running.orderFlow.counts().fills, 1);
+      await running.close();
+      // An untouched window restores as it was, so only the alteration can be what is refused.
+      running = open();
+      assert.equal(running.orderFlow.buyRefusal(), null);
+      assert.equal(running.orderFlow.counts().fills, 1);
+      await running.close();
+      const file = join(dir, 'data-ibkr', `order-flow-${ACCOUNT}-3.json`);
+      const window = JSON.parse(readFileSync(file, 'utf8'));
+      writeFileSync(file, JSON.stringify({ ...window, fills: window.fills.map(alter) }));
+      running = open();
+      assert.match(running.orderFlow.buyRefusal() ?? '', /could not be read or saved/);
+      standIn.managedAccounts(ACCOUNT);
+      await running.read();
+      // The placements went with the unreadable window, so the real fill reported again earns nothing either.
+      assert.equal(running.orderFlow.counts().fills, 0);
+      assert.match(running.orderFlow.buyRefusal() ?? '', /could not be read or saved/);
+    });
+  }
+}
 
 test('a window file that cannot be read holds buys instead of starting an empty window', t => {
   const dir = mkdtempSync(join(tmpdir(), 'ibkr-session-window-'));

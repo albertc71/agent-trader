@@ -18,6 +18,14 @@ export interface OrderFlowHold {
   write(until: number): void;
 }
 
+// When an execution happened, in milliseconds; not a number when Gateway's time cannot be read.
+const executedAt = (at: string | undefined): number => Date.parse(isoExecutionTime(at ?? '') ?? '');
+
+// The fills the ledger holds for this account and client: all a saved window may claim.
+export function recordedFills(ledger: Pick<LotLedger, 'trustedExecutions'>, account: string, clientId: number): ReadonlyMap<string, number> {
+  return new Map(ledger.trustedExecutions().filter(item => item.account === account && item.clientId === clientId).map(item => [item.execId, executedAt(item.at)]));
+}
+
 export interface OrderFlowOptions {
   now?: () => number;
   windowMs?: number;
@@ -71,12 +79,13 @@ export function createOrderFlowMonitor(options: OrderFlowOptions = {}) {
   const isEntry = (entry: unknown, isId: (id: unknown) => boolean): boolean => Array.isArray(entry) && entry.length === 2 && isId(entry[0]) && Number.isFinite(entry[1]);
   return Object.freeze({
     // Keeps the window in this file and takes up what an earlier run left there, so a restart does not lift a pause.
-    persistTo(path: string, hold?: OrderFlowHold): void {
+    persistTo(path: string, hold?: OrderFlowHold, recorded?: ReadonlyMap<string, number>): void {
       let saved: { orders: number[]; fills: [string, number][]; placed: [number, number][]; heldUntil: number } | null = null;
       if (existsSync(path)) {
         try {
           saved = JSON.parse(readFileSync(path, 'utf8'));
           if (!saved!.orders.every(Number.isFinite) || !saved!.fills.every(entry => isEntry(entry, id => typeof id === 'string' && id !== '')) || !saved!.placed.every(entry => isEntry(entry, Number.isSafeInteger)) || !Number.isFinite(saved!.heldUntil)) throw new Error('not a window');
+          if (recorded && !saved!.fills.every(([id, at]) => recorded.get(id) === at)) throw new Error('not the recorded fills');
         } catch {
           // An unreadable window may have held a pause: buys wait out a whole window, and exits still run.
           saved = { orders: [], fills: [], placed: [], heldUntil: now() + windowMs };
@@ -164,7 +173,7 @@ export function creditFills(ledger: LotLedger, monitor: OrderFlowMonitor, client
       const added = ledger.appendTrusted(account, seen, own);
       const reported = new Set(seen.map(item => item.execId));
       for (const item of ledger.trustedExecutions()) {
-        const at = Date.parse(isoExecutionTime(item.at ?? '') ?? '');
+        const at = executedAt(item.at);
         if (reported.has(item.execId) && item.clientId === clientId && monitor.wasPlaced(item.orderId) && Number.isFinite(at) && item.shares > 0 && item.price !== undefined && item.price > 0) monitor.recordFill(item.execId, at);
       }
       return added;
