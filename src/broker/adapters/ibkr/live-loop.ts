@@ -129,7 +129,7 @@ function dollarsOnly(broker: IbkrLoopBroker, clock: Clock, quoteMaxAgeMs: number
 }
 
 export interface IbkrLiveLoopOptions extends Pick<IbkrPaperLoopOptions, 'dataDir' | 'gateway' | 'account' | 'clientId' | 'clock' | 'stocks' | 'tickIntervalMs' | 'reconcileIntervalMs' |
-  'refreshMetadataIntervalMs' | 'schedule' | 'maxOrderCents' | 'buyGates' | 'orderFlow' | 'supervisor' | 'readGbpUsdRate'> {
+  'refreshMetadataIntervalMs' | 'schedule' | 'maxOrderCents' | 'buyGates' | 'orderFlow' | 'supervisor' | 'readGbpUsdRate' | 'additionalHaltFiles'> {
   // Without it the engine places, changes and cancels nothing.
   armRealOrders?: boolean;
   // A UK ISA: cash in pounds, only what has settled, and no margin.
@@ -170,7 +170,7 @@ export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
     baseCurrency: isa ? 'GBP' : 'USD', protection: 'verified', clock: options.clock, riskConfig: risk, plannerConfig, schedule,
     stocks: options.stocks, tickIntervalMs: options.tickIntervalMs, reconcileIntervalMs: options.reconcileIntervalMs,
     refreshMetadataIntervalMs: options.refreshMetadataIntervalMs, maxOrderCents: options.maxOrderCents, buyGates: options.buyGates,
-    orderFlow: options.orderFlow, supervisor: options.supervisor, readGbpUsdRate: options.readGbpUsdRate,
+    orderFlow: options.orderFlow, supervisor: options.supervisor, additionalHaltFiles: options.additionalHaltFiles, readGbpUsdRate: options.readGbpUsdRate,
   };
   const engine: IbkrLoopEngine = {
     owner: IBKR_LIVE_DEFAULTS.owner,

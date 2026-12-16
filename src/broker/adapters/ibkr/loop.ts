@@ -143,6 +143,7 @@ export interface IbkrPaperLoopOptions {
   protection?: 'unverified' | 'verified';
   clock?: Clock;
   riskConfig?: RiskConfig;
+  additionalHaltFiles?: readonly string[];
   plannerConfig?: PlannerConfig;
   jevScreener?: JevScreener | null;
   feedPolicy?: TradingServiceOptions['feedPolicy'];
@@ -277,6 +278,7 @@ export function createIbkrLoop(options: IbkrPaperLoopOptions, engine: IbkrLoopEn
       readLlmKey: options.readLlmKey,
       stocks: options.stocks,
       haltFile: join(dataDir, 'HALT'),
+      additionalHaltFiles: options.additionalHaltFiles,
       clock,
       tickIntervalMs: options.tickIntervalMs,
       reconcileIntervalMs: options.reconcileIntervalMs,

@@ -37,5 +37,5 @@ export async function recordedIbkr(root: string, t: { after(fn: () => unknown): 
     account: "DU0000001", managedAccounts: null, at, gateway: { summary: money("USD", "100000") },
   }));
   fs.writeFileSync(path.join(recordings, "live.json"), JSON.stringify({ account: ACCOUNT, managedAccounts: ACCOUNT, at, gateway }));
-  return { positionId: position.positionId, awaitingId: awaiting.orderId, args: ["--ibkr", "--ibkr-recordings", recordings, "--data", data] };
+  return { positionId: position.positionId, awaitingId: awaiting.orderId, data, args: ["--ibkr", "--ibkr-recordings", recordings, "--data", data] };
 }

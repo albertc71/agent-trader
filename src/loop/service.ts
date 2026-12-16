@@ -92,6 +92,7 @@ export interface TradingServiceOptions {
   readLlmKey?: (route: Route) => string | null;
   stocks?: readonly WatchedStock[];
   haltFile: string;
+  additionalHaltFiles?: readonly string[];
   clock?: Clock;
   tickIntervalMs?: number;
   reconcileIntervalMs?: number;
@@ -333,6 +334,7 @@ export function createTradingService(options: TradingServiceOptions) {
     config: riskConfig,
     allowedLiveBuySources: signedOnly ? ['signed-strategy'] : undefined,
     haltFile,
+    additionalHaltFiles: options.additionalHaltFiles,
     now: nowDate,
     inHours: (symbol, at) => inRegularHours(marketOfSymbol(symbol), at.toISOString()),
     real: real ? { maxOrderCents: real.limits.maxOrderCents, maxOpenCents: real.limits.maxOpenCents, dayLossPauseCents: real.limits.dayLossPauseCents, buyTaxBps } : null,

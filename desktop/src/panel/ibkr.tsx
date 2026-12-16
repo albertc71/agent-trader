@@ -58,7 +58,7 @@ function IbkrPanel() {
   const [selection, select] = React.useState<{ mode: IbkrMode; journal: Journal } | null>(null);
   const [confirm, setConfirm] = React.useState<Confirm | null>(null);
   const [word, setWord] = React.useState("");
-  const [failure, setFailure] = React.useState<string | null>(null);
+  const [failure, setFailure] = React.useState<{ mode: IbkrMode; message: string } | null>(null);
   const [readFailure, setReadFailure] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState<Record<IbkrMode, number>>({ paper: 0, live: 0 });
   const requestCount = React.useRef(0);
@@ -94,7 +94,7 @@ function IbkrPanel() {
       setReadFailure(null);
       return true;
     } catch (error) {
-      setFailure(`${LABEL[mode]}: ${receipt(error)}`);
+      setFailure({ mode, message: `${LABEL[mode]}: ${receipt(error)}` });
       return false;
     } finally {
       changing.current -= 1;
@@ -102,7 +102,7 @@ function IbkrPanel() {
     }
   }
 
-  const openConfirm = (target: Confirm) => { setWord(""); setConfirm(target); };
+  const openConfirm = (target: Confirm) => { setFailure(null); setWord(""); setConfirm(target); };
   const requiredWord = confirm?.command === "resume" ? "RESUME" : confirm?.command === "start" ? "ARM RECORDED LIVE" : null;
   const selected = selection && snapshot?.[selection.mode].engine;
   const real = snapshot?.live.engine?.real;
@@ -114,7 +114,7 @@ function IbkrPanel() {
       <Badge variant="secondary">Recorded Gateway only</Badge>
     </header>
     {readFailure && <Alert variant="destructive"><AlertTitle>Engine status is unavailable</AlertTitle><AlertDescription>{readFailure}</AlertDescription></Alert>}
-    {failure && <Alert variant="destructive"><AlertTitle>Action refused</AlertTitle><AlertDescription>{failure}</AlertDescription></Alert>}
+    {failure && <Alert variant="destructive"><AlertTitle>Action refused</AlertTitle><AlertDescription>{failure.message}</AlertDescription></Alert>}
     <div className="grid gap-4 md:grid-cols-2">
       {IBKR_MODES.map(mode => {
         const card = snapshot?.[mode];
@@ -187,11 +187,12 @@ function IbkrPanel() {
         </DialogHeader>
         <form className="space-y-3" onSubmit={async event => {
           event.preventDefault();
-          if ((requiredWord === null || word === requiredWord) && await run(confirm.mode, confirm.command, { confirm: word })) setConfirm(null);
+          if (busy[confirm.mode] === 0 && (requiredWord === null || word === requiredWord) &&
+              await run(confirm.mode, confirm.command, { confirm: word })) setConfirm(null);
         }}>
           {requiredWord && <label className="block space-y-1"> <span>Type {requiredWord} to confirm</span>
             <Input value={word} onChange={event => setWord(event.target.value)} autoComplete="off" /></label>}
-          {failure && <p role="alert">{failure}</p>}
+          {failure?.mode === confirm.mode && <p role="alert">{failure.message}</p>}
           <DialogFooter><Button type="button" variant="outline" onClick={() => setConfirm(null)}>Cancel</Button>
             <Button type="submit" variant={confirm.command === "flatten" ? "destructive" : "default"}
               disabled={busy[confirm.mode] !== 0 || (requiredWord !== null && word !== requiredWord)}>

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { createGatewayStandIn } from "../../src/broker/adapters/ibkr/gateway-stand-in.ts";
@@ -10,12 +10,12 @@ import { nameOrders } from "../../src/loop/order-symbols.ts";
 import { loadScheduleConfig } from "../../src/schedule/config.ts";
 import type { DashboardState, TradingService } from "../../src/loop/service.ts";
 import { stuckReason } from "../../src/orders/journal.ts";
+import { watchdogFiles } from "../../src/watchdog/local.ts";
 import { beatEvery, type EngineMessage } from "../../src/watchdog/messages.ts";
-import { dispatchIbkr, IBKR_MODES, type IbkrMode } from "./ibkr-requests.ts";
+import { dispatchIbkr, ibkrHaltMarker, IBKR_MODES, type IbkrMode } from "./ibkr-requests.ts";
 
 const { values } = parseArgs({ options: {
   data: { type: "string" }, config: { type: "string" }, recordings: { type: "string" },
-  "halt-on-start": { type: "boolean" }, "await-panel": { type: "boolean" },
 } });
 const data = values.data!;
 const config = (file: string) => path.join(values.config!, file);
@@ -69,6 +69,18 @@ let stopping = false;
 
 function engineCard(mode: IbkrMode) {
   const accountRecording = values.recordings;
+  const marker = path.join(data, ibkrHaltMarker(mode));
+  const { haltPath, haltOwedPath } = watchdogFiles(data);
+  const additionalHaltFiles = [haltPath, haltOwedPath, marker];
+  const haltPathExists = (file: string) => {
+    try { statSync(file); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  };
+  function keepHalt(runtime: Running) {
+    // A crash before this write leaves the main process’s marker for the next engine of this mode.
+    runtime.setKillSwitch(true, "desktop");
+    rmSync(marker, { force: true });
+  }
   const available = Boolean(accountRecording && existsSync(path.join(accountRecording, `${mode}.json`)));
   let runtime: Running | null = null;
   let booting: Promise<void> | null = null;
@@ -103,7 +115,7 @@ function engineCard(mode: IbkrMode) {
         disconnect: standIn.disconnect,
       },
     });
-    const common = { dataDir: folder, account: recording.account, gateway: standIn.gateway, supervisor, clock };
+    const common = { dataDir: folder, account: recording.account, gateway: standIn.gateway, supervisor, clock, additionalHaltFiles };
     const haltFile = path.join(folder, "HALT");
     const holds = (orders: DashboardState["orders"]["unresolved"]) => orders.map(row => ({
       ...row, holdReason: stuckReason(row, mode === "paper" ? "ibkr-recorded" : "ibkr-real-recorded"),
@@ -130,7 +142,11 @@ function engineCard(mode: IbkrMode) {
       const { service } = live;
       let startError: string | null = null;
       handle = { haltFile, risk: service.riskEngine, setKillSwitch: service.setKillSwitch, setFlatten: service.setFlatten,
-        tick: service.tick, close: live.close, decideApproval: live.ordersArmed ? service.decideApproval : undefined,
+        async tick() {
+          // A tick already past its Flatten gate is not the requested Flatten check.
+          await service.flush();
+          if (!stopping && supervisor.status().state === "ready") await service.tick();
+        }, close: live.close, decideApproval: live.ordersArmed ? service.decideApproval : undefined,
         start() { void service.start().catch((error: unknown) => { startError = problem(error); }); },
         read() {
           const { status, orders, older, killSwitch, flatten, real } = service.getState();
@@ -142,10 +158,19 @@ function engineCard(mode: IbkrMode) {
     }
     try {
       if (stopping) throw new Error("IBKR engines are closing.");
-      if (values["halt-on-start"]) handle.setKillSwitch(true, "desktop");
+      if (haltPathExists(marker)) keepHalt(handle);
       runtime = handle;
+      if (mode === "live") {
+        let started = false;
+        // Reconfirmation owns its journal round; starting a normal loop before it finishes races that round.
+        supervisor.onChange(() => {
+          if (started || stopping || supervisor.status().state !== "ready") return;
+          started = true;
+          handle.start();
+        });
+      }
       supervisor.start();
-      handle.start();
+      if (mode === "paper") handle.start();
     } catch (error) {
       runtime = null;
       await handle.close();
@@ -164,16 +189,12 @@ function engineCard(mode: IbkrMode) {
       booting = boot(mode === "live" && input.confirm === "ARM RECORDED LIVE");
       try { await booting; } finally { booting = null; }
     },
-    halt() { active().setKillSwitch(true, "desktop"); },
+    halt() { keepHalt(active()); },
     resume(input: Record<string, unknown>) {
       const service = active();
       if (input.confirm !== "RESUME") throw new Error("Type RESUME to turn trading back on.");
-      try {
-        statSync(service.haltFile);
-        throw new Error("Resume refused: delete this engine’s HALT file first.");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
+      const blocked = [service.haltFile, ...additionalHaltFiles].find(haltPathExists);
+      if (blocked) throw new Error(`Resume refused: a HALT file is still in force (${blocked}).`);
       service.setKillSwitch(false, "desktop");
       if (service.risk.flatten().on) service.setFlatten(false, "desktop");
     },

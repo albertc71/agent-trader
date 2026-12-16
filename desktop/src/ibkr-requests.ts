@@ -1,6 +1,14 @@
 export const IBKR_MODES = ["paper", "live"] as const;
 export type IbkrMode = typeof IBKR_MODES[number];
 
+export const ibkrHaltMarker = (mode: IbkrMode) => `desktop-${mode}-halt-owed`;
+
+export function ibkrHaltTarget(input: unknown): IbkrMode | null {
+  if (typeof input !== "object" || input === null) return null;
+  const { mode, command } = input as Record<string, unknown>;
+  return command === "halt" && (mode === "paper" || mode === "live") ? mode : null;
+}
+
 const commands = ["start", "halt", "resume", "flatten", "approval"] as const;
 type Command = typeof commands[number];
 
