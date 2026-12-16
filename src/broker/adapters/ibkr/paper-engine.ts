@@ -15,7 +15,10 @@ import { isGatewayStandIn } from './gateway-stand-in.ts';
 import { explainsAll, reconcileGateway } from './own-orders.ts';
 import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
-import { createPaperSession } from './paper-session.ts';
+import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
+import { createOrderFlowMonitor, watchOrderFlow, creditFills, recordedFills } from './order-flow.ts';
+import type { SessionSupervisor } from './session-supervisor.ts';
+import type { OrderFlowMonitor } from './order-flow.ts';
 import { isFreshIbkrAsk } from './quote-freshness.ts';
 import type { IbkrAsk } from './quote-freshness.ts';
 import { ibkrContractId, ibkrKey as ibkrKeyOf } from './venue.ts';
@@ -45,6 +48,13 @@ export interface IbkrPaperEngineOptions {
   protection?: 'unverified' | 'verified';
   // Lets a check stand in for verified ask provenance. Honoured only over a stand-in gateway.
   askGate?: (ask: IbkrAsk, nowMs: number) => boolean;
+  // Extra reasons a new buy may not go out, such as the Gateway session supervisor's. Closes never ask them.
+  buyGates?: readonly (() => string | null)[];
+  // Counts this engine's orders and fills so buys pause when orders per fill run too high. Every engine has one;
+  // a caller passes its own only to read or time it.
+  orderFlow?: OrderFlowMonitor;
+  // The session supervisor that holds buys back until the account is reconfirmed after any lapse.
+  supervisor?: SessionSupervisor;
 }
 
 // What the caller still supplies for a buy: the market signals this engine has no IBKR source for, the
@@ -73,10 +83,14 @@ export function fenceWrites(gateway: IbGateway): IbGateway {
 
 export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
   const { dataDir, clientId } = options;
-  const gateway = paceGateway(fenceWrites(options.gateway), options.clock);
+  const orderFlow = options.orderFlow ?? createOrderFlowMonitor();
+  const supervised = options.supervisor ? superviseReads(options.gateway, options.supervisor) : options.gateway;
+  const gateway = paceGateway(fenceWrites(watchOrderFlow(supervised, orderFlow)), options.clock);
   const now = options.now ?? (() => new Date());
   // Inputs are judged before any file is created or stamped.
   const session = createPaperSession(options.account);
+  for (const gate of options.buyGates ?? []) session.addBuyGate(gate);
+  session.addBuyGate(orderFlow.buyRefusal);
   const config = loadRiskConfig(options.riskConfigPath ?? DEFAULT_CONFIG_PATH);
   mkdirSync(dataDir, { recursive: true });
   const owner = IBKR_PAPER_DEFAULTS.owner;
@@ -97,19 +111,22 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     const journal = openJournal(paths[0], now, { owner, recoverOwnBook: true }); opened.push(journal);
     const riskStore = openRiskStore(paths[1], owner); opened.push(riskStore);
     const lots = openRecordedJournal(paths[2]); opened.push(lots);
+    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(options.account, clientId), recordedFills(lots, options.account, clientId));
     const risk = createRiskEngine({ config, store: riskStore, haltFile: join(dataDir, 'HALT'), now });
     const spend = createSpendCap({ config, store: riskStore, now });
-    const ledger = asLotLedger(lots);
+    const ledger = creditFills(asLotLedger(lots), orderFlow, clientId);
     const broker = createPaperIbkrBroker({ gateway, session, clientId, baseCurrency: options.baseCurrency, protection: options.protection, ledger, clock: options.clock });
 
     const askGate = isGatewayStandIn(options.gateway) && options.askGate ? options.askGate : isFreshIbkrAsk;
     const refuse = (reason: string) => ({ admitted: false as const, reason });
 
-    // Every buy passes the quote gate first, and the gate admits nothing until an ask's source time is
-    // verified. Past it, the account, eligibility, instrument and quote are read here and bound to the
+    // Every buy passes the session check first, then the quote gate, which admits nothing until an ask's
+    // source time is verified. Past them, the account, eligibility, instrument and quote are read here and bound to the
     // proposal's stock, never taken from the caller.
     async function buy(proposal: Proposal, context: IbkrBuyContext) {
       if (proposal.side !== 'buy') return refuse('IBKR paper engine only buys');
+      const holdReason = session.buyRefusal();
+      if (holdReason !== null) return refuse(holdReason);
       if (!askGate(context.ask, now().getTime()) || context.ask.sourceTimeMs === null) return refuse('IBKR ask is not verified fresh');
       const token = session.begin();
       // The write goes only through this broker view: it re-checks the buy's own connection token just before
@@ -181,17 +198,8 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     // intent to what the lookups now say. Returns how many intents are still unresolved.
     // Every call and its result stay inside one connection: a lookup that returns after a reconnect throws before
     // the journal can write what it says, so a stale round changes nothing.
-    const pinTo = (token: number) => Object.fromEntries(Object.entries(broker).map(([name, member]) => [name, typeof member !== 'function' ? member : async (...args: unknown[]) => {
-      if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
-      const result = await (member as (...inner: unknown[]) => unknown)(...args);
-      if (!session.isCurrent(token)) throw new Error('IBKR connection changed during the journal round');
-      return result;
-    }])) as typeof broker;
     async function settle(pinnedToken?: number): Promise<number> {
-      const token = pinnedToken ?? session.begin();
-      const left = (await journal.reconcile(pinTo(token), () => session.assertCurrent(token))).length;
-      session.assertCurrent(token);
-      return left;
+      return settleByLookup(session, journal, broker, pinnedToken ?? session.begin());
     }
 
     // One tick under one connection token: every step starts only while it stands, and the result is handed
@@ -210,11 +218,19 @@ export function createIbkrPaperEngine(options: IbkrPaperEngineOptions) {
     // The account as the engine's own broker reads it: cash less working buys, and the lots this journal owns.
     const readAccount = () => broker.portfolio();
 
+    const hold = options.supervisor ? holdSessionTo(session, options.supervisor, async () => { await tick(); }) : null;
+
     return Object.freeze({
-      session, buy, reconcile, settle, tick, readAccount, spend,
+      session, orderFlow, buy, reconcile, settle, tick, readAccount, spend,
       // Simulated writes and the engine's raw parts exist only over a stand-in gateway, for checks.
       standIn: isGatewayStandIn(options.gateway) ? Object.freeze({ broker, risk, journal, riskStore, lots, config }) : null,
-      close: () => { for (const item of opened.splice(0).reverse()) item.close(); },
+      // Stops the supervisor, and closes the stores only once a reconfirmation it started has finished.
+      close(): Promise<void> {
+        const release = () => { for (const item of opened.splice(0).reverse()) item.close(); };
+        const drained = hold?.detach() ?? null;
+        if (drained === null) release();
+        return drained === null ? Promise.resolve() : drained.then(release);
+      },
     });
   } catch (error) {
     for (const item of [...opened].reverse()) item.close();

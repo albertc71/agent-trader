@@ -34,7 +34,10 @@ import { paceGateway } from './pacing.ts';
 import { createPaperIbkrBroker } from './paper-broker.ts';
 import type { PaperBroker } from './paper-broker.ts';
 import { fenceWrites, IBKR_PAPER_DEFAULTS } from './paper-engine.ts';
-import { createPaperSession } from './paper-session.ts';
+import { createPaperSession, holdSessionTo, settleByLookup, superviseReads } from './paper-session.ts';
+import { createOrderFlowMonitor, watchOrderFlow, creditFills, recordedFills } from './order-flow.ts';
+import type { SessionSupervisor } from './session-supervisor.ts';
+import type { OrderFlowMonitor } from './order-flow.ts';
 import type { PaperSession } from './paper-session.ts';
 import { asLotLedger, openRecordedJournal } from './recorded-stores.ts';
 
@@ -135,6 +138,9 @@ export interface IbkrPaperLoopOptions {
   readLlmKey?: (route: Route) => string | null;
   runPlanner?: typeof runSessionPlan;
   readGbpUsdRate?: () => Promise<number | null>;
+  buyGates?: readonly (() => string | null)[];
+  orderFlow?: OrderFlowMonitor;
+  supervisor?: SessionSupervisor;
 }
 
 const LOOP_STORES = ['orders.sqlite', 'risk.sqlite', 'lots.sqlite', 'market.sqlite', 'loop.sqlite', 'planner.sqlite', 'jev.sqlite'] as const;
@@ -146,6 +152,9 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
   const clock = options.clock ?? systemClock;
   const now = () => new Date(clock.now());
   const session = createPaperSession(options.account);
+  for (const gate of options.buyGates ?? []) session.addBuyGate(gate);
+  const orderFlow = options.orderFlow ?? createOrderFlowMonitor();
+  session.addBuyGate(orderFlow.buyRefusal);
   const riskConfig = options.riskConfig ?? loadRiskConfig(DEFAULT_CONFIG_PATH);
   const plannerConfig = options.plannerConfig ?? loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   mkdirSync(dataDir, { recursive: true });
@@ -169,14 +178,15 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
     const journal = openJournal(ordersPath, now, { owner, recoverOwnBook: true }); opened.push(journal);
     const riskStore = openRiskStore(riskPath, owner); opened.push(riskStore);
     const lots = openRecordedJournal(lotsPath); opened.push(lots);
+    orderFlow.persistTo(join(dataDir, `order-flow-${options.account}-${clientId}.json`), lots.flowHold(options.account, clientId), recordedFills(lots, options.account, clientId));
     const marketStore = openMarketStore(marketPath, owner); opened.push(marketStore);
     const loopStore = openLoopStore(loopPath, owner); opened.push(loopStore);
     const plannerStore = openPlannerStore(plannerPath, undefined, undefined, owner); opened.push(plannerStore);
     const jevStore = openJevStore(jevPath, undefined, owner); opened.push(jevStore);
 
-    const ledger = asLotLedger(lots);
+    const ledger = creditFills(asLotLedger(lots), orderFlow, clientId);
     const broker = createIbkrLoopBroker({
-      gateway: options.gateway,
+      gateway: watchOrderFlow(options.supervisor ? superviseReads(options.gateway, options.supervisor) : options.gateway, orderFlow),
       session,
       ledger,
       clientId,
@@ -217,7 +227,18 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       readGbpUsdRate: options.readGbpUsdRate,
     });
 
+    // What must finish before buys resume after a reconnect: this connection's executions are trusted and every
+    // unresolved intent is looked up, never resent.
+    async function reconfirm(): Promise<void> {
+      const token = session.begin();
+      await broker.reconcileNow();
+      session.assertCurrent(token);
+      await settleByLookup(session, journal, broker, token);
+    }
+    const hold = options.supervisor ? holdSessionTo(session, options.supervisor, reconfirm) : null;
+
     const close = async () => {
+      await hold?.detach();
       await service.stop();
       while (opened.length > 0) opened.pop()!.close();
     };
@@ -227,6 +248,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       service,
       broker,
       session,
+      orderFlow,
       ledger,
       lots,
       journal,
@@ -235,6 +257,7 @@ export function createIbkrPaperLoop(options: IbkrPaperLoopOptions) {
       loopStore,
       plannerStore,
       jevStore,
+      reconfirm,
       close,
     });
   } catch (error) {

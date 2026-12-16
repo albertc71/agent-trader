@@ -82,7 +82,7 @@ export function replayApi(script: ReplayScript): new (options: { host: string; p
   };
 }
 
-// One pass over a recording through the same adapter a live read would use; the connect call is not written.
+// One pass over a recording through the same adapter a live read would use; it never calls connect.
 export async function readFromReplay(script: ReplayScript): Promise<PaperSummary> {
   const { gateway } = createPaperGatewayClient(replayApi(script), { host: '127.0.0.1', port: 4002, clientId: 7, account: script.account, timeoutMs: 2_000 });
   const session = createPaperSession(script.account);

@@ -230,7 +230,7 @@ test('Approved offline paper plan: a real connection stays read-only, cannot be 
   assert.throws(() => createIbkrPaperEngine({ dataDir: join(dir, 'a'), gateway: real, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW, protection: 'verified' }), /only a stand-in gateway/);
   const engine = createIbkrPaperEngine({ dataDir: join(dir, 'b'), gateway: real, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => NOW });
   assert.equal(engine.standIn, null);
-  assert.deepEqual(Object.keys(engine).sort(), ['buy', 'close', 'readAccount', 'reconcile', 'session', 'settle', 'spend', 'standIn', 'tick']);
+  assert.deepEqual(Object.keys(engine).sort(), ['buy', 'close', 'orderFlow', 'readAccount', 'reconcile', 'session', 'settle', 'spend', 'standIn', 'tick']);
   engine.close();
 });
 
@@ -681,3 +681,71 @@ test('Approved offline paper plan: a reconcile or settle round pinned to an expi
   assert.equal(saved(), before, 'no row was written on the old token');
   assert.equal(await engine.reconcile(), 1, 'the same round on a current token settles');
 });
+
+// Source: the approved session rules (docs/ibkr-gateway-session.md): an unknown order settles by lookup after reconnect and is never sent again. The orders
+// go through the risk engine, as the app sends them, and the process stops before Gateway acknowledges.
+for (const side of ['buy', 'close'] as const) {
+  for (const bound of [true, false]) {
+    test(`a risk-approved ${side} cut off before its acknowledgement keeps its order number and ${bound ? 'settles from the completed list' : 'stays held without a bound permanent id'}`, async t => {
+      const dir = mkdtempSync(join(tmpdir(), 'ibkr-paper-cut-off-'));
+      const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, accountValues: ACCOUNT_VALUES, quotes: { 265598: AAPL_QUOTE } });
+      // Request pacing runs on this clock, so no wait depends on real timers.
+      let paced = 0;
+      const clock = { now: () => paced, sleep: async (ms: number) => { paced += ms; } };
+      let today = NOW;
+      const open = () => createIbkrPaperEngine({ dataDir: join(dir, 'data-ibkr'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, baseCurrency: 'USD', now: () => today, protection: 'verified', askGate: () => true, clock });
+      let engine = open();
+      t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+      standIn.managedAccounts(ACCOUNT);
+      const { proposal } = ibkrInputs();
+      const exec = (orderId: number, permId: number, execSide: 'BOT' | 'SLD', shares: number, serial: string): IbExecution => ({ execId: `0000e0d5.65a14${serial}.01.01`, orderId, permId, clientId: 3, conId: 265598, account: ACCOUNT, side: execSide, shares, price: 238.5, at: '2026-12-04T15:00:01Z', commission: 1, commissionCurrency: 'USD' });
+      const place = standIn.gateway.place;
+      // The write reaches Gateway and no answer ever comes back.
+      const cutOff = () => { standIn.gateway.place = async (contract, orders, expect) => { await place(contract, orders, expect); return new Promise<never>(() => {}); }; };
+      const reached = async (count: number) => { for (const end = Date.now() + 5000; standIn.placed.length < count; await new Promise<void>(resolve => setImmediate(resolve))) assert.ok(Date.now() < end, 'the write never reached Gateway'); };
+      let units = 0;
+      if (side === 'buy') {
+        cutOff();
+        void engine.buy(proposal, BUY_CONTEXT());
+        await reached(1);
+      } else {
+        assert.equal((await engine.buy(proposal, BUY_CONTEXT())).admitted, true);
+        const parent = standIn.placed[0].orders[0];
+        units = parent.totalQuantity;
+        standIn.state.statuses = [
+          { orderId: parent.orderId, permId: 7100, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 238.5, ...BUY_IDENTITY },
+          { orderId: parent.orderId + 1, permId: 7101, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0, ...SELL_IDENTITY },
+          { orderId: parent.orderId + 2, permId: 7102, status: 'Submitted', filled: 0, remaining: units, avgFillPrice: 0, ...SELL_IDENTITY },
+        ];
+        standIn.state.executions = [exec(parent.orderId, 7100, 'BOT', units, '01')];
+        await engine.tick();
+        cutOff();
+        // Past the hour in which the risk engine allows one order per stock.
+        today = new Date(NOW.getTime() + 2 * 3_600_000);
+        const { risk, journal, broker } = engine.standIn!;
+        void risk.placeClose(journal, broker, { positionId: parent.orderId, instrument: proposal.instrument, symbol: 'AAPL', valueCents: units * 23850 }, { instrument: proposal.instrument, exchangeOpen: true, currentlyTradable: true });
+        await reached(2);
+      }
+      standIn.gateway.place = place;
+      const sent = standIn.placed.at(-1)!.orders[0];
+      units ||= sent.totalQuantity;
+      const sells = side === 'close';
+      if (bound) engine.standIn!.lots.addBinding({ account: ACCOUNT, lotId: engine.standIn!.lots.intents()[0].lotId, clientId: 3, orderId: sent.orderId, permId: 7200, contractId: 265598, side: sells ? 'SLD' : 'BOT' });
+      engine.close();
+      engine = open();
+      standIn.managedAccounts(ACCOUNT);
+      const [held, ...others] = engine.standIn!.journal.unresolved();
+      assert.deepEqual([others.length, held.kind, held.state, held.orderId], [0, sells ? 'close' : 'open', 'unknown', sent.orderId]);
+      standIn.state.completed = [{ orderId: 0, completed: true, permId: 7200, status: 'Filled', filled: units, remaining: 0, avgFillPrice: 238.5, conId: 265598, account: ACCOUNT, action: sells ? 'SELL' : 'BUY' }];
+      standIn.state.executions = [...standIn.state.executions, exec(sent.orderId, 7200, sells ? 'SLD' : 'BOT', units, '02')];
+      const writes = standIn.placed.length;
+      if (bound) await engine.tick();
+      else await assert.rejects(() => engine.tick(), /not reconciled yet/);
+      const settled = engine.standIn!.journal.get(held.id)!;
+      assert.deepEqual([settled.state, settled.orderId], [bound ? (sells ? 'closed' : 'filled') : 'unknown', sent.orderId]);
+      const fills = engine.standIn!.journal.fills().filter(row => row.kind === (sells ? 'close' : 'open')).map(row => [row.units, row.price]);
+      assert.deepEqual(fills, bound ? [[units, 238.5]] : []);
+      assert.equal(standIn.placed.length, writes, 'nothing was sent again');
+    });
+  }
+}

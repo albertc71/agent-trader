@@ -1,14 +1,18 @@
 import { NotSentError } from '../../errors.ts';
 import type { IbAccountRow, IbContract, IbExecution, IbGateway, IbHistoricalBar, IbHistoricalRequest, IbOrder, IbOrderStatus, IbOrderStatusName, IbPriceIncrement, IbQuote, IbWhatIf } from './gateway.ts';
+import { assertGatewayEndpoint } from './endpoint.ts';
 import { isoExecutionTime } from './own-orders.ts';
 import { isPaperAccountId } from './paper-session.ts';
 
 // The part of @stoqey/ib's IBApi this file calls and listens to, as documented for the TWS API. Typing
 // the dependency narrowly keeps the pinned package's own typings out of the rest of the engine and lets a
-// recorded event stream drive the same code a live Gateway would. Connecting is left out on purpose: no
-// call here opens a socket.
+// recorded event stream drive the same code a live Gateway would. connect and disconnect are optional here: only
+// connection.ts calls them, so this file never opens a socket on its own.
 export interface IbApiLike {
   on(event: string, listener: (...args: any[]) => void): unknown;
+  // Connecting is the one step only connection.ts takes; the wrapper never calls these.
+  connect?(clientId?: number): unknown;
+  disconnect?(): unknown;
   reqManagedAccts(): unknown;
   reqAccountSummary(reqId: number, group: string, tags: string): unknown;
   cancelAccountSummary(reqId: number): unknown;
@@ -36,12 +40,11 @@ export const USED_METHODS = Object.freeze(['on', 'reqManagedAccts', 'reqAccountS
 // Gateway's paper ports: IB Gateway 4002, Trader Workstation 7497. The live ports (4001, 7496) and any
 // other host are refused before an endpoint reaches the SDK.
 export function assertPaperEndpoint(host: string, port: number): void {
-  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) throw new NotSentError('IBKR Gateway must run on this computer');
-  if (port !== 4002 && port !== 7497) throw new NotSentError('IBKR port is not a paper port');
+  assertGatewayEndpoint(host, port, { mode: 'paper' });
 }
 
-// The only place an SDK object is built: the endpoint and client id are checked first, and the object
-// comes back unconnected. The connect call is a separate step this file does not take.
+// One of the two places an SDK object is built (connection.ts is the other): the endpoint and client id are checked first, and the object
+// comes back unconnected. Connecting is a separate step this file does not take; connection.ts is the one place that does.
 export function createPaperGatewayClient(Api: new (options: { host: string; port: number; clientId: number }) => IbApiLike, options: { host: string; port: number; clientId: number; account: string; timeoutMs?: number }) {
   assertPaperEndpoint(options.host, options.port);
   if (!Number.isSafeInteger(options.clientId) || options.clientId < 0) throw new NotSentError('IBKR client id is not valid');
@@ -70,6 +73,9 @@ export function planPlacement(mine: string, orders: readonly IbOrder[], reserved
 
 // account pins every request to the one paper account the engine expects. Placement and cancellation refuse
 // here whatever the engine above does: this wrapper has no path that sends either.
+// A read that fails like this leaves its kind refused until the connection ends.
+export const isPoisoningFailure = (error: unknown): boolean => error instanceof Error && /timed out|account list changed|did not finish on this connection/.test(error.message);
+
 export function createStoqeyGateway(api: IbApiLike, options: { account: string; clientId: number; timeoutMs?: number; reserved?: Set<number> }): IbGateway & { handshake(): void } {
   if (!isPaperAccountId(options.account)) throw new NotSentError('Expected account is not a paper account id');
   const timeoutMs = options.timeoutMs ?? 10_000;
@@ -177,7 +183,7 @@ export function createStoqeyGateway(api: IbApiLike, options: { account: string; 
     const guarded = async () => {
       if (asked !== epoch) throw new NotSentError('IBKR connection changed before the request started');
       if (poisoned.has(kind)) throw new NotSentError('An earlier IBKR read of this kind did not finish on this connection');
-      try { return await work(); } catch (error) { if (error instanceof Error && /timed out|account list changed/.test(error.message)) poisoned.add(kind); throw error; }
+      try { return await work(); } catch (error) { if (isPoisoningFailure(error)) poisoned.add(kind); throw error; }
     };
     const next = turn.then(guarded, guarded);
     turn = next.catch(() => {});

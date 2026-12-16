@@ -159,8 +159,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     return { executions, trusted, lots: projectRecordedLots(session.account, ledger.bindings(), trusted, trusted) };
   }
 
-  async function open(order: OpenOrder, requestId: string, beforeWrite?: () => void) {
+  async function open(order: OpenOrder, requestId: string, beforeWrite?: (orderId?: number) => void) {
     refuseUnverified();
+    // A buy needs a confirmed, reconfirmed session; the check runs again at the write so a hold that begins
+    // while the request is being prepared still stops it. Closes never come through here.
+    session.assertBuyAllowed();
     const r = begin();
     if (!Number.isSafeInteger(order.units) || order.units < 1 || order.units > MAX_UNITS_PER_ORDER) throw new NotSentError('IBKR buys are whole shares within the per-order maximum');
     if (!(order.stopLossRate > 0 && order.stopLossRate < order.limitRate && order.limitRate < order.takeProfitRate)) throw new NotSentError('Stop, limit and target are out of order');
@@ -187,11 +190,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
     let prePassed = false;
     try {
-      await withPreSend(() => { beforeWrite?.(); r.check(); prePassed = true; }, () => gateway.place(contract, orders));
+      await withPreSend(() => { beforeWrite?.(parentId); r.check(); session.assertBuyAllowed(); prePassed = true; }, () => gateway.place(contract, orders), () => { beforeWrite?.(); r.check(); });
     } catch (error) {
       // Refused before anything left: the intents describe orders that were never sent, so they go.
       if (!prePassed || error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
-      throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
+      throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR', parentId);
     }
     return { orderId: parentId };
   }
@@ -249,7 +252,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
 
   const protective = (lotId: string) => ledger.intents().filter(item => item.lotId === lotId && (item.role === 'stop' || item.role === 'target'));
 
-  async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: () => void) {
+  async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: (orderId?: number) => void) {
     refuseUnverified();
     const r = begin();
     const conId = ibkrContractId(instrument);
@@ -328,12 +331,13 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       let prePassed = false;
       try {
         await withPreSend(
-          () => { beforeWrite?.(); r.check(); prePassed = true; },
+          () => { beforeWrite?.(orderId); r.check(); prePassed = true; },
           () => gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], expectation!),
+          () => { beforeWrite?.(); r.check(); },
         );
       } catch (error) {
         if (!prePassed || error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
-        throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR');
+        throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR', orderId);
       }
       return { orderId };
     } finally {
@@ -393,6 +397,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     await withPreSend(
       () => { beforeWrite?.(); r.check(); },
       () => gateway.cancel(orderId, clientId, { permId: row.permId, conId: intent.contractId, account: session.account, action: intent.side === 'BOT' ? 'BUY' : 'SELL' }),
+      () => { beforeWrite?.(); r.check(); },
     );
     return { accepted: true as const };
   }
@@ -663,6 +668,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     // for buys, while keeping canClose true for verified found contracts so closes never stall.
     async eligibility(symbols: readonly string[]): Promise<Eligibility[]> {
       const r = begin();
+      const buyHeld = session.buyRefusal();
       const contracts = await Promise.all(symbols.map(symbol => r.g.contractBySymbol(symbol)));
       const values = symbols.length > 0 ? await r.g.accountValues() : [];
       const tradingType = values.find(row => row.tag === 'TradingType-S');
@@ -678,7 +684,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
           || (contract.secType !== undefined && contract.secType !== 'STK')
           || (contract.ineligibilityReasons !== undefined && contract.ineligibilityReasons.length > 0)
           || (contract.orderTypes !== undefined && !contract.orderTypes.split(',').map(item => item.trim()).includes('LMT'));
-        const buyAllowed = found && accountAllowsStocks && !blockedByContract;
+        const buyAllowed = found && accountAllowsStocks && !blockedByContract && buyHeld === null;
         return {
           symbol,
           instrument: found ? ibkrKey(contract.conId) : null,

@@ -45,8 +45,12 @@ export function refusedBeforeExecution(error: unknown): boolean {
 // No usable answer arrived (timeout, network failure, oversized or unreadable body), so whether
 // the venue carried out the request is unknown.
 export class BrokerUnconfirmedError extends Error {
-  constructor(reason: string, venue = 'Broker') {
+  // The order number the venue was asked to use, when the adapter chose it before sending, so the journal can
+  // keep it and look the order up later instead of holding an unknown order it can never find.
+  readonly orderId: number | null;
+  constructor(reason: string, venue = 'Broker', orderId: number | null = null) {
     super(`${venue} request unconfirmed: ${reason}`);
     this.name = 'BrokerUnconfirmedError';
+    this.orderId = orderId;
   }
 }

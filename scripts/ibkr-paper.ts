@@ -1,6 +1,6 @@
 // Runs the offline IBKR paper engine's reconcile loop against a stand-in Gateway, with a read-only status
-// page on 127.0.0.1. It opens no connection to IBKR, reads no key and sends no order: the connect call is
-// not written, so only --stand-in starts. --once runs one tick, prints the status and exits.
+// page on 127.0.0.1. It opens no connection to IBKR, reads no key and sends no order: it never calls connect,
+// so only --stand-in starts. --once runs one tick, prints the status and exits.
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';

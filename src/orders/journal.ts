@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { initializeLegacyStore } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
-import { BrokerStatusError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
+import { BrokerStatusError, BrokerUnconfirmedError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
 import type { BrokerAdapter, ClosedPosition, Fill, InstrumentKey, OpenOrder, VenueExit } from '../broker/adapter.ts';
 import type { CloseRecord, TradeHistory } from '../risk/brakes.ts';
@@ -580,7 +580,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
   // Saves the intent, sends it once, and records the answer. The subject names what it acts on,
   // such as instrument:etoro:1001, position:3384520391 or order:13902598.
-  async function submit<T>(kind: IntentKind, subject: string, payload: T, sendOnce: (requestId: string, saved: T) => Promise<{ orderId?: number }>): Promise<Intent> {
+  async function submit<T>(kind: IntentKind, subject: string, payload: T, // link saves the order number a venue chose before it sends, so a crash after the send still leaves a number to look up.
+  sendOnce: (requestId: string, saved: T, link: (orderId?: number) => void) => Promise<{ orderId?: number }>): Promise<Intent> {
     const text = JSON.stringify(payload);
     const saved = JSON.parse(text) as T;
     const id = randomUUID();
@@ -598,12 +599,16 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
 
     let result: { orderId?: number };
     try {
-      result = await sendOnce(id, saved);
+      result = await sendOnce(id, saved, orderId => {
+        if (typeof orderId !== 'number') return;
+        // link runs before the send, so a number that cannot be saved means nothing left.
+        try { update(id, 'saved', { orderId }); } catch { throw new NotSentError('The order number could not be saved; the order was not sent'); }
+      });
     } catch (error) {
       if (error instanceof NotSentError) update(id, 'refused', { detail: error.message });
       else if (error instanceof BrokerStatusError) {
         update(id, refusedBeforeExecution(error) ? 'refused' : 'unknown', { detail: error.diagnostic });
-      } else update(id, 'unknown', { detail: error instanceof Error ? error.message : 'Unknown failure' });
+      } else update(id, 'unknown', { detail: error instanceof Error ? error.message : 'Unknown failure', orderId: error instanceof BrokerUnconfirmedError && error.orderId !== null ? error.orderId : undefined });
       return get(id)!;
     }
     // Kept apart from the send's error handling: a failure to record an accepted order must not be
@@ -618,10 +623,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     const { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate } = order;
     if (!isInstrumentKey(instrument)) return Promise.reject(new NotSentError('The order names no instrument key'));
     return submit('open', openSubject(instrument), { symbol, instrument, units, limitRate, stopLossRate, takeProfitRate },
-      (requestId, saved) => broker.open(saved, requestId));
+      (requestId, saved, link) => broker.open(saved, requestId, link));
   };
   const submitClose = (broker: Pick<BrokerAdapter, 'close'>, positionId: number, instrument: InstrumentKey, symbol?: string) =>
-    submit('close', `position:${positionId}`, { positionId, instrument, symbol }, (requestId, saved) => broker.close(saved.positionId, saved.instrument, requestId));
+    submit('close', `position:${positionId}`, { positionId, instrument, symbol }, (requestId, saved, link) => broker.close(saved.positionId, saved.instrument, requestId, link));
   const submitCancel = (broker: Pick<BrokerAdapter, 'cancel'>, target: { orderId: number; instrument: InstrumentKey; symbol?: string }) => {
     const { orderId, instrument, symbol } = target;
     return submit('cancel', `order:${orderId}`, { orderId, instrument, symbol },

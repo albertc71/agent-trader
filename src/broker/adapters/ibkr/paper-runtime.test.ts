@@ -35,7 +35,7 @@ test('Approved offline paper plan: the reconcile loop reads nothing until the pa
     { execId: '0000e0d5.65a12399.01.01', orderId: 9, permId: 9, clientId: 7, conId: 265598, account: ACCOUNT, side: 'BOT', shares: 1, price: 1, at: '2026-12-09T15:00:01Z', commission: 0, commissionCurrency: 'USD' },
   ];
   await runtime.tick();
-  assert.deepEqual({ ...runtime.status(), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 100_000, heldOrders: 0, unresolvedIntents: 0, positions: 1, trustedExecutionsAdded: 1, error: null });
+  assert.deepEqual({ ...runtime.status(), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 100_000, heldOrders: 0, unresolvedIntents: 0, positions: 1, trustedExecutionsAdded: 1, error: null, gateway: null, notice: null, orderFlow: { orders: 0, fills: 0, buysPaused: false } });
   disconnect();
   // Before any further tick, the old connection's figures are no longer served as current.
   assert.deepEqual([runtime.status().connection, runtime.status().readings, runtime.status().cashCents, runtime.status().positions], ['unconfirmed', 'none', null, 0]);
@@ -72,7 +72,7 @@ test('Approved offline paper plan: the start script runs only against a stand-in
   assert.equal(existsSync(join(dir, 'a')), false);
   const once = spawnSync('node', [script, '--stand-in', '--once', '--account', ACCOUNT, '--script', input, '--data', join(dir, 'b')], { cwd: root, encoding: 'utf8', env });
   assert.equal(once.status, 0, once.stderr);
-  assert.deepEqual({ ...JSON.parse(once.stdout), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 250_050, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null });
+  assert.deepEqual({ ...JSON.parse(once.stdout), lastTickAt: null }, { environment: 'ibkr-paper', orders: 'refused', account: ACCOUNT, connection: 'confirmed', readings: 'current', lastTickAt: null, cashCents: 250_050, heldOrders: 0, unresolvedIntents: 0, positions: 0, trustedExecutionsAdded: 0, error: null, gateway: null, notice: null, orderFlow: { orders: 0, fills: 0, buysPaused: false } });
   // A one-shot run whose tick fails exits non-zero, and no script means the documented synthetic account.
   const empty = join(dir, 'empty.json');
   writeFileSync(empty, JSON.stringify({ summary: [] }));
