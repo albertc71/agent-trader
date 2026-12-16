@@ -24,7 +24,8 @@ const iso = (ms: number) => new Date(ms).toISOString();
 async function book(t: Parameters<typeof scratch>[0], source: 'stored' | 'direct') {
   const { dir, keep } = scratch(t, 'agent-trader-held-marks-');
   const state = { nowMs: NOW, positions: [OWN, { positionId: OWN.positionId + 1, instrument: etoroKey(1002) }],
-    units: 50, touched: [] as number[], cancelled: [], price: 68.2, stockAt: iso(NOW) as string | null, fxAt: iso(NOW), checkMs: 0, waitMs: 0 };
+    units: 50, touched: [] as number[], cancelled: [], price: 68.2, stockAt: iso(NOW) as string | null, fxAt: iso(NOW),
+    resolveSymbol: true, checkMs: 0, waitMs: 0 };
   const plannerStore = keep(openPlannerStore(join(dir, 'plans.sqlite')));
   const jevStore = keep(openJevStore(join(dir, 'screens.sqlite')));
   const day = iso(NOW).slice(0, 10);
@@ -54,6 +55,7 @@ async function book(t: Parameters<typeof scratch>[0], source: 'stored' | 'direct
         return [{ instrumentId: fx ? 1 : 1001, symbol, displayName: fx ? 'GBP/USD' : 'Apple', exchangeId: 4, isCurrentlyTradable: true, currentRate: fx ? 1.27 : 205 }];
       },
       async eligibility(symbols) { return (await stub.eligibility(symbols)).map(row => row.symbol === 'AAPL' ? { ...row, instrument: etoroKey(1001) } : row); },
+      async instruments(ids) { return state.resolveSymbol ? stub.instruments(ids) : []; },
       async rates(ids) {
         return ids.map(instrumentId => instrumentId === 1 ? { instrumentId, ask: 1.271, bid: 1.269, lastExecution: null, date: state.fxAt }
           : instrumentId === 7078 ? { instrumentId, ask: state.price + 0.1, bid: state.price - 0.1, lastExecution: state.price, date: state.stockAt }
@@ -112,6 +114,30 @@ test('An approved buy waits out a stale holding and uses the next complete valua
   const renewed = await tick();
   assert.equal(renewed.account.equityCents, 25_000 + 4_318 - 4_331);
   assert.deepEqual(sent.map(entry => JSON.parse(entry.body).instrumentId), [1001]);
+});
+
+test('A watched holding can be revalued on approval before its next 30-second poll', async t => {
+  const { state, tick, approve, sent } = await book(t, 'stored');
+  state.stockAt = iso(NOW - limit + 1);
+  await tick();
+  approve();
+  state.nowMs += 1;
+  state.stockAt = iso(state.nowMs);
+  state.price = 68;
+  assert.equal((await tick()).account.equityCents, 25_000 + 4_318 - 4_331);
+  assert.equal(sent.length, 1);
+});
+
+test('An unresolved holding needs current FX on the tick that identifies it as London', async t => {
+  const { state, tick } = await book(t, 'direct');
+  state.resolveSymbol = false;
+  assert.match((await tick()).status.lastError ?? '', /unknown currency/);
+  state.nowMs += 30_000;
+  state.resolveSymbol = true;
+  state.stockAt = state.fxAt = iso(state.nowMs);
+  const renewed = await tick();
+  assert.equal(renewed.account.equityCents, 25_000);
+  assert.deepEqual(renewed.real!.approvals.map(a => a.symbol), ['AAPL']);
 });
 
 test('A mark that expires between valuation and gate 3 cannot ask for approval', async t => {

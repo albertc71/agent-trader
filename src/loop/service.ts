@@ -521,11 +521,10 @@ export function createTradingService(options: TradingServiceOptions) {
       const id = broker.native(pos.instrument);
       if (id === null) continue;
       const stored = markMaxAgeMs === undefined ? marketStore.latestRate(id, at) : null;
-      // The poller refreshes watched stocks on its own schedule. A stock no longer watched
-      // would otherwise keep its last stored quote forever instead of using the direct read.
+      // An approval can start a check between polls, after even a watched quote has expired.
       if (stored) {
         const quotedMs = markTime(stored.date, Date.parse(stored.fetchedAt));
-        if (!etoroReal || freshHeldMark(quotedMs, clock.now(), riskConfig) || stocks.some(stock => marketStore.instrumentId(stock.symbol) === id)) {
+        if (!etoroReal || freshHeldMark(quotedMs, clock.now(), riskConfig)) {
           prices.set(id, { price: observe(stored).price, quotedMs });
           continue;
         }
@@ -1404,8 +1403,12 @@ export function createTradingService(options: TradingServiceOptions) {
         // 2. Refresh portfolio and mark equity only when every open position is valued in USD.
         const portfolio = ownBook(await broker.portfolio());
         const needsGbpUsd = stocks.some(s => s.market === 'UK') || portfolio.positions.length > 0;
-        const holdsLondon = etoroReal && portfolio.positions.some(p => symbolForInstrumentId(broker.native(p.instrument)).toUpperCase().endsWith('.L'));
-        const fx = needsGbpUsd ? await getGbpUsdRate(holdsLondon) : null;
+        // An unresolved instrument can turn out to be a London holding during this valuation.
+        const mayHoldLondon = etoroReal && portfolio.positions.some(p => {
+          const symbol = symbolForInstrumentId(broker.native(p.instrument));
+          return symbol.startsWith('ID:') || symbol.toUpperCase().endsWith('.L');
+        });
+        const fx = needsGbpUsd ? await getGbpUsdRate(mayHoldLondon) : null;
         // A Real book that cannot be valued keeps showing its last valued reading, never the whole
         // account's equity, which the reading below would otherwise leave on the dashboard.
         const lastValued = lastAccount;
