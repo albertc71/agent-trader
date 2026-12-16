@@ -49,11 +49,15 @@ export interface HeldOrder {
 }
 
 export interface Portfolio {
-  // Cash less the money held for open orders, so those holds are already out of it.
+  // Cash less the money held for open orders, so those holds are already out of it, in US cents.
   cashCents: number;
   // The holds taken out of cashCents, by order number and amount in cents, where the venue names the order.
   heldOrders: HeldOrder[];
   positions: Position[];
+  // Optional native account cash metadata when the venue reports cash in a non-USD currency (e.g. GBP ISA).
+  cashCurrency?: string;
+  cashAvailableNative?: number;
+  cashValuationMissing?: boolean;
 }
 
 // Whether the venue lets this app buy and sell the stock, and the order sizes it accepts.
@@ -120,6 +124,8 @@ export interface CostCharge {
 
 export interface CostQuote {
   charges: CostCharge[];
+  estimatedCashRequired?: number;
+  estimatedCashRequiredCurrency?: string;
 }
 
 // Why a position the venue reports closed was closed: at or past its stop loss, at or past its take
@@ -273,4 +279,6 @@ export interface BrokerAdapter<Native = number> {
   candles(id: Native, interval: CandleInterval, count: number): Promise<CandleReply>;
   // What the venue says a buy would cost, where it answers that before an order; absent otherwise.
   quoteCosts?(order: OpenOrder): Promise<CostQuote>;
+  // Read-only spot FX quote for valuation (e.g. GBPUSD), where the venue supports an allowlisted FX read.
+  fxRate?(pair: 'GBPUSD'): Promise<number | null>;
 }

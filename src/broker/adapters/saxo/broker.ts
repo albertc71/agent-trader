@@ -29,8 +29,8 @@ import { decimalCents, scaledDecimal, unscaled } from '../../../money.ts';
 import { saxoRoutes } from './routes.ts';
 import { extractPreTradeDisclaimers, SaxoStatusError } from './transport.ts';
 import type { SaxoCredentials, SaxoSend } from './transport.ts';
-import { saxoKey, saxoUic, saxoVenue } from './venue.ts';
-import type { SaxoEnvironment } from './venue.ts';
+import { saxoCostsFor, saxoKey, saxoUic, saxoVenue } from './venue.ts';
+import type { SaxoAccountMode, SaxoEnvironment } from './venue.ts';
 
 export interface SaxoVault {
   read(): Promise<SaxoCredentials>;
@@ -55,6 +55,8 @@ export interface SaxoBrokerOptions {
   send: SaxoSend;
   vault: SaxoVault;
   environment?: SaxoEnvironment;
+  // Cash-only account mode for Saxo Live ('isa' verifies UKISA + GBP + zero margin).
+  accountMode?: SaxoAccountMode;
   accountKey?: string;
   clientKey?: string;
   now?: () => number;
@@ -290,6 +292,7 @@ export function createSaxoBroker({
   send,
   vault,
   environment = 'sim',
+  accountMode,
   accountKey: initialAccountKey,
   clientKey: initialClientKey,
   now = Date.now,
@@ -297,7 +300,11 @@ export function createSaxoBroker({
 }: SaxoBrokerOptions) {
   let cachedAccountKey: string | null = initialAccountKey ?? null;
   let cachedClientKey: string | null = initialClientKey ?? null;
+  let accountVerified = accountMode === undefined;
+  let verifiedCurrency: string | null = accountMode === 'isa' ? 'GBP' : null;
+  let cachedGbpUsdUic: number | null = null;
   const formatCache = new Map<number, SaxoInstrumentFormat>();
+  const currencyCache = new Map<number, string>();
   const blockedByDisclaimer = new Set<number>();
 
   async function writeCredentials(): Promise<SaxoCredentials> {
@@ -323,31 +330,135 @@ export function createSaxoBroker({
     return uic;
   }
 
-  async function ensureAccount(creds: SaxoCredentials): Promise<{ accountKey: string; clientKey: string }> {
-    if (cachedAccountKey && cachedClientKey) return { accountKey: cachedAccountKey, clientKey: cachedClientKey };
-    if (!cachedClientKey) {
+  function assertCashOnlyAccount(account: Record<string, any>): void {
+    if (!accountMode) return;
+    if (account.UseCashPositionsAsMarginCollateral === true || account.IsMarginTradingAllowed === true ||
+        (typeof account.AccountType === 'string' && /margin/i.test(account.AccountType))) {
+      throw new NotSentError('Saxo cash-only mode refuses margin-enabled accounts');
+    }
+    if (accountMode === 'isa') {
+      if (account.AccountSubType !== 'UKISA') {
+        throw new NotSentError(`Saxo ISA mode requires AccountSubType UKISA (got ${String(account.AccountSubType ?? 'missing')})`);
+      }
+      if (typeof account.Currency !== 'string' || account.Currency.toUpperCase() !== 'GBP') {
+        throw new NotSentError(`Saxo ISA mode requires Currency GBP (got ${String(account.Currency ?? 'missing')})`);
+      }
+    } else if (typeof account.Currency !== 'string' || !['GBP', 'USD'].includes(account.Currency.toUpperCase())) {
+      throw new NotSentError(`Saxo general cash mode requires Currency GBP or USD (got ${String(account.Currency ?? 'missing')})`);
+    }
+  }
+
+  async function ensureAccount(creds: SaxoCredentials, forceVerify = false): Promise<{ accountKey: string; clientKey: string }> {
+    if (!forceVerify && accountVerified && cachedAccountKey && cachedClientKey) {
+      return { accountKey: cachedAccountKey, clientKey: cachedClientKey };
+    }
+    if (forceVerify || !cachedClientKey) {
       const client = record(await send({ ...saxoRoutes.clientsMe(), credentials: creds }));
       if (!client || typeof client.ClientKey !== 'string' || !client.ClientKey) throw new NotSentError('Saxo ClientKey unavailable');
+      if (initialClientKey && client.ClientKey !== initialClientKey) throw new NotSentError('Saxo ClientKey mismatch');
       cachedClientKey = client.ClientKey;
     }
-    if (!cachedAccountKey) {
+    if (forceVerify || !cachedAccountKey || !accountVerified) {
       const accounts = record(await send({ ...saxoRoutes.accountsMe(), credentials: creds }));
       const list = Array.isArray(accounts?.Data) ? accounts.Data.map(record).filter((a): a is Record<string, any> => !!a) : [];
       const active = list.filter(a => a.Active !== false && typeof a.AccountKey === 'string' && a.AccountKey.length > 0);
-      const defaults = active.filter(a => a.IsDefault === true);
-      if (defaults.length > 1) throw new NotSentError('Multiple default Saxo accounts returned; configure accountKey');
-      const chosen = defaults.length === 1 ? defaults[0] : active.length === 1 ? active[0] : null;
+      let chosen: Record<string, any> | null = null;
+      if (cachedAccountKey) {
+        chosen = active.find(a => a.AccountKey === cachedAccountKey) ?? null;
+        if (!chosen) throw new NotSentError(`Saxo AccountKey ${cachedAccountKey} is missing or inactive`);
+      } else {
+        const defaults = active.filter(a => a.IsDefault === true);
+        if (defaults.length > 1) throw new NotSentError('Multiple default Saxo accounts returned; configure accountKey');
+        chosen = defaults.length === 1 ? defaults[0] : active.length === 1 ? active[0] : null;
+      }
       if (!chosen || typeof chosen.AccountKey !== 'string') {
         throw new NotSentError(active.length > 1
           ? 'Multiple active Saxo accounts and none marked default; configure accountKey'
           : 'Saxo AccountKey unavailable');
       }
+      assertCashOnlyAccount(chosen);
       cachedAccountKey = chosen.AccountKey;
+      if (typeof chosen.Currency === 'string' && chosen.Currency.trim()) verifiedCurrency = chosen.Currency.toUpperCase();
+      accountVerified = true;
     }
     return { accountKey: cachedAccountKey, clientKey: cachedClientKey };
   }
 
+  async function verifyConnection(): Promise<{ accountKey: string; clientKey: string; currency: string | null }> {
+    accountVerified = false;
+    const creds = await vault.read();
+    const { accountKey, clientKey } = await ensureAccount(creds, true);
+    return { accountKey, clientKey, currency: verifiedCurrency };
+  }
+
   async function fetchFormat(uic: number, accountKey: string, creds: SaxoCredentials): Promise<SaxoInstrumentFormat> {
+    const cached = formatCache.get(uic);
+    if (cached && (!accountMode || currencyCache.has(uic))) return cached;
+    const detail = record(await send({ ...saxoRoutes.instrumentDetail(uic, accountKey), credentials: creds }));
+    const fmt = extractFormat(detail);
+    if (fmt.Decimals === undefined && fmt.TickSize === undefined && !fmt.TickSizeScheme) {
+      throw new NotSentError(`Saxo instrument ${uic} lacks tick/decimal format`);
+    }
+    formatCache.set(uic, fmt);
+    if (typeof detail?.CurrencyCode === 'string' && detail.CurrencyCode.trim()) {
+      currencyCache.set(uic, detail.CurrencyCode.toUpperCase());
+    }
+    return fmt;
+  }
+
+  async function instrumentCurrency(uic: number, accountKey: string, creds: SaxoCredentials): Promise<string | null> {
+    const cached = currencyCache.get(uic);
+    if (cached) return cached;
+    try {
+      const detail = record(await send({ ...saxoRoutes.instrumentDetail(uic, accountKey), credentials: creds }));
+      if (typeof detail?.CurrencyCode === 'string' && detail.CurrencyCode.trim()) {
+        const cur = detail.CurrencyCode.toUpperCase();
+        currencyCache.set(uic, cur);
+        return cur;
+      }
+    } catch { /* handled by callers failing closed */ }
+    return null;
+  }
+
+  async function fxRate(pair: 'GBPUSD'): Promise<number | null> {
+    if (pair !== 'GBPUSD') return null;
+    try {
+      const creds = await vault.read();
+      const { accountKey } = await ensureAccount(creds);
+      if (cachedGbpUsdUic === null) {
+        const found = record(await send({ ...saxoRoutes.searchFxSpot('GBPUSD', accountKey), credentials: creds }));
+        const rows = Array.isArray(found?.Data) ? found.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+        const match = rows.find(item => {
+          const sym = typeof item.Symbol === 'string' ? item.Symbol.replace(/[^A-Za-z]/g, '').toUpperCase() : '';
+          return sym === 'GBPUSD' || sym.startsWith('GBPUSD');
+        });
+        const fxUic = parseSaxoIntId(match?.Identifier ?? match?.Uic);
+        if (fxUic === null) return null;
+        cachedGbpUsdUic = fxUic;
+      }
+      const raw = record(await send({ ...saxoRoutes.fxInfoPrice(cachedGbpUsdUic, accountKey), credentials: creds }));
+      const items = Array.isArray(raw?.Data) ? raw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+      const item = items.find(r => parseSaxoIntId(r.Uic) === cachedGbpUsdUic);
+      if (!item) return null;
+      const quote = record(item.Quote);
+      const priceDetails = record(item.PriceInfoDetails);
+      const delayed = quote?.DelayedByMinutes ?? item.DelayedByMinutes;
+      const known = typeof delayed === 'number' && Number.isFinite(delayed);
+      if (environment === 'live' && (known ? delayed > 0 : !!quote)) {
+        onDelayedQuote?.(cachedGbpUsdUic, known ? delayed : null);
+        return null;
+      }
+      if (!quote || !positiveNumber(quote.Ask) || !positiveNumber(quote.Bid) || quote.Ask < quote.Bid) return null;
+      const rate = positiveNumber(priceDetails?.LastTraded) ? priceDetails!.LastTraded as number
+        : positiveNumber(quote.Mid) ? quote.Mid as number
+        : (quote.Ask + quote.Bid) / 2;
+      return positiveNumber(rate) ? rate : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function ensureFormat(uic: number, accountKey: string, creds: SaxoCredentials): Promise<SaxoInstrumentFormat> {
     const cached = formatCache.get(uic);
     if (cached) return cached;
     const detail = record(await send({ ...saxoRoutes.instrumentDetail(uic, accountKey), credentials: creds }));
@@ -402,16 +513,41 @@ export function createSaxoBroker({
 
   async function portfolio(): Promise<Portfolio> {
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     const [balancesRaw, positionsRaw, ordersRaw] = await Promise.all([
       send({ ...saxoRoutes.balancesMe(accountKey), credentials: creds }),
       send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }),
       send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }),
     ]);
     const balances = record(balancesRaw);
-    const available = balances?.CashAvailableForTrading ?? balances?.CashBalance;
-    if (typeof available !== 'number' || !Number.isFinite(available)) throw new TypeError('Incomplete Saxo balances');
-    const cashCents = decimalCents(Math.max(0, available));
+    if (accountMode) {
+      for (const field of ['MarginCollateralNotAvailable', 'InitialMargin', 'MaintenanceMargin', 'MarginExposure', 'CollateralAvailable'] as const) {
+        const val = balances?.[field];
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+          throw new NotSentError(`Saxo cash-only mode refused non-zero ${field} (${val})`);
+        }
+      }
+    }
+    const available = accountMode
+      ? balances?.CashAvailableForTrading
+      : (balances?.CashAvailableForTrading ?? balances?.CashBalance);
+    if (typeof available !== 'number' || !Number.isFinite(available) || available < 0) throw new TypeError('Incomplete Saxo balances');
+    const balCurrency = typeof balances?.Currency === 'string' && balances.Currency.trim()
+      ? balances.Currency.trim().toUpperCase()
+      : (verifiedCurrency ?? 'USD');
+    if (accountMode === 'isa' && balCurrency !== 'GBP') {
+      throw new NotSentError(`Saxo ISA balances must be in GBP (got ${balCurrency})`);
+    }
+    let cashValuationMissing = false;
+    let gbpUsdRate: number | null = null;
+    if (balCurrency === 'GBP') {
+      gbpUsdRate = await fxRate('GBPUSD');
+      if (gbpUsdRate === null) cashValuationMissing = true;
+    }
+    const cashAvailableNative = Math.max(0, available);
+    const cashCents = balCurrency === 'USD'
+      ? Math.floor(cashAvailableNative * 100 + 1e-9)
+      : (gbpUsdRate !== null ? Math.floor(cashAvailableNative * gbpUsdRate * 100 + 1e-9) : 0);
 
     const posRows = listRows(positionsRaw);
     const positions: Portfolio['positions'] = [];
@@ -448,17 +584,34 @@ export function createSaxoBroker({
       if (orderId === null) throw new TypeError('Non-integer Saxo order id');
       if (lowerStr(row.BuySell) === 'buy' && positiveNumber(row.Amount) && positiveNumber(row.Price ?? row.OrderPrice)) {
         const price = (row.Price ?? row.OrderPrice) as number;
-        heldOrders.push({ orderId, cents: decimalCents(row.Amount * price, true) });
+        const ordUic = parseSaxoIntId(row.Uic);
+        const ordCur = typeof row.CurrencyCode === 'string' && row.CurrencyCode.trim()
+          ? row.CurrencyCode.toUpperCase()
+          : (ordUic !== null ? await instrumentCurrency(ordUic, accountKey, creds) : null) ?? 'USD';
+        let usdAmount = row.Amount * price;
+        if (ordCur === 'GBX' || ordCur === 'GBP') {
+          if (gbpUsdRate === null) gbpUsdRate = await fxRate('GBPUSD');
+          if (gbpUsdRate === null) cashValuationMissing = true;
+          else usdAmount = row.Amount * price * (ordCur === 'GBX' ? 0.01 : 1) * gbpUsdRate;
+        }
+        heldOrders.push({ orderId, cents: decimalCents(usdAmount, true) });
       }
     }
 
-    return { cashCents, heldOrders, positions };
+    return {
+      cashCents,
+      heldOrders,
+      positions,
+      cashCurrency: balCurrency,
+      cashAvailableNative,
+      ...(cashValuationMissing ? { cashValuationMissing: true } : {}),
+    };
   }
 
   async function eligibility(symbols: readonly string[]): Promise<Eligibility[]> {
     if (!Array.isArray(symbols) || symbols.length === 0) throw new TypeError('Symbols required');
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     const out: Eligibility[] = [];
 
     for (const symbol of symbols) {
@@ -498,6 +651,9 @@ export function createSaxoBroker({
         continue;
       }
       formatCache.set(match.instrumentId, extractFormat(detail));
+      if (typeof detail.CurrencyCode === 'string' && detail.CurrencyCode.trim()) {
+        currencyCache.set(match.instrumentId, detail.CurrencyCode.toUpperCase());
+      }
       const tradableAs = Array.isArray(detail.TradableAs) ? detail.TradableAs.map((v: unknown) => lowerStr(v)) : ['stock'];
       const isStock = tradableAs.includes('stock') || lowerStr(detail.AssetType) === 'stock';
       const isTradable = detail.IsTradable !== false && match.isCurrentlyTradable !== false;
@@ -575,33 +731,60 @@ export function createSaxoBroker({
     }
     const uic = ownUic(order.instrument);
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     const format = await fetchFormat(uic, accountKey, creds);
+    const instCur = await instrumentCurrency(uic, accountKey, creds);
     const { response } = await precheckBuy(order, uic, accountKey, format, creds);
     const charges: CostCharge[] = [];
-    const currency = typeof response.EstimatedCashRequiredCurrency === 'string' && response.EstimatedCashRequiredCurrency
-      ? response.EstimatedCashRequiredCurrency
-      : typeof response.Currency === 'string' && response.Currency ? response.Currency : 'USD';
+    const currency = typeof response.EstimatedCashRequiredCurrency === 'string' && response.EstimatedCashRequiredCurrency.trim()
+      ? response.EstimatedCashRequiredCurrency.trim().toUpperCase()
+      : typeof response.Currency === 'string' && response.Currency.trim() ? response.Currency.trim().toUpperCase() : 'USD';
     const costObj = record(response.Cost);
     const commissions = record(response.Commissions);
     const addCharge = (kind: string, amount: unknown, cur: unknown) => {
-      if (nonNegNumber(amount)) charges.push({ kind, amount, currency: typeof cur === 'string' && cur ? cur : currency });
+      if (nonNegNumber(amount)) charges.push({ kind, amount, currency: typeof cur === 'string' && cur.trim() ? cur.trim().toUpperCase() : currency });
     };
-    if (commissions) {
-      addCharge('commission', commissions.Commission ?? commissions.Total, commissions.Currency);
-      addCharge('fx', commissions.CurrencyConversionFee ?? commissions.ConversionFee, commissions.Currency);
-      addCharge('stampDuty', commissions.StampDuty ?? commissions.Tax, commissions.Currency);
+    const commAmount = commissions?.Commission ?? commissions?.Total ?? costObj?.Commission ?? response.EstimatedCommission;
+    const commCur = commissions?.Currency ?? costObj?.Currency ?? currency;
+    if (commAmount !== undefined) addCharge('commission', commAmount, commCur);
+    const fxAmount = commissions?.CurrencyConversionFee ?? commissions?.ConversionFee ?? costObj?.ConversionCost;
+    const fxCur = commissions?.Currency ?? costObj?.Currency ?? currency;
+    if (fxAmount !== undefined) addCharge('fx', fxAmount, fxCur);
+    const dutyAmount = commissions?.StampDuty ?? commissions?.Tax ?? costObj?.Tax;
+    const dutyCur = commissions?.Currency ?? costObj?.Currency ?? currency;
+    if (dutyAmount !== undefined) addCharge('stampDuty', dutyAmount, dutyCur);
+
+    const precheckSpread = costObj?.SpreadCost ?? costObj?.MarketSpread;
+    if (nonNegNumber(precheckSpread)) {
+      addCharge('spread', precheckSpread, costObj?.Currency ?? currency);
+    } else {
+      // Derive quoted bid-ask spread from infoprices when precheck omits SpreadCost.
+      const infoRaw = record(await send({ ...saxoRoutes.infoPrices([uic], accountKey), credentials: creds }));
+      const list = Array.isArray(infoRaw?.Data) ? infoRaw.Data.map(record).filter((r): r is Record<string, any> => !!r) : [];
+      const match = list.find(item => parseSaxoIntId(item.Uic) === uic);
+      const quote = record(match?.Quote);
+      const delayed = quote?.DelayedByMinutes ?? match?.DelayedByMinutes;
+      if (environment === 'live' && (typeof delayed !== 'number' || !Number.isFinite(delayed) || delayed > 0)) {
+        onDelayedQuote?.(uic, typeof delayed === 'number' && Number.isFinite(delayed) ? delayed : null);
+        throw new NotSentError(`Saxo quote for saxo:${uic} is delayed (${String(delayed)} min)`);
+      }
+      if (quote && positiveNumber(quote.Ask) && positiveNumber(quote.Bid) && quote.Ask >= quote.Bid && instCur) {
+        const factor = instCur === 'GBX' ? 0.01 : 1;
+        const spreadCurrency = instCur === 'GBX' ? 'GBP' : instCur;
+        const spreadAmount = Number(((quote.Ask - quote.Bid) * order.units * factor).toFixed(6));
+        addCharge('spread', spreadAmount, spreadCurrency);
+      }
     }
-    if (costObj) {
-      addCharge('spread', costObj.SpreadCost ?? costObj.MarketSpread, costObj.Currency);
-      addCharge('commission', costObj.Commission, costObj.Currency);
-      addCharge('fx', costObj.ConversionCost, costObj.Currency);
-      addCharge('stampDuty', costObj.Tax, costObj.Currency);
-    }
-    if (charges.length === 0 && nonNegNumber(response.EstimatedCommission)) {
-      addCharge('commission', response.EstimatedCommission, currency);
-    }
-    return { charges };
+
+    const estimatedCashRequired = positiveNumber(response.EstimatedCashRequired) ? response.EstimatedCashRequired as number : undefined;
+    const estimatedCashRequiredCurrency = typeof response.EstimatedCashRequiredCurrency === 'string' && response.EstimatedCashRequiredCurrency.trim()
+      ? response.EstimatedCashRequiredCurrency.trim().toUpperCase()
+      : undefined;
+    return {
+      charges,
+      ...(estimatedCashRequired !== undefined ? { estimatedCashRequired } : {}),
+      ...(estimatedCashRequiredCurrency !== undefined ? { estimatedCashRequiredCurrency } : {}),
+    };
   }
 
   async function open(order: OpenOrder, requestId: string, beforeWrite?: () => void): Promise<{ orderId: number }> {
@@ -618,12 +801,48 @@ export function createSaxoBroker({
       throw new NotSentError(`Unattended buys blocked for saxo:${uic} after PreTradeDisclaimers`);
     }
     const creds = await writeCredentials();
-    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
+    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds, !!accountMode));
     await preWriteStep('quote freshness check', () => fetchLivePriceCheck(uic, accountKey, creds));
     const format = await preWriteStep('instrument format lookup', () => fetchFormat(uic, accountKey, creds));
 
     // Precheck before buy placement; any PreTradeDisclaimers blocks before POST /trade/v2/orders.
-    await preWriteStep('precheck', () => precheckBuy(order, uic, accountKey, format, creds));
+    const { response: precheckResp } = await preWriteStep('precheck', () => precheckBuy(order, uic, accountKey, format, creds));
+    if (accountMode) {
+      const reqCash = precheckResp.EstimatedCashRequired;
+      const reqCur = typeof precheckResp.EstimatedCashRequiredCurrency === 'string' && precheckResp.EstimatedCashRequiredCurrency.trim()
+        ? precheckResp.EstimatedCashRequiredCurrency.trim().toUpperCase()
+        : verifiedCurrency;
+      if (!positiveNumber(reqCash) || !reqCur) {
+        throw new NotSentError('Saxo cash-only precheck omitted readable EstimatedCashRequired');
+      }
+      const balances = record(await preWriteStep('cash balance check', () => send({ ...saxoRoutes.balancesMe(accountKey), credentials: creds })));
+      for (const field of ['MarginCollateralNotAvailable', 'InitialMargin', 'MaintenanceMargin', 'MarginExposure', 'CollateralAvailable'] as const) {
+        const val = balances?.[field];
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+          throw new NotSentError(`Saxo cash-only mode refused non-zero ${field} (${val})`);
+        }
+      }
+      const avail = balances?.CashAvailableForTrading;
+      const balCur = typeof balances?.Currency === 'string' && balances.Currency.trim() ? balances.Currency.trim().toUpperCase() : verifiedCurrency;
+      if (typeof avail !== 'number' || !Number.isFinite(avail) || avail < 0 || !balCur) {
+        throw new NotSentError('Saxo cash-only mode requires readable CashAvailableForTrading');
+      }
+      if (accountMode === 'isa' && balCur !== 'GBP') {
+        throw new NotSentError(`Saxo ISA balances must be in GBP (got ${balCur})`);
+      }
+      if (reqCur === balCur) {
+        if (reqCash > avail) throw new NotSentError(`Saxo EstimatedCashRequired (${reqCash} ${reqCur}) exceeds CashAvailableForTrading (${avail} ${balCur})`);
+      } else {
+        const gbpUsd = await preWriteStep('FX conversion check', () => fxRate('GBPUSD'));
+        if (!gbpUsd) throw new NotSentError('Saxo cash-only FX rate unavailable to verify EstimatedCashRequired');
+        const reqInBal = reqCur === 'USD' && balCur === 'GBP' ? reqCash / gbpUsd
+          : reqCur === 'GBP' && balCur === 'USD' ? reqCash * gbpUsd
+          : null;
+        if (reqInBal === null || reqInBal > avail) {
+          throw new NotSentError(`Saxo EstimatedCashRequired (${reqCash} ${reqCur}) exceeds CashAvailableForTrading (${avail} ${balCur})`);
+        }
+      }
+    }
 
     const body = buildSaxoBuyOrder({
       accountKey,
@@ -660,13 +879,25 @@ export function createSaxoBroker({
     }
   }
 
-  function extractOrderFill(activities: Record<string, any>[], fallbackPrice?: number): Fill | undefined {
+  async function extractOrderFill(
+    activities: Record<string, any>[],
+    uic: number | null,
+    accountKey: string,
+    creds: SaxoCredentials,
+    fallbackPrice?: number,
+  ): Promise<Fill | undefined> {
     const fills = activities.filter(a => {
       const status = lowerStr(a.Status);
       return (status === 'fill' || status === 'finalfill' || status === 'partialfill' || status === 'filled') &&
         positiveNumber(a.FilledAmount ?? a.Amount) && positiveNumber(a.ExecutionPrice ?? a.AveragePrice ?? a.Price ?? fallbackPrice);
     });
     if (fills.length === 0) return undefined;
+    const instCur = uic !== null ? await instrumentCurrency(uic, accountKey, creds) : null;
+    const needsGbp = instCur === 'GBX' || instCur === 'GBP' || verifiedCurrency === 'GBP';
+    const gbpUsd = needsGbp && !positiveNumber(fills[0].ConversionRate) ? await fxRate('GBPUSD') : null;
+    if ((instCur === 'GBX' || instCur === 'GBP') && !positiveNumber(fills[0].ConversionRate) && gbpUsd === null) {
+      return undefined;
+    }
     let totalUnits = 0;
     let notional = 0;
     let fees = 0;
@@ -675,14 +906,29 @@ export function createSaxoBroker({
       const units = (f.FilledAmount ?? f.Amount) as number;
       const price = (f.ExecutionPrice ?? f.AveragePrice ?? f.Price ?? fallbackPrice) as number;
       const at = isoTime(f.ActivityTime ?? f.ExecutionTime ?? f.DateTime) ?? new Date(now()).toISOString();
-      const fee = nonNegNumber(f.Commission ?? f.Fee ?? f.FeesUsd) ? (f.Commission ?? f.Fee ?? f.FeesUsd) as number : 0;
+      const rawFee = nonNegNumber(f.Commission ?? f.Fee ?? f.FeesUsd) ? (f.Commission ?? f.Fee ?? f.FeesUsd) as number : 0;
+      const feeCur = typeof f.CommissionCurrency === 'string' && f.CommissionCurrency.trim()
+        ? f.CommissionCurrency.trim().toUpperCase()
+        : (verifiedCurrency === 'GBP' && f.FeesUsd === undefined ? 'GBP' : 'USD');
+      let feeUsd = rawFee;
+      if (feeCur === 'GBP' && rawFee > 0) {
+        const fx = gbpUsd ?? await fxRate('GBPUSD');
+        if (fx === null) return undefined;
+        feeUsd = rawFee * fx;
+      }
       totalUnits += units;
       notional += units * price;
-      fees += fee;
+      fees += feeUsd;
       if (latestAt === null || at > latestAt) latestAt = at;
     }
     if (!(totalUnits > 0) || !latestAt) return undefined;
-    const conv = positiveNumber(fills[0].ConversionRate) ? fills[0].ConversionRate as number : 1;
+    const conv = positiveNumber(fills[0].ConversionRate)
+      ? (fills[0].ConversionRate as number)
+      : instCur === 'GBX'
+        ? Number((gbpUsd! / 100).toFixed(10))
+        : instCur === 'GBP'
+          ? gbpUsd!
+          : 1;
     return { price: notional / totalUnits, units: totalUnits, at: latestAt, conversionRate: conv, feesUsd: fees };
   }
 
@@ -732,7 +978,7 @@ export function createSaxoBroker({
     }
 
     const statuses = activities.map(a => lowerStr(a.Status));
-    const fill = extractOrderFill(activities);
+    const fill = await extractOrderFill(activities, query.expectedUic, accountKey, creds);
     const hasFill = fill !== undefined && fill.units > 0;
     if (!hasFill && statuses.some(s => REJECTED_STATUSES.has(s))) return { state: 'rejected', executed: false };
     if (!hasFill && statuses.some(s => CANCELLED_STATUSES.has(s))) return { state: 'cancelled', executed: false };
@@ -784,7 +1030,7 @@ export function createSaxoBroker({
     const orderId = parseSaxoIntId(expected.orderId);
     if (uic === null || orderId === null) return { state: 'unknown' };
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     return lookupOrderStatus({ orderId, expectedUic: uic }, creds, accountKey);
   }
 
@@ -794,7 +1040,7 @@ export function createSaxoBroker({
       return { state: 'unknown' };
     }
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     return lookupOrderStatus({ externalReference, expectedUic: uic }, creds, accountKey);
   }
 
@@ -806,7 +1052,7 @@ export function createSaxoBroker({
       throw new NotSentError('Invalid ExternalReference UUID');
     }
     const creds = await writeCredentials();
-    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
+    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds, !!accountMode));
 
     const readPosition = async () => {
       const positionsRaw = record(await send({ ...saxoRoutes.positionsMe(accountKey), credentials: creds }));
@@ -937,7 +1183,7 @@ export function createSaxoBroker({
     const id = parseSaxoIntId(orderId);
     if (id === null) return { state: 'unknown' };
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     const ordersRaw = record(await send({ ...saxoRoutes.ordersMe({ accountKey, orderId: id }), credentials: creds }));
     const openOrders = listRows(ordersRaw, 'OrderId').map(record).filter((r): r is Record<string, any> => !!r);
     const working = openOrders.find(o => parseSaxoIntId(o.OrderId) === id);
@@ -952,7 +1198,8 @@ export function createSaxoBroker({
     if (activities.length === 0) return { state: 'unknown' };
 
     const statuses = activities.map(a => lowerStr(a.Status));
-    const fill = extractOrderFill(activities);
+    const fillUic = parseSaxoIntId(activities[0].Uic);
+    const fill = await extractOrderFill(activities, fillUic, accountKey, creds);
     const hasFill = fill !== undefined && fill.units > 0;
     if (!hasFill && statuses.some(s => REJECTED_STATUSES.has(s))) return { state: 'rejected', executed: false };
     if (!hasFill && statuses.some(s => CANCELLED_STATUSES.has(s))) return { state: 'cancelled', executed: false };
@@ -979,24 +1226,34 @@ export function createSaxoBroker({
   async function closedPositions(since: string): Promise<ClosedPosition[]> {
     const sinceMs = Date.parse(`${since}T00:00:00.000Z`);
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     const raw = record(await send({ ...saxoRoutes.closedPositionsMe(accountKey), credentials: creds }));
+    const rows = historyRows(raw);
+    const baseGbp = verifiedCurrency === 'GBP';
+    const gbpUsd = baseGbp && rows.length > 0 ? await fxRate('GBPUSD') : 1;
+    if (baseGbp && rows.length > 0 && gbpUsd === null) {
+      throw new NotSentError('GBP/USD rate unavailable to value closed Saxo ISA positions');
+    }
+    const baseToUsd = baseGbp ? gbpUsd! : 1;
     const out: ClosedPosition[] = [];
-    for (const row of historyRows(raw)) {
+    for (const row of rows) {
       const closed = record(row.ClosedPosition) ?? row;
       const positionId = closedPositionId(row);
       const uic = parseSaxoIntId(closed.Uic);
       const units = positiveNumber(closed.Amount) ? closed.Amount : null;
       const closeRate = positiveNumber(closed.ClosingPrice ?? closed.ClosePrice) ? (closed.ClosingPrice ?? closed.ClosePrice) as number : null;
       const closedAt = isoTime(closed.ExecutionTimeClose ?? closed.ClosedAt ?? closed.ClosingDate);
-      const pnl = typeof closed.ClosedProfitLossInBaseCurrency === 'number' && Number.isFinite(closed.ClosedProfitLossInBaseCurrency)
-        ? closed.ClosedProfitLossInBaseCurrency
-        : typeof closed.ProfitLossOnTrade === 'number' && Number.isFinite(closed.ProfitLossOnTrade) ? closed.ProfitLossOnTrade : null;
-      if (positionId === null || uic === null || units === null || closeRate === null || closedAt === null || pnl === null) continue;
+      const hasBasePnl = typeof closed.ClosedProfitLossInBaseCurrency === 'number' && Number.isFinite(closed.ClosedProfitLossInBaseCurrency);
+      const rawPnl = hasBasePnl
+        ? closed.ClosedProfitLossInBaseCurrency as number
+        : typeof closed.ProfitLossOnTrade === 'number' && Number.isFinite(closed.ProfitLossOnTrade) ? closed.ProfitLossOnTrade as number : null;
+      if (positionId === null || uic === null || units === null || closeRate === null || closedAt === null || rawPnl === null) continue;
       if (Number.isFinite(sinceMs) && Date.parse(closedAt) < sinceMs) continue;
+      const pnl = hasBasePnl ? Number((rawPnl * baseToUsd).toFixed(4)) : rawPnl;
       const stopLossRate = positiveNumber(closed.StopLossPrice) ? closed.StopLossPrice as number : null;
       const takeProfitRate = positiveNumber(closed.TakeProfitPrice) ? closed.TakeProfitPrice as number : null;
-      const feesUsd = nonNegNumber(closed.CostClosingInBaseCurrency) ? closed.CostClosingInBaseCurrency as number : 0;
+      const rawFees = nonNegNumber(closed.CostClosingInBaseCurrency) ? closed.CostClosingInBaseCurrency as number : 0;
+      const feesUsd = Number((rawFees * baseToUsd).toFixed(4));
       out.push({
         positionId,
         instrument: saxoKey(uic),
@@ -1020,7 +1277,7 @@ export function createSaxoBroker({
       throw new NotSentError('Invalid Saxo request id');
     }
     const creds = await writeCredentials();
-    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
+    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds, !!accountMode));
     await send({ ...saxoRoutes.cancelOrders([id], accountKey), credentials: creds, requestId, beforeWrite });
     return { accepted: true };
   }
@@ -1036,7 +1293,7 @@ export function createSaxoBroker({
     }
 
     const creds = await writeCredentials();
-    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds));
+    const { accountKey } = await preWriteStep('account lookup', () => ensureAccount(creds, !!accountMode));
     const orders = await preWriteStep('working orders lookup', async () =>
       listRows(await send({ ...saxoRoutes.ordersMe({ accountKey }), credentials: creds }), 'OrderId').map(record).filter((r): r is Record<string, any> => !!r));
     const related = orders.filter(o => parseSaxoIntId(o.RelatedPositionId ?? o.PositionId) === posId);
@@ -1098,7 +1355,7 @@ export function createSaxoBroker({
 
   async function search(symbol: string): Promise<Instrument<number>[]> {
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     const keyword = normalizeSymbolForSearch(symbol);
     const raw = record(await send({
       ...saxoRoutes.searchInstruments(keyword, { accountKey }),
@@ -1120,12 +1377,13 @@ export function createSaxoBroker({
 
   async function instruments(ids: readonly number[]): Promise<Record<string, unknown>[]> {
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     const raw = record(await send({ ...saxoRoutes.instrumentDetails(ids, accountKey), credentials: creds }));
     if (!raw || !Array.isArray(raw.Data)) throw new TypeError('Incomplete Saxo instrument details');
     return raw.Data.map(record).filter((item): item is Record<string, any> => !!item && parseSaxoIntId(item.Uic) !== null).map(item => {
       const uic = parseSaxoIntId(item.Uic)!;
       formatCache.set(uic, extractFormat(item));
+      if (typeof item.CurrencyCode === 'string' && item.CurrencyCode.trim()) currencyCache.set(uic, item.CurrencyCode.toUpperCase());
       return {
         instrumentId: uic,
         symbol: item.Symbol ?? null,
@@ -1139,7 +1397,7 @@ export function createSaxoBroker({
 
   async function rates(ids: readonly number[]): Promise<Rate<number>[]> {
     const creds = await vault.read();
-    const { accountKey } = await ensureAccount(creds);
+    const { accountKey } = await ensureAccount(creds, !!accountMode);
     const raw = record(await send({ ...saxoRoutes.infoPrices(ids, accountKey), credentials: creds }));
     if (!raw || !Array.isArray(raw.Data)) throw new TypeError('Incomplete Saxo infoprices');
     const out: Rate<number>[] = [];
@@ -1205,7 +1463,7 @@ export function createSaxoBroker({
   }
 
   return Object.freeze({
-    ...saxoVenue(environment),
+    ...saxoVenue(environment, accountMode),
     portfolio,
     eligibility,
     open,
@@ -1220,6 +1478,8 @@ export function createSaxoBroker({
     rates,
     candles,
     quoteCosts,
+    fxRate,
+    verifyConnection,
     lookupOpenByRequestId: reconcileByExternalReference,
     reconcileByExternalReference,
   });

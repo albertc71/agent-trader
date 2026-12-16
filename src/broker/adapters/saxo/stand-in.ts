@@ -54,9 +54,14 @@ export interface SaxoStandInOptions {
   clientKey?: string;
   accountSubType?: string;
   currency?: string;
+  accountType?: string;
+  useCashAsMarginCollateral?: boolean;
+  isMarginTradingAllowed?: boolean;
+  marginCollateralNotAvailable?: number;
   cashBalance?: number;
   instruments?: StandInInstrument[];
   quotes?: Record<number, StandInQuote>;
+  fxQuotes?: Record<string, StandInQuote & { uic?: number }>;
   candles?: Record<number, Record<number, { Time: string; Open: number; High: number; Low: number; Close: number; Volume?: number }[]>>;
   disclaimers?: Record<number, StandInDisclaimer[]>;
   precheckDisclaimers?: Record<number, string[]>;
@@ -111,6 +116,11 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
   const clientKey = options.clientKey ?? 'saxo-sim-client-1';
   const accountSubType = options.accountSubType ?? 'Normal';
   const currency = options.currency ?? 'USD';
+  const fxQuotes = new Map<string, StandInQuote & { uic: number }>();
+  const defaultFx = options.fxQuotes ?? { GBPUSD: { uic: 31, ask: 1.2702, bid: 1.2698, lastTraded: 1.27, delayedByMinutes: 0 } };
+  for (const [pair, q] of Object.entries(defaultFx)) {
+    fxQuotes.set(pair.toUpperCase(), { ...q, uic: q.uic ?? 31 });
+  }
 
   const state = {
     cashBalance: options.cashBalance ?? 100_000,
@@ -118,6 +128,7 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
     nextPositionId: 80_001,
     instruments: [...(options.instruments ?? DEFAULT_INSTRUMENTS)],
     quotes: new Map<number, StandInQuote>(Object.entries(options.quotes ?? {}).map(([k, v]) => [Number(k), { ...v }])),
+    fxQuotes,
     candles: new Map<number, Record<number, { Time: string; Open: number; High: number; Low: number; Close: number; Volume?: number }[]>>(
       Object.entries(options.candles ?? {}).map(([k, v]) => [Number(k), v]),
     ),
@@ -190,7 +201,14 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
 
       if (options.autoFillIocBuys !== false) {
         const positionId = state.nextPositionId++;
-        state.cashBalance = Number((state.cashBalance - amount * price).toFixed(4));
+        const inst = state.instruments.find(i => i.uic === uic);
+        const instCur = inst?.currency === 'GBX' ? 'GBP' : (inst?.currency ?? 'USD');
+        const tradeGbp = inst?.currency === 'GBX' ? amount * price * 0.01 : amount * price;
+        const gbpUsd = state.fxQuotes.get('GBPUSD')?.lastTraded ?? 1.27;
+        const deduct = currency === 'GBP'
+          ? (instCur === 'GBP' ? tradeGbp : (amount * price) / gbpUsd)
+          : (instCur === 'GBP' ? tradeGbp * gbpUsd : amount * price);
+        state.cashBalance = Number((state.cashBalance - deduct).toFixed(4));
         const stopOrder = nested.find(o => o.OrderType === 'Stop');
         const limitOrder = nested.find(o => o.OrderType === 'Limit');
         const relatedOpenOrders = nested.map((child, idx) => ({
@@ -264,9 +282,19 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
       const quote = state.quotes.get(uic);
       const fillPrice = quote?.bid ?? base.OpenPrice ?? 40;
       const remaining = base.Amount - amount;
-      state.cashBalance = Number((state.cashBalance + amount * fillPrice).toFixed(4));
+      const inst = state.instruments.find(i => i.uic === uic);
+      const instCur = inst?.currency === 'GBX' ? 'GBP' : (inst?.currency ?? 'USD');
+      const gbpUsd = state.fxQuotes.get('GBPUSD')?.lastTraded ?? 1.27;
+      const credit = currency === 'GBP'
+        ? (instCur === 'GBP' ? amount * fillPrice * 0.01 : (amount * fillPrice) / gbpUsd)
+        : (instCur === 'GBP' ? amount * fillPrice * 0.01 * gbpUsd : amount * fillPrice);
+      state.cashBalance = Number((state.cashBalance + credit).toFixed(4));
       if (remaining <= 0) {
         state.positions.splice(posIdx, 1);
+        const rawPnl = (fillPrice - base.OpenPrice) * amount;
+        const basePnl = currency === 'GBP'
+          ? (instCur === 'GBP' ? rawPnl * 0.01 : rawPnl / gbpUsd)
+          : (instCur === 'GBP' ? rawPnl * 0.01 * gbpUsd : rawPnl);
         state.closedPositions.push({
           ClosedPosition: {
             ClosedPositionId: posId,
@@ -275,7 +303,7 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
             Amount: amount,
             ClosingPrice: fillPrice,
             ExecutionTimeClose: ts,
-            ClosedProfitLossInBaseCurrency: Number(((fillPrice - base.OpenPrice) * amount).toFixed(2)),
+            ClosedProfitLossInBaseCurrency: Number(basePnl.toFixed(2)),
             CostClosingInBaseCurrency: 0.05,
             SourceOrderId: base.SourceOrderId,
           },
@@ -351,17 +379,36 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
         return;
       }
       if (recorded.method === 'GET' && path === '/port/v1/accounts/me') {
-        sendJson(res, 200, { Data: [{ AccountKey: accountKey, ClientKey: clientKey, AccountSubType: accountSubType, Currency: currency, IsDefault: true, Active: true }] });
+        sendJson(res, 200, {
+          Data: [{
+            AccountKey: accountKey,
+            ClientKey: clientKey,
+            AccountSubType: accountSubType,
+            Currency: currency,
+            ...(options.accountType !== undefined ? { AccountType: options.accountType } : {}),
+            ...(options.useCashAsMarginCollateral !== undefined ? { UseCashPositionsAsMarginCollateral: options.useCashAsMarginCollateral } : {}),
+            ...(options.isMarginTradingAllowed !== undefined ? { IsMarginTradingAllowed: options.isMarginTradingAllowed } : {}),
+            IsDefault: true,
+            Active: true,
+          }],
+        });
         return;
       }
       if (recorded.method === 'GET' && (path === '/port/v1/balances/me' || path === '/port/v1/balances')) {
+        const gbpUsd = state.fxQuotes.get('GBPUSD')?.lastTraded ?? 1.27;
         const holds = state.openOrders
           .filter(o => o.BuySell === 'Buy' && o.Status === 'Working')
-          .reduce((sum, o) => sum + (o.Amount * (o.Price ?? o.OrderPrice ?? 0)), 0);
+          .reduce((sum, o) => {
+            const inst = state.instruments.find(i => i.uic === o.Uic);
+            const raw = o.Amount * (o.Price ?? o.OrderPrice ?? 0);
+            if (currency === 'GBP') return sum + (inst?.currency === 'GBX' ? raw * 0.01 : raw / gbpUsd);
+            return sum + (inst?.currency === 'GBX' ? raw * 0.01 * gbpUsd : raw);
+          }, 0);
         sendJson(res, 200, {
           CashBalance: state.cashBalance,
-          CashAvailableForTrading: Math.max(0, state.cashBalance - holds),
+          CashAvailableForTrading: Math.max(0, Number((state.cashBalance - holds).toFixed(4))),
           Currency: currency,
+          MarginCollateralNotAvailable: options.marginCollateralNotAvailable ?? 0,
         });
         return;
       }
@@ -390,6 +437,21 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
         return;
       }
       if (recorded.method === 'GET' && path === '/ref/v1/instruments') {
+        if (query.AssetTypes === 'FxSpot') {
+          const kw = (query.Keywords ?? '').toUpperCase();
+          const fx = state.fxQuotes.get(kw);
+          sendJson(res, 200, {
+            Data: fx ? [{
+              Identifier: fx.uic,
+              Symbol: kw,
+              Description: `${kw} Spot`,
+              AssetType: 'FxSpot',
+              IsTradable: true,
+              CurrentRate: fx.lastTraded,
+            }] : [],
+          });
+          return;
+        }
         const kw = (query.Keywords ?? '').toUpperCase();
         const exch = query.ExchangeId?.toUpperCase();
         const matches = state.instruments.filter(i =>
@@ -446,6 +508,17 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
       if (recorded.method === 'GET' && path === '/trade/v1/infoprices/list') {
         const uics = (query.Uics ?? '').split(',').map(Number);
         const ts = new Date(now()).toISOString();
+        if (query.AssetType === 'FxSpot') {
+          const rows = [...state.fxQuotes.values()].filter(fx => uics.includes(fx.uic)).map(q => ({
+            Uic: q.uic,
+            AssetType: 'FxSpot',
+            LastUpdated: q.priceTime ?? ts,
+            Quote: { Ask: q.ask, Bid: q.bid, Mid: (q.ask + q.bid) / 2, DelayedByMinutes: q.delayedByMinutes },
+            PriceInfoDetails: { LastTraded: q.lastTraded },
+          }));
+          sendJson(res, 200, { Data: rows });
+          return;
+        }
         const rows = uics.flatMap(uic => {
           const q = state.quotes.get(uic);
           if (!q) return [];
@@ -489,14 +562,23 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
           return;
         }
         const inst = state.instruments.find(i => i.uic === uic);
-        const cur = inst?.currency === 'GBX' ? 'GBP' : (inst?.currency ?? 'USD');
-        const notional = amount * price * (inst?.currency === 'GBX' ? 0.01 : 1);
+        const instCur = inst?.currency === 'GBX' ? 'GBP' : (inst?.currency ?? 'USD');
+        const gbpUsd = state.fxQuotes.get('GBPUSD')?.lastTraded ?? 1.27;
+        const notionalInst = amount * price * (inst?.currency === 'GBX' ? 0.01 : 1);
+        const cur = currency === 'GBP' ? 'GBP' : instCur;
+        const notional = cur === 'GBP' && instCur === 'USD' ? notionalInst / gbpUsd : notionalInst;
         const comm = Math.max(0.01, Number((notional * 0.0008).toFixed(2)));
+        const fxFee = currency === 'GBP' && instCur === 'USD' ? Number((notional * 0.006).toFixed(2)) : 0;
         const duty = inst?.currency === 'GBX' ? Number((notional * 0.005).toFixed(2)) : 0;
         sendJson(res, 200, {
-          EstimatedCashRequired: Number((notional + comm + duty).toFixed(2)),
+          EstimatedCashRequired: Number((notional + comm + fxFee + duty).toFixed(2)),
           EstimatedCashRequiredCurrency: cur,
-          Commissions: { Commission: comm, StampDuty: duty, Currency: cur },
+          Commissions: {
+            Commission: comm,
+            ...(fxFee > 0 ? { CurrencyConversionFee: fxFee } : {}),
+            StampDuty: duty,
+            Currency: cur,
+          },
         });
         return;
       }

@@ -1,0 +1,30 @@
+# Saxo UK Live engine
+
+`npm run saxo:live -- --stand-in` starts the isolated Saxo UK Live engine against local stand-ins (`scripts/saxo-live.ts`, `src/loop/runtime.ts` with `broker: 'saxo'`). It refuses to launch without `--stand-in` so no live Saxo account or OS keyring is contacted during offline verification, and `SAXO_REAL_WRITES_ENABLED` in `src/broker/adapters/saxo/transport.ts` remains `false`.
+
+## Isolation and defaults
+
+- **Data folder**: `data-saxo-live` (`risk.sqlite`, `market.sqlite`, `orders.sqlite`, `jev.sqlite`, `planner.sqlite`, `loop.sqlite`, `real.sqlite`).
+- **Store stamps**: `saxo-live` (live/stand-in runs) and `saxo-live-recorded` (recorded fixture runs). `claimStores`, `claimOpenStore`, `assertLegacyStore`, and `readOps` isolate these stores from Demo, Real (`real`/`real-recorded`), IBKR, and Saxo Sim (`saxo-sim`).
+- **Ports**: dashboard on `127.0.0.1:3005`, exclusive computer lock on `127.0.0.1:47303` (`SAXO_LIVE_LOCK_PORT`, separate from eToro Real's `47301`).
+- **Real caps & schedule**: uses `config/risk-real.json` (US$50/order, US$250 open across own journaled positions, 3 positions, US$25 daily loss pause, 10% own-book drawdown halt, first 10 orders approved on the dashboard within 10 minutes, 5 consecutive rejections halt) and `config/schedule-real.json`, never waived by another broker's orders.
+- **Arming hold**: all order writes (`POST`/`PATCH`/`DELETE` in transport and `createRealGuard`) remain held unless started armed with `--arm-real-orders`.
+- **Own book**: values, caps, and closes only positions opened by this engine's own order journal (`recoverOwnBook: true`). Pre-existing or manual holdings on the account are untouched.
+
+## Account mode and ISA cash-only rules
+
+- Default account mode is `isa` (`--account-mode isa|general`).
+- In `isa` mode, every connect, reconnect, portfolio read, and order write verifies `AccountSubType === 'UKISA'` and `Currency === 'GBP'`. In `general` mode, `GBP` or `USD` cash accounts are accepted.
+- Both cash-only modes refuse margin trading flags (`UseCashPositionsAsMarginCollateral`, `IsMarginTradingAllowed`, `MarginType`/`MarginCollateralNotAvailable > 0`, `InitialMargin > 0`, `MaintenanceMargin > 0`, `MarginExposure > 0`, `CollateralAvailable > 0`, or margin `AccountType`), enforce `AssetType: 'Stock'` only, `leverage: 1`, long-only buys, and size strictly against `CashAvailableForTrading` minus pending unsettled commitments and precheck `EstimatedCashRequired`.
+
+## GBP/USD FX valuation and generalised cost judgement
+
+- `broker.fxRate('GBPUSD')` uses a narrow allowlisted read-only `FxSpot` quote lookup (`GET /ref/v1/instruments?Keywords=GBPUSD&AssetTypes=FxSpot` followed by `GET /trade/v1/infoprices/list?AssetType=FxSpot&Uics=<id>`), returning `null` (and reporting delayed LIVE quotes) whenever missing, unreadable, or delayed (`DelayedByMinutes > 0`).
+- `judgeCosts` in `src/real/guard.ts` converts Saxo precheck charges (`commission` min `0.08%`, `fx` conversion fee `0.60%` when crossing GBP/USD, UK `stampDuty` `0.50%` on LSE buys, and quoted bid-ask `spread` from precheck or infoprices) into USD and enforces `maxSpreadPct` (`0.5%`) and `maxTotalCostPct` (`1%`), while leaving eToro cost checks unchanged.
+
+## `VISION.md` live-order and model rules
+
+- Zero Saxo account, balance, position, margin, or market values can cross `src/broker/model-fence.ts` (`SaxoModelFenceError`) or `isCodeOnlyMarketStore` / `isCodeOnlySnapshot`.
+- `hasClaudePlannerRoute` and `runSessionPlan(..., { refuseClaudeRoutes: true })` refuse `claude-cli`, `claude-api`, Anthropic routes, and `antigravity-cli` routes.
+- `PreTradeDisclaimers` blocks live buys, reads `GET /dm/v2/disclaimers`, never auto-accepts, and blocks further unattended buys on that instrument.
+- Live buys fail closed unless an active operator-signed strategy (`liveSignedStrategiesActive`) or an operator-approved Codex plan (`liveCodexPlanApproved`) built from a non-Saxo licensed feed permits the buy, and Jev news fast-lane exits are suppressed on Saxo Live.

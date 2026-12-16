@@ -2,7 +2,7 @@
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { claimStores } from '../environment.ts';
+import { claimStores, type IsolatedOwner } from '../environment.ts';
 import type { Environment } from '../environment.ts';
 import { loadRealRiskConfig } from '../real/config.ts';
 import { openRealStore } from '../real/store.ts';
@@ -13,6 +13,12 @@ import { loadKeyStore, type EntryConstructor } from '../keystore.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import { createSaxoBroker } from '../broker/adapters/saxo/broker.ts';
+import { createSaxoSession, type SaxoSession } from '../broker/adapters/saxo/session.ts';
+import { createFileNotifier, type SaxoSessionNotifier } from '../broker/adapters/saxo/session-alert.ts';
+import type { SaxoSessionGuard } from '../broker/adapters/saxo/session-guard.ts';
+import { createSaxoTransport } from '../broker/adapters/saxo/transport.ts';
+import { SAXO_LIVE_DEFAULTS, saxoKey, saxoUic, saxoVenue, type SaxoAccountMode } from '../broker/adapters/saxo/venue.ts';
 import type { BrokerAdapter } from '../broker/adapter.ts';
 import { systemClock, type Clock } from '../broker/budget.ts';
 import { readProvenance } from '../provenance.ts';
@@ -42,6 +48,7 @@ import { createFinnhub, FINNHUB_HOST } from '../news/finnhub.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { createJsonGetter } from '../news/http.ts';
 import { openJournal } from '../orders/journal.ts';
+import type { SessionPlan } from '../planner/schema.ts';
 import { loadPlannerConfig } from '../planner/config.ts';
 import { draftLiveCodexPlan } from '../planner/live-codex.ts';
 import { openPlannerStore } from '../planner/store.ts';
@@ -78,17 +85,33 @@ export interface RuntimeOptions {
   machineLockPort?: number;
   // A Real engine places, cancels, closes and edits no order unless it is started armed for the pilot.
   armRealOrders?: boolean;
+  // Which broker the runtime drives ('etoro' default, or 'saxo' for the isolated Saxo UK Live engine).
+  broker?: 'etoro' | 'saxo';
+  saxo?: {
+    accountMode?: SaxoAccountMode;
+    accountKey?: string;
+    clientKey?: string;
+    entry?: typeof Entry;
+    standInOrigin?: string;
+    oauthOrigin?: string;
+    sessionGuard?: SaxoSessionGuard;
+    sessionNotifier?: SaxoSessionNotifier;
+    present?: (url: string) => void;
+    liveSignedStrategiesActive?: boolean;
+    liveCodexPlanApproved?: (plan: SessionPlan) => boolean;
+  };
 }
 
 export const REAL_LOCK_PORT = 47301;
+export const SAXO_LIVE_LOCK_PORT = SAXO_LIVE_DEFAULTS.lockPort;
 
 // The Real lock port a launch takes, from its --real-lock-port. Only a recorded Real run may move it:
 // it reads no key and sends nothing, so moving its lock cannot put two engines on one account's money,
 // and tests that start npm start then never meet another run's engine on the computer's port. A live
-// Real start always takes REAL_LOCK_PORT, a Demo start takes no Real lock, and naming a port on either
-// is refused rather than ignored.
-export function launchLockPort(given: string | undefined, environment: Environment, fixturesPath: string | undefined): number {
-  if (given === undefined) return REAL_LOCK_PORT;
+// Real start always takes REAL_LOCK_PORT (or SAXO_LIVE_LOCK_PORT for Saxo Live), a Demo start takes no
+// Real lock, and naming a port on either is refused rather than ignored.
+export function launchLockPort(given: string | undefined, environment: Environment, fixturesPath: string | undefined, defaultPort = REAL_LOCK_PORT): number {
+  if (given === undefined) return defaultPort;
   if (environment !== 'real' || fixturesPath === undefined || fixturesPath.trim() === '') {
     throw new Error('--real-lock-port needs --env real and --fixtures with a recorded answers file');
   }
@@ -117,7 +140,10 @@ export function assertFixturesDataDir(dataDir: string, liveDataDir: string, fixt
 
 export async function createRuntime(options: RuntimeOptions) {
   const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath, registryPath, ladderPath, maxOrderCents = null, fixturesPath, log = console.log,
-    environment = 'demo', machineLockPort = REAL_LOCK_PORT, armRealOrders = false } = options;
+    environment = 'demo', broker: brokerKind = 'etoro', saxo, armRealOrders = false } = options;
+  if (brokerKind !== 'etoro' && brokerKind !== 'saxo') throw new Error(`Unknown broker ${String(brokerKind)}`);
+  if (brokerKind === 'saxo' && environment !== 'real') throw new Error('Saxo runtime requires --env real');
+  const machineLockPort = options.machineLockPort ?? (brokerKind === 'saxo' ? SAXO_LIVE_LOCK_PORT : REAL_LOCK_PORT);
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
     throw new Error('--max-order-cents must be a positive integer');
@@ -142,11 +168,16 @@ export async function createRuntime(options: RuntimeOptions) {
 
   async function build() {
     // Every store is claimed for this engine before any is opened, so a Real engine never writes into
-    // a Demo folder, a Demo engine into a Real one, or a live Real engine into a recorded Real run's.
-    const owner = environment === 'real' && fixturesPath ? 'real-recorded' : environment;
+    // a Demo folder, a Demo engine into a Real one, or a live engine into a recorded or foreign broker run's.
+    const isSaxoLive = brokerKind === 'saxo' && environment === 'real';
+    const owner = isSaxoLive
+      ? (fixturesPath ? SAXO_LIVE_DEFAULTS.recordedOwner : SAXO_LIVE_DEFAULTS.owner)
+      : (environment === 'real' && fixturesPath ? 'real-recorded' : environment);
+    const isolatedOwner: IsolatedOwner | undefined = isSaxoLive ? owner as IsolatedOwner : undefined;
     claimStores([...STORES, ...(environment === 'real' ? ['real.sqlite'] : [])].map(name => join(dataDir, name)), owner);
     const realConfig = environment === 'real' ? loadRealRiskConfig(riskConfigPath) : null;
     const riskConfig = realConfig ? realConfig.risk : loadRiskConfig(riskConfigPath);
+    if (isSaxoLive && riskConfig.leverage !== 1) throw new Error('Saxo Live cash-only mode requires leverage 1');
     let policyUnreadable = false;
     const feedPolicy = (() => {
       try { return readFeedPolicy(dataDir); }
@@ -162,7 +193,9 @@ export async function createRuntime(options: RuntimeOptions) {
     // A refused schedule file stops the start too: a schedule the check refuses is never run.
     const schedule = loadScheduleConfig(scheduleConfigPath ?? (environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH));
 
+    const saxoAccountMode: SaxoAccountMode = saxo?.accountMode ?? SAXO_LIVE_DEFAULTS.accountMode;
     let broker: BrokerAdapter;
+    let saxoSession: SaxoSession | null = null;
     let finnhub: Finnhub | null = null;
     let edgar: Edgar | null = null;
     let jevScreener: JevScreener | null = null;
@@ -170,18 +203,67 @@ export async function createRuntime(options: RuntimeOptions) {
     let customClock: Clock | undefined;
     let customRunPlanner: any;
     let customLivePlanner: typeof draftLiveCodexPlan | undefined;
-    // The recorded planner saves its plan in the store opened below.
+    // The recorded planner and Saxo session reconciliation bind to the stores opened below.
     let plannerStoreRef: PlannerStore | null = null;
     // The key store module loads only for a run that reads keys, so a recorded run starts where it
     // cannot load (see loadKeyStore).
     let Entry: EntryConstructor | null = null;
+    let journalRef: ReturnType<typeof openJournal> | null = null;
+    let saxoBrokerRef: BrokerAdapter | null = null;
 
     if (fixturesPath) {
-      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment);
+      const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment, brokerKind, saxoAccountMode);
       ({ broker, finnhub, edgar, jevScreener } = recorded);
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
       customLivePlanner = recorded.runLivePlanner;
+    } else if (isSaxoLive) {
+      if (!saxo?.entry) Entry = await loadKeyStore();
+      const accountKey = saxo?.accountKey ?? (saxo?.standInOrigin ? 'saxo-live-acct-1' : undefined);
+      if (!accountKey) throw new Error('Saxo Live requires an accountKey');
+      const rawTransport = createSaxoTransport({
+        environment: 'live',
+        liveOrdersArmed: armRealOrders,
+        standInOrigin: saxo?.standInOrigin,
+      });
+      const notifier = saxo?.sessionNotifier ?? createFileNotifier({
+        file: env => join(resolve(dataDir), `saxo-${env}-alert.json`),
+      });
+      saxoSession = createSaxoSession({
+        environment: 'live',
+        Entry: saxo?.entry ?? Entry!,
+        accountKey,
+        accountSubType: saxoAccountMode === 'isa' ? 'UKISA' : undefined,
+        accountCurrency: saxoAccountMode === 'isa' ? 'GBP' : undefined,
+        clientKey: saxo?.clientKey,
+        send: rawTransport,
+        guard: saxo?.sessionGuard,
+        notifier,
+        oauthOrigin: saxo?.oauthOrigin,
+        present: saxo?.present,
+        reconcile: async stillCurrent => {
+          if (!journalRef || !saxoBrokerRef) return false;
+          let failed = false;
+          await journalRef.reconcile({
+            portfolio: () => saxoBrokerRef!.portfolio(),
+            lookupOpen: expected => saxoBrokerRef!.lookupOpen(expected),
+            ...(saxoBrokerRef.lookupOpenByRequestId ? { lookupOpenByRequestId: (reqId, expected) => saxoBrokerRef!.lookupOpenByRequestId!(reqId, expected) } : {}),
+            lookupClose: orderId => saxoBrokerRef!.lookupClose(orderId),
+            closedPositions: since => saxoBrokerRef!.closedPositions(since),
+          }, stillCurrent, () => { failed = true; });
+          return !failed;
+        },
+      });
+      broker = createSaxoBroker({
+        send: saxoSession.guardSend(rawTransport),
+        vault: saxoSession.vault,
+        environment: 'live',
+        accountMode: saxoAccountMode,
+        accountKey,
+        clientKey: saxo?.clientKey,
+        onDelayedQuote: () => saxoSession!.reportDelayedQuote(),
+      });
+      saxoBrokerRef = broker;
     } else {
       Entry = await loadKeyStore();
       // A Real start is refused unless every Real key is stored and none equals a Demo key.
@@ -224,13 +306,14 @@ export async function createRuntime(options: RuntimeOptions) {
       }
     }
 
-    const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'));
-    const marketStore = openMarketStore(join(dataDir, 'market.sqlite'));
-    const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { recoverOwnBook: environment === 'real' });
-    const jevStore = openJevStore(join(dataDir, 'jev.sqlite'), feedPolicy.source === 'legacy' ? feedPolicy.generation : null);
-    const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'), undefined, feedPolicy.source === 'legacy' ? feedPolicy.generation : null);
-    const loopStore = openLoopStore(join(dataDir, 'loop.sqlite'));
-    const realStore = realConfig ? openRealStore(join(dataDir, 'real.sqlite')) : null;
+    const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'), isolatedOwner);
+    const marketStore = openMarketStore(join(dataDir, 'market.sqlite'), isolatedOwner);
+    const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { recoverOwnBook: environment === 'real', owner: isolatedOwner });
+    journalRef = journal;
+    const jevStore = openJevStore(join(dataDir, 'jev.sqlite'), feedPolicy.source === 'legacy' ? feedPolicy.generation : null, isolatedOwner);
+    const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'), undefined, feedPolicy.source === 'legacy' ? feedPolicy.generation : null, isolatedOwner);
+    const loopStore = openLoopStore(join(dataDir, 'loop.sqlite'), isolatedOwner);
+    const realStore = realConfig ? openRealStore(join(dataDir, 'real.sqlite'), isolatedOwner) : null;
     let feedStore: ReturnType<typeof openRegisteredTiingoStore> | null = null;
     let feedPlanStore: PlannerStore | null = null;
     let feedScreens: ReturnType<typeof openRegisteredFeedScreenStore> | null = null;
@@ -317,7 +400,13 @@ export async function createRuntime(options: RuntimeOptions) {
         runLivePlanner: environment === 'real' ? (fixturesPath ? customLivePlanner ?? null : draftLiveCodexPlan) : null,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
-        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders, liveBuySource: 'approved-plan' } : null,
+        real: realConfig && realStore ? {
+          limits: realConfig.real,
+          store: realStore,
+          ordersArmed: armRealOrders,
+          liveBuySource: 'approved-plan',
+          ...(isSaxoLive ? { accountMode: saxoAccountMode } : {}),
+        } : null,
         // A recorded run reads no key, so it reads no registry and no strategy trades in it.
         approvedStrategies: Entry ? () => readLiveStrategies(
           { registry: registryPath ?? join('registry', 'approved.json'), ladder: ladderPath ?? join('registry', 'ladder.json') },
@@ -328,10 +417,22 @@ export async function createRuntime(options: RuntimeOptions) {
       throw error;
     }
 
+    if (saxoSession) {
+      const origStart = service.start;
+      service = {
+        ...service,
+        start: async () => {
+          saxoSession!.start();
+          await origStart();
+        },
+      };
+    }
+
     let closing: Promise<void> | null = null;
     return {
       service,
       broker,
+      saxoSession,
       marketStore,
       lock,
       environment,
@@ -343,6 +444,7 @@ export async function createRuntime(options: RuntimeOptions) {
       close(): Promise<void> {
         closing ??= (async () => {
           try {
+            saxoSession?.stop();
             await service.stop();
             await service.flush();
             closeStores();
@@ -359,25 +461,46 @@ export async function createRuntime(options: RuntimeOptions) {
 
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>;
 
-// Recorded eToro, news and Jev answers for a run that sends nothing, read from a --fixtures file.
-export function recordedParts(fx: Record<string, any>, plannerStore: () => PlannerStore, environment: Environment) {
+// Recorded broker, news and Jev answers for a run that sends nothing, read from a --fixtures file.
+export function recordedParts(
+  fx: Record<string, any>,
+  plannerStore: () => PlannerStore,
+  environment: Environment,
+  brokerKind: 'etoro' | 'saxo' = 'etoro',
+  accountMode: SaxoAccountMode = 'isa',
+) {
   const fixedNowMs = typeof fx.now === 'string' ? Date.parse(fx.now) : Date.now();
   const clock: Clock = { now: () => fixedNowMs, sleep: async () => {} };
-  // Recorded eToro lookup answers, keyed by order number, go through the same parsers as live ones.
+  // Recorded lookup answers, keyed by order number, go through the same parsers as live ones.
   // firstOrderId lets the order a fixture opens carry the number its recorded lookup answers for.
   let nextOrderId = Number.isInteger(fx.firstOrderId) ? fx.firstOrderId : 90001;
   const closeOrderIds: number[] = Array.isArray(fx.closeOrderIds) ? [...fx.closeOrderIds] : [];
-  // Fixture files hold eToro's numeric instrument ids, as eToro answers them; the stand-in names
-  // each instrument by its etoro: key, as the eToro adapter does.
-  const keyOf = (item: Record<string, any>) => item.instrument ?? (typeof item.instrumentId === 'number' ? etoroKey(item.instrumentId) : null);
+  // Fixture files hold numeric instrument ids; the stand-in names each instrument by its venue key.
+  const isSaxo = brokerKind === 'saxo';
+  const keyOf = (item: Record<string, any>) => item.instrument ?? (typeof item.instrumentId === 'number' ? (isSaxo ? saxoKey(item.instrumentId) : etoroKey(item.instrumentId)) : null);
+  const venueInfo = isSaxo ? saxoVenue(environment === 'real' ? 'live' : 'sim', accountMode) : etoroVenue(environment);
   const broker: BrokerAdapter = {
-    ...etoroVenue(environment),
+    ...venueInfo,
     // A recorded costs answer, keyed by symbol, read through the same parser as a live one.
     ...(environment === 'real' ? {
       async quoteCosts(order: { symbol: string; instrument: string }) {
+        if (isSaxo) {
+          const uic = saxoUic(order.instrument as never);
+          if (uic === null) throw new Error('No instrument');
+          const c = fx.costs?.[order.symbol];
+          if (!c || !Array.isArray(c.charges)) throw new Error('No recorded Saxo costs');
+          return c;
+        }
         const instrumentId = etoroInstrumentId(order.instrument as never);
         if (instrumentId === null) throw new Error('No instrument');
         return parseCostQuote(fx.costs?.[order.symbol], instrumentId);
+      },
+    } : {}),
+    ...(isSaxo ? {
+      async fxRate(pair: 'GBPUSD') {
+        if (pair !== 'GBPUSD') return null;
+        const rate = fx.gbpUsd ?? fx.fxRates?.GBPUSD ?? null;
+        return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : null;
       },
     } : {}),
     async portfolio() {
@@ -396,6 +519,7 @@ export function recordedParts(fx: Record<string, any>, plannerStore: () => Plann
     async open(_order, _reqId, guard) { guard?.(); return { orderId: nextOrderId++ }; },
     async lookupOpen(expected) {
       const recorded = fx.openLookups?.[String(expected.orderId)];
+      if (isSaxo && recorded) return recorded;
       const instrumentId = etoroInstrumentId(expected.instrument);
       if (recorded && instrumentId !== null) return parseOpenLookup(recorded, { ...expected, instrumentId });
       return { state: 'filled' as const, orderId: expected.orderId, positionId: nextOrderId + 1000 };

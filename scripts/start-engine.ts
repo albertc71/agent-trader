@@ -11,12 +11,13 @@
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createDashboardServer } from '../src/loop/dashboard.ts';
-import { assertFixturesDataDir, createRuntime, EngineLockedError, launchLockPort } from '../src/loop/runtime.ts';
+import { assertFixturesDataDir, createRuntime, EngineLockedError, launchLockPort, REAL_LOCK_PORT, SAXO_LIVE_LOCK_PORT } from '../src/loop/runtime.ts';
 import { DEFAULT_LLM_CONFIG_PATH } from '../src/llm/config.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH } from '../src/planner/config.ts';
 import { DEFAULT_CONFIG_PATH } from '../src/risk/config.ts';
 import { DEFAULT_REAL_CONFIG_PATH } from '../src/real/config.ts';
 import { ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, parseEnvironment } from '../src/environment.ts';
+import { SAXO_ACCOUNT_MODES, SAXO_LIVE_DEFAULTS, type SaxoAccountMode } from '../src/broker/adapters/saxo/venue.ts';
 import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH } from '../src/schedule/config.ts';
 import { beatEvery, type EngineMessage } from '../src/watchdog/messages.ts';
 
@@ -36,6 +37,9 @@ process.on('disconnect', () => askStop('launcher gone'));
 const { values } = parseArgs({
   options: {
     env: { type: 'string' },
+    broker: { type: 'string', default: 'etoro' },
+    'account-mode': { type: 'string' },
+    'account-key': { type: 'string' },
     data: { type: 'string' },
     port: { type: 'string' },
     'risk-config': { type: 'string' },
@@ -48,12 +52,25 @@ const { values } = parseArgs({
   },
 });
 
+const brokerKind = values.broker;
+if (brokerKind !== 'etoro' && brokerKind !== 'saxo') {
+  throw new Error('--broker must be etoro or saxo');
+}
+const accountMode = (values['account-mode'] ?? SAXO_LIVE_DEFAULTS.accountMode) as SaxoAccountMode;
+if (values['account-mode'] !== undefined && !(SAXO_ACCOUNT_MODES as readonly string[]).includes(values['account-mode'])) {
+  throw new Error(`--account-mode must be ${SAXO_ACCOUNT_MODES.join(' or ')}`);
+}
 const environment = parseEnvironment(values.env);
-const defaults = ENVIRONMENT_DEFAULTS[environment];
+if (brokerKind === 'saxo' && environment !== 'real') {
+  throw new Error('--broker saxo requires --env real');
+}
+const defaults = brokerKind === 'saxo'
+  ? { ...ENVIRONMENT_DEFAULTS.real, dataDir: SAXO_LIVE_DEFAULTS.dataDir, port: SAXO_LIVE_DEFAULTS.port, label: 'Saxo Live' }
+  : ENVIRONMENT_DEFAULTS[environment];
 
 // PORT moves only the Demo engine, as it always has, so a Real engine never takes the Demo port by
 // an environment variable left set.
-const port = Number(values.port ?? (environment === 'demo' ? process.env.PORT : undefined) ?? defaults.port);
+const port = Number(values.port ?? (environment === 'demo' && brokerKind === 'etoro' ? process.env.PORT : undefined) ?? defaults.port);
 if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error('--port must be an integer from 0 to 65535');
 }
@@ -62,7 +79,7 @@ if (values['arm-real-orders'] && environment !== 'real') throw new Error('--arm-
 
 const dataDir = values.data ?? defaults.dataDir;
 assertFixturesDataDir(dataDir, defaults.dataDir, values.fixtures);
-const machineLockPort = launchLockPort(values['real-lock-port'], environment, values.fixtures);
+const machineLockPort = launchLockPort(values['real-lock-port'], environment, values.fixtures, brokerKind === 'saxo' ? SAXO_LIVE_LOCK_PORT : REAL_LOCK_PORT);
 
 // Takes the data folder's engine.lock first, and for Real the computer's one Real lock: a second
 // engine on the same folder, such as the desktop app's, or a second live Real engine anywhere, is
@@ -70,6 +87,8 @@ const machineLockPort = launchLockPort(values['real-lock-port'], environment, va
 // recorded Real run given --real-lock-port takes its Real lock on that port instead.
 const runtime = await createRuntime({
   environment,
+  broker: brokerKind,
+  ...(brokerKind === 'saxo' ? { saxo: { accountMode, accountKey: values['account-key'] } } : {}),
   dataDir,
   riskConfigPath: values['risk-config'] ?? (environment === 'real' ? DEFAULT_REAL_CONFIG_PATH : DEFAULT_CONFIG_PATH),
   plannerConfigPath: values['planner-config'],
@@ -86,7 +105,7 @@ const runtime = await createRuntime({
 });
 const { service } = runtime;
 
-const dashboard = createDashboardServer(service, { environment });
+const dashboard = createDashboardServer(service, { environment, broker: brokerKind });
 const address = await dashboard.listen(port);
 console.log(`agent-trader ${defaults.label} dashboard listening on ${address.url}`);
 console.log(`Kill switch off code for this run: ${dashboard.offCode}`);

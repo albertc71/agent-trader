@@ -34,6 +34,7 @@
     "market:purge-tiingo": "node scripts/purge-tiingo.ts",
     "keys:store-saxo": "node scripts/store-saxo-key.ts",
     "saxo:sign-in": "node scripts/saxo-sign-in.ts",
+    "saxo:live": "node scripts/saxo-live.ts",
     "keys:store-claude": "node scripts/store-claude-key.ts",
     "keys:store-typesafe": "node scripts/store-typesafe-key.ts",
     "keys:store-llm": "node scripts/store-llm-key.ts",

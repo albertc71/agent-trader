@@ -347,11 +347,13 @@ function renderReal(real) {
   section.hidden = !real;
   if (!real) return;
   const lim = real.limits;
-  document.getElementById('costs-title').textContent = real.venueName + "'s quoted costs";
+  const venueName = real.venueName || (real.venue === 'saxo' ? 'Saxo' : 'eToro');
+  const modeLabel = real.accountMode === 'isa' ? ' (ISA cash-only)' : real.accountMode === 'general' ? ' (General cash-only)' : '';
+  document.getElementById('costs-title').textContent = venueName + "'s quoted costs";
   document.getElementById('real-line').textContent = (real.ordersArmed ? '' : 'Orders are held: this engine was started without --arm-real-orders and sends nothing. ') +
-    'You approve each of the first ' + lim.approvalsRequired + ' real orders, buys and closes; ' + real.approvalsLeft +
+    'You approve each of the first ' + lim.approvalsRequired + ' real orders, buys and closes' + modeLabel + '; ' + real.approvalsLeft +
     ' left. A request expires after ' + lim.approvalExpiryMinutes + ' minutes. Caps: ' + usd(lim.maxOrderCents) + ' an order, ' + usd(lim.maxOpenCents) +
-    ' open, ' + usd(lim.dayLossPauseCents) + ' day loss pauses buys. ' + real.venueName + ' rejections in a row: ' + real.rejectionStreak + ' of ' + lim.rejectionsToHalt + '.';
+    ' open, ' + usd(lim.dayLossPauseCents) + ' day loss pauses buys. ' + venueName + ' rejections in a row: ' + real.rejectionStreak + ' of ' + lim.rejectionsToHalt + '.';
   document.getElementById('approvals-container').innerHTML = real.approvals.length === 0
     ? '<p class="empty">No order is waiting for approval.</p>'
     : '<table><thead><tr><th>Order</th><th>Symbol</th><th>Value</th><th>Units</th><th>Limit</th><th>Expires</th><th></th></tr></thead><tbody>' +
@@ -450,13 +452,14 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
 // Approving a Real buy also needs the request's own single-use token, which only the page that shows
 // the request holds, and an Origin header naming this dashboard: a request with no Origin, which
 // the other writes accept from tools such as curl, is refused for an approval.
-export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment; standIn?: string } = {}) {
+export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment; standIn?: string; broker?: 'etoro' | 'saxo' } = {}) {
   const csrfToken = randomBytes(24).toString('hex');
   const offCode = options.offCode ?? randomBytes(5).toString('hex');
   const digest = (text: string) => createHash('sha256').update(text).digest();
   const offCodeDigest = digest(offCode);
   const offCodeMatches = (given: unknown) => typeof given === 'string' && timingSafeEqual(digest(given), offCodeDigest);
-  const titled = options.environment === 'real' ? DASHBOARD_HTML.replaceAll('Demo', 'Real') : DASHBOARD_HTML;
+  const baseHtml = options.broker === 'saxo' ? DASHBOARD_HTML.replaceAll('eToro', 'Saxo') : DASHBOARD_HTML;
+  const titled = options.environment === 'real' ? baseHtml.replaceAll('Demo', 'Real') : baseHtml;
   // A stand-in serves the Real page's limits and approvals, so the page says that nothing leaves this computer.
   const page = options.standIn === undefined ? titled : titled
     .replace('<body>', `<body>\n<p id="stand-in" role="note" style="padding:8px;border:1px solid">${options.standIn}: a scripted stand-in. No order leaves this computer and no real money moves.</p>`)

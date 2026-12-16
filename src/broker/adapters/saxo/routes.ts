@@ -99,6 +99,16 @@ const RULES: readonly Rule[] = Object.freeze<Rule[]>([
       optional: { AccountKey: SAFE_KEY, FieldGroups: FIELD_GROUPS, Amount: /^[1-9]\d{0,9}$/, AmountType: /^[A-Za-z]{1,32}$/ },
     },
   },
+  // Allowlisted read-only FX spot quote for GBPUSD valuation only (no FX orders or charts).
+  {
+    method: 'GET',
+    path: /^\/trade\/v1\/infoprices\/list$/,
+    group: 'trade',
+    query: {
+      required: { AssetType: /^FxSpot$/, Uics: new RegExp(`^${ID}$`) },
+      optional: { AccountKey: SAFE_KEY, FieldGroups: FIELD_GROUPS },
+    },
+  },
 
   // port group (/port/v1/* read-only endpoints)
   { method: 'GET', path: /^\/port\/v1\/clients\/me$/, group: 'port', query: NO_QUERY },
@@ -123,6 +133,15 @@ const RULES: readonly Rule[] = Object.freeze<Rule[]>([
     query: {
       required: {},
       optional: { Keywords: KEYWORDS, AssetTypes: ASSET_TYPES_LIST, ExchangeId: EXCHANGE_ID, AccountKey: SAFE_KEY, IncludeNonTradable: BOOL_STR, $top: TOP_COUNT, $skip: PAGE_NUM },
+    },
+  },
+  {
+    method: 'GET',
+    path: /^\/ref\/v1\/instruments$/,
+    group: 'ref',
+    query: {
+      required: { Keywords: /^GBPUSD$/, AssetTypes: /^FxSpot$/ },
+      optional: { AccountKey: SAFE_KEY },
     },
   },
   {
@@ -206,8 +225,12 @@ export function matchRoute(request: SaxoRequest, environment: SaxoEnvironment = 
   if (!(SAXO_ENVIRONMENTS as readonly string[]).includes(environment)) return null;
   if (!request || typeof request.path !== 'string') return null;
   if (request.path.includes('..') || request.path.includes('?') || request.path.includes('#') || /%[0-9a-f]{2}/i.test(request.path)) return null;
-  const rule = RULES.find(candidate => candidate.method === request.method && candidate.path.test(request.path));
-  if (!rule || !queryMatches(rule.query, request.query)) return null;
+  const rule = RULES.find(candidate =>
+    candidate.method === request.method &&
+    candidate.path.test(request.path) &&
+    queryMatches(candidate.query, request.query),
+  );
+  if (!rule) return null;
   return { group: rule.group, orderWrite: rule.orderWrite === true };
 }
 
@@ -313,6 +336,25 @@ export const saxoRoutes = Object.freeze({
     if (opts.exchangeId !== undefined) query.ExchangeId = opts.exchangeId;
     return { method: 'GET', path: '/ref/v1/instruments', query };
   },
+  searchFxSpot: (pair: 'GBPUSD', accountKey?: string): SaxoRequest => ({
+    method: 'GET',
+    path: '/ref/v1/instruments',
+    query: {
+      Keywords: pair,
+      AssetTypes: 'FxSpot',
+      ...(accountKey ? { AccountKey: safeKey(accountKey) } : {}),
+    },
+  }),
+  fxInfoPrice: (uic: number, accountKey?: string): SaxoRequest => ({
+    method: 'GET',
+    path: '/trade/v1/infoprices/list',
+    query: {
+      AssetType: 'FxSpot',
+      Uics: positiveUic(uic),
+      FieldGroups: 'Quote,PriceInfo,PriceInfoDetails,DisplayAndFormat',
+      ...(accountKey ? { AccountKey: safeKey(accountKey) } : {}),
+    },
+  }),
   instrumentDetails: (uics: readonly number[], accountKey?: string): SaxoRequest => ({
     method: 'GET',
     path: '/ref/v1/instruments/details',
