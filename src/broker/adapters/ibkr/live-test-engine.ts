@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { chartQuestion } from '../../../loop/service.ts';
 import { createPoller } from '../../../market/poller.ts';
 import { londonDate } from '../../../risk/store.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
@@ -163,10 +164,11 @@ export async function permitBuy(stand: Stand, engine: Awaited<ReturnType<Stand['
   const poller = createPoller({ broker: engine.broker, store: engine.marketStore, stocks: stand.loopOptions.stocks!, finnhub: null, edgar: null, clock: stand.clock });
   await poller.refreshSessions();
   await poller.runDue();
+  const planned = { symbol, rating: 'Buy' as const, conviction: 1, thesis: 'Breakout', entryCondition: 'breakout_above_prior_high' as const, invalidation: 'Below 11', positionSharePct: 25 };
   engine.plannerStore.savePlan({ version: 'tradingagents-v0.7.1', date: day, market: 'us', trigger: 'scheduled', generatedAt: at.toISOString(), mode: 'jev-only', marketView: 'stand-in', noTradeReasons: [],
-    stocks: { [symbol]: { symbol, rating: 'Buy', conviction: 1, thesis: 'Breakout', entryCondition: 'breakout_above_prior_high', invalidation: 'Below 11', positionSharePct: 25 } },
+    stocks: { [symbol]: planned },
     ratings: { [symbol]: 'Buy' }, usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 } });
-  engine.jevStore.recordChartScreen({ symbol, result: { entryMatch: 0.9, invalidated: 0.05, model: 'stand-in', inputTokens: 0, outputTokens: 0, costMicros: 0 }, at });
+  engine.jevStore.recordChartScreen({ symbol, result: { entryMatch: 0.9, invalidated: 0.05, model: 'stand-in', inputTokens: 0, outputTokens: 0, costMicros: 0 }, at, question: chartQuestion(planned) });
 }
 
 // Approves every request still waiting, as a person would on the dashboard.
