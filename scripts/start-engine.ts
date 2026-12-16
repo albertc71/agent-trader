@@ -3,9 +3,10 @@
 // minute reconciliation, and the local dashboard. scripts/start.ts starts it and restarts it when its
 // heartbeat goes missing; it also runs on its own, with the same arguments, and then nothing watches it.
 // --env picks the account for the whole run: demo, the default, or real, which keeps its own data
-// folder (data-real), port (3001), risk config (config/risk-real.json) and eToro keys. A Real engine
-// reads the account and asks eToro's costs, but places, cancels, closes and edits no order unless it
-// is started with --arm-real-orders, which the pilot gives only after eToro has said yes.
+// folder (data-real), port (3001), risk config (config/risk-real.json) and eToro keys unless
+// --broker saxo selects Saxo Live (data-saxo-live, port 3005, config/risk-saxo-live.json, requiring
+// --fixtures). A Real engine reads the account and costs, but places, cancels, closes and edits no
+// order unless it is started with --arm-real-orders.
 // --real-lock-port moves a recorded Real run's computer-wide lock off its fixed port, so test runs
 // that start this script side by side do not refuse each other; a live Real or Demo start refuses it.
 import { resolve } from 'node:path';
