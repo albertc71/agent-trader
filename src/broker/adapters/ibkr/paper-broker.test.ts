@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { openJournal } from '../../../orders/journal.ts';
+import { withSendCheck } from '../../budget.ts';
 import { NotSentError } from '../../errors.ts';
 import type { BrokerAdapter, OpenOrder } from '../../adapter.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
@@ -575,6 +577,57 @@ test('Approved offline paper plan: one execution id reported with different cont
 });
 
 const CASH = { summary: [{ tag: 'TotalCashValue', value: '10000', currency: 'USD' }] };
+
+// VISION.md forbids resending an unknown order: the old rates do not rule out a delayed edit.
+test('bounded check: only a definitely unsent stop or target edit leaves the journal free for a fresh edit', async ctx => {
+  const edits = [{ stopLossRate: 235.1 }, { takeProfitRate: 249.5 }, { stopLossRate: 235.1, takeProfitRate: 249.5 }];
+  const faults = ['openOrderStatuses', 'completedOrders', 'executions', 'contract', 'priceIncrements', 'intents', 'send check', 'refusal', 'lost reply'] as const;
+  for (const edit of edits) for (const fault of faults) {
+    const name = `${JSON.stringify(edit)}: ${fault}`;
+    const t = await heldLot(CASH);
+    const [, stop, target] = t.placed[0].orders;
+    t.state.statuses[1].auxPrice = stop.auxPrice;
+    t.state.statuses[2].lmtPrice = target.lmtPrice;
+    const journal = openJournal(':memory:', undefined, { owner: 'ibkr-recorded' });
+    try {
+      const timeout = () => { throw new Error('Request timed out'); };
+      const place = t.gateway.place;
+      let attempts = 0;
+      t.gateway.place = async (...args) => {
+        attempts += 1;
+        if (attempts === 1 && fault === 'lost reply') timeout();
+        if (attempts === 1 && fault === 'refusal') throw new NotSentError('Protective order changed');
+        await place(...args);
+      };
+      if (fault === 'intents') ctx.mock.method(t.ledger, fault, timeout, { times: 1 });
+      else if (fault !== 'send check' && fault !== 'refusal' && fault !== 'lost reply') {
+        ctx.mock.method(t.gateway, fault, async () => timeout(), { times: 1 });
+      }
+      const submit = () => journal.submitEdit(t.broker, 100, edit);
+      const first = await withSendCheck(() => {
+        if (fault === 'send check' && t.calls.at(-1) === 'priceIncrements') timeout();
+      }, submit);
+      assert.equal(first.state, fault === 'lost reply' ? 'unknown' : 'refused', name);
+      assert.equal(first.detail, fault === 'refusal' ? 'Protective order changed' : 'Request timed out', name);
+      assert.equal(attempts, fault === 'lost reply' || fault === 'refusal' ? 1 : 0, name);
+      await journal.reconcile(t.broker);
+      if (fault === 'lost reply') {
+        assert.equal(journal.get(first.id)?.state, 'unknown', name);
+        await assert.rejects(submit, /unresolved intent/, name);
+        assert.equal(attempts, 1, name);
+      } else {
+        const next = await submit();
+        assert.equal(next.state, 'accepted', name);
+        await journal.reconcile(t.broker);
+        assert.equal(journal.get(next.id)?.state, 'done', name);
+        assert.equal(t.placed.length, 2, `${name}: one opening bracket and one edit`);
+      }
+    } finally {
+      journal.close();
+      t.lots.close();
+    }
+  }
+});
 
 // lookup, settlement and history are one durable result.
 test('Approved offline paper plan: a buy that left Gateway\'s execution window and a split exit are still one lot with its fills and dollar result', async () => {

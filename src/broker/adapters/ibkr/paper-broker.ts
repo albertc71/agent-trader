@@ -578,14 +578,17 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     if (stops.stopLossRate === undefined && stops.takeProfitRate === undefined) throw new NotSentError('No stop or target rate given');
     if (stops.stopLossRate !== undefined && (!Number.isFinite(stops.stopLossRate) || stops.stopLossRate <= 0)) throw new NotSentError('Stop rate is not usable');
     if (stops.takeProfitRate !== undefined && (!Number.isFinite(stops.takeProfitRate) || stops.takeProfitRate <= 0)) throw new NotSentError('Target rate is not usable');
-    const r = begin();
-    const opened = ownIntent(ledger, clientId, positionId);
-    if (!opened || opened.role !== 'open' || opened.account !== session.account) throw new NotSentError('The journal owns no such lot');
-    if (editingLots.has(opened.lotId) || closingLots.has(opened.lotId)) {
-      throw new NotSentError('Another operation on this lot is already in progress');
-    }
-    editingLots.add(opened.lotId);
+    let lockedLot: string | undefined;
+    let dispatching = false;
     try {
+      const r = begin();
+      const opened = ownIntent(ledger, clientId, positionId);
+      if (!opened || opened.role !== 'open' || opened.account !== session.account) throw new NotSentError('The journal owns no such lot');
+      if (editingLots.has(opened.lotId) || closingLots.has(opened.lotId)) {
+        throw new NotSentError('Another operation on this lot is already in progress');
+      }
+      editingLots.add(opened.lotId);
+      lockedLot = opened.lotId;
       const guards = protective(opened.lotId);
       const stopIntent = guards.find(item => item.role === 'stop');
       const targetIntent = guards.find(item => item.role === 'target');
@@ -644,10 +647,13 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
           totalQuantity: lot.remaining,
         })),
       };
-      await withPreSend(() => r.check(), () => gateway.place(contract, orders, expectation));
+      // A failed read or paced check sent nothing. Once placement can start, a timeout may hide an applied edit.
+      await withPreSend(() => { r.check(); dispatching = true; }, () => gateway.place(contract, orders, expectation));
       return { accepted: true as const };
+    } catch (error) {
+      throw dispatching ? error : unsent(error);
     } finally {
-      editingLots.delete(opened.lotId);
+      if (lockedLot !== undefined) editingLots.delete(lockedLot);
     }
   }
 
