@@ -271,10 +271,12 @@ export function createSaxoSession(options: SaxoSessionOptions) {
         return;
       }
       if (!upgrade && !pending()) return;
-      if (upgrade || reason === 'session-reset') pause = { reason, at: clock.now() };
+      // An Akamai block is news even where traffic already stopped: it is against this computer.
+      const news = upgrade || (reason === 'akamai' && pause.reason !== 'akamai');
+      if (news || reason === 'session-reset') pause = { reason, at: clock.now() };
       generation++;
       if (rec && !persistPause({ ...rec, signInPending: false, pause })) return;
-      if (upgrade) { try { options.notifier?.alert({ environment, title: SIGN_IN_TITLE, reason, at: pause!.at }); } catch { /* the pause stands without the alert */ } }
+      if (news) { try { options.notifier?.alert({ environment, title: SIGN_IN_TITLE, reason, at: pause!.at }); } catch { /* the pause stands without the alert */ } }
       return;
     }
     const marked = { reason, at: clock.now() };

@@ -420,6 +420,7 @@ test('Resume: an account whose AccountKey or AccountSubType differs from the con
 
 test('Resume: a session that was never signed in refuses every buy and close', async t => {
   const h = await harness(t);
+  await assert.rejects(h.session.vault.write(), NotSentError);
   assert.equal(h.session.status(), 'signed-out');
   await assertRefused(h);
   assert.deepEqual(await h.session.confirm(), { ok: false, reason: 'a fresh browser sign-in is required first' });
@@ -1289,11 +1290,22 @@ test('Queue: a protective DELETE waiting for the order window when the session i
 test('Shared stop: a stop added while a confirmation is publishing survives it, and the confirmation fails', async t => {
   const h = await harness(t);
   await freshSignIn(h);
-  const { clearPaused, markPaused } = h.guard;
-  // A peer that could not take the lock writes its marker while the confirmed record is being stored.
-  h.guard.clearPaused = ids => { markPaused({ reason: 'persist-failed', signIn: 'other-sign-in' }); clearPaused(ids); };
+  const proto = h.Entry.prototype;
+  const { setPassword } = proto;
+  const peer = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
+  const seen: string[] = [];
+  // While the confirmed record is being stored, a running peer still sees trading off, and one that could
+  // not take the lock writes its marker.
+  proto.setPassword = function (value: string) {
+    setPassword.call(this, value);
+    if (JSON.parse(value).confirmedAt === null) return;
+    seen.push(peer.status());
+    h.guard.markPaused({ reason: 'persist-failed', signIn: 'other-sign-in' });
+  };
+  t.after(() => Object.assign(proto, { setPassword }));
   assert.equal((await h.session.confirm()).ok, false);
-  h.guard.clearPaused = clearPaused;
+  Object.assign(proto, { setPassword });
+  assert.deepEqual(seen, ['paused']);
   assert.equal(h.session.status(), 'paused');
   await assert.rejects(h.session.vault.write(), NotSentError);
 });
@@ -1431,4 +1443,78 @@ test('Keys: a LIVE start is refused when whitespace or an unexpected shape would
     entry.setPassword(text);
     assert.throws(() => checkSaxoLiveSeparate(h.Entry), /cannot be read/, text);
   }
+});
+
+// Writes a record the way another process would, between this session's read and its turn at the lock.
+function beforeNextLock(h: Awaited<ReturnType<typeof harness>>, write: () => void) {
+  const { exclusive } = h.guard;
+  h.guard.exclusive = fn => { h.guard.exclusive = exclusive; write(); return exclusive(fn); };
+}
+
+test('Writers: a record stored while the lock is awaited is neither overwritten nor paused for the old one', async t => {
+  for (const act of ['refresh', 'pause'] as const) {
+    const h = await harness(t);
+    await h.signInAndConfirm();
+    const old = readSaxoSession(h.Entry, 'sim')!;
+    const other = { ...old, revision: old.revision + 1, codeVerifier: 'v'.repeat(43), accessToken: 'other-access', refreshToken: 'other-refresh' };
+    if (act === 'refresh') h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+    beforeNextLock(h, () => writeSaxoSession(h.Entry, 'sim', other));
+    if (act === 'refresh') await h.session.vault.read().catch(() => undefined);
+    else h.session.reportDelayedQuote();
+    assert.equal(h.refreshRequests().length, 0, act);
+    assert.deepEqual(readSaxoSession(h.Entry, 'sim'), other, act);
+  }
+});
+
+test('Akamai: a block answering an overtaken refresh or code exchange still pauses the replacement', async t => {
+  for (const request of ['refresh', 'exchange'] as const) {
+    const h = await harness(t);
+    await h.signInAndConfirm();
+    const token = gated();
+    h.oauth.replyNext({ status: 403, body: {}, gate: token.gate });
+    if (request === 'refresh') h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+    const first = request === 'refresh' ? h.session.vault.read() : h.session.signIn();
+    first.catch(() => undefined);
+    const browser = h.drive();
+    await until(() => request === 'refresh' ? h.refreshRequests().length === 1
+      : h.oauth.requests.filter(r => r.form.grant_type === 'authorization_code').length === 2);
+    const command = createSaxoSession({ guard: h.guard, environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock, present: h.present });
+    await command.signIn();
+    await h.drive();
+    token.release();
+    await assert.rejects(first);
+    await browser;
+    assert.equal(h.session.pauseReason(), 'akamai', request);
+    assert.equal(h.alerts.at(-1)?.reason, 'akamai', request);
+  }
+});
+
+test('Stale sign-in: an exchange answering after a later attempt has begun publishes nothing, and the later one completes', async t => {
+  const h = await harness(t);
+  const [early, late] = [gated(), gated()];
+  const exchanges = () => h.oauth.requests.filter(r => r.form.grant_type === 'authorization_code').length;
+  h.oauth.replyNext({ status: 201, body: TOKENS, gate: early.gate });
+  const first = h.session.signIn();
+  first.catch(() => undefined);
+  const firstBrowser = h.drive();
+  await until(() => exchanges() === 1);
+  h.oauth.replyNext({ status: 201, body: { ...TOKENS, access_token: 'later-access' }, gate: late.gate });
+  const second = h.session.signIn();
+  second.catch(() => undefined);
+  await until(() => exchanges() === 2);
+  early.release();
+  await assert.rejects(first, /changed while/);
+  late.release();
+  await second;
+  await firstBrowser;
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.accessToken, 'later-access');
+});
+
+test('Account reads: a stop arriving between the two reads keeps the second from being sent', async t => {
+  let stop = () => {};
+  const h = await harness(t, { saxo: { onRequest: req => { if (req.path === '/port/v1/clients/me') stop(); return null; } } });
+  await freshSignIn(h);
+  stop = () => { h.guard.markPaused({ reason: 'akamai', signIn: 'other' }); };
+  assert.equal((await h.session.verifyAccount()).ok, false);
+  assert.equal(h.saxo.state.requests.filter(r => r.path === '/port/v1/accounts/me').length, 0);
 });
