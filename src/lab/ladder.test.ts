@@ -96,14 +96,56 @@ test('Spec ladder promotion: paper needs the signed registry; pilot needs 30 of 
   assert.equal(loadLadder(path, OPERATOR.publicKeyPem()).stages.get('pullback@3')!.stage, 'pilot');
 });
 
-test('Spec ladder promotion: 29 good days inside a 60 day window with 31 out of tolerance is refused', t => {
+test('Spec ladder promotion: the first qualifying day falls out of the latest 60 only when day 61 arrives', t => {
   const path = tempLadder(t);
   const request = { path, strategyId: 'pullback@3', operator: 'operator', registry: REGISTRY };
   promote({ ...request, days: [], now: new Date('2026-09-10T18:00:00Z') }, OPERATOR);
-  // The first good day falls out of the window once 60 later days exist.
   const verdicts = days(0, [...Array(30).fill(true), ...Array(30).fill(false)]);
-  const shifted = [...verdicts.slice(1), { day: '2026-12-04', ok: false, why: 'AAPL: live entry 75 bps from the backtest\'s' }];
-  assert.throws(() => promote({ ...request, days: [verdicts[0], ...shifted], now: new Date('2026-12-05T18:00:00Z') }, OPERATOR), /has 29 trading days in parity tolerance at paper among its latest 60/);
+  const history = [...verdicts, { day: '2026-12-04', ok: false, why: 'AAPL: live entry 75 bps from the backtest\'s' }];
+  assert.throws(() => promote({ ...request, days: history, now: new Date('2026-12-05T18:00:00Z') }, OPERATOR), /has 29 trading days in parity tolerance at paper among its latest 60/);
+  // As of 3 December, the next day's mismatch must not displace the first qualifying day.
+  const event = promote({ ...request, days: history, now: new Date('2026-12-03T22:00:00Z') }, OPERATOR);
+  assert.equal(event.to, 'pilot');
+});
+
+// The ladder's decision-date rule: at each threshold, try both verdicts on the decision day
+// and every sequence of zero to two later verdicts. Only the decision day's verdict can tip it.
+const futureVerdicts = [[], [true], [false], [true, true], [true, false], [false, true], [false, false]];
+
+test('Formal ladder promotion: future days cannot supply the thirtieth qualifying day or enter the signed evidence', t => {
+  for (const todayOK of [false, true]) for (const future of futureVerdicts) {
+    const path = tempLadder(t);
+    const strategy = { path, strategyId: 'pullback@3', operator: 'operator', registry: REGISTRY };
+    promote({ ...strategy, now: new Date('2026-09-10T18:00:00Z'), days: [] }, OPERATOR);
+    const request = { ...strategy, now: new Date('2026-10-22T23:59:59Z'), days: days(0, [...Array(29).fill(true), todayOK, ...future]) };
+    if (todayOK) {
+      const event = promote(request, OPERATOR);
+      assert.deepEqual(event.evidence, { okDays: 30, observedDays: 30, firstDay: '2026-09-11', lastDay: '2026-10-22' });
+    } else {
+      const before = readFileSync(path, 'utf8');
+      assert.throws(() => promote(request, OPERATOR), /has 29 trading days in parity tolerance at paper among its latest 30;/);
+      assert.equal(readFileSync(path, 'utf8'), before);
+    }
+  }
+});
+
+test('Formal ladder drift: future days cannot cause or hide a second mismatch in the latest five', t => {
+  for (const todayOK of [false, true]) for (const future of futureVerdicts) {
+    const path = tempLadder(t);
+    const strategyId = 'pullback@3';
+    promote({ path, strategyId, operator: 'operator', registry: REGISTRY, now: new Date('2026-09-10T18:00:00Z'), days: [] }, OPERATOR);
+    const before = readFileSync(path, 'utf8');
+    const history = days(0, [false, true, true, true, todayOK, ...future]);
+    const event = demoteForDrift({ path, strategyId, trial: REGISTRY[0].journal.sha256, now: new Date('2026-09-17T22:00:00Z'), days: history }, OPERATOR.publicKeyPem());
+    if (todayOK) {
+      assert.equal(event, null);
+      assert.equal(readFileSync(path, 'utf8'), before);
+    } else {
+      assert.ok(event);
+      assert.equal(event.to, 'none');
+      assert.match(event.reason, /2 of the latest 5 .*2026-09-11 .*2026-09-17 /);
+    }
+  }
 });
 
 test('Spec ladder drift: two days out of tolerance in the latest five lower the stage once, without the operator', t => {
