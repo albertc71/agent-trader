@@ -29,7 +29,7 @@ For a later installed build, supply the absolute installed `AGENT_TRADER_DESKTOP
 
 `npm run platform:windows` runs the same worker inside a Windows 11 x64 virtual machine, as a standard user in that user's own unlocked desktop session. A Linux x64 host drives it through QEMU's monitor and guest agent sockets. The guest needs:
 
-- QEMU/KVM with a virtual TPM 2.0 and Secure Boot, managed by a launcher script that answers `status`, `start --headless`, `stop --force` and `revert NAME`, and keeps `run/qmp.sock` and `run/qga.sock` in its own folder. `start` must leave the network cable unplugged.
+- QEMU/KVM with a virtual TPM 2.0 and Secure Boot, managed by a launcher script that answers `status`, `start --headless`, `stop --force` and `revert NAME`, and keeps `run/qmp.sock` and `run/qga.sock` in its own folder. `start` must leave the network cable unplugged, and `start --headless` must open no window (QEMU's `-display none`).
 - A snapshot taken before the guest was ever online (default name `clean`).
 - A standard, non-administrator account that signs in automatically (default `tester`).
 - Node 24 x64 in `C:\Program Files\nodejs`, Git for Windows in `C:\Program Files\Git`, and the virtio-win QEMU guest agent running as a service.
@@ -40,7 +40,7 @@ Prepare the caches once per lockfile change, on the host, with network access: `
 Then run `PLATFORM_VM=/absolute/path/to/launcher npm run platform:windows -- [full|source|cli]` from a clean checkout. `PLATFORM_VM_SNAPSHOT` and `PLATFORM_GUEST_USER` change the snapshot and account. The guest takes about 9 GB of the host's memory, and the payload (about 1 GB) is staged under `TMPDIR`. A round:
 
 1. Takes an exclusive lock on `.platform.lock` beside the launcher, and refuses with `vm-busy` if another round holds it or the VM is running. Anything else that uses the same VM should take the same lock.
-2. Reverts the snapshot and starts the VM headless and offline. It checks the VM's devices through the monitor and blocks the round at `isolation` on any device that could share something of the host's.
+2. Reverts the snapshot and starts the VM headless and offline. It checks the VM's devices through the monitor and blocks the round at `isolation` on any device that could share something of the host's, or on any display other than none, so a round never opens a window on the host's desktop.
 3. As the guest agent's own account, before anything of the tested commit is inside, checks the edition (Windows 11, 64-bit), that the account is enabled and not an administrator, that its desktop is running and unlocked, that no network adapter or IP interface other than loopback is connected (otherwise the round blocks at `isolation`), and the Node, npm and Git installs.
 4. Copies a payload with the committed tree, the lock-addressed tarballs, the Electron archive and, for `full`, the builder archives, and checks each staged file's SHA-256 inside the guest.
 5. Turns on the guest's security auditing and starts `scripts/platform/windows-bootstrap.mjs` through a scheduled task as the standard user, in that user's session, at medium integrity. The bootstrap unpacks the payload as that user and starts the worker with a fixed environment: Node, Git and Windows only on `Path`, empty Git configuration, an offline npm cache and the staged Electron and builder caches.

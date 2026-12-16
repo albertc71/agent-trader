@@ -139,6 +139,8 @@ async function devices(qmp, run) {
     const answer = await qmp.execute(display).catch(() => ({ enabled: false }));
     assert.equal(answer.enabled, false, 'shared-device');
   }
+  // A round runs unattended beside the person's own work: the guest's screen never opens as a window.
+  assert.equal((await qmp.execute('query-display-options')).type, 'none', 'not-headless');
 }
 
 const guestScript = user => `
