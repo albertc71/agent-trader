@@ -6,9 +6,12 @@ import assert from 'node:assert/strict';
 import { createPrivateKey, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { entryHold, entrySignalNow, readLiveStrategies, strategiesFor, TRADES_FROM } from './live.ts';
+import { entryHold, entrySignalNow, readLiveStrategies, signedEntryText, strategiesFor, TRADES_FROM } from './live.ts';
 import type { FinishedBar, StrategyBuy } from './live.ts';
 import { simulate } from './backtest.ts';
+import type { ApprovedEntry } from './registry.ts';
+import { createJevScreener } from '../jev/client.ts';
+import type { Buckets } from '../market/buckets.ts';
 import { tradingHours } from '../market/calendar.ts';
 import type { LadderEvent, Stage } from './ladder.ts';
 import { canonical } from './registry.ts';
@@ -125,6 +128,8 @@ test('Formal live strategies (bounded, 2 accounts x 7 ladder histories = 14 case
   assert.equal(cases, 14);
 });
 
+const BUCKETS: Buckets = { session: 'open', quote: 'fresh', priorHigh: 'above', priorLow: 'above', average20: 'above', average50: 'above', trend: 'up', dayMove: 'up', gap: 'none', volume: 'normal', volatility: 'normal' };
+
 function sessions(lastClose: number, from = '2026-11-02', askedAfter = 1): FinishedBar[] {
   const bars: FinishedBar[] = [];
   const day = new Date(`${from}T00:00:00Z`);
@@ -141,36 +146,36 @@ function sessions(lastClose: number, from = '2026-11-02', askedAfter = 1): Finis
 }
 
 test('Entry signal: a close over the lookback high at the last finished session signals, and the session in progress is ignored', () => {
-  assert.equal(entrySignalNow(A, 'US', sessions(105), '2026-12-14'), true);
-  assert.equal(entrySignalNow(A, 'US', sessions(100), '2026-12-14'), false);
+  assert.notEqual(entrySignalNow(A, 'US', sessions(105), '2026-12-14'), null);
+  assert.equal(entrySignalNow(A, 'US', sessions(100), '2026-12-14'), null);
   const forming: FinishedBar = { date: '2026-12-14', fromDate: '2026-12-14T00:00:00.000Z', open: 100, high: 130, low: 99, close: 129, askedAt: '2026-12-14T15:00:00.000Z' };
-  assert.equal(entrySignalNow(A, 'US', [...sessions(100), forming], '2026-12-14'), false);
-  assert.equal(entrySignalNow(A, 'US', [...sessions(105), forming], '2026-12-14'), true);
+  assert.equal(entrySignalNow(A, 'US', [...sessions(100), forming], '2026-12-14'), null);
+  assert.notEqual(entrySignalNow(A, 'US', [...sessions(105), forming], '2026-12-14'), null);
 });
 
 test('Entry signal: a version of a past day requested before it ended is not a close', () => {
   const bars = sessions(105);
   bars[bars.length - 1] = { ...bars[bars.length - 1], askedAt: '2026-12-11T15:30:00.000Z' };
-  assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), false);
+  assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), null);
 });
 
 test('Entry signal: a bar that starts in the afternoon ends a day later, so a request early the next day read it forming', () => {
   const bars = sessions(105);
   bars[bars.length - 1] = { ...bars[bars.length - 1], fromDate: '2026-12-11T14:30:00.000Z', askedAt: '2026-12-12T01:00:00.000Z' };
-  assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), false);
+  assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), null);
   bars[bars.length - 1] = { ...bars[bars.length - 1], askedAt: '2026-12-12T14:30:00.000Z' };
-  assert.equal(entrySignalNow(A, 'US', bars, '2026-12-14'), true);
+  assert.notEqual(entrySignalNow(A, 'US', bars, '2026-12-14'), null);
 });
 
 test('Entry signal: a missing session gives no signal at the end, is not bridged inside the run, and a short unbroken run is not enough', () => {
-  assert.equal(entrySignalNow(A, 'US', sessions(105).slice(0, -1), '2026-12-14'), false);
-  assert.equal(entrySignalNow(A, 'US', sessions(105), '2026-12-15'), false);
+  assert.equal(entrySignalNow(A, 'US', sessions(105).slice(0, -1), '2026-12-14'), null);
+  assert.equal(entrySignalNow(A, 'US', sessions(105), '2026-12-15'), null);
   // Thanksgiving is closed, so its absence is no gap; a missing Wednesday 2 December is.
   const holed = sessions(105).filter(bar => bar.date !== '2026-12-02');
-  assert.equal(entrySignalNow(A, 'US', holed, '2026-12-14'), false);
+  assert.equal(entrySignalNow(A, 'US', holed, '2026-12-14'), null);
   // Seven unbroken sessions after the hole are under twice the longest period (5).
-  assert.equal(entrySignalNow(A, 'US', sessions(105).filter(bar => bar.date >= '2026-12-02'), '2026-12-14'), false);
-  assert.equal(entrySignalNow(A, 'US', sessions(105).filter(bar => bar.date >= '2026-11-27'), '2026-12-14'), true);
+  assert.equal(entrySignalNow(A, 'US', sessions(105).filter(bar => bar.date >= '2026-12-02'), '2026-12-14'), null);
+  assert.notEqual(entrySignalNow(A, 'US', sessions(105).filter(bar => bar.date >= '2026-11-27'), '2026-12-14'), null);
 });
 
 // Intent: a signed strategy takes one buy per daily signal and honours its loss cooldown as the
@@ -196,7 +201,7 @@ test('Live strategies: a buy is held by the loss cooldown exactly when the backt
           delisted: false, cooldownLosses, cooldownBars, stopAtr: 1, targetAtr: 1, maxHoldBars: 50 });
         const entry = entryOf('x@1', 'd', { cooldownLosses, cooldownBars });
         for (let k = 1; k < 9; k++) {
-          // A stock still held at the start of the day is skipped by the loop before any rule is asked.
+          // The loop proposes no buy of a stock it holds, whatever the hold says, so those days are not compared.
           if (trades.some(trade => trade.entryDate < dates[k] && trade.exitDate >= dates[k])) continue;
           const buys: StrategyBuy[] = trades.filter(trade => trade.exitDate < dates[k]).map((trade, i) => ({
             orderedAt: `${trade.entryDate}T14:45:00.000Z`, mayHaveFilled: true, positionId: i + 1, closedAt: `${trade.exitDate}T20:00:00.000Z`,
@@ -228,3 +233,51 @@ test('Live strategies: a closed buy whose result is not recorded counts as a los
   assert.equal(entryHold(entry, 'US', [unrecorded], '2026-12-09'), null);
 });
 
+
+// Daily bars for the last \`count\` sessions of the calendar above, shaped by position from the oldest.
+function shaped(count: number, price: (i: number) => { open: number; high: number; low: number; close: number }): FinishedBar[] {
+  return sessions(100, '2026-09-01').slice(-count).map((bar, i) => ({ ...bar, ...price(i) }));
+}
+const flat = { open: 200, high: 201, low: 199, close: 200 };
+const rising = (i: number) => ({ open: 100 + i, high: 101 + i, low: 99 + i, close: 100 + i });
+
+// Intent: the captain's choice that Jev and code both check the signed rule - Jev is asked whether the
+// rule holds and given the comparisons it makes, worked out here from the bars.
+test('Signed rule request: each template sends its rule and the finished session comparisons it rests on, and asks Jev whether it holds', async () => {
+  const cases: { kind: string; chosen: Record<string, number>; bars: FinishedBar[]; entry: string; session: string[] }[] = [
+    { kind: 'breakout', chosen: { atrPeriod: 3, lookback: 5, trendPeriod: 0 },
+      bars: shaped(40, i => (i === 39 ? { open: 200, high: 206, low: 199, close: 205 } : flat)),
+      entry: 'Breakout: the daily close is above the highest high of the 5 sessions before it',
+      // 205 over 201.
+      session: ['the close is 1.99% above the highest high of the 5 sessions before it'] },
+    { kind: 'pullback', chosen: { atrPeriod: 3, trendPeriod: 21, rsiPeriod: 2, rsiBelow: 30, exitRsiAbove: 70 },
+      // Up 1 a day to 148, then 145: the average ends at 138 + 2/22 x 7, and the 2-day RSI at 0.5 / (0.5 + 1.5).
+      bars: shaped(50, i => (i === 49 ? { open: 148, high: 149, low: 144, close: 145 } : rising(i))),
+      entry: 'Pullback: the daily close is above its 21-day exponential average, and the 2-day RSI is under 30',
+      session: ['the close is 4.59% above its 21-day exponential average', 'the 2-day RSI is 25; the rule needs under 30'] },
+    { kind: 'gap-hold', chosen: { atrPeriod: 3, gapAtr: 1 },
+      // The flat bars' true range is 2, and the last opens 3 above the prior close.
+      bars: shaped(10, i => (i === 9 ? { open: 203, high: 206, low: 202, close: 205 } : flat)),
+      entry: 'Gap that held: the session opened at least 1 times the prior session\'s 3-day average true range above the prior close, closed at or above its open, and never traded back to the prior close',
+      session: ['the open less the prior close is 1.5 times the prior session\'s 3-day average true range; the rule needs at least 1', 'the close is 0.985% above the open', 'the low is 1% above the prior close'] },
+    { kind: 'regime', chosen: { atrPeriod: 3, trendPeriod: 3, adxPeriod: 3, adxEnter: 25, adxExit: 20, lookback: 5, rsiPeriod: 2, rsiBelow: 30 },
+      // Only upward movement, so ADX is 100; up 3 a day to 217, over the prior high of 215 and the average of 214.
+      bars: shaped(40, i => ({ open: 100 + 3 * i, high: 101 + 3 * i, low: 99 + 3 * i, close: 100 + 3 * i })),
+      entry: 'Regime: the daily close is above its 3-day exponential average; while the stock is trending (3-day ADX from 25, until under 20) the daily close is above the highest high of the 5 sessions before it, and otherwise the 2-day RSI is under 30',
+      session: ['the close is 1.4% above its 3-day exponential average', 'the 3-day ADX is 100, so the trending branch applies', 'the close is 0.93% above the highest high of the 5 sessions before it'] },
+  ];
+  for (const expected of cases) {
+    const signed: ApprovedEntry = { ...entryOf('x@1', 'd', expected.chosen), template: { id: 'x', kind: expected.kind } };
+    const observations = entrySignalNow(signed, 'US', expected.bars, '2026-12-14');
+    assert.notEqual(observations, null, expected.kind);
+    let sent: any;
+    const jev = createJevScreener({ client: { async systemOne(request) {
+      sent = request;
+      return { model: 'jev-latest', answers: { entry_match: { type: 'noul', noul: 0.9 }, invalidated: { type: 'noul', noul: 0.05 } } as any, usage: { input_tokens: 80, output_tokens: 5 } };
+    } } });
+    await jev.screenChart({ symbol: 'AAPL', buckets: BUCKETS, entry: signedEntryText(signed), invalidation: 'Break below prior-day low', signalSession: observations! });
+    assert.equal(sent.state.plan.entry, expected.entry);
+    assert.deepEqual(sent.state.last_finished_session, expected.session);
+    assert.match(JSON.stringify(sent.questions.entry_match), /Do the comparisons from the last finished session show that this rule holds\?/);
+  }
+});

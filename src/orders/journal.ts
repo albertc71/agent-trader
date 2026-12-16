@@ -513,22 +513,27 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   }
 
   // Every buy attributed to a strategy for one stock, with what its position closed for.
-  function strategyBuys(strategyId: string, symbol: string): StrategyBuy[] {
-    const rows = db.prepare(`SELECT i.state, i.position_id, i.created_at, i.updated_at,
-        EXISTS (SELECT 1 FROM fills f WHERE f.intent_id = i.id) AS filled
+  function strategyBuys(strategyId: string, symbol: string): (StrategyBuy & { id: string })[] {
+    const rows = db.prepare(`SELECT i.id, i.state, i.position_id, i.created_at, i.updated_at,
+        (SELECT units FROM fills f WHERE f.intent_id = i.id) AS units
       FROM intents i JOIN attributions a ON a.intent_id = i.id
       WHERE i.kind = 'open' AND a.strategy_id = ? AND json_extract(i.payload, '$.symbol') = ? ORDER BY i.created_at`)
-      .all(strategyId, symbol) as { state: IntentState; position_id: number | null; created_at: string; updated_at: string; filled: number }[];
-    const closesOf = db.prepare(`SELECT executed_at AS at, realized_pnl_cents AS pnl FROM fills WHERE kind = 'close' AND position_id = ?
-      UNION ALL SELECT closed_at, realized_pnl_cents FROM venue_closes WHERE position_id = ?`);
+      .all(strategyId, symbol) as { id: string; state: IntentState; position_id: number | null; created_at: string; updated_at: string; units: number | null }[];
+    const closesOf = db.prepare(`SELECT executed_at AS at, units, realized_pnl_cents AS pnl FROM fills WHERE kind = 'close' AND position_id = ?
+      UNION ALL SELECT closed_at, units, realized_pnl_cents FROM venue_closes WHERE position_id = ?`);
     return rows.map(row => {
-      const closes = row.position_id === null ? [] : closesOf.all(row.position_id, row.position_id) as { at: string; pnl: number | null }[];
+      const closes = row.position_id === null ? [] : closesOf.all(row.position_id, row.position_id) as { at: string; units: number; pnl: number | null }[];
+      const lastClose = closes.map(close => close.at).sort().at(-1) ?? null;
+      // Closes that leave units of the buy unvalued do not tell its result: the rest may have lost more
+      // than they made. The journal saw the position go at its latest change.
+      const covered = row.units !== null && row.units - closes.reduce((sum, close) => sum + close.units, 0) <= UNITS_ROUNDOFF;
       return {
+        id: row.id,
         orderedAt: row.created_at,
-        mayHaveFilled: row.filled === 1 || !NEVER_FILLED.includes(row.state),
+        mayHaveFilled: row.units !== null || !NEVER_FILLED.includes(row.state),
         positionId: row.position_id,
-        closedAt: closes.length === 0 ? null : closes.map(close => close.at).sort().at(-1)!,
-        pnlCents: closes.length === 0 || closes.some(close => close.pnl === null) ? null : closes.reduce((sum, close) => sum + close.pnl!, 0),
+        closedAt: covered || lastClose === null ? lastClose : [lastClose, row.updated_at].sort().at(-1)!,
+        pnlCents: !covered || closes.length === 0 || closes.some(close => close.pnl === null) ? null : closes.reduce((sum, close) => sum + close.pnl!, 0),
         updatedAt: row.updated_at,
       };
     });

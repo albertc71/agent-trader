@@ -175,13 +175,18 @@ switch (command) {
     const strategyId = rest[0];
     if (!strategyId || !values.dataset) throw new Error('Name the strategy id and --dataset');
     refuseRecordedIbkrStores([join(values.data, 'orders.sqlite')]);
-    const { openJournal } = await import('../src/orders/journal.ts');
-    const orders = openJournal(join(values.data, 'orders.sqlite'), undefined, { recoverSaved: false });
-    const fills = orders.fills(1_000_000);
-    orders.close();
     const entry = loadRegistry(values.registry as string, credentialKeys(await keyring()).publicKeyPem()).find(e => e.strategyId === strategyId);
     if (!entry) throw new Error(`${strategyId} is not in the signed registry`);
-    const report = parityOf(entry, loadDataset(values.dataset), fills);
+    const dataset = loadDataset(values.dataset);
+    // Opening a journal creates an unstamped, Demo-owned file, so nothing is opened for a request refused above.
+    const { openJournal } = await import('../src/orders/journal.ts');
+    const orders = openJournal(join(values.data, 'orders.sqlite'), undefined, { recoverSaved: false });
+    let report: ReturnType<typeof parityOf>;
+    try {
+      report = parityOf(entry, dataset, orders.fills(1_000_000));
+    } finally {
+      orders.close();
+    }
 
     if (report.status === 'no-live-trades') {
       console.log(`${strategyId}: the order journal holds no live trade attributed to it; nothing to compare`);

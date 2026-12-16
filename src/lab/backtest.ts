@@ -97,7 +97,7 @@ export interface SimulateOptions {
 
 // One stock under one strategy over the dates from..to. `bars` may start before `from`, so
 // indicators are warm when the range starts, and must end at or before `to`.
-export function simulate(symbol: string, bars: readonly DailyBar[], sig: Signals, o: SimulateOptions): SleeveResult {
+export function simulate(symbol: string, bars: readonly DailyBar[], sig: Pick<Signals, 'entry' | 'exit' | 'atr'>, o: SimulateOptions): SleeveResult {
   const returns = new Map<string, number>();
   const trades: Trade[] = [];
   let first = bars.findIndex(bar => bar.date >= o.from);

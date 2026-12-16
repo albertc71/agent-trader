@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import type { BrokerAdapter } from '../broker/adapter.ts';
@@ -70,6 +71,8 @@ interface RealDrive {
   service: TradingService;
   opens: unknown[];
   setApproved(list: () => LiveStrategies): void;
+  // Records or withdraws eToro's written permission to send its values to a model.
+  permit(permitted: boolean): void;
   tick(): Promise<void>;
   setNow(iso: string): void;
 }
@@ -81,14 +84,32 @@ interface Setup {
   planScreen?: boolean;
   // An earlier buy of the strategy in the journal the engine starts on, closed by the venue.
   earlier?: { boughtAt: string; closedAt: string; netProfitUsd: number };
+  // eToro's written permission on a Real engine; given unless said otherwise.
+  permission?: boolean;
+  // An earlier buy still unanswered in the journal, which reconciliation closes at the venue at the
+  // point named: before the engine's first check, or while Jev is asked about the signed rule.
+  late?: { point: 'before the check' | 'during the screen' | 'after the run'; netProfitUsd: number };
+  // Runs on the journal's file inside the broker's open, ahead of the engine's last guard.
+  atWrite?: (file: string) => void;
+  // The plan's veto is replaced after the two checks, and one more check runs a minute later.
+  replannedInvalidation?: string;
 }
 
 // Writes the earlier buy as a previous run of the engine left it: sent, filled, and closed by the venue.
 async function seedBuy(journal: ReturnType<typeof openJournal>, setNow: (iso: string) => void, earlier: NonNullable<Setup['earlier']>) {
+  const venue = await sendBuy(journal, setNow, earlier);
+  await venue.close();
+}
+
+// Sends the earlier buy and returns the venue's later answer: the buy filled and since closed.
+async function sendBuy(journal: ReturnType<typeof openJournal>, setNow: (iso: string) => void, earlier: NonNullable<Setup['earlier']>) {
   setNow(earlier.boughtAt);
+  let answered = false;
+  let closed = false;
   const venue = {
     async open() { return { orderId: 66001 }; },
     async lookupOpen(expected: { orderId: number }) {
+      if (!answered) return { state: 'pending', waitingForMarket: false, orderId: expected.orderId };
       return { state: closed ? 'filled-closed' : 'filled', orderId: expected.orderId, positionId: 55001, fill: { price: 200, units: 0.2, at: earlier.boughtAt, conversionRate: 1, feesUsd: 0 } };
     },
     async portfolio() { return { cashCents: 0, heldOrders: [], positions: [] }; },
@@ -96,12 +117,16 @@ async function seedBuy(journal: ReturnType<typeof openJournal>, setNow: (iso: st
       return [{ positionId: 55001, instrument: aapl, units: 0.2, closeRate: 200 + earlier.netProfitUsd * 5, closedAt: earlier.closedAt, exit: 'other', stopLossRate: 190, takeProfitRate: 220, netProfitUsd: earlier.netProfitUsd, feesUsd: 0 }];
     },
   } as unknown as BrokerAdapter;
-  let closed = false;
   await journal.submitOpen(venue, { symbol: 'AAPL', instrument: aapl, units: 0.2, limitRate: 200, stopLossRate: 190, takeProfitRate: 220 }, { strategyId: NAMED });
-  await journal.reconcile(venue);
-  closed = true;
-  setNow(earlier.closedAt);
-  await journal.reconcile(venue);
+  return {
+    async close() {
+      answered = true;
+      await journal.reconcile(venue);
+      closed = true;
+      setNow(earlier.closedAt);
+      await journal.reconcile(venue);
+    },
+  };
 }
 
 async function run(approved: (() => LiveStrategies) | undefined, breakout: boolean, beforeWrite?: () => void, real?: (drive: RealDrive) => Promise<void>, schedule?: DecisionSchedule, setup: Setup = {}) {
@@ -120,8 +145,8 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
       return symbols.map(symbol => ({ symbol, instrument: symbol === 'AAPL' ? aapl : null, canOpen: symbol === 'AAPL', canClose: symbol === 'AAPL', allowOpenPosition: symbol === 'AAPL',
         allowEntryOrders: symbol === 'AAPL', fractionalUnits: true, maxUnits: 1000, minimumCents: 1000, allowedOrderQuantityType: 'All', unitsQuantityType: 'Fractional' }));
     },
-    async open(order, requestId, guard) { beforeWrite?.(); guard?.(); opens.push({ order, requestId }); return { orderId: 77001 }; },
-    async lookupOpen(expected) { return { state: 'filled', orderId: expected.orderId, positionId: 88001, fill: { price: 205.1, units: 0.2, at: '2026-12-07T14:45:30.000Z', conversionRate: 1, feesUsd: 0 } }; },
+    async open(order, requestId, guard) { beforeWrite?.(); setup.atWrite?.(join(dir, 'orders.sqlite')); guard?.(); opens.push({ order, requestId }); return { orderId: 77001 }; },
+    async lookupOpen(expected) { if (expected.orderId === 66001) return { state: 'pending', waitingForMarket: false, orderId: 66001 }; return { state: 'filled', orderId: expected.orderId, positionId: 88001, fill: { price: 205.1, units: 0.2, at: '2026-12-07T14:45:30.000Z', conversionRate: 1, feesUsd: 0 } }; },
     async close() { return { orderId: 77002 }; },
     async lookupClose() { return { state: 'filled', positionId: 88001, remainingUnits: 0 }; },
     async closedPositions() { return []; },
@@ -143,18 +168,41 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
           ? { ticker_forward: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} }, ticker_reversed: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
             material: { type: 'noul', noul: 0.7 }, direction: { type: 'choice', choice: 'positive', confidence: 0.8, probabilities: {} }, contradicts: { type: 'noul', noul: 0.05 },
             promo: { type: 'noul', noul: 0.1 }, escalate: { type: 'noul', noul: 0.2 } }
-          : { entry_match: { type: 'noul', noul: chartMatch(request.state as any) }, invalidated: { type: 'noul', noul: 0.05 } };
+          : { entry_match: { type: 'noul', noul: await chartMatch(request.state as any) }, invalidated: { type: 'noul', noul: 0.05 } };
         return { model: 'jev-latest', answers: answers as any, usage: { input_tokens: 80, output_tokens: 5 } };
       },
     },
   });
-  function chartMatch(state: { plan: { entry: string }; last_finished_session?: unknown }) {
+  async function chartMatch(state: { plan: { entry: string }; last_finished_session?: unknown }) {
+    if (state.last_finished_session !== undefined && setup.late?.point === 'during the screen') await lateClose?.();
     asked.push({ entry: state.plan.entry, signalSession: state.last_finished_session });
     return setup.entryMatch?.(state.plan.entry) ?? 0.9;
   }
   const plannerStore = openPlannerStore(join(dir, 'planner.sqlite'));
   const jevStore = openJevStore(join(dir, 'jev.sqlite'));
-  const journal = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+  const openOrders = () => openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
+  let journal = openOrders();
+  let lateClose: (() => Promise<void>) | undefined;
+  // The engine starts on the file a previous run left, closed and opened again.
+  if (setup.earlier || setup.late) {
+    const startedAt = nowMs;
+    const setNow = (iso: string) => { nowMs = Date.parse(iso); };
+    if (setup.earlier) await seedBuy(journal, setNow, setup.earlier);
+    nowMs = startedAt;
+    journal.close();
+    journal = openOrders();
+    if (setup.late) {
+      const venue = await sendBuy(journal, setNow, { boughtAt: '2026-12-04T15:00:00.000Z', closedAt: '2026-12-04T16:00:00.000Z', netProfitUsd: setup.late.netProfitUsd });
+      nowMs = startedAt;
+      lateClose = async () => {
+        lateClose = undefined;
+        const at = nowMs;
+        await venue.close();
+        nowMs = at;
+      };
+      if (setup.late.point === 'before the check') await lateClose();
+    }
+  }
   const loopStore = openLoopStore(join(dir, 'loop.sqlite'));
   const marketStore = openMarketStore(join(dir, 'market.sqlite'));
   const riskStore = openRiskStore(join(dir, 'risk.sqlite'));
@@ -173,26 +221,22 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     return plan;
   };
   seedScheduledPlan(plannerStore, 'uk', '2026-12-07');
+  const realOptions = realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: true, etoroModelPermission: setup.permission ?? true } : null;
   const service = createTradingService({
     broker, journal, riskStore, riskConfig: realConfig ? realConfig.risk : loadRiskConfig(DEFAULT_CONFIG_PATH), marketStore, jevStore, plannerStore,
     plannerConfig: { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const }, loopStore, finnhub: null, edgar, jevScreener: jev,
     stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }], haltFile: join(dir, 'HALT'), clock, tickIntervalMs: 60_000, reconcileIntervalMs: 60_000,
     runPlanner: runPlanner as any, approvedStrategies: () => (approvedNow ?? (() => ({ strategies: [], problem: null })))(),
     ...(schedule ? { schedule } : {}),
-    ...(realConfig && realStore ? { real: { limits: realConfig.real, store: realStore, ordersArmed: true } } : {}),
+    ...(realOptions ? { real: realOptions } : {}),
   });
   try {
     if (!real) service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: real ? 500_000 : 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
-    if (setup.earlier) {
-      const startedAt = nowMs;
-      await seedBuy(journal, iso => { nowMs = Date.parse(iso); }, setup.earlier);
-      nowMs = startedAt;
-    }
     await service.start();
     await service.flush();
     if (real) {
       nowMs = Date.parse('2026-12-07T14:45:00.000Z');
-      await real({ service, opens, setApproved: list => { approvedNow = list; }, tick: async () => { await service.tick(); await service.flush(); }, setNow: iso => { nowMs = Date.parse(iso); } });
+      await real({ service, opens, setApproved: list => { approvedNow = list; }, permit: permitted => { realOptions!.etoroModelPermission = permitted; }, tick: async () => { await service.tick(); await service.flush(); }, setNow: iso => { nowMs = Date.parse(iso); } });
     } else {
       await service.tick();
       await service.flush();
@@ -200,6 +244,13 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
       if (setup.planScreen) jevStore.recordChartScreen({ symbol: 'AAPL', result: { entryMatch: 0.99, invalidated: 0.01, model: 'jev-latest', inputTokens: 80, outputTokens: 5, costMicros: 4 }, at: new Date(nowMs) });
       await service.tick();
       await service.flush();
+      if (setup.replannedInvalidation !== undefined) {
+        const { plan } = plannerStore.latestPlanEntry('2026-12-07', 'us')!;
+        plannerStore.savePlan({ ...plan, generatedAt: new Date(nowMs).toISOString(), stocks: { AAPL: { ...plan.stocks.AAPL, invalidation: setup.replannedInvalidation } } });
+        nowMs += 60_000;
+        await service.tick();
+        await service.flush();
+      }
     }
     await service.reconcile();
     // The order this run sent, not one seeded before it.
@@ -269,7 +320,7 @@ test('Registry trading: a strategy demoted below the account\'s stage while the 
   const result = await run(() => readLiveStrategies(paths, () => KEYS.pub, 'demo'), true, () => drop(paths, entry));
   assert.deepEqual(readLiveStrategies(paths, () => KEYS.pub, 'demo').strategies.map(s => s.entry.strategyId), [second.strategyId]);
   assert.equal(result.opens, 0);
-  assert.deepEqual([result.intent?.state, result.intent?.detail], ['refused', 'The approved strategy or its ladder stage changed before the order write']);
+  assert.deepEqual([result.intent?.state, result.intent?.detail], ['refused', 'The approved strategy, its ladder stage or its cooldown changed before the order write']);
   assert.equal(result.attribution?.strategyId, NAMED);
 });
 
@@ -299,7 +350,8 @@ const SIGNED_RULE = 'Breakout: the daily close is above the highest high of the 
 test('Registry trading: Jev screens the signed rule in place of the plan\'s condition, and a screen of the plan\'s condition does not serve the signed buy', async t => {
   const agreed = await run(signed(t, 'paper'), true, undefined, undefined, undefined, { entryMatch: entry => (entry === SIGNED_RULE ? 0.9 : 0.1) });
   assert.equal(agreed.opens, 1);
-  assert.deepEqual(agreed.asked[0], { entry: SIGNED_RULE, signalSession: 'code found the signed rule true at its close' });
+  // Friday closes at 205 over five highs of 201: 1.99% above.
+  assert.deepEqual(agreed.asked[0], { entry: SIGNED_RULE, signalSession: ['the close is 1.99% above the highest high of the 5 sessions before it'] });
   assert.equal(agreed.attribution?.entryCondition, null);
 
   const refused = await run(signed(t, 'paper'), true, undefined, undefined, undefined, { planScreen: true, entryMatch: entry => (entry === SIGNED_RULE ? 0.1 : 0.9) });
@@ -331,6 +383,75 @@ test('Registry trading: after a losing close in the journal the signed cooldown 
   assert.equal((await cooled(0)).opens, 1);
   // The same close recorded as a win starts no cooldown.
   assert.equal((await cooled(1, { ...lost, netProfitUsd: 2 })).opens, 1);
+});
+
+// A signed strategy with a one-loss cooldown of one session.
+function cooling(t: { after(fn: () => void): void }) {
+  const paths = scratch(t);
+  const cooled = { ...entry, chosen: { ...chosen, cooldownLosses: 1, cooldownBars: 1 } };
+  writeRegistry(paths.registry, [cooled]);
+  climb(paths, [cooled], cooled.strategyId, 'paper');
+  return () => readLiveStrategies(paths, () => KEYS.pub, 'demo');
+}
+
+// Rule: no signed buy is sent over an earlier buy that is still unanswered or whose recorded loss holds
+// the stock, wherever in the check reconciliation records its close. Bounded check of the real loop
+// over every point it can be recorded and both results.
+test('Formal signed cooldown (bounded, 3 points x 2 results = 6 cases): reconciliation recording the earlier close before, during or after a check never lets a held stock be bought', async t => {
+  const expected = [
+    ['before the check', -2, 0], ['before the check', 2, 1],
+    ['during the screen', -2, 0], ['during the screen', 2, 1],
+    ['after the run', -2, 0], ['after the run', 2, 0],
+  ] as const;
+  for (const [point, netProfitUsd, opens] of expected) {
+    const result = await run(cooling(t), true, undefined, undefined, undefined, { late: { point, netProfitUsd } });
+    assert.equal(result.opens, opens, `${point}, ${netProfitUsd}`);
+  }
+});
+
+// Intent: the write guard reads the strategy's earlier buys again, without the order it guards.
+test('Registry trading: an earlier result corrected to a loss while the buy waits is refused at the write', async t => {
+  const won = { boughtAt: '2026-12-04T15:00:00.000Z', closedAt: '2026-12-04T16:00:00.000Z', netProfitUsd: 2 };
+  const correct = (file: string) => {
+    const db = new DatabaseSync(file);
+    db.exec('UPDATE venue_closes SET realized_pnl_cents = -200');
+    db.close();
+  };
+  const result = await run(cooling(t), true, undefined, undefined, undefined, { earlier: won, atWrite: correct });
+  assert.equal(result.opens, 0);
+  assert.deepEqual([result.intent?.state, result.intent?.detail], ['refused', 'The approved strategy, its ladder stage or its cooldown changed before the order write']);
+});
+
+test('Registry trading: a replanned veto is asked about again, under the same trial and inside the cached screen\'s age', async t => {
+  let screens = 0;
+  const result = await run(signed(t, 'paper'), true, undefined, undefined, undefined, { entryMatch: () => (screens++ === 0 ? 0.1 : 0.9), replannedInvalidation: 'A close back under the breakout level' });
+  assert.equal(result.asked.length, 2);
+  assert.equal(result.opens, 1);
+});
+
+// Intent (VISION.md): no eToro value reaches a model from a Real engine without eToro's written
+// permission, so without it no signed rule is screened or bought, a cached answer included.
+test('Registry trading, Real: without eToro\'s written permission no signed rule reaches Jev and no signed buy is asked for or sent', async t => {
+  const decisions = (d: RealDrive) => d.service.getState().real!.approvals.filter(a => a.state === 'waiting' || a.state === 'approved').map(a => a.decision ?? '');
+  const blocked = await run(signed(t, 'pilot', 'real'), true, undefined, async d => {
+    await d.tick();
+    assert.equal(decisions(d).length, 1);
+    assert.doesNotMatch(decisions(d)[0], / via /);
+  }, undefined, { permission: false });
+  assert.equal(blocked.asked.some(question => question.signalSession !== undefined || question.entry === SIGNED_RULE), false);
+  assert.deepEqual(blocked.events.filter(e => e.kind === 'registry').map(e => e.summary), ['No approved strategy trades the Real account: eToro\'s written permission to send its values to a model is not recorded']);
+
+  // A permitted check caches the signed screen and asks for the approval; the permission then goes.
+  await run(signed(t, 'pilot', 'real'), true, undefined, async d => {
+    await d.tick();
+    const [request] = d.service.getState().real!.approvals.filter(a => a.state === 'waiting');
+    assert.match(request.decision!, new RegExp(`via ${NAMED}$`));
+    assert.deepEqual(d.service.decideApproval(request.id, request.token!, true, 'dashboard'), { ok: true });
+    d.permit(false);
+    await d.tick();
+    assert.equal(d.opens.length, 0);
+    assert.doesNotMatch(decisions(d).join(), / via /);
+  });
 });
 
 // The same registry and ladder files, as a Real engine reads them, with the strategy's trial replaced by

@@ -25,7 +25,7 @@ export interface LiveStrategies {
 }
 
 // The lowest stage that trades each account: paper is Demo, pilot is Real at the Real route's own caps.
-// A strategy above the lowest stage keeps trading Demo, so its Demo fills go on feeding the ladder.
+// A strategy above the lowest stage keeps trading Demo.
 export const TRADES_FROM: Readonly<Record<'demo' | 'real', Stage>> = Object.freeze({ demo: 'paper', real: 'pilot' });
 
 // A strategy trades when its stage reaches the account's lowest trading stage and every promotion that
@@ -85,20 +85,21 @@ function priorSession(market: Market, today: string): string | null {
 // unbroken run of exchange sessions ending at the session just before today, so a missing day is never
 // bridged. That run must be at least twice the longest period the strategy takes, a warm-up floor that
 // does not make its averages equal the backtest's, whose values depend on where its history starts. A shorter
-// run, or a last bar that is not the prior session, gives no signal.
-export function entrySignalNow(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], today: string): boolean {
+// run, or a last bar that is not the prior session, gives no signal. A signal comes with the
+// comparisons the rule made at that bar; null is no signal.
+export function entrySignalNow(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], today: string): string[] | null {
   const finished = bars.filter(bar => bar.date < today && tradingHours(market, bar.date) !== null
     && Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS);
   const prior = priorSession(market, today);
-  if (prior === null || finished.length === 0 || finished[finished.length - 1].date !== prior) return false;
+  if (prior === null || finished.length === 0 || finished[finished.length - 1].date !== prior) return null;
   let start = finished.length - 1;
   while (start > 0 && priorSession(market, finished[start].date) === finished[start - 1].date) start--;
   const run = finished.slice(start);
   const kind = (entry.template as { kind: TemplateKind }).kind;
   const periods = Object.entries(entry.chosen).filter(([name]) => /(Period|lookback)$/.test(name)).map(([, value]) => value);
-  if (run.length < 2 * Math.max(1, ...periods)) return false;
+  if (run.length < 2 * Math.max(1, ...periods)) return null;
   const sig = signals(kind, entry.chosen, run);
-  return sig.entry[run.length - 1] === true && sig.atr[run.length - 1] !== null;
+  return sig.entry[run.length - 1] === true && sig.atr[run.length - 1] !== null ? sig.compare(run.length - 1) : null;
 }
 
 // The signed rule as the Jev screen reads it.
@@ -132,9 +133,9 @@ function sessionsAfter(market: Market, from: string, to: string, enough: number)
 // Why the strategy takes no entry in a stock today although its rule holds, or null when it may. The
 // signal is the last finished session's, so it is today's: one order that may have filled today uses
 // it up. The loss cooldown is the backtest's (src/lab/backtest.ts): after cooldownLosses losing
-// trades in a row, no entry until more than cooldownBars sessions have passed since the close. `buys`
-// are of a stock not held now, so each position in them is closed; one whose result the journal does
-// not have yet counts as a loss, since it may be one.
+// trades in a row, no entry until more than cooldownBars sessions have passed since the close. A buy
+// whose result the journal does not have yet counts as a loss, since it may be one; the loop asks no
+// buy of a stock it holds, so such a position is not one still running.
 export function entryHold(entry: ApprovedEntry, market: Market, buys: readonly StrategyBuy[], today: string): 'bought' | 'cooldown' | null {
   if (buys.some(buy => buy.mayHaveFilled && buy.orderedAt.slice(0, 10) === today)) return 'bought';
   const { cooldownLosses, cooldownBars } = entry.chosen;

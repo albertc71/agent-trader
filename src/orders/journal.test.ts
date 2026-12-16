@@ -309,7 +309,7 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
     history = [];
     partial.positions[0].units = units;
     await journal.submitOpen({ open: async () => ({ orderId: RECORDED_OPEN_ORDER.orderId }) },
-      { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 });
+      { symbol: 'AAPL', instrument: 'etoro:1001', units: 0.25, limitRate: RECORDED_OPEN_ORDER.limitRate, stopLossRate: 231.73, takeProfitRate: 245.53 }, { strategyId: 'breakout-20@1' });
     await journal.reconcile(lookups);
     await journal.submitClose({ close: async () => ({ orderId: RECORDED_CLOSE_ORDER_ID }) }, RECORDED_POSITION_ID, 'etoro:1001');
     await journal.reconcile(lookups);
@@ -359,6 +359,7 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
   await journal.reconcile(lookups);
   assert.deepEqual(journal.fills().map(row => [row.kind, row.units, row.realizedPnlCents]), [['close', 0.13, -10], ['close', 0.12, -9], ['open', 0.25, null]]);
   assert.equal(journal.realizedPnlCents(), -19);
+  assert.deepEqual(journal.strategyBuys('breakout-20@1', 'AAPL').map(buy => buy.pnlCents), [-19]);
   assert.deepEqual([...journal.heldUnits()].map(([id, units]) => [id, Math.round(units! * 1e6) / 1e6]), [[RECORDED_POSITION_ID, 0]]);
   assert.deepEqual(journal.awaitingCloseRecord(), []);
   assert.equal(listed(realDir), false);
@@ -371,6 +372,8 @@ test("Spec fills: on Real, eToro's close of the rest after the bot's partial clo
   await demo.reconcile(lookups);
   assert.equal(demo.realizedPnlCents(), null);
   assert.equal(demo.fills().length, 2);
+  // Demo never reads the rest's close, so the strategy's cooldown is not told the partial sale's result for the whole buy.
+  assert.deepEqual(demo.strategyBuys('breakout-20@1', 'AAPL').map(buy => [buy.mayHaveFilled, buy.pnlCents]), [[true, null]]);
   demo.close();
 
   // The bot closes 0.2499995 of the 0.25 units: the 0.0000005 left are real units, not roundoff, so

@@ -1,5 +1,5 @@
 // Intent: a cached chart screen answers only the question it was asked, the plan's condition or one
-// signed strategy's rule. Fixture rationale: scores in the shape the screener returns.
+// signed question. Fixture rationale: scores in the shape the screener returns.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,14 +17,14 @@ function path(t: { after(fn: () => void): void }) {
   return join(dir, 'jev.sqlite');
 }
 
-test('Chart screens: every order of writes leaves each question answered only by its own screen', t => {
+test('Chart screens: each of the eight subsets of three questions, written in one fixed order, leaves each answered only by its own screen', t => {
   const questions = [null, `breakout-20@1#${'a'.repeat(64)}`, `breakout-20@1#${'c'.repeat(64)}`];
   for (let mask = 0; mask < 8; mask++) {
     const store = openJevStore(path(t));
     const written = questions.filter((_, i) => mask & (1 << i));
-    written.forEach(strategyId => store.recordChartScreen({ symbol: 'AAPL', result: result((questions.indexOf(strategyId) + 1) / 10), at, strategyId }));
-    questions.forEach((strategyId, i) => {
-      assert.equal(store.latestChartScreen('AAPL', at, undefined, strategyId)?.entryMatch ?? null, written.includes(strategyId) ? (i + 1) / 10 : null, `writes ${mask}, question ${i}`);
+    written.forEach(question => store.recordChartScreen({ symbol: 'AAPL', result: result((questions.indexOf(question) + 1) / 10), at, question }));
+    questions.forEach((question, i) => {
+      assert.equal(store.latestChartScreen('AAPL', at, undefined, question)?.entryMatch ?? null, written.includes(question) ? (i + 1) / 10 : null, `writes ${mask}, question ${i}`);
     });
     store.close();
   }
@@ -41,6 +41,6 @@ test('Chart screens: a file written before signed rules keeps its rows as plan s
   t.after(() => store.close());
   assert.equal(store.latestChartScreen('AAPL', at)?.entryMatch, 0.9);
   assert.equal(store.latestChartScreen('AAPL', at, undefined, 'breakout-20@1#aaa'), null);
-  store.recordChartScreen({ symbol: 'AAPL', result: result(0.2), at, strategyId: 'breakout-20@1#aaa' });
+  store.recordChartScreen({ symbol: 'AAPL', result: result(0.2), at, question: 'breakout-20@1#aaa' });
   assert.equal(store.latestChartScreen('AAPL', at, undefined, 'breakout-20@1#aaa')?.entryMatch, 0.2);
 });
