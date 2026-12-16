@@ -811,3 +811,22 @@ test('Loopback: a request target that is not a URL is answered with 400 and the 
   assert.equal(await listener.code, 'c');
   await listener.close();
 });
+
+test('Dispatch: credentials replaced by a rotation while an order waited are refused, and a read after the refresh token expired pauses without a token request', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  const stale = (await h.session.vault.write()).accessToken;
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  await h.session.vault.read();
+  assert.equal(h.refreshRequests().length, 1);
+  const body = { AccountKey: 'acct-1', Uic: 211, AssetType: 'Stock', BuySell: 'Buy', Amount: 1, OrderType: 'Limit', OrderPrice: 40 };
+  await assert.rejects(h.session.guardSend(h.transport)({ method: 'POST', path: '/trade/v2/orders', body, credentials: { accessToken: stale } }), /replaced/);
+  assert.equal(h.orderPosts().length, 0);
+
+  const g = await harness(t, { expiresIn: 1200, refreshExpiresIn: 600 });
+  await g.signInAndConfirm();
+  g.clock.advance(601_000);
+  await assert.rejects(g.session.vault.read(), /expired/);
+  assert.equal(g.session.pauseReason(), 'refresh-expired');
+  assert.equal(g.refreshRequests().length, 0);
+});
