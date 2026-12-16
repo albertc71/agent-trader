@@ -14,7 +14,7 @@ import { runInNewContext } from 'node:vm';
 import { storeOwner } from '../../../environment.ts';
 import { createDashboardServer } from '../../../loop/dashboard.ts';
 import { createIbkrLiveLoop, IBKR_LIVE_DEFAULTS } from './live-loop.ts';
-import { ACCOUNT, approveAll, ATT, CLIENT, FORD, FORD_KEY, fillLastBracket, fillLastSale, GBPUSD, GM, KO, live, money, ownLot, permitBuy, setup, US_OPEN, VOD } from './live-test-engine.ts';
+import { ACCOUNT, approveAll, ATT, CLIENT, FORD, FORD_KEY, fillLastBracket, fillLastSale, GBPUSD, GM, KO, live, money, ownLot, permitBuy, readMarket, seedLiveDraft, setup, US_OPEN, VOD } from './live-test-engine.ts';
 import type { IbExecution } from './gateway.ts';
 import { createIbkrPaperLoop } from './paper-loop.ts';
 import { createOrderFlowMonitor } from './order-flow.ts';
@@ -440,7 +440,7 @@ test('holdings must cover the own book: a short or doubled report buys nothing a
 // VISION.md: no plan approval is needed to hold orders with HALT or close the strategy's own lots with Flatten.
 test('flatten: without an approved plan, HALT holds orders and Flatten sells only the engine\'s own shares after HALT clears', async t => {
   const stand = await setup(t);
-  const engine = await stand.start();
+  const engine = await stand.start({ liveBuySource: 'approved-plan' });
   const lot = await ownLot(stand, engine);
   // A holding the engine did not buy, a short, and cash IBKR no longer reports.
   stand.positions.push({ account: ACCOUNT, conId: VOD.conId, pos: 500, avgCost: 1 }, { account: ACCOUNT, conId: ATT.conId, pos: -100, avgCost: 12 });
@@ -492,14 +492,26 @@ test('what a launcher gets: no broker or journal to order through, and a page th
   assert.doesNotMatch(page, /this real-money order/);
 });
 
+// The approved plan and signed strategy may each authorize buys, but neither backs up the other.
+test('IBKR Live never falls back to a signed signal when the selected plan is unapproved', async t => {
+  const stand = await setup(t);
+  const engine = await stand.start({ liveBuySource: 'approved-plan' });
+  await permitBuy(stand, engine);
+  const id = seedLiveDraft(stand, engine, 'F', false);
+  await engine.service.tick();
+  assert.equal(engine.service.getState().plans.liveReview?.us?.status, 'closed');
+  assert.deepEqual(engine.service.getState().real?.approvals, []);
+  assert.equal(engine.service.approveSessionPlan('us', id), false);
+  assert.equal(stand.standIn.placed.length, 0);
+});
+
 // VISION.md distinguishes a reviewed session plan from a signed strategy; the dashboard names the source.
 test('the IBKR dashboard labels an approved-plan order with the short plan ID', async t => {
   const stand = await setup(t);
-  const engine = await stand.start();
-  await permitBuy(stand, engine);
+  const engine = await stand.start({ liveBuySource: 'approved-plan' });
+  await readMarket(stand, engine);
+  const id = seedLiveDraft(stand, engine);
   await engine.service.tick();
-  const plan = engine.service.getState().plans.liveReview?.us;
-  assert.ok(plan);
   const server = createDashboardServer(engine.service, { environment: 'real', standIn: 'IBKR stand-in' });
   const { url } = await server.listen(0);
   t.after(() => server.close());
@@ -512,8 +524,8 @@ test('the IBKR dashboard labels an approved-plan order with the short plan ID', 
   } };
   await runInNewContext(`${script}\nrefresh()`, { document, fetch: (path: string) => fetch(new URL(path, url)), setInterval() {} });
   const rows = elements.get('approvals-container')!.innerHTML;
-  assert.ok(rows.includes(`Buy on approved plan <span class="mono">${plan.id.slice(0, 12)}</span>`), rows);
-  assert.ok(!rows.includes(plan.id), rows);
+  assert.ok(rows.includes(`Buy on approved plan <span class="mono">${id.slice(0, 12)}</span>`), rows);
+  assert.ok(!rows.includes(id), rows);
 });
 
 test('held marks: a held stock with no current quote leaves the book unvalued, and the open cap holds at the write', async t => {

@@ -730,7 +730,7 @@ export function createRiskEngine({ config, store, haltFile, additionalHaltFiles 
         }
       }
       gate = 8;
-      const order = shapeOrder(proposal, size, inputs.stock, inputs.liveBuySource);
+      const order = shapeOrder(proposal, size, inputs.stock, inputs.liveBuySource?.kind === 'signed-strategy' ? inputs.liveBuySource : undefined);
       if ('block' in order) return block(8, order.block, size);
       if (order.costCents > size) return block(8, 'Order would cost more than the size left', size);
       if (real) {

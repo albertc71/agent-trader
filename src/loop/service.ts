@@ -804,11 +804,11 @@ export function createTradingService(options: TradingServiceOptions) {
         livePlannerCalls.delete(market);
       }
     }
-    if (signedOnly || !runPlanner) return null;
+    if (signedOnly || !runPlanner || (real && options.feedPolicy?.source === 'tiingo')) return null;
     if (saxoCodeOnly && options.feedPolicy?.source !== 'tiingo') return null;
-    if (options.feedPolicy?.source === 'tiingo') {
+    if (licensedPlanning) {
       const context = options.feedPlanning;
-      const generation = options.feedPolicy.generation;
+      const generation = options.feedPolicy?.generation;
       if (market !== 'us' || !context || !generation) return null;
       feedWaitingDay = londonDate(now);
       try {
@@ -1587,7 +1587,7 @@ export function createTradingService(options: TradingServiceOptions) {
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
         // The span is read on a fresh clock: the broker reads above can carry a check that began inside the
         // window past its end. Such a plan is caught up, if the catch-up span still holds as the planner starts.
-        if (!signedOnly && (planOnly || (!licensedPlanning && !saxoCodeOnly))) {
+        if (planOnly || (!signedOnly && options.feedPolicy?.source !== 'tiingo' && !saxoCodeOnly)) {
           // Admission reads the clock again: the tick's own moment was taken before broker and exit work.
           const admittedAt = nowDate();
           for (const due of pausedFor ? [] : scheduledPlansDue(plannerStore, plannerConfig, admittedAt, aheadFor)) {
@@ -1611,12 +1611,12 @@ export function createTradingService(options: TradingServiceOptions) {
         // a snapshot priced at the close of the finished 5-minute bar the fire falls on.
         const decided: ReturnType<typeof decideThisCheck> = licensedPlanning ? new Map() : decideThisCheck(now, snapshotsBySymbol);
 
-        if (!codeOnly && !pausedFor && !licensedPlanning) await screenNewsWithJev(account, snapshotsBySymbol);
+        if (!real && !pausedFor && !licensedPlanning) await screenNewsWithJev(account, snapshotsBySymbol);
 
         // Retry any blocked early exit only for the specific positionId held when news arrived, and only
         // when the exchange is open, close-eligible, and kill switch is off. One whose position is gone
         // is dropped.
-        for (const pending of codeOnly ? [] : loopStore.pendingEarlyExits()) {
+        for (const pending of real ? [] : loopStore.pendingEarlyExits()) {
           const heldPos = account.positions.find(p => p.symbol === pending.symbol && p.positionId === pending.positionId);
           if (!heldPos) {
             loopStore.dropPendingEarlyExit(pending.symbol, pending.positionId);
@@ -1665,7 +1665,7 @@ export function createTradingService(options: TradingServiceOptions) {
             });
           }
         }
-        const planEntries = signedOnly ? { uk: null, us: null } : licensedPlanning
+        const planEntries = signedOnly || (real && !planOnly && options.feedPolicy?.source === 'tiingo') ? { uk: null, us: null } : licensedPlanning
           ? { uk: null, us: storedFeedPlan && feedActivePlan && JSON.stringify(storedFeedPlan.plan) === JSON.stringify(feedActivePlan) ? { seq: storedFeedPlan.seq, plan: feedActivePlan } : null }
           : { uk: plannerStore.latestPlanEntry(today, 'uk'), us: plannerStore.latestPlanEntry(today, 'us') };
         const plans = { uk: planEntries.uk?.plan ?? null, us: planEntries.us?.plan ?? null };
@@ -2074,8 +2074,8 @@ export function createTradingService(options: TradingServiceOptions) {
         next: !paused && plans ? nextPlan(plans, now, licensedPlanning) : null,
         today,
         times: { uk: planningTime(plannerConfig.schedule, 'UK'), us: planningTime(plannerConfig.schedule, 'US') },
-        uk: planOnly ? ukReview?.plan ?? null : signedOnly || licensedPlanning ? null : plannerStore.latestPlan(today, 'uk'),
-        us: planOnly ? usReview?.plan ?? null : signedOnly ? null : licensedPlanning ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
+        uk: real ? ukReview?.plan ?? null : licensedPlanning ? null : plannerStore.latestPlan(today, 'uk'),
+        us: real ? usReview?.plan ?? null : licensedPlanning ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
         ...(livePlans ? { liveReview: { uk: ukReview?.review ?? null, us: usReview?.review ?? null } } : {}),
       },
       jev: {
