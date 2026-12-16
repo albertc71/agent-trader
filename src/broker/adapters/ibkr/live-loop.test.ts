@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { storeOwner } from '../../../environment.ts';
 import { createDashboardServer } from '../../../loop/dashboard.ts';
 import { createIbkrLiveLoop, IBKR_LIVE_DEFAULTS } from './live-loop.ts';
@@ -436,7 +437,7 @@ test('holdings must cover the own book: a short or doubled report buys nothing a
   assert.equal(stand.standIn.placed.length, 1);
 });
 
-// AGT-257 Part 6: no plan approval is needed to hold orders with HALT or close the strategy's own lots with Flatten.
+// VISION.md: no plan approval is needed to hold orders with HALT or close the strategy's own lots with Flatten.
 test('flatten: without an approved plan, HALT holds orders and Flatten sells only the engine\'s own shares after HALT clears', async t => {
   const stand = await setup(t);
   const engine = await stand.start();
@@ -489,6 +490,30 @@ test('what a launcher gets: no broker or journal to order through, and a page th
   assert.match(page, /IBKR stand-in: a scripted stand-in\. No order leaves this computer/);
   assert.match(page, /Send this order to the IBKR stand-in once it passes every check again\?/);
   assert.doesNotMatch(page, /this real-money order/);
+});
+
+// VISION.md distinguishes a reviewed session plan from a signed strategy; the dashboard names the source.
+test('the IBKR dashboard labels an approved-plan order with the short plan ID', async t => {
+  const stand = await setup(t);
+  const engine = await stand.start();
+  await permitBuy(stand, engine);
+  await engine.service.tick();
+  const plan = engine.service.getState().plans.liveReview?.us;
+  assert.ok(plan);
+  const server = createDashboardServer(engine.service, { environment: 'real', standIn: 'IBKR stand-in' });
+  const { url } = await server.listen(0);
+  t.after(() => server.close());
+  const script = /<script>([\s\S]*?)<\/script>/.exec(await (await fetch(url)).text())?.[1];
+  assert.ok(script);
+  const elements = new Map<string, { dataset: object; addEventListener: () => void; innerHTML: string }>();
+  const document = { getElementById(id: string) {
+    if (!elements.has(id)) elements.set(id, { dataset: {}, addEventListener() {}, innerHTML: '' });
+    return elements.get(id);
+  } };
+  await runInNewContext(`${script}\nrefresh()`, { document, fetch: (path: string) => fetch(new URL(path, url)), setInterval() {} });
+  const rows = elements.get('approvals-container')!.innerHTML;
+  assert.ok(rows.includes(`Buy on approved plan <span class="mono">${plan.id.slice(0, 12)}</span>`), rows);
+  assert.ok(!rows.includes(plan.id), rows);
 });
 
 test('held marks: a held stock with no current quote leaves the book unvalued, and the open cap holds at the write', async t => {

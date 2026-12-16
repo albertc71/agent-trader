@@ -13,7 +13,7 @@ const setup = (mode: PlannerConfig['mode']) => ({
   stocks: [{ symbol: 'AAPL', market: 'US' as const, price: 235.1, account: 'acct-not-for-model', position: 'lot-not-for-model', order: 'order-not-for-model' }], now: () => beforeOpen,
 });
 
-// AGT-257 Part 6 and VISION.md: live drafts use Codex only; broker data never goes to a model.
+// VISION.md: live drafts use Codex only; broker data never goes to a model.
 test('Live planning refuses Claude before discovery and sends Codex only public symbols', async () => {
   const requests: CliSendSpec[] = [];
   let discoveries = 0;
@@ -51,7 +51,7 @@ test('Live planning refuses Claude before discovery and sends Codex only public 
   }), /did not finish before/);
 });
 
-// AGT-332: cancelling a queued live draft must not contact Codex or interrupt the active draft.
+// Cancelling a queued live draft must not contact Codex or interrupt the active draft.
 test('Live planning serializes Codex calls and never sends an aborted queued draft', async () => {
   const routes = parseLlmConfig({ allowFableModels: false, roles: Object.fromEntries(PLANNER_ROLES.map(role => [role,
     { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'low', maxOutputTokens: 4096 }])) }).roles;

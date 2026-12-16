@@ -4,7 +4,7 @@ import { beforeLiveSession } from '../real/session-plan.ts';
 import { loadPlannerConfig } from './config.ts';
 import { nextScheduledPlan } from './scheduler.ts';
 
-// AGT-257 Part 6: a configured window with no pre-open time offers no live session plan.
+// VISION.md: a configured window with no pre-open time offers no live session plan.
 test('The next-plan search ends when both live planning windows are after the opening bell', () => {
   const config = loadPlannerConfig();
   const ready = (market: 'uk' | 'us', _catchUp: boolean, at: Date) => beforeLiveSession(market, at);

@@ -20,9 +20,6 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { acquireEngineLock } from "../../src/loop/runtime.ts";
-import { claimStores } from "../../src/environment.ts";
-import { openPlannerStore } from "../../src/planner/store.ts";
-import type { SessionPlan } from "../../src/planner/schema.ts";
 import { openJournal } from "../../src/orders/journal.ts";
 import { loadRiskConfig } from "../../src/risk/config.ts";
 import { createRiskEngine } from "../../src/risk/engine.ts";
@@ -31,7 +28,7 @@ import { AAPL_BUY, inputs, NOW } from "../../src/risk/test-inputs.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
 import { privateDisplay } from "./private-display.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
-import { desktop, freePort, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
+import { desktop, freePort, recordedPlanReview, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
 import { recordedIbkr } from "./recorded-ibkr.ts";
 import type { IbkrCard } from "../src/ibkr-worker.ts";
 
@@ -930,32 +927,16 @@ test("the Overview error opens the recorded failure in Activity", { timeout: 120
   assert.equal(await activity.locator('td [title="error"]').count(), 0);
 });
 
-// Intent: the captain's ask that the decision schedule is twice a day by default and the user's to change,
-// with the Demo keeping its own cadence. A Real window reads and saves the schedule file it is given,
-// named here as the app would never name it itself, and leaves the Demo's file alone.
+// VISION.md requires review of the exact live session plan before the exchange opens.
 test("the Real Plans screen reviews and approves the exact draft before the opening bell", { timeout: 120_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-live-plan-review-"));
-  const run = recordedRun(root);
-  const fixture = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
-  fixture.now = "2026-12-07T14:20:00.000Z";
-  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixture));
-  const data = path.join(root, "real-recorded");
-  fs.mkdirSync(data);
-  const plannerFile = path.join(data, "planner.sqlite");
-  claimStores([plannerFile], "real-recorded");
-  const planner = openPlannerStore(plannerFile);
-  try {
-    planner.savePlan({ ...fixture.plan, generatedAt: "2026-12-07T14:05:00.000Z", trigger: "scheduled", market: "us",
-      mode: "providers", liveCodexDraft: "23aae214-13cf-406e-ba18-5ba99cb053a5" } satisfies SessionPlan);
-  } finally { planner.close(); }
-  const riskFile = path.join(run.config, "risk-real.json");
-  fs.copyFileSync(path.join(repo, "config", "risk-real.json"), riskFile);
-  const { page } = await launch(t, root, ["--env", "real", "--data", data, "--risk-config", riskFile,
-    "--planner-config", path.join(run.config, "planner.json"), "--schedule-config", path.join(run.config, "schedule.json"), "--fixtures", run.fixturesPath]);
+  const { page } = await launch(t, root, recordedPlanReview(root, "2026-12-07T14:20:00.000Z"));
   await screen(page, "Plans");
   const plan = page.getByTestId("plan-us");
   await plan.getByRole("cell", { name: "AAPL", exact: true }).waitFor();
-  assert.match(await plan.innerText(), /Codex CLI.*Buy.*prior.*high/is);
+  await plan.getByText("Codex CLI", { exact: true }).waitFor();
+  await plan.getByRole("cell", { name: "Buy", exact: true }).waitFor();
+  await plan.getByRole("cell", { name: "Above the previous day’s high", exact: true }).waitFor();
   const button = plan.getByRole("button", { name: "Approve US session plan" });
   await button.waitFor();
   assert.match(await plan.getByRole("status").innerText(), /09:30 New York/);
@@ -966,6 +947,9 @@ test("the Real Plans screen reviews and approves the exact draft before the open
   await shot(page, "live-plan-approved");
 });
 
+// Intent: the captain's ask that the decision schedule is twice a day by default and the user's to change,
+// with the Demo keeping its own cadence. A Real window reads and saves the schedule file it is given,
+// named here as the app would never name it itself, and leaves the Demo's file alone.
 test("a Real window reads and saves the schedule file it is given and leaves the Demo's file alone", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-real-schedule-"));
   const run = recordedRun(root);

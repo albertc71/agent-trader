@@ -111,7 +111,7 @@ const stockInputs: StockInputs = {
   news: [],
 };
 
-// AGT-257 Part 6: the approved plan sets the limits, but a fresh code chart must independently qualify the buy.
+// VISION.md: the approved plan sets the limits, but a fresh code chart must independently qualify the buy.
 test('A live plan candidate keeps its own identity and requires a matching code chart', t => {
   const plans = openPlannerStore(':memory:');
   const approvals = openRealStore(':memory:');

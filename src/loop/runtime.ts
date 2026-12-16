@@ -169,6 +169,7 @@ export async function createRuntime(options: RuntimeOptions) {
     let anthropicApiKey: string | null = null;
     let customClock: Clock | undefined;
     let customRunPlanner: any;
+    let customLivePlanner: typeof draftLiveCodexPlan | undefined;
     // The recorded planner saves its plan in the store opened below.
     let plannerStoreRef: PlannerStore | null = null;
 
@@ -177,6 +178,7 @@ export async function createRuntime(options: RuntimeOptions) {
       ({ broker, finnhub, edgar, jevScreener } = recorded);
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
+      customLivePlanner = recorded.runLivePlanner;
     } else {
       // A Real start is refused unless every Real key is stored and none equals a Demo key.
       if (environment === 'real') checkRealKeys(Entry);
@@ -308,7 +310,7 @@ export async function createRuntime(options: RuntimeOptions) {
         feedScreens: feedScreens ?? undefined,
         clock: customClock,
         runPlanner: customRunPlanner,
-        runLivePlanner: environment === 'real' && !fixturesPath ? draftLiveCodexPlan : null,
+        runLivePlanner: environment === 'real' ? (fixturesPath ? customLivePlanner ?? null : draftLiveCodexPlan) : null,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
         real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders, liveBuySource: 'approved-plan' } : null,
@@ -442,5 +444,9 @@ export function recordedParts(fx: Record<string, any>, plannerStore: () => Plann
     plannerStore().savePlan(p);
     return p;
   };
-  return { broker, finnhub, edgar, jevScreener, clock, runPlanner };
+  const runLivePlanner: typeof draftLiveCodexPlan = async ({ market, trigger }) => {
+    if (fx.livePlan?.market !== market) throw new Error('The recorded answers hold no plan');
+    return { ...fx.livePlan, trigger };
+  };
+  return { broker, finnhub, edgar, jevScreener, clock, runPlanner, runLivePlanner };
 }

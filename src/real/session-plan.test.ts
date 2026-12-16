@@ -32,7 +32,7 @@ function draft(replacement = false) {
   liveCodexDraft: replacement ? 'defc8e98-7cf3-46c0-9c7c-c5d53fcd558a' : '0ae9e771-b18b-4a61-aa40-f65daefe5d32' };
 }
 
-// AGT-257 Part 6: a plan-based buy needs the ID of the exact plan approved before its session.
+// VISION.md: a plan-based buy needs the ID of the exact plan approved before its session.
 test('The live guard admits only the cited approved draft during its own session', async t => {
   for (const approved of [false, true]) for (const replaced of [false, true]) {
     for (const time of [preOpen, open, trading, close, nextSession]) for (const citation of ['unknown', 'original', 'current'] as const) {
@@ -69,7 +69,7 @@ test('The live guard admits only the cited approved draft during its own session
   t.diagnostic('60 combinations of approval, replacement, order time and cited ID checked at the Real buy guard');
 });
 
-// AGT-257 Part 6: a draft that changes while the venue answers costs cannot trade on its old review.
+// VISION.md: a draft that changes while the venue answers costs cannot trade on its old review.
 test('Real buy guard rereads the live plan after the venue answers costs', async t => {
   const plans = openPlannerStore(':memory:');
   const store = openRealStore(':memory:');
@@ -90,9 +90,9 @@ test('Real buy guard rereads the live plan after the venue answers costs', async
   assert.equal(gate.review('us')?.review.status, 'closed');
 });
 
-// AGT-257 Part 6: no live plan buy reaches the venue without matching journal attribution and current approval.
+// VISION.md: no live plan buy reaches the venue without matching journal attribution and current approval.
 test('The approved plan variant reaches the stand-in only with its matching saved ID', async t => {
-  for (const riskAllowsPlan of [false, true]) for (const phase of ['missing source', 'wrong attribution', 'changed at write', 'unchanged'] as const) {
+  for (const riskAllowsPlan of [false, true]) for (const phase of ['missing source', 'wrong attribution', 'wrong attribution under HALT', 'wrong attribution under Flatten', 'changed at write', 'unchanged'] as const) {
     const plans = openPlannerStore(':memory:');
     const approvals = openRealStore(':memory:');
     const journal = openJournal(':memory:');
@@ -109,6 +109,8 @@ test('The approved plan variant reaches the stand-in only with its matching save
       const engine = createRiskEngine({ config: risk, store, haltFile: 'unused', statHalt: () => { throw Object.assign(new Error('no HALT'), { code: 'ENOENT' }); }, now,
         real: { maxOrderCents: real.maxOrderCents, maxOpenCents: real.maxOpenCents, dayLossPauseCents: real.dayLossPauseCents, buyTaxBps: { uk: 0, us: 0 } },
         allowedLiveBuySources: riskAllowsPlan ? ['approved-plan'] : [], sessionOpen: () => true });
+      if (phase === 'wrong attribution under HALT') engine.setKillSwitch(true, 'operator');
+      if (phase === 'wrong attribution under Flatten') engine.setFlatten(true, 'operator');
       const source = { kind: 'approved-plan' as const, planId, symbol: 'AAPL', verify: () => gate.permits('us', planId, 'AAPL') };
       const given = inputs();
       given.stock.entryMatch = given.stock.invalidated = given.stock.chartScreenedAt = null;
@@ -121,8 +123,9 @@ test('The approved plan variant reaches the stand-in only with its matching save
         return { orderId: 13_902_598 };
       } }, { ...AAPL_BUY, notionalCents: 4000 }, { account: given.account, stock: given.stock, plan: given.plan,
         liveBuySource: phase === 'missing source' ? undefined : source }, undefined, undefined,
-      { attribution: { planId: phase === 'wrong attribution' ? 'f'.repeat(64) : planId } });
+      { attribution: { planId: phase.startsWith('wrong attribution') ? 'f'.repeat(64) : planId } });
       const label = `${riskAllowsPlan} ${phase}`;
+      if (phase.startsWith('wrong attribution under')) assert.equal(!reply.verdict.approved && reply.verdict.gate, 1, label);
       assert.equal(writes.length, riskAllowsPlan && phase === 'unchanged' ? 1 : 0, label);
       if (riskAllowsPlan && phase === 'changed at write') assert.equal(reply.intent?.state, 'refused', label);
       if (riskAllowsPlan && phase === 'unchanged') assert.equal(reply.intent?.state, 'accepted', label);
@@ -130,10 +133,10 @@ test('The approved plan variant reaches the stand-in only with its matching save
       store.close(); journal.close(); approvals.close(); plans.close();
     }
   }
-  t.diagnostic('Eight composition and attribution paths checked through reservation, journal and stand-in dispatch');
+  t.diagnostic('Twelve composition, HALT, Flatten and attribution paths checked through reservation, journal and stand-in dispatch');
 });
 
-// AGT-257 Part 6: restarting the engine keeps approval of the same saved plan, not approval of the day's next draft.
+// VISION.md: restarting the engine keeps approval of the same saved plan, not approval of the day's next draft.
 test('A live plan approval survives reopening both stores and expires with the session', t => {
   const dir = mkdtempSync(join(tmpdir(), 'live-plan-approval-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -158,7 +161,7 @@ test('A live plan approval survives reopening both stores and expires with the s
   } finally { plans.close(); store.close(); }
 });
 
-// AGT-257 Part 6: the exact ID remains readable in a journal upgraded from before plan IDs existed.
+// VISION.md: the exact ID remains readable in a journal upgraded from before plan IDs existed.
 test('A journal with earlier attribution rows gains a plan ID without changing previous attribution', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'live-plan-attribution-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
