@@ -115,8 +115,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       whatIf: (contract, order) => read(() => gateway.whatIf(contract, order)),
     };
     // The journal as this request sees it: every write checks the connection first, in the same synchronous
-    // step as the write, so an answer that arrived before a reconnect is never recorded after it. Releasing a
-    // reservation or dropping an unsent intent stays open, since a request that ended must still clean up.
+    // step as the write, so an answer that arrived before a reconnect is never recorded after it. Releasing the
+    // reservation of a sale never sent, or dropping an unsent intent, stays open, since a request that ended must
+    // still clean up; freeing a lot whose sent sale Gateway reports ended rests on that report, so it is checked.
     const guarded = <A extends unknown[], R>(write: (...args: A) => R) => (...args: A): R => { session.assertCurrent(token); return write(...args); };
     const ledgerOf: LotLedger = {
       bindings: () => ledger.bindings(), trustedExecutions: () => ledger.trustedExecutions(), intents: () => ledger.intents(),
@@ -129,6 +130,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       markUnprotected: guarded(lot => ledger.markUnprotected(lot)),
       clearUnprotected: guarded(lotId => ledger.clearUnprotected(lotId)),
       releaseSale: lotId => ledger.releaseSale(lotId),
+      releaseEndedSale: guarded((lotId, sale) => ledger.releaseEndedSale(lotId, sale)),
       dropIntents: intents => ledger.dropIntents(intents),
     };
     return { token, g, ledger: ledgerOf, check: () => session.assertCurrent(token) };
@@ -301,7 +303,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       if (firstLot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
       const contract = await contractOf(r, instrument);
       // The first reservation is the lot's one durable owner, so a second close, or a restart, cannot sell it
-      // twice. Whoever holds it releases it on every path that ends before a sale intent is written.
+      // twice. Whoever holds it releases it on every path that ends before the sale can have been sent; once it may
+      // have been sent, only its own lookup frees the lot, when IBKR shows that sale ended with nothing filled.
       try { r.ledger.reserveSale(opened.lotId); } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open'); }
       let orderId: number;
       let sale: OwnIntent;
@@ -409,11 +412,15 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const own = trustedFor(now.trusted, intent);
     const executed = unitsOf(own);
     if (executed !== status.filled) return { state: 'unknown' };
+    // A sale IBKR ended with nothing filled frees its lot for a later close. The release comes before the answer: the
+    // journal settles the close from this answer and never looks it up again, so a release that fails fails the lookup,
+    // which the next round repeats. A sale that works, filled any part or cannot be read keeps the lot reserved.
+    const endedUnfilled = (answer: CloseState): CloseState => { r.ledger.releaseEndedSale(intent.lotId, intent); return answer; };
     switch (status.status) {
       case 'PendingSubmit': case 'PreSubmitted': case 'PendingCancel': case 'Submitted': return { state: executed > 0 ? 'partial' : 'pending' };
-      case 'Inactive': return executed > 0 ? { state: 'unknown' } : { state: 'rejected', executed: false };
+      case 'Inactive': return executed > 0 ? { state: 'unknown' } : endedUnfilled({ state: 'rejected', executed: false });
       case 'Cancelled': case 'ApiCancelled': {
-        if (executed === 0) return { state: 'cancelled', executed: false };
+        if (executed === 0) return endedUnfilled({ state: 'cancelled', executed: false });
         // The shared journal never looks at a terminal-partial close again, so its one chance to record what the
         // sale filled is this answer; a fill that cannot be valued yet (a fee still to come) stays unknown and is asked again.
         const contract = await r.g.contract(intent.contractId);
