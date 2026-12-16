@@ -72,7 +72,7 @@ export async function agent(file, signal) {
   const channel = await open(file, signal);
   // A previous client may have left a reply unread; only the reply carrying our own number ends the sync.
   const id = randomInt(1, 2 ** 31);
-  channel.write('\xff');
+  channel.socket.write(Buffer.of(0xff));
   channel.write(JSON.stringify({ execute: 'guest-sync-delimited', arguments: { id } }) + '\n');
   for (;;) {
     const message = await channel.next(30_000);

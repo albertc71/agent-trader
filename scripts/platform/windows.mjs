@@ -190,7 +190,7 @@ async function round(scope, vm, user, summary, signal) {
     summary.stage = 'preflight';
     summary.tested = git('rev-parse', 'HEAD');
     summary.tree = git('rev-parse', 'HEAD^{tree}');
-    assert.equal(git('status', '--porcelain', '--untracked-files=no'), '');
+    assert.equal(git('status', '--porcelain', '--untracked-files=no'), '', 'uncommitted-changes');
     const payload = path.join(root, 'payload');
     fs.mkdirSync(payload);
     const work = path.join(root, 'work');
