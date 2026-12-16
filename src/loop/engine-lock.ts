@@ -1,3 +1,4 @@
+import { createServer } from 'node:net';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -49,4 +50,27 @@ export function acquireEngineLock(dataDir: string, pid = process.pid): EngineLoc
       try { db.exec('ROLLBACK'); } finally { db.close(); }
     },
   };
+}
+
+// One live Real engine per computer, whatever folder or Windows account starts it: a second would share
+// the account's money and the open cap without seeing the first one's orders. A recorded Real run takes
+// the same lock unless its launcher moves it (launchLockPort). The lock is a listening
+// socket on a fixed local port, one namespace for every account on the computer, which the operating
+// system frees when its holder exits, crashes included. Nothing is served on it.
+export async function acquireMachineLock(port: number, holder = 'A Real engine'): Promise<EngineLock> {
+  const server = createServer(socket => socket.destroy());
+  try {
+    await new Promise<void>((done, fail) => {
+      server.once('error', fail);
+      server.listen({ port, host: '127.0.0.1', exclusive: true }, () => done());
+    });
+  } catch (error) {
+    server.close();
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'EADDRINUSE' || code === 'EACCES') throw new EngineLockedError(`127.0.0.1:${port}`, null, `${holder} already runs on this computer, or another program holds its lock port`);
+    throw error;
+  }
+  server.unref();
+  let held = true;
+  return { path: `127.0.0.1:${port}`, release() { if (held) { held = false; server.close(); } } };
 }

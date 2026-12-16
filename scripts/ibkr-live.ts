@@ -16,6 +16,9 @@ const { values } = parseArgs({
     data: { type: 'string' },
     port: { type: 'string' },
     'risk-config': { type: 'string' },
+    registry: { type: 'string' },
+    ladder: { type: 'string' },
+    'strategy-public-key': { type: 'string' },
     isa: { type: 'boolean', default: false },
     'arm-real-orders': { type: 'boolean', default: false },
     once: { type: 'boolean', default: false },
@@ -40,6 +43,13 @@ const script = values.script ? JSON.parse(readFileSync(values.script, 'utf8')) a
   // The made-up pound rate is as of whenever it is read.
   quotes: { 12087792: { conId: 12087792, ask: 1.2702, bid: 1.2698, marketDataType: 1, tickType: 2, get sourceTimeMs() { return Date.now(); } } },
 };
+const { registry, ladder, 'strategy-public-key': publicKeyPath } = values;
+if ([registry, ladder, publicKeyPath].some(value => value !== undefined) && !(registry && ladder && publicKeyPath)) {
+  throw new Error('A signed-strategy stand-in run needs --registry, --ladder and --strategy-public-key together');
+}
+const publicKey = publicKeyPath ? readFileSync(publicKeyPath, 'utf8') : null;
+const signedStrategies = registry && ladder && publicKey !== null
+  ? { registry, ladder, publicKeyPem: () => publicKey } : undefined;
 const standIn = createGatewayStandIn(script);
 const engine = await createIbkrLiveLoop({
   dataDir: values.data ?? IBKR_LIVE_DEFAULTS.dataDir,
@@ -47,6 +57,7 @@ const engine = await createIbkrLiveLoop({
   account: values.account!,
   clientId,
   riskConfigPath: values['risk-config'],
+  signedStrategies,
   isa: values.isa,
   armRealOrders: values['arm-real-orders'],
 });

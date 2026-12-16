@@ -1,7 +1,7 @@
 // What the trading loop reads from the signed registry and the promotion ladder: which approved
 // strategies may trade the account this engine was started with, and whether one of them signals an
 // entry for a stock now. Reading fails closed: a registry or ladder that cannot be read, or whose
-// signature or chain does not hold, lets no strategy trade, and the loop's own plan path is unaffected.
+// signature or chain does not hold, lets no strategy trade.
 
 import { existsSync } from 'node:fs';
 import { tradingHours } from '../market/calendar.ts';
@@ -41,13 +41,17 @@ export function strategiesFor(environment: 'demo' | 'real', registry: readonly A
   });
 }
 
-export function readLiveStrategies(paths: { registry: string; ladder: string }, publicKeyPem: () => string, environment: 'demo' | 'real'): LiveStrategies {
+export function readLiveStrategies(paths: { registry: string; ladder: string }, publicKeyPem: () => string, environment: 'demo' | 'real', at?: Date): LiveStrategies {
   // A normal installation has neither file and no lab key: nothing is approved, and nothing is reported.
   if (!existsSync(paths.registry) && !existsSync(paths.ladder)) return { strategies: [], problem: null };
   try {
     const key = publicKeyPem();
     const registry = loadRegistry(paths.registry, key);
-    const { stages } = loadLadder(paths.ladder, key);
+    const { events, stages } = loadLadder(paths.ladder, key);
+    // A dated approval or promotion cannot become active before it actually happens.
+    if (at && (registry.some(entry => !(Date.parse(entry.approvedAt) <= at.getTime())) || events.some(event => !(Date.parse(event.at) <= at.getTime())))) {
+      throw new Error('The registry or ladder has a future or invalid timestamp');
+    }
     for (const id of stages.keys()) {
       if (!registry.some(entry => entry.strategyId === id)) throw new Error(`${id} is on the ladder but not in the signed registry`);
     }
@@ -78,28 +82,42 @@ function priorSession(market: Market, today: string): string | null {
   return null;
 }
 
-// The comparisons the strategy's entry rule made at the close of the stock's last finished session when
-// it holds there, else null. That session is the bar
-// the backtest decides on before buying at the next open. `bars` are the stock's daily bars oldest
-// first. A bar counts only when it is dated before today and the request that read it was sent after it
-// ended (a forming version of a past day is not a close), and the signal is worked out on the newest
-// unbroken run of exchange sessions ending at the session just before today, so a missing day is never
-// bridged. That run must be at least twice the longest period the strategy takes, a warm-up floor that
-// does not make its averages equal the backtest's, whose values depend on where its history starts. A shorter
-// run, or a last bar that is not the prior session, gives no signal.
-export function entrySignalNow(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], today: string): string[] | null {
+// A gap in exchange sessions resets the indicator history; an in-progress bar cannot supply a close.
+export function finishedStrategyBars(market: Market, bars: readonly FinishedBar[], today: string): FinishedBar[] {
   const finished = bars.filter(bar => bar.date < today && tradingHours(market, bar.date) !== null
     && Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS);
   const prior = priorSession(market, today);
-  if (prior === null || finished.length === 0 || finished[finished.length - 1].date !== prior) return null;
+  if (prior === null || finished.length === 0 || finished[finished.length - 1].date !== prior) return [];
   let start = finished.length - 1;
   while (start > 0 && priorSession(market, finished[start].date) === finished[start - 1].date) start--;
-  const run = finished.slice(start);
+  return finished.slice(start);
+}
+
+export function strategySignal(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], today: string) {
+  const run = finishedStrategyBars(market, bars, today);
   const kind = (entry.template as { kind: TemplateKind }).kind;
   const periods = Object.entries(entry.chosen).filter(([name]) => /(Period|lookback)$/.test(name)).map(([, value]) => value);
+  // The warm-up floor limits, but does not eliminate, sensitivity to the start of the history.
   if (run.length < 2 * Math.max(1, ...periods)) return null;
   const sig = signals(kind, entry.chosen, run);
-  return sig.entry[run.length - 1] === true && sig.atr[run.length - 1] !== null ? sig.compare(run.length - 1) : null;
+  const last = run.length - 1;
+  return { entry: sig.entry[last] ? sig.compare(last) : null, exit: sig.exit[last] === true, atr: sig.atr[last] ?? null, bars: run };
+}
+
+export function entrySignalNow(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], today: string): string[] | null {
+  const signal = strategySignal(entry, market, bars, today);
+  return signal?.atr != null ? signal.entry : null;
+}
+
+export function strategyExitDue(entry: ApprovedEntry, market: Market, bars: readonly FinishedBar[], opened: string, day: string) {
+  if (opened >= day) return null;
+  const signal = strategySignal(entry, market, bars, day);
+  if (signal?.exit && signal.bars.at(-1)!.date >= opened) return 'signal';
+  const max = entry.chosen.maxHoldBars;
+  // The entry session counts; today's incomplete session does not.
+  const first = tradingHours(market, opened) === null ? 0 : 1;
+  const yesterday = new Date(Date.parse(`${day}T00:00:00Z`) - DAY_MS).toISOString().slice(0, 10);
+  return Number.isSafeInteger(max) && max > 0 && first + sessionsAfter(market, opened, yesterday, max) >= max ? 'time' : null;
 }
 
 // The signed rule as the Jev screen reads it.

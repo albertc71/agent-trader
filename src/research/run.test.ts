@@ -5,14 +5,17 @@
 // prove the run's handling, not a real model's answers.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ETORO_COSTS } from '../broker/adapters/etoro/venue.ts';
 import { UnknownCostError } from '../lab/backtest.ts';
 import { DEFAULT_OPTIONS } from '../lab/gates.ts';
 import { readJournal } from '../lab/journal.ts';
+import { createLlmCaller } from '../llm/caller.ts';
 import type { LlmCall } from '../llm/caller.ts';
+import { loadLlmConfig, requireRoutes } from '../llm/config.ts';
+import { RESEARCH_ROLES } from './roles.ts';
 import type { Route } from '../llm/config.ts';
 import { parseEightKs } from '../news/eightk.ts';
 import { clusters, parseForm4, purchases, withoutAmended } from '../news/form4.ts';
@@ -159,15 +162,14 @@ test('Spec research run: a Validator of the same family as the Alpha Researcher 
   assert.doesNotThrow(() => checkFamilies(ROUTES));
 });
 
-// eToro has not measured its US spread, and research runs have no subscription CLI: either would fail
-// only at the first trial or call, after the week was claimed and earlier roles were paid.
-test('Spec research run: a run with no assumed US spread, or a role on a subscription CLI, is refused before the week is claimed or any model is asked', async () => {
+// Refuse unsupported programs and unknown trading costs before claiming the week.
+test('Spec research run: a run with no assumed US spread, or a role on an unsupported subscription CLI, is refused before the week is claimed or any model is asked', async () => {
   const { dir, base } = setup();
   try {
     for (const [input, error] of [
       [{ ...base, options: { ...OPTIONS, assumedCosts: {} } }, UnknownCostError],
       [{ ...base, routes: { ...ROUTES, strategyAuthor: { ...route('strategyAuthor', 'claude-cli', 'sonnet', 'anthropic'), needsKey: false }, adversarialValidator: route('adversarialValidator', 'google', 'gemini-4-neon', 'google') } }, ResearchRouteError],
-      [{ ...base, routes: { ...ROUTES, strategyAuthor: { ...route('strategyAuthor', 'codex-cli', 'gpt-6-luna', 'openai'), needsKey: false } } }, ResearchRouteError],
+      [{ ...base, routes: { ...ROUTES, adversarialValidator: { ...route('adversarialValidator', 'codex-cli', 'gpt-6-luna', 'openai'), needsKey: false } } }, ResearchRouteError],
     ] as const) {
       const { call, calls } = scripted({ alphaResearcher: [HYPOTHESES], strategyAuthor: [TEMPLATE], adversarialValidator: [NO_OBJECTION] });
       await assert.rejects(runResearch({ ...input, call }), error);
@@ -177,4 +179,52 @@ test('Spec research run: a run with no assumed US spread, or a role on a subscri
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test('AGT-257: shipped weekly routes send ideas and templates to tool-free Codex before independent validation', async t => {
+  const { dir, base } = setup();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, 'codex.jsonl');
+  const cli = join(dir, 'codex.mjs');
+  writeFileSync(cli, `
+    import { appendFileSync, readFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    if (args[0] === 'debug' && args[1] === 'models') {
+      console.log(JSON.stringify({ models: [{ slug: 'gpt-6-luna' }, { slug: 'gpt-6-astra' }] }));
+    } else {
+      const schema = JSON.parse(readFileSync(args[args.indexOf('--output-schema') + 1], 'utf8'));
+      const model = args[args.indexOf('--model') + 1];
+      const drafting = Object.hasOwn(schema.properties, 'hypotheses');
+      appendFileSync(${JSON.stringify(log)}, JSON.stringify({ model, drafting, sandbox: args[args.indexOf('--sandbox') + 1], webDisabled: args.includes('web_search="disabled"') }) + '\\n');
+      const answer = drafting ? ${JSON.stringify({ hypotheses: HYPOTHESES.hypotheses.slice(0, 1) })} : ${JSON.stringify(TEMPLATE)};
+      console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(answer) } }));
+      console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 2000, output_tokens: 400 } }));
+    }
+  `);
+  const llm = loadLlmConfig();
+  const routes = requireRoutes(llm, RESEARCH_ROLES);
+  let validations = 0;
+  const { call } = createLlmCaller({ routes, allowFableModels: llm.allowFableModels, spendCap: base.budget,
+    readKey: () => { throw new Error('Subscription research should not read an API key'); }, purposePrefix: 'research',
+    timeoutMs: 10_000, maxOutputBytes: 64 * 1024,
+    cliPrograms: { 'codex-cli': { command: [process.execPath, cli], env: {} } },
+    claudeProgram: { command: ['stand-in'], env: {} },
+    sendCli: async (_program, spec) => {
+      validations++;
+      assert.match(spec.request, /Breakouts above the recent high after insider buying/);
+      return { model: 'claude-opus-5-5', text: JSON.stringify(NO_OBJECTION), usage: { inputTokens: 1500, outputTokens: 35, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 } };
+    },
+  });
+  const record = await runResearch({ ...base, routes, call });
+  const observed = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(observed, [
+    { model: 'gpt-6-luna', drafting: true, sandbox: 'read-only', webDisabled: true },
+    { model: 'gpt-6-astra', drafting: false, sandbox: 'read-only', webDisabled: true },
+  ]);
+  assert.equal(validations, 1);
+  assert.deepEqual(record.outcomes.map(outcome => outcome.stage), ['tested']);
+  assert.equal(readJournal(base.journalDir).length, 1);
+  assert.equal(record.chargedMicros, 0);
+  t.diagnostic(`Weekly research ran ${observed.length} Codex drafting calls and ${validations} independent validation against stand-ins, then saved one lab trial.`);
 });

@@ -7,7 +7,7 @@ npm run ibkr:live -- --stand-in                    # runs, orders held
 npm run ibkr:live -- --stand-in --arm-real-orders  # runs armed, against the stand-in
 ```
 
-Options: `--script <json>` sets the stand-in's answers (without it, a made-up account holds 1,000 in its base currency), `--account` (default `U0000001`), `--client-id` (4), `--data` (`data-ibkr-real`), `--port` (3003), `--risk-config` (`config/risk-ibkr-real.json`), `--isa` and `--once` (one tick, print the status, exit).
+Options: `--script <json>` sets the stand-in's answers (without it, a made-up account holds 1,000 in its base currency), `--account` (default `U0000001`), `--client-id` (4), `--data` (`data-ibkr-real`), `--port` (3003), `--risk-config` (`config/risk-ibkr-real.json`), `--registry <file>`, `--ladder <file>` and `--strategy-public-key <file>` (supply together for signed buys), `--isa` and `--once` (one tick, print the status, exit).
 
 ## What keeps it apart
 
@@ -32,7 +32,8 @@ The caps are the `real` block of `config/risk-ibkr-real.json`, the engine's own 
 - **Fresh quotes only.** Every quote a buy rests on (the stock's, the pound rate, each held stock's and each working buy's) must name a source time within the last 60 seconds, still so at the moment of the write. Without one for a held stock the book is not valued. A held stock's quote must also be for that contract and not crossed. Just before the write, the US$250 open cap, the day-loss pause and the drawdown limits are checked again at those quotes.
 - **Exits do not wait for cash.** When cash or the pound rate cannot be read, buys are refused and holdings are still valued and closed.
 - **Only its own lots.** It values and closes what it bought. Other holdings in the account are left out of its caps and are never sold. When IBKR reports fewer shares of a stock than the engine's lots, or reports the stock twice, it buys nothing, does not value the lot and sells nothing. It never buys a stock the account is short or reports twice. The holding is checked before the stop and target are cancelled, again before the sale and as the sale is dispatched.
-- **No buys of its own yet.** It gives no model any IBKR value, and no signed strategy or approved session plan is wired to it, so its loop proposes no buy.
+- **Only operator-signed strategies.** The loop buys only if the signed lab trial has reached the pilot stage and its fixed entry rule holds on completed daily bars. It uses the trial’s ATR stop and target, signal or time exit, and cooldown; the Real gates can still refuse the order. Neither a saved session plan nor a Jev score authorizes an IBKR Live order. Flatten and drawdown closes do not require a strategy.
+- **Trying signed strategies offline.** Pass `--registry <approved.json> --ladder <ladder.json> --strategy-public-key <public.pem>` together. Use a disposable operator key and test files: the supplied public key is the stand-in run’s trust root. Without these flags the stand-in buys nothing. This does not configure a connection to a real account.
 
 ### ISA
 

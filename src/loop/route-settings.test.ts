@@ -24,9 +24,9 @@ function scratchConfig(t: import('node:test').TestContext) {
 test('a route the loader refuses is reported with its reason and writes nothing', t => {
   const paths = scratchConfig(t);
   const before = [readFileSync(paths.plannerConfigPath, 'utf8'), readFileSync(paths.llmConfigPath, 'utf8')];
-  // The Strategy Author and Adversarial Validator must come from different provider families.
+  const { provider, model, effort } = JSON.parse(before[1]).roles.strategyAuthor;
   assert.throws(
-    () => saveRouteSettings(paths, { mode: 'providers', roles: { adversarialValidator: { provider: 'google', model: 'gemini-4-neon', effort: 'high' } } }),
+    () => saveRouteSettings(paths, { mode: 'providers', roles: { adversarialValidator: { provider, model, effort } } }),
     /different provider family/,
   );
   assert.deepEqual([readFileSync(paths.plannerConfigPath, 'utf8'), readFileSync(paths.llmConfigPath, 'utf8')], before);

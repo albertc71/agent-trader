@@ -1,14 +1,13 @@
 // Builds the trading service the way npm start and the desktop app both run it: one engine lock per
 // data folder, the configs, the eToro broker or a recorded stand-in, every store, and the service.
 import { mkdirSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { claimStores } from '../environment.ts';
 import type { Environment } from '../environment.ts';
 import { loadRealRiskConfig } from '../real/config.ts';
 import { openRealStore } from '../real/store.ts';
 import { parseCostQuote } from '../broker/adapters/etoro/broker.ts';
-import { acquireEngineLock, EngineLockedError } from './engine-lock.ts';
+import { acquireEngineLock, acquireMachineLock } from './engine-lock.ts';
 import type { EngineLock } from './engine-lock.ts';
 import { Entry } from '../keyring.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
@@ -22,7 +21,7 @@ import type { JevScreener } from '../jev/client.ts';
 import { openJevStore } from '../jev/store.ts';
 import { credentialKeys } from '../lab/registry.ts';
 import { readLiveStrategies } from '../lab/live.ts';
-import { createTradingService } from './service.ts';
+import { createModelTradingService as createTradingService } from './model-service.ts';
 import { openLoopStore } from './store.ts';
 import { openMarketStore } from '../market/store.ts';
 import { readFeedPolicy } from '../market/feed-policy.ts';
@@ -53,7 +52,7 @@ import { loadLlmConfig } from '../llm/config.ts';
 import { DEFAULT_REAL_SCHEDULE_CONFIG_PATH, DEFAULT_SCHEDULE_CONFIG_PATH, loadScheduleConfig } from '../schedule/config.ts';
 import { credentialKeyReader } from '../llm/keys.ts';
 
-export { acquireEngineLock, EngineLockedError } from './engine-lock.ts';
+export { acquireEngineLock, acquireMachineLock, EngineLockedError } from './engine-lock.ts';
 export type { EngineLock } from './engine-lock.ts';
 
 export interface RuntimeOptions {
@@ -95,29 +94,6 @@ export function launchLockPort(given: string | undefined, environment: Environme
   const port = /^[0-9]{1,5}$/.test(given) ? Number(given) : NaN;
   if (!(port >= 1 && port <= 65535)) throw new Error('--real-lock-port must be a whole number from 1 to 65535');
   return port;
-}
-
-// One live Real engine per computer, whatever folder or Windows account starts it: a second would share
-// the account's money and the open cap without seeing the first one's orders. A recorded Real run takes
-// the same lock unless its launcher moves it (launchLockPort). The lock is a listening
-// socket on a fixed local port, one namespace for every account on the computer, which the operating
-// system frees when its holder exits, crashes included. Nothing is served on it.
-export async function acquireMachineLock(port: number, holder = 'A Real engine'): Promise<EngineLock> {
-  const server = createServer(socket => socket.destroy());
-  try {
-    await new Promise<void>((done, fail) => {
-      server.once('error', fail);
-      server.listen({ port, host: '127.0.0.1', exclusive: true }, () => done());
-    });
-  } catch (error) {
-    server.close();
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === 'EADDRINUSE' || code === 'EACCES') throw new EngineLockedError(`127.0.0.1:${port}`, null, `${holder} already runs on this computer, or another program holds its lock port`);
-    throw error;
-  }
-  server.unref();
-  let held = true;
-  return { path: `127.0.0.1:${port}`, release() { if (held) { held = false; server.close(); } } };
 }
 
 // The SQLite stores an engine keeps in its data folder, each stamped with its environment.

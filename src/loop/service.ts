@@ -4,7 +4,7 @@ import type { BrokerAdapter, Eligibility, InstrumentKey, Portfolio } from '../br
 import { systemClock } from '../broker/budget.ts';
 import type { Clock } from '../broker/budget.ts';
 import { NotSentError } from '../broker/errors.ts';
-import { isLicensedJevScreener } from '../jev/client.ts';
+import { isLicensedJevScreener } from '../jev/feed-proof.ts';
 import type { JevScreener } from '../jev/client.ts';
 import { DEFAULT_CHART_MAX_AGE_MS, placeEarlyExitThroughRiskEngine } from '../jev/store.ts';
 import type { JevStore } from '../jev/store.ts';
@@ -33,7 +33,8 @@ import type { Edgar } from '../news/edgar.ts';
 import type { Finnhub } from '../news/finnhub.ts';
 import { intentInstrument, RECONCILE_INTERVAL_MS, startReconciler } from '../orders/journal.ts';
 import type { FillRow, Intent, Journal, Lookups } from '../orders/journal.ts';
-import { isFeedPlan, runSessionPlan } from '../planner/agents.ts';
+import { isFeedPlan } from '../planner/feed-plan-proof.ts';
+import type { runSessionPlan } from '../planner/agents.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
 import type { PlannedStock, PlanTrigger, SessionPlan } from '../planner/schema.ts';
@@ -41,7 +42,7 @@ import { admitEscalation, nextScheduledPlan, planEntry, planningTime, scheduledP
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
 import { createRiskEngine } from '../risk/engine.ts';
-import type { AccountInputs, HeldPosition, SendCheck, StockInputs } from '../risk/engine.ts';
+import type { AccountInputs, HeldPosition, SendCheck, SignedBuy, StockInputs } from '../risk/engine.ts';
 import { createSpendCap } from '../risk/spend.ts';
 import { londonDate } from '../risk/store.ts';
 import type { RiskStore } from '../risk/store.ts';
@@ -54,10 +55,10 @@ import type { LoopStore } from './store.ts';
 import { closedBarRead, decisionBarEnd, decisionGate, scheduleCron } from './decisions.ts';
 import { checkSchedule, DECISION_WINDOW_MS, decisionAhead } from '../schedule/config.ts';
 import type { DecisionSchedule, ScheduleReview } from '../schedule/config.ts';
-import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
-import { entryHold, entrySignalNow, signedEntryText } from '../lab/live.ts';
+import { evaluateBuyCandidate, evaluateChartCondition, sizeProposalCents } from './strategy.ts';
+import { entryHold, entrySignalNow, readLiveStrategies, signedEntryText, strategyExitDue, strategySignal } from '../lab/live.ts';
 import type { LiveStrategies } from '../lab/live.ts';
-import { attributedStrategy, canonical } from '../lab/registry.ts';
+import { attributedStrategy, canonical, loadRegistry } from '../lab/registry.ts';
 import type { ApprovedEntry } from '../lab/registry.ts';
 import type { RealLimits } from '../real/config.ts';
 import { approvalSource, askedForDecision, boundApproval, createRealGuard } from '../real/guard.ts';
@@ -105,19 +106,22 @@ export interface TradingServiceOptions {
   // A Real engine's own limits and record. Without them the engine trades as Demo does, on the whole account.
   // ordersArmed is whether this engine may write orders at all; unarmed, every buy and close is held.
   // etoroModelPermission is eToro's written permission to send its values to a model. Nothing records
-  // one, so the runtime never sets it, and no signed strategy is screened or bought on a Real engine.
+  // one, so the eToro runtime never sets it and does not use a signed strategy with model screening.
   real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean; etoroModelPermission?: boolean; venue?: GuardVenue } | null;
   // The approved strategies that may trade this engine's account, read from the signed registry and the
   // ladder at each check and again at the order write, so a demotion below the account's trading stage
   // stops one at once. Without it, as in a recorded run or under the licensed feed's buy path, no
   // strategy trades and the plan's own chart condition decides, as before.
   approvedStrategies?: () => LiveStrategies;
+  // Real IBKR and Saxo resolve entries from signed files, never from a caller's list of strategies.
+  signedStrategies?: { registry: string; ladder: string; publicKeyPem: () => string };
 }
 
 // A strategy whose rule holds now, with the comparisons that rule made at the last finished session.
 interface Signal {
   entry: ApprovedEntry;
   observations: string[];
+  atr?: number;
 }
 
 // A signed rule replaces only the entry. Both kinds of screen also answer the plan's invalidation.
@@ -159,6 +163,7 @@ export interface DashboardState {
     running: boolean;
     jevConfigured: boolean;
     plannerMode: PlannerConfig['mode'];
+    liveBuySource?: SignedBuy['kind'];
     plannerFallbackToJev: boolean;
     lastError: string | null;
   };
@@ -283,7 +288,7 @@ export function createTradingService(options: TradingServiceOptions) {
     tickIntervalMs = DEFAULT_TICK_MS,
     reconcileIntervalMs = RECONCILE_INTERVAL_MS,
     refreshMetadataIntervalMs = DEFAULT_META_REFRESH_MS,
-    runPlanner = runSessionPlan,
+    runPlanner,
     maxOrderCents = null,
     provenance = NO_PROVENANCE,
     real = null,
@@ -302,6 +307,11 @@ export function createTradingService(options: TradingServiceOptions) {
   const ibkrCodeOnly = broker.venue === 'ibkr' && options.feedPolicy?.source !== 'tiingo';
 
   const saxoCodeOnly = broker.venue === 'saxo' || isCodeOnlyMarketStore(marketStore);
+  const signedOnly = real !== null && (broker.venue === 'ibkr' || broker.venue === 'saxo');
+  const signedFiles = options.signedStrategies && Object.freeze({ ...options.signedStrategies });
+  const readStrategies = signedOnly
+    ? () => signedFiles ? readLiveStrategies(signedFiles, signedFiles.publicKeyPem, 'real', nowDate()) : { strategies: [], problem: null }
+    : options.approvedStrategies;
   const nowDate = () => new Date(clock.now());
   const nowIso = () => nowDate().toISOString();
 
@@ -316,10 +326,11 @@ export function createTradingService(options: TradingServiceOptions) {
   const buyTaxBps = real ? { uk: taxOf('uk'), us: taxOf('us') } : { uk: 0, us: 0 };
 
   const riskEngine = createRiskEngine({
-    store: options.feedPolicy?.source === 'tiingo' ? { ...riskStore, logEvent: (at, event) => riskStore.logEvent(at,
+    store: !signedOnly && options.feedPolicy?.source === 'tiingo' ? { ...riskStore, logEvent: (at, event) => riskStore.logEvent(at,
       event.kind === 'block' && (event.gate === 4 || event.gate === 5)
         ? { ...event, limit: 'Licensed model condition not met', detail: null } : event) } : riskStore,
     config: riskConfig,
+    allowedLiveBuySources: signedOnly ? ['signed-strategy'] : undefined,
     haltFile,
     now: nowDate,
     inHours: (symbol, at) => inRegularHours(marketOfSymbol(symbol), at.toISOString()),
@@ -349,11 +360,11 @@ export function createTradingService(options: TradingServiceOptions) {
     broker,
     store: marketStore,
     stocks,
-    finnhub,
-    edgar: options.feedPolicy?.source === 'tiingo' ? null : edgar,
+    finnhub: signedOnly ? null : finnhub,
+    edgar: signedOnly || options.feedPolicy?.source === 'tiingo' ? null : edgar,
     clock,
   });
-  const publicFilingsPoller = options.feedPolicy?.source === 'tiingo' && edgar
+  const publicFilingsPoller = !signedOnly && options.feedPolicy?.source === 'tiingo' && edgar
     ? createPoller({ broker, store: marketStore, stocks, finnhub: null, edgar, clock }) : null;
 
   // Wrap lookupOpen so an order the venue holds for the market's open feeds into market sessions.
@@ -727,6 +738,7 @@ export function createTradingService(options: TradingServiceOptions) {
 
   async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: EntryOf) {
     const now = nowDate();
+    if (signedOnly || !runPlanner) return null;
     if (saxoCodeOnly && options.feedPolicy?.source !== 'tiingo') return null;
     if (options.feedPolicy?.source === 'tiingo') {
       const context = options.feedPlanning;
@@ -1305,7 +1317,7 @@ export function createTradingService(options: TradingServiceOptions) {
   // new scheduled decision, which the tick records. approval is the approved request a resumed decision
   // was admitted on, which its buy is sent on or not at all.
   function decideThisCheck(now: Date, current: Map<string, Snapshot>): Map<string, { fireAt: string | null; decision: string; approval: number | null; snapshot: Snapshot }> {
-    const bindDecision = (decision: string) => buyApprovalDecision(options.feedPolicy ?? { source: 'legacy', generation: null }, decision);
+    const bindDecision = (decision: string) => signedOnly ? decision : buyApprovalDecision(options.feedPolicy ?? { source: 'legacy', generation: null }, decision);
     const out = new Map<string, { fireAt: string | null; decision: string; approval: number | null; snapshot: Snapshot }>();
     for (const stock of stocks) {
       const snapshot = current.get(stock.symbol);
@@ -1457,10 +1469,45 @@ export function createTradingService(options: TradingServiceOptions) {
         }
         const flattenState = riskEngine.flatten();
         if (flattenState.readable && flattenState.on) await flattenAll(account.positions);
+        else if (signedOnly && signedFiles && !riskStore.lossHalted() && account.positions.length > 0) {
+          // Operational closes above never need a registry. A template exit uses the original trial,
+          // even after ladder demotion, and leaves the resting bracket in place if it cannot be read.
+          try {
+            const signed = loadRegistry(signedFiles.registry, signedFiles.publicKeyPem());
+            const opening = journal.openExposure();
+            const busy = new Set(journal.unresolved().map(intent => intent.subject));
+            for (const position of account.positions) {
+              if (busy.has(`position:${position.positionId}`)) continue;
+              try {
+                const instrument = position.instrument;
+                const nativeId = broker.native(instrument);
+                const stock = stocks.find(item => item.symbol === position.symbol);
+                if (!stock || !instrument || nativeId === null) continue;
+                const intent = opening.find(item => item.positionId === position.positionId && intentInstrument(item.payload) === instrument);
+                const attributed = intent && journal.attributionOf(intent.id)?.strategyId;
+                const entry = attributed && signed.find(item => attributedStrategy(item) === attributed);
+                const openedAt = entry && journal.openedAt(position.positionId);
+                if (!entry || !openedAt) continue;
+                const daily = marketStore.candles(nativeId, 'OneDay', at, REGISTRY_DAILY_BARS).map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }));
+                const reason = strategyExitDue(entry, stock.market, daily, openedAt.slice(0, 10), at.slice(0, 10));
+                if (!reason) continue;
+                const placed = await placeClose(journal, broker, position, { instrument,
+                  exchangeOpen: sessionState(marketStore, stock.market, nativeId, at) === 'open',
+                  currentlyTradable: eligibilityBySymbol.get(position.symbol)?.canClose ?? false,
+                });
+                if (placed.intent) journal.recordAttribution(placed.intent.id, { strategyId: attributed, exitReason: reason, ...provenance });
+              } catch (error) {
+                loopStore.logEvent(at, 'error', position.symbol, 'Signed strategy exit skipped', error instanceof Error ? error.message : 'unknown');
+              }
+            }
+          } catch (error) {
+            loopStore.logEvent(at, 'error', null, 'A signed strategy exit could not be checked', error instanceof Error ? error.message : 'unknown');
+          }
+        }
 
         // While nothing may be bought, planner and Jev calls would only spend: they stay paused
         // until the kill switch, flatten and the drawdown halt are all off.
-        const feedBlocked = options.feedPolicy?.source === 'tiingo';
+        const feedBlocked = !signedOnly && options.feedPolicy?.source === 'tiingo';
         const pausedFor = aiPauseReason() ?? (feedBlocked && !options.feedPlanning ? 'licensed feed planning is not ready' : null);
         if (pausedFor !== aiPausedFor) {
           loopStore.logEvent(at, pausedFor ? 'ai-paused' : 'ai-resumed', null, pausedFor ? `Planner and Jev paused: ${pausedFor}` : 'Planner and Jev resumed');
@@ -1470,7 +1517,7 @@ export function createTradingService(options: TradingServiceOptions) {
         // 3. Kick off scheduled planner in the background so slow LLM calls never starve the loop.
         // The span is read on a fresh clock: the broker reads above can carry a check that began inside the
         // window past its end. Such a plan is caught up, if the catch-up span still holds as the planner starts.
-        if (!feedBlocked && !saxoCodeOnly) {
+        if (!signedOnly && !feedBlocked && !saxoCodeOnly) {
           // Admission reads the clock again: the tick's own moment was taken before broker and exit work.
           const admittedAt = nowDate();
           for (const due of pausedFor ? [] : scheduledPlansDue(plannerStore, plannerConfig, admittedAt, aheadFor)) {
@@ -1494,12 +1541,12 @@ export function createTradingService(options: TradingServiceOptions) {
         // a snapshot priced at the close of the finished 5-minute bar the fire falls on.
         const decided: ReturnType<typeof decideThisCheck> = feedBlocked ? new Map() : decideThisCheck(now, snapshotsBySymbol);
 
-        if (!pausedFor && !feedBlocked) await screenNewsWithJev(account, snapshotsBySymbol);
+        if (!signedOnly && !pausedFor && !feedBlocked) await screenNewsWithJev(account, snapshotsBySymbol);
 
         // Retry any blocked early exit only for the specific positionId held when news arrived, and only
         // when the exchange is open, close-eligible, and kill switch is off. One whose position is gone
         // is dropped.
-        for (const pending of loopStore.pendingEarlyExits()) {
+        for (const pending of signedOnly ? [] : loopStore.pendingEarlyExits()) {
           const heldPos = account.positions.find(p => p.symbol === pending.symbol && p.positionId === pending.positionId);
           if (!heldPos) {
             loopStore.dropPendingEarlyExit(pending.symbol, pending.positionId);
@@ -1548,7 +1595,7 @@ export function createTradingService(options: TradingServiceOptions) {
             });
           }
         }
-        const planEntries = feedBlocked
+        const planEntries = signedOnly ? { uk: null, us: null } : feedBlocked
           ? { uk: null, us: storedFeedPlan && feedActivePlan && JSON.stringify(storedFeedPlan.plan) === JSON.stringify(feedActivePlan) ? { seq: storedFeedPlan.seq, plan: feedActivePlan } : null }
           : { uk: plannerStore.latestPlanEntry(today, 'uk'), us: plannerStore.latestPlanEntry(today, 'us') };
         const plans = { uk: planEntries.uk?.plan ?? null, us: planEntries.us?.plan ?? null };
@@ -1566,16 +1613,10 @@ export function createTradingService(options: TradingServiceOptions) {
           if (instrumentId !== null && riskEngine.buyBrakeHold(symbol, broker.key(instrumentId), since => journal.tradeHistory(since)) !== null) continue;
           screened.set(symbol, due.snapshot);
         }
-        // The approved strategies that may trade this account, read fresh each check so a demotion below the
-        // account's stage or a registry that stops verifying takes effect at once, and each stock's first one whose entry rule
-        // holds at its last finished daily bar and has not been used or cooled down. The signed rule then
-        // decides the chart in place of the plan's named condition, for code and for Jev, and tags the order,
-        // so the fill is the evidence the ladder's parity replay reads.
-        // eToro's values may reach a model from a Real engine only with its written permission, and a signed
-        // buy needs the model's screen, so without it no strategy read from the registry is used; why the
-        // registry could not be trusted is still logged.
-        const read = options.approvedStrategies?.() ?? { strategies: [], problem: null };
-        const withheld = real !== null && real !== undefined && real.etoroModelPermission !== true;
+        // Read the ladder at the check and again at the write. A demotion or bad signature must
+        // not leave an earlier signal authorized. Only the legacy path requires model screening.
+        const read = readStrategies?.() ?? { strategies: [], problem: null };
+        const withheld = !signedOnly && real !== null && real.etoroModelPermission !== true;
         if (withheld && !signedWithheldLogged && read.strategies.length > 0) {
           signedWithheldLogged = true;
           loopStore.logEvent(at, 'registry', null, 'No approved strategy trades the Real account: eToro\'s written permission to send its values to a model is not recorded');
@@ -1597,9 +1638,10 @@ export function createTradingService(options: TradingServiceOptions) {
             if (instrumentId === null) continue;
             const bars = marketStore.candles(instrumentId, 'OneDay', at, REGISTRY_DAILY_BARS).map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }));
             for (const { entry } of approved.strategies) {
-              const observations = entrySignalNow(entry, stock.market, bars, signalDay);
-              if (observations === null || heldBack(entry, stock)) continue;
-              registrySignals.set(stock.symbol, { entry, observations });
+              const fixed = signedOnly ? strategySignal(entry, stock.market, bars, signalDay) : null;
+              const observations = signedOnly ? fixed?.entry ?? null : entrySignalNow(entry, stock.market, bars, signalDay);
+              if (observations === null || (signedOnly && !(fixed?.atr && fixed.atr > 0)) || heldBack(entry, stock)) continue;
+              registrySignals.set(stock.symbol, { entry, observations, atr: fixed?.atr ?? undefined });
               break;
             }
           }
@@ -1626,7 +1668,7 @@ export function createTradingService(options: TradingServiceOptions) {
             }
             const plan = stock.market === 'UK' ? plans.uk : plans.us;
             const planned = plan?.stocks[stock.symbol];
-            if (!planned) continue;
+            if (!signedOnly && !planned) continue;
             const snapshot = due.snapshot;
             const instrumentId = snapshot?.instrumentId ?? marketStore.instrumentId(stock.symbol);
             if (instrumentId === null) continue;
@@ -1643,9 +1685,10 @@ export function createTradingService(options: TradingServiceOptions) {
             const found = registrySignals.get(stock.symbol);
             const signalled = found && !heldBack(found.entry, stock) ? found : null;
             const registryStrategyId = signalled ? attributedStrategy(signalled.entry) : null;
-            const question = chartQuestion(planned, signalled);
-            const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS, question);
-            const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
+            if (signedOnly && !signalled) continue;
+            const chartScreen = !signedOnly && planned
+              ? jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS, chartQuestion(planned, signalled)) : null;
+            const news = signedOnly ? [] : jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
 
             const stockInputs: StockInputs = {
               symbol: stock.symbol,
@@ -1657,14 +1700,19 @@ export function createTradingService(options: TradingServiceOptions) {
               eligibility: elig && elig.instrument !== null
                 ? { instrument: elig.instrument, minimumCents: elig.minimumCents, maxUnits: elig.maxUnits, fractionalUnits: elig.fractionalUnits }
                 : null,
-              chartCondition: registryStrategyId !== null || evaluateChartCondition(planned.entryCondition, snapshot),
+              chartCondition: registryStrategyId !== null || (!!planned && evaluateChartCondition(planned.entryCondition, snapshot)),
               entryMatch: chartScreen?.entryMatch ?? null,
               invalidated: chartScreen?.invalidated ?? null,
               chartScreenedAt: chartScreen?.screenedAt ?? null,
               news,
             };
 
-            const decision = evaluateBuyCandidate({
+            const amount = signedOnly ? sizeProposalCents({ equityCents: account.equityCents,
+              perStockPct: riskConfig.perStockPct, conviction: 1, maxOrderCents }) : 0;
+            const decision = signedOnly ? (amount > 0 && stockInputs.quote ? {
+              propose: true as const, strategyId: registryStrategyId, entryCondition: null, conviction: 1,
+              proposal: { side: 'buy' as const, symbol: stock.symbol, instrument, notionalCents: amount, limitRate: stockInputs.quote.ask },
+            } : { propose: false as const }) : evaluateBuyCandidate({
               stock,
               plan,
               snapshot,
@@ -1684,11 +1732,23 @@ export function createTradingService(options: TradingServiceOptions) {
               at,
               'proposal',
               stock.symbol,
-              `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${shortTrial(decision.strategyId ?? decision.entryCondition)}, conv=${decision.conviction.toFixed(2)})`,
+              `Proposed buy US$${(decision.proposal.notionalCents / 100).toFixed(2)} @ ${decision.proposal.limitRate} (${shortTrial(decision.strategyId ?? decision.entryCondition ?? 'none')}, conv=${decision.conviction.toFixed(2)})`,
             );
 
             try {
+              const earlier = signalled && new Set(journal.strategyBuys(attributedStrategy(signalled.entry), stock.symbol).map(buy => buy.id));
+              const stillEligible = !signalled || !earlier ? undefined : () => {
+                const current = readStrategies?.();
+                return current?.problem === null && current.strategies.some(item => canonical(item.entry) === canonical(signalled.entry))
+                  && !heldBack(signalled.entry, stock, earlier);
+              };
+              const liveBuySource: SignedBuy | undefined = signedOnly && signalled?.atr && registryStrategyId && stillEligible ? {
+                kind: 'signed-strategy', strategyId: registryStrategyId, day: londonDate(now), verify: stillEligible,
+                stopDistance: signalled.atr * signalled.entry.chosen.stopAtr,
+                targetDistance: signalled.atr * signalled.entry.chosen.targetAtr,
+              } : undefined;
               const buyInputs = {
+                liveBuySource,
                 account,
                 stock: stockInputs,
                 plan: plan ? { date: plan.date, market: plan.market, ratings: plan.ratings } : null,
@@ -1722,20 +1782,10 @@ export function createTradingService(options: TradingServiceOptions) {
                   continue;
                 }
               }
-              // A strategy's buy is checked once more at the write, on either account: its registry entry
-              // and ladder stage are read again, so one revoked or demoted while Jev, the costs or the
-              // transport were awaited is refused instead of sent.
-              // The buys already journalled: the guard reads them again, as they stand then, and not this one.
-              const earlier = signalled && new Set(journal.strategyBuys(attributedStrategy(signalled.entry), stock.symbol).map(buy => buy.id));
-              const stillEligible = !signalled || !earlier ? undefined : () => {
-                const current = options.approvedStrategies?.();
-                return current?.problem === null && current.strategies.some(item => canonical(item.entry) === canonical(signalled.entry))
-                  && !heldBack(signalled.entry, stock, earlier);
-              };
               // The attribution is saved with the intent, before anything is sent, so a stop between the
               // venue's acceptance and a later write cannot leave a fill the parity replay never credits.
               const placed = await riskEngine.placeBuy(journal, broker, decision.proposal, buyInputs,
-                realGuard ? (order, costCents) => realGuard.beforeSend(order, costCents, selected) : undefined, stillEligible, {
+                realGuard ? (order, costCents) => realGuard.beforeSend(order, costCents, selected) : undefined, signedOnly ? undefined : stillEligible, {
                   refusal: 'The approved strategy, its ladder stage or its cooldown changed before the order write',
                   attribution: {
                     strategyId: decision.strategyId ?? (plan ? `plan:${plan.mode}` : null),
@@ -1839,6 +1889,7 @@ export function createTradingService(options: TradingServiceOptions) {
   // A Real engine not armed for orders may buy nothing, and its eToro-derived charts and plans may not
   // go to a model provider before eToro's clearance, so it sends no planner or Jev call either.
   function aiPauseReason(state?: Pick<DashboardState, 'killSwitch' | 'flatten'>): string | null {
+    if (signedOnly) return 'Only signed strategies can trade this live engine';
     if (saxoCodeOnly && options.feedPolicy?.source !== 'tiingo') return 'Saxo market data is code-only; AI model calls are paused';
     if (real && !real.ordersArmed) return 'Real order writes are not armed';
     const switchState = state?.killSwitch ?? riskEngine.killSwitch();
@@ -1916,6 +1967,7 @@ export function createTradingService(options: TradingServiceOptions) {
         running,
         jevConfigured: jevScreener !== null,
         plannerMode: plannerConfig.mode,
+        ...(signedOnly && { liveBuySource: 'signed-strategy' as const }),
         plannerFallbackToJev: plannerConfig.fallbackToJev,
         lastError,
       },
@@ -1938,13 +1990,13 @@ export function createTradingService(options: TradingServiceOptions) {
         next: !paused && plans ? nextPlan(plans, now, licensed) : null,
         today,
         times: { uk: planningTime(plannerConfig.schedule, 'UK'), us: planningTime(plannerConfig.schedule, 'US') },
-        uk: licensed ? null : plannerStore.latestPlan(today, 'uk'),
-        us: licensed ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
+        uk: signedOnly || licensed ? null : plannerStore.latestPlan(today, 'uk'),
+        us: signedOnly ? null : licensed ? (feedActivePlan?.date === today ? feedActivePlan : null) : plannerStore.latestPlan(today, 'us'),
       },
       jev: {
         newsScreens: page('news', history.news),
         chartScreens,
-        escalationsToday: plannerStore.escalationsOn(today),
+        escalationsToday: signedOnly ? 0 : plannerStore.escalationsOn(today),
         maxEscalationsPerDay: riskConfig.maxEscalationsPerDay,
       },
       orders: {

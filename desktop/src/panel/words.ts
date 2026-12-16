@@ -89,6 +89,8 @@ export const exits: Record<ExitReason, string> = {
   flatten: "Flatten",
   "drawdown-halt": "Loss limit reached",
   "news-early-exit": "Sold early on news",
+  signal: "Strategy exit signal",
+  time: "Strategy holding limit reached",
   "venue-stop-loss": "Stop loss reached",
   "venue-take-profit": "Profit target reached",
   "venue-other": "Closed at the venue",

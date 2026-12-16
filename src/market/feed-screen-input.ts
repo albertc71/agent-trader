@@ -1,6 +1,6 @@
 import type { ChartScreenInput, NewsScreenInput } from '../jev/client.ts';
 import type { SessionPlan } from '../planner/schema.ts';
-import { isFeedPlan } from '../planner/agents.ts';
+import { isFeedPlan } from '../planner/feed-plan-proof.ts';
 import { isRestoredFeedPlan } from './feed-plan-receipts.ts';
 import { isVerifiedPositionThesis } from './feed-screen-store.ts';
 import { londonDate } from '../risk/store.ts';

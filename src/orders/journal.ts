@@ -171,7 +171,7 @@ CREATE TABLE IF NOT EXISTS attributions (
 );
 `;
 
-export type ExitReason = 'flatten' | 'drawdown-halt' | 'news-early-exit' | `venue-${VenueExit}`;
+export type ExitReason = 'flatten' | 'drawdown-halt' | 'news-early-exit' | 'signal' | 'time' | `venue-${VenueExit}`;
 
 // Why an order was placed and what code and settings placed it. Every field may be unknown.
 export interface Attribution {

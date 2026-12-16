@@ -223,7 +223,6 @@ test('Spec config guards: Fable, Max effort, an effort the model does not take, 
   const planner = loadPlannerConfig();
   assert.throws(() => parsePlannerConfig({ ...planner, cliModels: { ...planner.cliModels, manager: 'fable' } }), /Fable models are excluded/);
 
-  // The shipped config/llm.json loads and pairs a Gemini Author with a Claude Validator.
   const shipped = loadLlmConfig();
   assert.equal(shipped.allowFableModels, false);
   assert.notEqual(shipped.roles.strategyAuthor.family, shipped.roles.adversarialValidator.family);

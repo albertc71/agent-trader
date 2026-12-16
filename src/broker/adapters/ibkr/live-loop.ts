@@ -1,9 +1,10 @@
+import type { TradingServiceOptions } from '../../../loop/service.ts';
 // The live IBKR engine: the shared loop over IBKR's adapter, held to the limits of config/risk-ibkr-real.json
 // and the Real guard, with its own data folder, engine lock and computer-wide lock. It sends nothing until
 // started armed. No live connection is wired yet, so it starts only over a stand-in Gateway.
 
 import { fileURLToPath } from 'node:url';
-import { acquireMachineLock } from '../../../loop/runtime.ts';
+import { acquireMachineLock } from '../../../loop/engine-lock.ts';
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../../../planner/config.ts';
 import { loadRealRiskConfig } from '../../../real/config.ts';
 import { judgeCosts } from '../../../real/guard.ts';
@@ -17,8 +18,8 @@ import { systemClock } from '../../budget.ts';
 import type { Clock } from '../../budget.ts';
 import type { IbGateway } from './gateway.ts';
 import { isGatewayStandIn, preserveStandIn } from './gateway-stand-in.ts';
-import { createIbkrLoop } from './paper-loop.ts';
-import type { IbkrLoopBroker, IbkrLoopEngine, IbkrPaperLoopOptions } from './paper-loop.ts';
+import { createIbkrLoop } from './loop.ts';
+import type { IbkrLoopBroker, IbkrLoopEngine, IbkrPaperLoopOptions } from './loop.ts';
 import { notionalCents } from './paper-broker.ts';
 import type { DatedCostQuote } from './paper-broker.ts';
 import { createLiveSession } from './paper-session.ts';
@@ -134,6 +135,7 @@ export interface IbkrLiveLoopOptions extends Pick<IbkrPaperLoopOptions, 'dataDir
   // A UK ISA: cash in pounds, only what has settled, and no margin.
   isa?: boolean;
   riskConfigPath?: string;
+  signedStrategies?: TradingServiceOptions['signedStrategies'];
   // The port that holds the one-live-IBKR-engine lock; only a test names another.
   machineLockPort?: number;
 }
@@ -152,6 +154,7 @@ function deepFreeze<T>(value: T): T {
 export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
   if (!isGatewayStandIn(options.gateway)) throw new NotSentError('No live IBKR connection is wired yet; the live engine runs only over a stand-in Gateway');
   const armed = options.armRealOrders === true;
+  const signedStrategies = options.signedStrategies;
   // Read once: the options may change while the lock is awaited, and approvals stay with the identity started.
   const { account, clientId, dataDir } = options;
   const clock = options.clock ?? systemClock;
@@ -160,8 +163,6 @@ export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
   const { risk, real } = deepFreeze(loadRealRiskConfig(options.riskConfigPath ?? IBKR_LIVE_DEFAULTS.riskConfigPath));
   const quoteMaxAgeMs = risk.quoteMaxAgeSeconds * 1000;
   const schedule = options.schedule ?? loadScheduleConfig(DEFAULT_REAL_SCHEDULE_CONFIG_PATH);
-  // No model is given to this engine: a live buy may come only from a signed strategy or an approved session
-  // plan, and neither is wired to it, so its own loop only plans in code.
   const plannerConfig = { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const };
   const loop: IbkrPaperLoopOptions = {
     dataDir, gateway: armed ? options.gateway : holdWrites(options.gateway), account, clientId,
@@ -192,6 +193,7 @@ export function ibkrLiveEngine(options: IbkrLiveLoopOptions) {
       };
       let atWrite: readonly HeldMark[] | null = null;
       return {
+        signedStrategies,
         broker: dollarsOnly(broker, clock, quoteMaxAgeMs, real.maxOpenCents, judge, marks => { atWrite = marks; }),
         real: { limits: real, store, ordersArmed: armed, venue: Object.freeze({ ...IBKR_GUARD_VENUE, markMaxAgeMs: quoteMaxAgeMs, heldAtWrite: () => atWrite }) },
       };

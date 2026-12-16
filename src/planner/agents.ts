@@ -1,3 +1,4 @@
+import { markFeedPlan } from './feed-plan-proof.ts';
 import { assertNoSaxoDataForModel } from '../broker/model-fence.ts';
 import { randomUUID } from 'node:crypto';
 import { londonDate } from '../risk/store.ts';
@@ -393,10 +394,6 @@ async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, 
   };
 }
 
-const feedPlans = new WeakSet<object>();
-
-export function isFeedPlan(plan: unknown): plan is SessionPlan { return !!plan && typeof plan === 'object' && feedPlans.has(plan); }
-
 function freezePlan(value: unknown): void {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return;
   for (const child of Object.values(value)) freezePlan(child);
@@ -464,7 +461,7 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
     if (!options.licensedFeed) return saveAndReturn(plan);
     const feedPlan: SessionPlan = { ...plan, marketProvenance: { source: 'tiingo', generation: options.licensedFeed.generation, planId: randomUUID(), datasets: [...options.licensedFeed.datasets], products: { ...TIINGO_PRODUCTS } } };
     freezePlan(feedPlan);
-    feedPlans.add(feedPlan);
+    markFeedPlan(feedPlan);
     return saveAndReturn(feedPlan);
   } catch (error) {
     if (options.licensedFeed) throw new FeedClearanceError('Licensed planning unavailable; no fallback was used');

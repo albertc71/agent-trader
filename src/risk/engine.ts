@@ -98,10 +98,22 @@ export interface PendingOpen {
   orderId: number | null;
 }
 
+export interface SignedBuy {
+  kind: 'signed-strategy';
+  strategyId: string;
+  day: string;
+  verify: () => boolean;
+  stopDistance: number;
+  targetDistance: number;
+}
+
+export type LiveBuySource = SignedBuy;
+
 export interface CheckInputs {
   account: AccountInputs;
   stock: StockInputs;
   plan: Plan | null;
+  liveBuySource?: LiveBuySource;
   pending: PendingOpen[];
   // Recent closes for the churn brakes. placeBuy reads them from its journal; a check without a
   // journal, such as a preview, passes them or is judged on none.
@@ -218,7 +230,7 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     if (inputs.stock.currentlyTradable !== true) return { block: 'The venue says the stock is not currently tradable' };
     return null;
   },
-  // 3 fresh quote for the stock ordered and a plan from the current session
+  // 3 fresh quote and decision for the current session
   ({ inputs, now, config, proposal }) => {
     const quote = inputs.stock.quote;
     const quoteAt = quote && typeof quote.at === 'string' ? Date.parse(quote.at) : NaN;
@@ -232,23 +244,26 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     if (!Number.isFinite(readAt)) return { block: 'The portfolio reading has no time' };
     const readAge = now.getTime() - readAt;
     if (readAge >= config.quoteMaxAgeSeconds * 1000) return { block: `Portfolio was read ${Math.floor(readAge / 1000)} s ago` };
+    if (inputs.liveBuySource?.kind === 'signed-strategy') return inputs.liveBuySource.day === londonDate(now) ? null : { block: 'Signed strategy signal has expired' };
     const plan = inputs.plan;
     if (!plan) return { block: 'No plan' };
     if (plan.date !== londonDate(now) || plan.market !== marketOf(proposal.symbol)) return { block: `Plan is for ${plan.date} ${plan.market}, not the current ${londonDate(now)} ${marketOf(proposal.symbol)} session` };
     return null;
   },
-  // 4 plan rates the stock Buy or Overweight; buys only, so nothing opens a short
+  // 4 buys only; a plan-based buy also needs a positive rating
   ({ inputs, config, proposal }) => {
     if (proposal.side !== 'buy') return { block: 'Only buys are allowed; a sell would open a short' };
+    if (inputs.liveBuySource?.kind === 'signed-strategy') return null;
     const ratings = inputs.plan?.ratings;
     const rating = ratings && typeof ratings === 'object' && Object.hasOwn(ratings, proposal.symbol) ? ratings[proposal.symbol] : undefined;
     if (!rating || !config.buyRatings.includes(rating)) return { block: `Plan rates ${proposal.symbol} ${rating ?? 'nothing'}` };
     return null;
   },
-  // 5 the code's chart condition and Jev's entry_match agree, and no recent news item contradicts
-  // the stock or promotes it. News alone never buys: both chart signals are required.
+  // 5 code must signal; a signed decision verifies its source, while a practice plan also needs
+  // Jev's chart agreement and no blocking news.
   ({ inputs, config, now }) => {
     if (inputs.stock.chartCondition !== true) return { block: 'Chart condition is false' };
+    if (inputs.liveBuySource?.kind === 'signed-strategy') return inputs.liveBuySource.verify() === true ? null : { block: 'Signed strategy is not verified for this buy' };
     const match = inputs.stock.entryMatch;
     if (match !== null && match !== undefined && !score(match)) return { block: `Jev entry_match ${match} is not a score from 0 to 1` };
     if (typeof match !== 'number' || !(match >= config.entryMatchMin)) return { block: `Jev entry_match ${match ?? 'missing'} is under ${config.entryMatchMin}` };
@@ -363,6 +378,8 @@ export interface EngineOptions {
   inHours?: (symbol: string, at: Date) => boolean;
   // A Real engine's dollar caps; a Demo engine has none.
   real?: RealCaps | null;
+  // Each enabled source must satisfy its own admission and attribution checks.
+  allowedLiveBuySources?: readonly LiveBuySource['kind'][];
   // Whether a stock's regular session is open now, read again immediately before each order is
   // written, so a buy or close held up by the costs check or the request budget never goes out after
   // the close. Without it the market gate's reading at the check stands.
@@ -376,7 +393,7 @@ export interface EngineOptions {
   beforeLossRead?: () => void;
 }
 
-export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, inHours = () => true, real = null, sessionOpen, writeHold, buyHold, beforeLossRead }: EngineOptions) {
+export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, inHours = () => true, real = null, allowedLiveBuySources, sessionOpen, writeHold, buyHold, beforeLossRead }: EngineOptions) {
   const hoursOpen = (symbol: unknown, at: Date) => typeof symbol === 'string' && inHours(symbol, at);
 
   // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
@@ -673,6 +690,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
       ctx.loss = markEquity(inputs.account);
       ctx.ordersToday = store.ordersApprovedOn(day);
       for (gate = 1; gate <= GATE_CHECKS.length; gate++) {
+        if (gate === 3 && (allowedLiveBuySources ? !inputs.liveBuySource || !allowedLiveBuySources.includes(inputs.liveBuySource.kind) : inputs.liveBuySource !== undefined)) return block(gate, 'Buy has no permitted decision source', size);
         const result = GATE_CHECKS[gate - 1](ctx, size);
         if (!result) continue;
         if ('block' in result) return block(gate, result.block, size);
@@ -687,7 +705,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
         }
       }
       gate = 8;
-      const order = shapeOrder(proposal, size, inputs.stock);
+      const order = shapeOrder(proposal, size, inputs.stock, inputs.liveBuySource);
       if ('block' in order) return block(8, order.block, size);
       if (order.costCents > size) return block(8, 'Order would cost more than the size left', size);
       if (real) {
@@ -709,7 +727,7 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
 
   // Turns the approved size into units that cost no more than it in US dollars, inside the venue's unit
   // maximum and minimum position, with the stop and target set from the limit in the quote's unit.
-  function shapeOrder(proposal: Proposal, sizeCents: number, stock: StockInputs): { block: string } | { order: OpenOrder; costCents: number; limit: string } {
+  function shapeOrder(proposal: Proposal, sizeCents: number, stock: StockInputs, signedBuy?: SignedBuy): { block: string } | { order: OpenOrder; costCents: number; limit: string } {
     const eligibility = stock.eligibility;
     if (!eligibility || !wholeCents(eligibility.minimumCents) || typeof eligibility.fractionalUnits !== 'boolean') return { block: 'No readable eligibility for the stock' };
     if (eligibility.instrument !== proposal.instrument) return { block: 'Eligibility is for another stock' };
@@ -734,8 +752,18 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     // units, US$9.999999), so the cost is compared at the nearest cent; the units, and so the cost,
     // stay within the approved size.
     if (cost.nearest < BigInt(eligibility.minimumCents)) return { block: `Size US$${(Number(cost.nearest) / 100).toFixed(2)} is under the venue's minimum US$${(eligibility.minimumCents / 100).toFixed(2)}` };
-    const stop = limitTicks * BigInt(10_000 - bps(config.stopLossPct)) / 10_000n;
-    const target = (limitTicks * BigInt(10_000 + bps(config.takeProfitPct)) + 9_999n) / 10_000n;
+    let stop, target;
+    if (signedBuy) {
+      // Normalize indicator floats to the engine price grid before the venue rounds to its tick.
+      const stopTicks = Math.round(signedBuy.stopDistance * 10 ** PRICE_PLACES);
+      const targetTicks = Math.round(signedBuy.targetDistance * 10 ** PRICE_PLACES);
+      if (!Number.isSafeInteger(stopTicks) || !Number.isSafeInteger(targetTicks) || stopTicks <= 0 || targetTicks <= 0) return { block: 'Signed strategy has no usable stop or target distance' };
+      stop = limitTicks - BigInt(stopTicks);
+      target = limitTicks + BigInt(targetTicks);
+    } else {
+      stop = limitTicks * BigInt(10_000 - bps(config.stopLossPct)) / 10_000n;
+      target = (limitTicks * BigInt(10_000 + bps(config.takeProfitPct)) + 9_999n) / 10_000n;
+    }
     if (stop <= 0n || stop >= limitTicks || target <= limitTicks) return { block: 'Stop or target cannot be set' };
     return { costCents: Number(cost.ceil), limit, order: { symbol: proposal.symbol, instrument: proposal.instrument, units: unscaled(units, UNIT_PLACES),
       limitRate: unscaled(limitTicks, PRICE_PLACES), stopLossRate: unscaled(stop, PRICE_PLACES), takeProfitRate: unscaled(target, PRICE_PLACES) } };
@@ -794,6 +822,9 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     // refusal names why preSendCheck refused when it is not the licensed feed's evidence; attribution is
     // saved with the intent, before anything is sent.
     extra: { refusal?: string; attribution?: Attribution } = {}) {
+    if (inputs.liveBuySource?.kind === 'signed-strategy' && (!inputs.liveBuySource.strategyId || inputs.liveBuySource.strategyId !== extra.attribution?.strategyId)) {
+      return { verdict: refuse(proposal, 3, 'Order attribution does not name the verified strategy'), intent: null };
+    }
     const { verdict, approval, day } = decide(proposal, { ...inputs, pending: [] }, () => pendingFrom(journal, inputs.account), since => journal.tradeHistory(since));
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
@@ -811,6 +842,12 @@ export function createRiskEngine({ config, store, haltFile, now = () => new Date
     const inTime = approvedUntil(check);
     const guard = () => {
       checks(); inTime();
+      if (inputs.liveBuySource) {
+        let verified = false;
+        try { verified = inputs.liveBuySource.verify() === true; } catch { /* unreadable evidence refuses the write */ }
+        if (!verified) throw new NotSentError('The signed strategy or its eligibility changed before the order write');
+        checks(); inTime();
+      }
       if (preSendCheck) {
         let allowed = false;
         try { allowed = preSendCheck() === true; } catch { /* unreadable evidence refuses the write */ }
