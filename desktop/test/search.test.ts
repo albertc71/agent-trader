@@ -64,11 +64,13 @@ function generated(t: TestContext, seed: number, count: number) {
   // closed through closeBeforeRemoval rather than its own later hook: Windows refuses to delete a file still open.
   const closers: (() => unknown)[] = [];
   t.after(async () => {
-    for (const close of closers) await close();
-    await search.close();
-    db.close();
-    for (const store of Object.values(stores)) store.close();
-    rmSync(root, { recursive: true, force: true });
+    // Newest first, and every step runs even when one before it throws, so one failed close does not stop the others.
+    const failures: unknown[] = [];
+    for (const close of [...closers.reverse(), () => search.close(), () => db.close(), ...Object.values(stores).map(store => () => store.close()),
+      () => rmSync(root, { recursive: true, force: true })]) {
+      try { await close(); } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw failures.length === 1 ? failures[0] : new AggregateError(failures, "Cleanup failed");
   });
 
   const rand = random(seed);
@@ -546,10 +548,12 @@ test("HALT sent while an index batch is held is saved, stays on after a restart 
   const data = generated(t, 0x532, 40);
   const { stores, file, root, closeBeforeRemoval } = data;
   const { service } = recordedService(data);
-  const indexers = ([["risk", stores.riskStore], ["loop", stores.loopStore]] as const).map(([name, store]) => {
+  const indexers: ReturnType<typeof historyIndexer>[] = [];
+  closeBeforeRemoval(() => { for (const indexer of indexers.splice(0)) indexer.close(); });
+  for (const [name, store] of [["risk", stores.riskStore], ["loop", stores.loopStore]] as const) {
     store.index.install();
-    return historyIndexer(file(name), store.index.tables);
-  });
+    indexers.push(historyIndexer(file(name), store.index.tables));
+  }
   const run = StatementSync.prototype.run;
   let pressed = true, batches = 0;
   const failures: unknown[] = [];
@@ -562,13 +566,14 @@ test("HALT sent while an index batch is held is saved, stays on after a restart 
     }
     return run.apply(this, args);
   });
-  // Once during a batch of each store HALT writes to.
-  for (const indexer of indexers) {
-    pressed = false;
-    while (indexer.step()) {}
-    indexer.close();
-  }
-  held.mock.restore();
+  try {
+    // Once during a batch of each store HALT writes to.
+    while (indexers.length) {
+      pressed = false;
+      while (indexers[0].step()) {}
+      indexers.shift()!.close();
+    }
+  } finally { held.mock.restore(); }
   assert.equal(batches, 2);
   assert.deepEqual(failures, []);
   const riskStore = openRiskStore(file("risk"));
