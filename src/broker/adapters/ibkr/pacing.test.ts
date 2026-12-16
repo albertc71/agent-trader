@@ -1,7 +1,6 @@
-// The shared IBKR request pacer's waits against a clock that can stay put across a wait. On a Linux
-// computer a real 1 ms setTimeout returned before Date.now moved in about 3 of every 1000 sleeps,
-// which refused a paced request during an engine tick; the pacer now waits again instead, and still
-// refuses a request once the clock stays put across three waits in a row.
+// On a Linux computer a real 1 ms setTimeout returned before Date.now moved in about 3 of every 1000
+// sleeps, which refused a paced request during an engine tick. The pacer waits again after such a wait,
+// and refuses a request once the clock stays put across three waits in a row or steps backward.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +9,6 @@ import { createIbkrPacing, IBKR_MAX_HISTORICAL_PER_2S, IBKR_MAX_REQUESTS_PER_SEC
 
 const T0 = Date.parse('2026-12-16T14:30:00.000Z');
 
-// A clock whose sleeps move it by the amounts the test lists, one per sleep, then by exactly what was asked.
 function scriptedClock(moves: Array<(ms: number) => number> = []) {
   let nowMs = T0;
   const sleeps: Array<{ asked: number; moved: number }> = [];
@@ -31,8 +29,8 @@ const early = (ms: number) => ms - 1;
 const exact = (ms: number) => ms;
 const late = (ms: number) => ms + 5;
 
-// Source: the goal of this fix. The readings are the ones a real timer gave: a 1000 ms wait that ended
-// 1 ms early on Date.now, then a 1 ms wait that ended with Date.now where it was.
+// The readings are the ones a real timer gave: a 1000 ms wait that ended 1 ms early on Date.now, then a
+// 1 ms wait that ended with Date.now where it was.
 test('a wait that returns before the clock moves is waited again, and the request goes out once the oldest start leaves the window', async () => {
   const clock = scriptedClock([early, still, exact]);
   const pacing = createIbkrPacing(clock);
@@ -43,7 +41,6 @@ test('a wait that returns before the clock moves is waited again, and the reques
   assert.equal(starts[10], T0 + 1000);
 });
 
-// Source: the goal's words that the frozen-clock guard is deliberate and the retry count is bounded.
 test('a clock that stays put across three waits in a row refuses the request and sends nothing; two still waits followed by a move do not', async () => {
   const frozen = scriptedClock([still, still, still]);
   const frozenPacing = createIbkrPacing(frozen);
@@ -65,15 +62,28 @@ test('a clock that stays put across three waits in a row refuses the request and
   assert.equal(recovering.sleeps.length, 3);
 });
 
-// Source: the goal of this fix, and docs/ibkr-paper-engine.md for the caps the waits enforce, whose
-// values loop-adapter.test.ts and the example test above own.
-// Bounded check: every sequence of how the first SEQUENCE_LENGTH waits move the clock - not at all,
-// 1 ms short of what was asked, exactly, or 5 ms late - with later waits exact, run on the real pacer
-// over one workload of general and historical requests sent one after another. The first ten take 1 ms
-// each and the rest none, as in a real burst, so most later waits are 1 ms long: nine with exact waits.
-// After every request: one that was refused never ran and ended on exactly the limit of still waits in
-// a row, and one that went out had fewer. After every case: no rolling second holds more starts than
-// the per-second cap, and no rolling 2 seconds more historical starts than the 2-second cap.
+// Retrying after a backward step could alternate for ever between a 1 ms step back and a 1 ms recovery
+// short of the deadline, so neither the request nor any queued behind it would go out.
+test('a clock that steps backward during a wait refuses the request at once, before it is sent, and the request queued behind it goes out', async () => {
+  const clock = scriptedClock([() => -1, exact]);
+  const pacing = createIbkrPacing(clock);
+  for (let i = 0; i < 10; i += 1) await pacing.run(async () => {});
+  clock.advance(999);
+  let firstSent = false, queuedSent = false;
+  const first = pacing.run(async () => { firstSent = true; });
+  const queued = pacing.run(async () => { queuedSent = true; });
+  await assert.rejects(first, error => error instanceof NotSentError && /stepped backward/.test(error.message));
+  await queued;
+  assert.equal(firstSent, false);
+  assert.equal(queuedSent, true);
+  assert.deepEqual(clock.sleeps, [{ asked: 1, moved: -1 }, { asked: 2, moved: 2 }]);
+});
+
+// The caps are the ones docs/ibkr-paper-engine.md documents. Bounded check: every sequence of how the
+// first SEQUENCE_LENGTH waits move the clock - not at all, 1 ms short of what was asked, exactly, or 5 ms
+// late - with later waits exact, run on the real pacer over one workload of general and historical
+// requests sent one after another. The first ten take 1 ms each and the rest none, as in a real burst,
+// so most later waits are 1 ms long.
 const SEQUENCE_LENGTH = 7;
 type Kind = 'general' | 'historical';
 const WORKLOAD: readonly Kind[] = [

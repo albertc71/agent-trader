@@ -17,6 +17,8 @@ export const IBKR_MAX_HISTORICAL_PER_10M = 60;
 // Node's timers run on a monotonic millisecond clock while the pacer reads Date.now, so a real 1 ms wait
 // can return before Date.now moves (about 3 in 1000 on a Linux computer). Such a wait is waited again;
 // a clock that stays put across this many waits in a row is taken as frozen and the request is refused.
+// A clock that steps backward during a wait refuses the request at once: retrying it could alternate
+// between a step back and a partial recovery below the deadline, never reaching the limit or the send.
 export const IBKR_PACING_MAX_STILL_WAITS = 3;
 
 interface PacingWindow {
@@ -63,7 +65,10 @@ export function createIbkrPacing(clock: Clock = systemClock): IbkrPacing {
           return;
         }
         await clock.sleep(wait);
-        if (clock.now() > now) {
+        const after = clock.now();
+        if (after < now) {
+          throw new NotSentError('IBKR request budget wait failed to advance clock: it stepped backward');
+        } else if (after > now) {
           stillWaits = 0;
         } else if (++stillWaits >= IBKR_PACING_MAX_STILL_WAITS) {
           throw new NotSentError(`IBKR request budget wait failed to advance clock across ${IBKR_PACING_MAX_STILL_WAITS} waits`);
