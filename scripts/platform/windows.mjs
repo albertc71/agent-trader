@@ -190,7 +190,7 @@ const ps = text => `'${text.replace(/'/g, "''")}'`;
 // A fixed reason is an assertion's own message; Node adds the compared values on the lines after it.
 const reasonOf = error => {
   const first = error instanceof assert.AssertionError ? error.message.split('\n')[0] : '';
-  return /^[a-z-]+$/.test(first) ? first : null;
+  return /^[a-z][a-z0-9-]*$/.test(first) ? first : null;
 };
 
 async function round(scope, vm, user, summary, signal) {
@@ -238,10 +238,15 @@ async function round(scope, vm, user, summary, signal) {
         await delay(3000);
       }
     }
-    // Automatic sign-in finishes after the agent answers; wait for the user's own desktop shell.
+    // Automatic sign-in finishes after the agent answers; wait for the user's own desktop shell. Only a
+    // refusal from the agent itself is retried: a cancelled round, a closed channel or a reply that never
+    // came ends the wait, since a late reply would be read as the answer to the next command.
     let facts;
     for (const end = Date.now() + 5 * 60_000; ;) {
-      const answer = await qga.powershell(guestScript(user), 120_000).catch(() => ({ out: '' }));
+      const answer = await qga.powershell(guestScript(user), 120_000).catch(error => {
+        if (signal.aborted || !error.agent) throw error;
+        return { out: '' };
+      });
       try { facts = checkGuest(answer.out, user); break; }
       catch (error) {
         if (Date.now() > end || !['guest-not-ready', 'no-interactive-session', 'session-locked'].includes(reasonOf(error))) throw error;
