@@ -60,7 +60,11 @@ function generated(t: TestContext, seed: number, count: number) {
   const instruments = new Map<`etoro:${number}`, string>();
   const history = storedHistory(stores, () => rows.positions, () => new Map(instruments));
   const search = createSearch(history);
+  // node:test runs after hooks in the order they were added, so a store or search a test opens on this folder is
+  // closed through closeBeforeRemoval rather than its own later hook: Windows refuses to delete a file still open.
+  const closers: (() => unknown)[] = [];
   t.after(async () => {
+    for (const close of closers) await close();
     await search.close();
     db.close();
     for (const store of Object.values(stores)) store.close();
@@ -183,7 +187,8 @@ function generated(t: TestContext, seed: number, count: number) {
     add(19);
   }
   add(count);
-  return { search, rows, update, add, db, instruments, intent, change, own, venue, stores, root, file };
+  const closeBeforeRemoval = (close: () => unknown) => { closers.push(close); };
+  return { search, rows, update, add, db, instruments, intent, change, own, venue, stores, root, file, closeBeforeRemoval };
 }
 
 const text: { [K in SearchKind]: (row: HistoryRows[K][number]) => string } = {
@@ -539,7 +544,7 @@ test("A write refused for its own reason keeps the search triggers", t => {
 // Captain's review decision — "Separate indexing from trading; verify HALT before release".
 test("HALT sent while an index batch is held is saved, stays on after a restart and blocks the next buy", async t => {
   const data = generated(t, 0x532, 40);
-  const { stores, file, root } = data;
+  const { stores, file, root, closeBeforeRemoval } = data;
   const { service } = recordedService(data);
   const indexers = ([["risk", stores.riskStore], ["loop", stores.loopStore]] as const).map(([name, store]) => {
     store.index.install();
@@ -567,7 +572,7 @@ test("HALT sent while an index batch is held is saved, stays on after a restart 
   assert.equal(batches, 2);
   assert.deepEqual(failures, []);
   const riskStore = openRiskStore(file("risk"));
-  t.after(() => riskStore.close());
+  closeBeforeRemoval(() => riskStore.close());
   const engine = createRiskEngine({ config: loadRiskConfig(), store: riskStore, haltFile: join(root, "HALT"), now: () => NOW });
   assert.equal(engine.killSwitch().on, true);
   let sends = 0;
@@ -908,7 +913,7 @@ test("R3 Searching and paging change no stored row and make no broker, news or A
     const { service, calls } = recordedService(data);
     const search = createSearch(service.history);
     // A failed assertion must not leave the indexing thread holding the process open.
-    t.after(() => search.close());
+    data.closeBeforeRemoval(() => search.close());
     const snapshot = () => ["orders", "loop", "risk", "planner", "jev", "market"].map(name => {
       const db = new DatabaseSync(data.file(name), { readOnly: true });
       try {
@@ -933,7 +938,7 @@ test("Licensed history hides saved plans, news and chart checks and honours the 
   const data = generated(t, 0x5544, 60);
   const { service, calls } = recordedService(data, true);
   const search = createSearch(service.history);
-  t.after(() => search.close());
+  data.closeBeforeRemoval(() => search.close());
   await search.ready();
   assert.deepEqual((await search.read({ query: "earnings" })).plans, { rows: [], more: false });
   assert.equal((await search.read({ query: "buy" })).orders.rows.length, 5);

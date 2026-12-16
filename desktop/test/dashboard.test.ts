@@ -19,13 +19,17 @@ async function recordedRuntime(t: TestContext) {
     plannerConfigPath: path.join(run.config, "planner.json"), riskConfigPath: path.join(run.config, "risk.json"),
     scheduleConfigPath: path.join(run.config, "schedule.json"), llmConfigPath: path.join(run.config, "llm.json"),
   });
+  // node:test runs after hooks in the order they were added, so a store a test opens in this folder is closed
+  // through closeBeforeRemoval rather than its own later hook: Windows refuses to delete a file still open.
+  const closers: (() => void)[] = [];
   t.after(async () => {
+    for (const close of closers) close();
     await runtime.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
   await runtime.service.tick();
   await runtime.service.flush();
-  return { ...runtime, data: run.data };
+  return { ...runtime, data: run.data, closeBeforeRemoval: (close: () => void) => { closers.push(close); } };
 }
 
 test("Activity rewords the recorded engine's messages and leaves other text alone", async (t) => {
@@ -95,7 +99,7 @@ test("the recorded account names orders and fills, including a close without an 
 });
 
 test("orders keep their symbols after restart beyond the last 40 orders and fills", async (t) => {
-  const { service, broker, data, close } = await recordedRuntime(t);
+  const { service, broker, data, close, closeBeforeRemoval } = await recordedRuntime(t);
   await service.reconcile();
   const buy = service.getState().orders.fills.find(fill => fill.kind === "open")!;
   assert.equal(buy.symbol, "AAPL");
@@ -103,7 +107,7 @@ test("orders keep their symbols after restart beyond the last 40 orders and fill
   const file = path.join(data, "orders.sqlite");
   let now = Math.max(Date.now(), Date.parse(buy.executedAt));
   let journal = openJournal(file, () => new Date(now));
-  t.after(() => journal.close());
+  closeBeforeRemoval(() => journal.close());
   const sale = await broker.lookupClose(13904638);
   assert.ok(sale.state === "filled" && sale.fill);
   const fill = sale.fill;
@@ -137,10 +141,10 @@ test("orders keep their symbols after restart beyond the last 40 orders and fill
 });
 
 test("the Orders screen skips placeholder symbols in older fills and orders after restart", async (t) => {
-  const { broker, data } = await recordedRuntime(t);
+  const { broker, data, closeBeforeRemoval } = await recordedRuntime(t);
   const file = path.join(data, "mixed-symbols.sqlite");
   let journal = openJournal(file);
-  t.after(() => journal.close());
+  closeBeforeRemoval(() => journal.close());
   const instrument = broker.key(1002);
   const positionId = 3384520392;
   const order = await journal.submitOpen(broker, {
