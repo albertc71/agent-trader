@@ -438,7 +438,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         // releasing the close. Only IBKR's position in the stock can show that, so it is read before the last check of
         // fills, which keeps nothing awaited between that check and the sizing.
         const partSold = earlier.some(item => (statusOf(ledger, statuses, item)?.filled ?? 0) > 0);
-        const held = partSold ? (await r.g.positions()).filter(row => row.account === session.account && row.conId === conId).reduce((sum, row) => sum + row.pos, 0) : null;
+        const position = partSold ? (await r.g.positions()).filter(row => row.account === session.account && row.conId === conId) : null;
         await verifyFills(statuses);
         const after = await lotsNow(r, statuses);
         const lot = after.lots.find(item => item.lotId === opened.lotId);
@@ -446,7 +446,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         if (lot && lot.remaining < 1) { cancelled.length = 0; r.ledger.clearUnprotected(opened.lotId); }
         if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
         await assertHeld(r, after.lots, conId);
-        if (held !== null) {
+        if (position !== null) {
+          // IBKR keeps one net position per account and stock, so a second row is a repeated or updated report of it:
+          // added up, the rows could count shares sold meanwhile, and which one is current is not known.
+          if (position.length > 1) throw new NotSentError('IBKR lists more than one position row for this stock in the account, so the shares it holds are not known');
+          const held = position.length === 1 ? position[0].pos : 0;
           // Every lot this engine holds in the stock counts, since the account's one position holds them all.
           const ours = after.lots.filter(item => item.contractId === conId).reduce((sum, item) => sum + Math.max(item.remaining, 0), 0);
           if (!Number.isFinite(held) || held < ours) throw new NotSentError(`IBKR shows ${held} shares of this stock in the account, fewer than the ${ours} this engine's lots hold, so the unsold rest may have been sold by hand`);
@@ -516,9 +520,13 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         // The shared journal never looks at a terminal-partial close again, so its one chance to record what the
         // sale filled is this answer; a fill that cannot be valued yet (a fee still to come) stays unknown and is asked again.
         // The journal keeps the close unresolved until a person resolves it, which holds the position against any
-        // other close meanwhile; the lot is freed now because no later lookup of this sale will free it.
+        // other close meanwhile. A lot the sale left shares in is freed now, because no later lookup of this sale will
+        // free it; a lot it sold out stays reserved, since a later close would have nothing to sell.
         const fill = contract ? fillOf(own, contract) : undefined;
-        return fill ? ended({ state: 'terminal-partial', fill }) : { state: 'unknown' };
+        if (!fill) return { state: 'unknown' };
+        const lot = now.lots.find(item => item.lotId === intent.lotId);
+        if (!lot) return { state: 'unknown' };
+        return lot.remaining > 0 ? ended({ state: 'terminal-partial', fill }) : { state: 'terminal-partial', fill };
       }
       case 'Filled': {
         const opening = ledger.intents().find(item => item.lotId === intent.lotId && item.role === 'open');

@@ -7,12 +7,12 @@
 //
 // Rules, each checked in every case:
 // 1. The lookup of a lot's sale frees the lot's reservation exactly when IBKR shows that sale ended, cancelled or
-//    rejected, with nothing filled and no execution of it reported, or cancelled after it filled part or all of the
-//    lot with every execution of it reported with its fee; a sale that works, filled the lot, ended with a fill that
-//    cannot be valued yet or cannot be read, and a lookup whose connection dropped, even after its last read, leave the
-//    lot reserved, and no second sale goes out.
+//    rejected, with nothing filled and no execution of it reported, or cancelled after it filled part of the lot, with
+//    shares left in it and every execution of it reported with its fee; a sale that works, sold every share of the lot
+//    (filled, or cancelled after filling them all), ended with a fill that cannot be valued yet or cannot be read, and a
+//    lookup whose connection dropped, even after its last read, leave the lot reserved, and no second sale goes out.
 // 2. Once freed, the next close sends one sale of the shares the lot has left, every share when the ended sale sold
-//    none, and no sale when it sold them all.
+//    none.
 // 3. A later lookup of the ended sale never frees the reservation that next close holds: a further close is refused.
 //
 // Bound: one held lot of 4 shares whose first close cancelled its stop and target and sent a sale, with that sale as
@@ -59,10 +59,11 @@ const DROPS: Drop[] = ['no', 'as the last read answers', 'after the last read'];
 // ended a sale with nothing sold. Only a cancel ends a sale that sold part of the lot: a rejected one sells nothing.
 const ENDED_UNSOLD: IbOrderStatusName[] = ['Cancelled', 'ApiCancelled', 'Inactive'];
 const CANCELLED: IbOrderStatusName[] = ['Cancelled', 'ApiCancelled'];
-// A sale that sold shares is freed only once its fill can be valued, which needs the contract read.
+// A sale that sold shares is freed only while the lot has shares left and once its fill can be valued, which needs
+// the contract read.
 const frees = (c: Case) => c.listed !== 'not listed' && !c.conflict && c.drop === 'no' && (
   (ENDED_UNSOLD.includes(c.status) && c.filled === 0 && c.executions === 'none')
-  || (CANCELLED.includes(c.status) && c.filled > 0 && c.executions === 'with fee' && c.contract));
+  || (CANCELLED.includes(c.status) && c.filled > 0 && c.filled < OPEN.units && c.executions === 'with fee' && c.contract));
 
 function* cases(): Generator<Case> {
   for (const drop of DROPS) {
@@ -165,12 +166,6 @@ test('a lookup frees a lot\'s sale reservation only for a sale IBKR ended unfill
       assert.equal(result.afterLookup, undefined, `${name}: the lookup left the lot reserved`);
       // Rule 2.
       const left = 4 - c.filled;
-      if (left === 0) {
-        assert.equal(result.second, null, `${name}: a close of a lot with nothing left went through`);
-        assert.deepEqual(result.afterSecond, [{ orderId: result.firstSale, units: 4 }], `${name}: a sale of a lot with nothing left went out`);
-        assert.equal(result.finalReservation, undefined, `${name}: the refused close left the lot reserved`);
-        continue;
-      }
       assert.ok(result.second, `${name}: the next close was refused`);
       assert.deepEqual(result.afterSecond.slice(1), [{ orderId: result.second.orderId, units: left }], `${name}: the next close did not send one sale of the lot's ${left} shares left`);
       // Rule 3.
@@ -185,7 +180,7 @@ test('a lookup frees a lot\'s sale reservation only for a sale IBKR ended unfill
     }
   }
   assert.equal(count, DROPS.length * (1 + 2 * STATUSES.length * 3 * 3 * 2 * 2));
-  // Listed two ways: each ending with nothing sold, whether or not the contract reads, and a cancel after selling 1 or
-  // all 4 shares with the contract read.
-  assert.equal(freed, 2 * (ENDED_UNSOLD.length * 2 + CANCELLED.length * 2));
+  // Listed two ways: each ending with nothing sold, whether or not the contract reads, and a cancel after selling 1 of
+  // the 4 shares with the contract read.
+  assert.equal(freed, 2 * (ENDED_UNSOLD.length * 2 + CANCELLED.length));
 });
