@@ -1,7 +1,7 @@
 import { CHART_SCREEN_MAX_AGE_MS } from '../risk/engine.ts';
 import type { NewsItem } from '../risk/engine.ts';
 import { londonDate } from '../risk/store.ts';
-import { isFeedPlan } from '../planner/agents.ts';
+import { isFeedPlan } from '../planner/feed-plan-proof.ts';
 import { isRestoredFeedPlan } from './feed-plan-receipts.ts';
 import type { SessionPlan } from '../planner/schema.ts';
 import { TIINGO_PRODUCTS } from './clearance.ts';

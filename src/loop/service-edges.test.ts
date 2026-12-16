@@ -140,6 +140,7 @@ async function withService(
     tickIntervalMs: 60_000,
     reconcileIntervalMs: 60_000,
     readGbpUsdRate: async () => setup.gbpUsd(),
+    runPlanner: runSessionPlan,
     ...setup.extra,
   });
   try {

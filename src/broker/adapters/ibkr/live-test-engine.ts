@@ -1,20 +1,22 @@
 // The live IBKR engine over a stand-in Gateway, for its checks: a scripted account and market, the answers
-// Gateway gives for a filled bracket, and a plan and chart screen that permit one buy.
+// Gateway gives for a filled bracket, and a signed trial that can trigger a buy.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chartQuestion } from '../../../loop/service.ts';
 import { createPoller } from '../../../market/poller.ts';
 import { londonDate } from '../../../risk/store.ts';
+import { tradingHours } from '../../../market/calendar.ts';
+import { climb, entryOf, KEYS, writeRegistry } from '../../../lab/test-registry.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
 import type { IbContract, IbExecution, IbGateway, IbOrderStatus, IbQuote } from './gateway.ts';
 import { ibkrLiveEngine } from './live-loop.ts';
 import type { IbkrLiveLoopOptions } from './live-loop.ts';
-import { createIbkrLoop } from './paper-loop.ts';
+import { createIbkrLoop } from './loop.ts';
 import { ibkrKey } from './venue.ts';
-import { acquireMachineLock } from '../../../loop/runtime.ts';
+import { acquireMachineLock } from '../../../loop/engine-lock.ts';
 
 export const ACCOUNT = 'U1234567';
 export const CLIENT = 4;
@@ -74,6 +76,10 @@ export async function setup(t: { after(fn: () => unknown): void }, options: Setu
     const price = index === count - 1 ? close : close - 0.5;
     return { time: stepMs === 86_400_000 ? new Date(at + stepMs).toISOString().slice(0, 10).replaceAll('-', '') : String(at / 1000), open: price - 0.02, high: price + 0.02, low: price - 0.05, close: price, volume: 100_000 };
   });
+  const registry = join(root, 'approved.json');
+  const ladder = join(root, 'ladder.json');
+  const entry = entryOf('ford-breakout@1', 'a', { atrPeriod: 3, lookback: 5, trendPeriod: 0, stopAtr: 1, targetAtr: 2, maxHoldBars: 20, cooldownLosses: 0, cooldownBars: 0 });
+  const signalled = new Set<string>();
   const positions: Awaited<ReturnType<IbGateway['positions']>> = [];
   const summary = money(currency, options.cash ?? '1000', options.settled);
   // A scripted quote that names no source time was read at the stand-in's present time. A check replaces
@@ -87,7 +93,18 @@ export async function setup(t: { after(fn: () => unknown): void }, options: Setu
   }
   const standIn = createGatewayStandIn({
     positions,
-    bars: Object.fromEntries(SHARES.flatMap(item => [[`${item.conId}:1 day`, bars(30, 86_400_000, 12)], [`${item.conId}:5 mins`, bars(24, 300_000, 12)]])),
+    historical: request => {
+      if (request.barSizeSetting !== '1 day') return bars(24, 300_000, 12);
+      const finished = [];
+      const today = londonDate(new Date(clock.nowMs));
+      for (let day = Date.parse(today) - 86_400_000; finished.length < 30; day -= 86_400_000) {
+        const date = new Date(day).toISOString().slice(0, 10);
+        if (!tradingHours('US', date)) continue;
+        const close = finished.length === 0 && signalled.has(request.contract.symbol) ? 12 : 11.5;
+        finished.unshift({ time: date.replaceAll('-', ''), open: close - 0.02, high: close + 0.02, low: close - 0.05, close, volume: 100_000 });
+      }
+      return finished;
+    },
     contracts: [...SHARES, VOD, GBPUSD],
     quotes,
     summary,
@@ -96,7 +113,7 @@ export async function setup(t: { after(fn: () => unknown): void }, options: Setu
   });
   const dataDir = join(root, 'data-ibkr-real');
   const loopOptions: IbkrLiveLoopOptions = { dataDir, gateway: standIn.gateway, account: ACCOUNT, clientId: CLIENT, isa: options.isa, armRealOrders: options.armed ?? true,
-    clock, stocks: SHARES.map(item => ({ symbol: item.symbol, market: 'US' as const })), schedule: { mode: 'every-check' }, machineLockPort: 0 };
+    clock, signedStrategies: { registry, ladder, publicKeyPem: () => KEYS.pub }, stocks: SHARES.map(item => ({ symbol: item.symbol, market: 'US' as const })), schedule: { mode: 'every-check' }, machineLockPort: 0 };
   const open: { close(): Promise<void> }[] = [];
   t.after(async () => { for (const engine of open.splice(0)) await engine.close(); });
   const start = async (extra: Partial<IbkrLiveLoopOptions> = {}) => {
@@ -107,7 +124,7 @@ export async function setup(t: { after(fn: () => unknown): void }, options: Setu
     open.push(handle);
     return handle;
   };
-  return { standIn, positions, quotes, summary, clock, dataDir, start, loopOptions };
+  return { standIn, positions, quotes, summary, clock, dataDir, start, loopOptions, registry, ladder, entry, signalled };
 }
 
 export type Stand = Awaited<ReturnType<typeof setup>>;
@@ -155,15 +172,22 @@ export async function ownLot(stand: Stand, engine: Awaited<ReturnType<Stand['sta
   return { positionId: intent.orderId!, ...filled };
 }
 
-// A buy of one stock decided on this check. No signed strategy or approved plan is wired to the live engine
-// yet, so a plan and a chart screen written to the engine's own stores stand in for one; market data is read
-// through the engine's broker.
 export async function permitBuy(stand: Stand, engine: Awaited<ReturnType<Stand['start']>>, symbol = 'F') {
-  const at = new Date(stand.clock.nowMs);
-  const day = londonDate(at);
+  writeRegistry(stand.registry, [stand.entry]);
+  if (!existsSync(stand.ladder)) climb(stand, [stand.entry], stand.entry.strategyId, 'pilot');
+  stand.signalled.add(symbol);
+  await readMarket(stand, engine);
+}
+
+export async function readMarket(stand: Stand, engine: Awaited<ReturnType<Stand['start']>>) {
   const poller = createPoller({ broker: engine.broker, store: engine.marketStore, stocks: stand.loopOptions.stocks!, finnhub: null, edgar: null, clock: stand.clock });
   await poller.refreshSessions();
   await poller.runDue();
+}
+
+export function seedModelBuy(stand: Stand, engine: Awaited<ReturnType<Stand['start']>>, symbol = 'F') {
+  const at = new Date(stand.clock.nowMs);
+  const day = londonDate(at);
   const planned = { symbol, rating: 'Buy' as const, conviction: 1, thesis: 'Breakout', entryCondition: 'breakout_above_prior_high' as const, invalidation: 'Below 11', positionSharePct: 25 };
   engine.plannerStore.savePlan({ version: 'tradingagents-v0.7.1', date: day, market: 'us', trigger: 'scheduled', generatedAt: at.toISOString(), mode: 'jev-only', marketView: 'stand-in', noTradeReasons: [],
     stocks: { [symbol]: planned },

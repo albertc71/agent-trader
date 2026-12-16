@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { SessionPlan } from '../planner/schema.ts';
-import { isFeedPlan } from '../planner/agents.ts';
+import { isFeedPlan } from '../planner/feed-plan-proof.ts';
 import type { openFeedCopyRegistry } from './feed-copy-registry.ts';
 
 const restored = new WeakSet<object>();

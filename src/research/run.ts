@@ -46,11 +46,14 @@ export function checkFamilies(routes: Record<string, Route>): void {
   }
 }
 
-// The research run has no subscription CLI (Claude Code, Codex, Grok or Antigravity) in reach, so a
-// role routed to one would fail only when called, after the week is claimed and earlier roles are paid.
+// Subscription programs have fixed roles so the drafting and independent review calls stay separate.
 export function checkProviders(routes: Record<string, Route>): void {
   for (const role of [ALPHA_ROLE, AUTHOR_ROLE, VALIDATOR_ROLE]) {
-    if (isSubscriptionCli(routes[role].provider)) throw new ResearchRouteError(`${role} is routed to ${routes[role].provider}, a subscription CLI research runs cannot call; route it to an API provider`);
+    const { provider } = routes[role];
+    const allowedCli = role === VALIDATOR_ROLE ? 'claude-cli' : 'codex-cli';
+    if (isSubscriptionCli(provider) && provider !== allowedCli) {
+      throw new ResearchRouteError(`${role} cannot use the ${provider} subscription route in weekly research`);
+    }
   }
 }
 

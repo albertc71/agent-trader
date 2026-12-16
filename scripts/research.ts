@@ -33,8 +33,10 @@ import { runBudget } from '../src/research/budget.ts';
 import { buildEvidence } from '../src/research/evidence.ts';
 import { assertIsolated } from '../src/research/isolation.ts';
 import { RESEARCH_ROLES } from '../src/research/roles.ts';
-import { isoWeek, runResearch } from '../src/research/run.ts';
+import { checkFamilies, checkProviders, isoWeek, runResearch } from '../src/research/run.ts';
 import type { RunRecord } from '../src/research/run.ts';
+import { codexState, installedCodex } from '../src/planner/codex-cli.ts';
+import { claudeState, installedClaude } from '../src/planner/claude-cli.ts';
 import { buildUniverse, parseUniverse, tickerMap } from '../src/research/universe.ts';
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
@@ -131,8 +133,21 @@ switch (command) {
       const budget = runBudget(day, Math.round(budgetUsd * 1_000_000));
       const llm = loadLlmConfig();
       const routes = requireRoutes(llm, RESEARCH_ROLES);
+      checkProviders(routes);
+      checkFamilies(routes);
+      const needsCodex = Object.values(routes).some(route => route.provider === 'codex-cli');
+      const codex = needsCodex ? installedCodex() : null;
+      const claude = Object.values(routes).some(route => route.provider === 'claude-cli') ? installedClaude() : null;
+      if (needsCodex) {
+        const state = await codexState(codex);
+        if (state.state !== 'ready') throw new Error(state.note);
+      }
+      if (claude) {
+        const state = await claudeState(claude);
+        if (state.state !== 'ready') throw new Error(state.note);
+      }
       const { call } = createLlmCaller({ routes, allowFableModels: llm.allowFableModels, spendCap: budget, readKey: credentialKeyReader(Entry),
-        purposePrefix: 'research', timeoutMs: 300_000, maxOutputBytes: 64 * 1024, claudeProgram: null });
+        purposePrefix: 'research', timeoutMs: 300_000, maxOutputBytes: 64 * 1024, claudeProgram: claude, cliPrograms: codex ? { 'codex-cli': codex } : {} });
       const record = await runResearch({
         call, routes, budget, evidence, universe: universe.stocks.map(s => s.symbol), dataset, venue: universe.venue, costs,
         options: { ...DEFAULT_OPTIONS, assumedCosts: parseAssumptions(values.assume as string[]), seed: values.seed ?? `research-${isoWeek(new Date())}` },

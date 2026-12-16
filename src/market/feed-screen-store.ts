@@ -2,9 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { openFeedPlanReceipts, isRestoredFeedPlan } from './feed-plan-receipts.ts';
-import { isFeedPlan } from '../planner/agents.ts';
+import { isFeedPlan } from '../planner/feed-plan-proof.ts';
 import type { SessionPlan } from '../planner/schema.ts';
-import { isLicensedChartResult, isLicensedNewsResult } from '../jev/client.ts';
+import { isLicensedChartResult, isLicensedNewsResult } from '../jev/feed-proof.ts';
 import type { ChartScreenInput, ChartScreenResult, NewsScreenResult } from '../jev/client.ts';
 import type { openFeedCopyRegistry } from './feed-copy-registry.ts';
 

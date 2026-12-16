@@ -207,7 +207,7 @@ function render(state) {
   pill.textContent = s.running ? 'running' : 'stopped';
   pill.className = 'pill ' + (s.running ? 'ok' : 'warn');
   document.getElementById('status-line').textContent =
-    'Planner: ' + s.plannerMode + ' | Jev: ' + (s.jevConfigured ? 'configured' : 'unconfigured') +
+    (s.liveBuySource === 'signed-strategy' ? 'Buy source: signed strategies' : 'Planner: ' + s.plannerMode + ' | Jev: ' + (s.jevConfigured ? 'configured' : 'unconfigured')) +
     ' | Last tick: ' + shortTime(s.lastTickAt) + ' | Last reconcile: ' + shortTime(s.lastReconcileAt) +
     (s.lastError ? ' | Error: ' + s.lastError : '');
 
@@ -238,7 +238,7 @@ function render(state) {
       : state.real.approvalsLeft > 0 ? '; each close waits for your approval below and for its market\\'s regular session' : '; each close waits for its market\\'s regular session')
     : 'resting orders cancelled, positions closed'));
   if (!fl.readable) haltLines.push('Flatten state cannot be read: buys blocked');
-  if (state.aiPausedFor) haltLines.push('Planner and Jev paused: ' + state.aiPausedFor);
+  if (state.aiPausedFor && s.liveBuySource !== 'signed-strategy') haltLines.push('Planner and Jev paused: ' + state.aiPausedFor);
   document.getElementById('halt-line').textContent = haltLines.join(' | ');
 
   const a = state.account;
@@ -322,7 +322,7 @@ function render(state) {
     '<h3>Risk Config</h3><table><tbody>' +
     '<tr><td>Per-stock / Gross / Max positions</td><td class="mono">' + lim.perStockPct + '% / ' + lim.grossPct + '% / ' + lim.maxPositions + '</td></tr>' +
     '<tr><td>Day pause / Halve / Halt</td><td class="mono">' + (state.real ? usd(state.real.limits.dayLossPauseCents) : lim.dayLossPausePct + '%') + ' / ' + lim.drawdownHalvePct + '% / ' + lim.drawdownHaltPct + '%</td></tr>' +
-    '<tr><td>Stop / Target / Leverage</td><td class="mono">' + lim.stopLossPct + '% / ' + lim.takeProfitPct + '% / ' + lim.leverage + 'x</td></tr>' +
+    '<tr><td>Stop / Target / Leverage</td><td class="mono">' + (s.liveBuySource === 'signed-strategy' ? 'Signed ATR rules' : lim.stopLossPct + '% / ' + lim.takeProfitPct + '%') + ' / ' + lim.leverage + 'x</td></tr>' +
     '<tr><td>Max orders / day &amp; AI cap</td><td class="mono">' + lim.maxOrdersPerDay + ' / US$' + lim.aiDailySpendCapUsd + '</td></tr>' +
     '</tbody></table>' +
     '<h3>Decision Schedule</h3><p id="schedule-reading">' + esc(state.schedule.reading) + '</p>' +

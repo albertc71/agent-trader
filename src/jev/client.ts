@@ -1,3 +1,4 @@
+import { markLicensedChart, markLicensedNews, markLicensedScreener } from './feed-proof.ts';
 import { assertNoSaxoDataForModel } from '../broker/model-fence.ts';
 import { choice, noul, TypeSafeClient } from '@typesafe-ai/sdk';
 import type { Fetch, SystemOneRequest, SystemOneResult } from '@typesafe-ai/sdk';
@@ -142,24 +143,6 @@ export function createJevClient(options: { apiKey: string; baseURL?: string; fet
   return restricted;
 }
 
-const licensedScreeners = new WeakSet<object>();
-const licensedNewsResults = new WeakMap<object, NewsScreenInput>();
-const licensedChartResults = new WeakMap<object, ChartScreenInput>();
-export function isLicensedNewsResult(value: unknown, generation: string, planId: string, symbol: string, id: string, observedAt: string): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  const input = licensedNewsResults.get(value);
-  const origin = input && feedNewsOrigin(input);
-  return !!origin && origin.generation === generation && origin.planId === planId && origin.symbol === symbol && origin.id === id && origin.observedAt === observedAt;
-}
-export function isLicensedChartResult(value: unknown, generation: string, planId: string, symbol: string, barEnd: string, input: ChartScreenInput): boolean {
-  if (typeof value !== 'object' || value === null || licensedChartResults.get(value) !== input) return false;
-  const origin = feedChartOrigin(input);
-  return !!origin && origin.generation === generation && origin.planId === planId && origin.symbol === symbol && origin.barEnd === barEnd;
-}
-export function isLicensedJevScreener(value: unknown): value is JevScreener {
-  return typeof value === 'object' && value !== null && licensedScreeners.has(value);
-}
-
 export function createJevScreener({ client, model = JEV_MODEL }: { client: SystemOneCaller; model?: string }) {
   const licensed = licensedClients.has(client);
   // With a budget, the call is sent only after the ledger grants its worst case, and is then settled
@@ -258,7 +241,7 @@ export function createJevScreener({ client, model = JEV_MODEL }: { client: Syste
       outputTokens: response.usage.output_tokens,
       costMicros: costMicrosFromInputTokens(inputTokens),
     };
-    if (licensed && generation) { Object.freeze(result); licensedNewsResults.set(result, input); }
+    if (licensed && generation) { Object.freeze(result); markLicensedNews(result, input); }
     return result;
   }
 
@@ -295,12 +278,12 @@ export function createJevScreener({ client, model = JEV_MODEL }: { client: Syste
       outputTokens: response.usage.output_tokens,
       costMicros: costMicrosFromInputTokens(inputTokens),
     };
-    if (licensed && generation) { Object.freeze(result); licensedChartResults.set(result, input); }
+    if (licensed && generation) { Object.freeze(result); markLicensedChart(result, input); }
     return result;
   }
 
   const screener = { screenNewsItem, screenChart };
-  if (licensed) { Object.freeze(screener); licensedScreeners.add(screener); }
+  if (licensed) { Object.freeze(screener); markLicensedScreener(screener); }
   return screener;
 }
 
