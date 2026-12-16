@@ -436,8 +436,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         }
         // An earlier sale that sold part of the lot left its rest to a person, who may have sold that rest by hand before
         // releasing the close. Only IBKR's position in the stock can show that, so it is read before the last check of
-        // fills, which keeps nothing awaited between that check and the sizing.
-        const partSold = earlier.some(item => (statusOf(ledger, statuses, item)?.filled ?? 0) > 0);
+        // fills, which keeps nothing awaited between that check and the sizing. The live engine reads the holding for
+        // every close (assertHeld), so this read is the paper engine's.
+        const partSold = !real && earlier.some(item => (statusOf(ledger, statuses, item)?.filled ?? 0) > 0);
         const position = partSold ? (await r.g.positions()).filter(row => row.account === session.account && row.conId === conId) : null;
         await verifyFills(statuses);
         const after = await lotsNow(r, statuses);
