@@ -21,10 +21,10 @@ export function exportMarket(store: MarketStore, stocks: readonly WatchedStock[]
   const read = stocks.flatMap(stock => {
     const id = store.instrumentId(stock.symbol, at.toISOString());
     if (id === null) return [];
-    // A past session can still have only a forming read. Its full day runs from the actual start,
-    // not necessarily midnight, and a late answer cannot turn an early request into a close.
+    // Even a past session can have only a forming read. Count a full day from the actual start,
+    // not necessarily midnight. For files predating request times the store supplies the reply time.
     const finished = store.candles(id, 'OneDay', at.toISOString(), 100_000)
-      .filter(bar => !bar.inferredRequestTime && Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS)
+      .filter(bar => Date.parse(bar.askedAt) >= Date.parse(bar.fromDate) + DAY_MS)
       .map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }))
       .filter(bar => bar.date < today)
       .sort((a, b) => a.date.localeCompare(b.date));

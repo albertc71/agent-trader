@@ -255,8 +255,6 @@ export function observe(rate: StoredRate): Observation {
 export interface StoredCandle extends Candle {
   fetchedAt: string;
   askedAt: string;
-  // Older files kept only the answer time. Replay uses it as askedAt, but it cannot confirm a close.
-  inferredRequestTime?: true;
 }
 
 // Two reports of one story often differ only in case, punctuation or tracking parameters, so
@@ -355,7 +353,7 @@ export function openMarketStore(path: string, owner?: 'ibkr-recorded' | 'saxo-si
 
   const instrumentRow = db.prepare('SELECT instrument_id, display_name FROM instruments WHERE symbol = ? AND resolved_at <= ? AND ord <= ?');
   const putInstrument = db.prepare('INSERT INTO instruments (symbol, instrument_id, display_name, resolved_at, ord) VALUES (?, ?, ?, ?, ?) ON CONFLICT (symbol) DO NOTHING');
-  const latestCandle = db.prepare('SELECT fetched_at, asked_at, open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY ord DESC LIMIT 1');
+  const latestCandle = db.prepare('SELECT fetched_at, COALESCE(asked_at, fetched_at) AS asked_at, open, high, low, close, volume FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = ? ORDER BY ord DESC LIMIT 1');
   const insertCandle = db.prepare('INSERT OR IGNORE INTO candles (instrument_id, interval, from_date, fetched_at, asked_at, open, high, low, close, volume, ord) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   // A quote counts when it has a price and a time it can stand for.
   const validQuote = 'quoted_at IS NOT NULL AND (last > 0 OR (ask > 0 AND bid > 0))';
@@ -436,14 +434,12 @@ export function openMarketStore(path: string, owner?: 'ibkr-recorded' | 'saxo-si
     // for after it ended (readers tell a finished bar by the moment its request was sent, since an answer
     // can arrive after the close yet describe the bar before it), so an unchanged forming bar read again
     // later is kept: a quote is weighed against the moment its close stands for. An unchanged read of a
-    // finished bar adds nothing, except to confirm a daily close from a file that kept no request times.
-    // `at` is when the answer arrived, `asked` when its request was sent.
+    // finished bar adds nothing. `at` is when the answer arrived, `asked` when its request was sent.
     // Returns how many versions were added.
     putCandles(instrumentId: number, interval: CandleInterval, candles: readonly Candle[], at: string, asked: string = at): number {
       return transaction(() => {
         at = iso(at);
         asked = iso(asked);
-        const requestMs = Date.parse(asked);
         const ord = nextOrd();
         let added = 0;
         for (const candle of candles) {
@@ -451,10 +447,9 @@ export function openMarketStore(path: string, owner?: 'ibkr-recorded' | 'saxo-si
           const last = latestCandle.get(instrumentId, interval, from) as Record<string, any> | undefined;
           const ends = Date.parse(from) + INTERVAL_MS[interval];
           const standsFor = (sent: number) => Math.min(sent, ends);
-          const later = last !== undefined && standsFor(requestMs) > standsFor(Date.parse(last.asked_at ?? last.fetched_at));
-          const confirmsDaily = interval === 'OneDay' && last?.asked_at === null && requestMs >= ends;
+          const later = last !== undefined && standsFor(Date.parse(asked)) > standsFor(Date.parse(last.asked_at));
           const visible = last !== undefined && Date.parse(last.fetched_at) <= Date.parse(at);
-          if (last && visible && !later && !confirmsDaily && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
+          if (last && visible && !later && last.open === candle.open && last.high === candle.high && last.low === candle.low && last.close === candle.close && last.volume === candle.volume) continue;
           added += Number(insertCandle.run(instrumentId, interval, from, at, asked, candle.open, candle.high, candle.low, candle.close, candle.volume, ord).changes);
         }
         return added;
@@ -471,7 +466,7 @@ export function openMarketStore(path: string, owner?: 'ibkr-recorded' | 'saxo-si
       // by then, so later history is never walked. CROSS JOIN keeps those dates as the outer loop:
       // with a plain JOIN SQLite walks every kept bar of the stock and matches each against them.
       // A single visible version wins regardless of when it was requested. Only revisions need ranking.
-      const rows = db.prepare(`SELECT c.from_date, c.fetched_at, c.asked_at, c.open, c.high, c.low, c.close, c.volume
+      const rows = db.prepare(`SELECT c.from_date, c.fetched_at, COALESCE(c.asked_at, c.fetched_at) AS asked_at, c.open, c.high, c.low, c.close, c.volume
         FROM (SELECT from_date, CASE WHEN COUNT(*) = 1 THEN MAX(ord) END AS only_ord FROM candles
           WHERE instrument_id = ? AND interval = ? AND from_date <= ? AND fetched_at <= ? AND ord <= ?
           GROUP BY from_date ORDER BY from_date DESC LIMIT ?) d
@@ -479,14 +474,7 @@ export function openMarketStore(path: string, owner?: 'ibkr-recorded' | 'saxo-si
           AND c.ord = COALESCE(d.only_ord, (SELECT ord FROM candles WHERE instrument_id = ? AND interval = ? AND from_date = d.from_date AND fetched_at <= ? AND ord <= ?
             ORDER BY COALESCE(asked_at, fetched_at) >= strftime('%Y-%m-%dT%H:%M:%fZ', from_date, ?) DESC, ord DESC LIMIT 1))
         ORDER BY c.from_date DESC`).all(instrumentId, interval, upTo, asOf, through, limit, instrumentId, interval, instrumentId, interval, asOf, through, `+${INTERVAL_MS[interval] / 1000} seconds`) as Record<string, any>[];
-      return rows.reverse().map(row => {
-        const bar: StoredCandle = {
-          fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume,
-          fetchedAt: row.fetched_at, askedAt: row.asked_at ?? row.fetched_at,
-        };
-        if (row.asked_at === null) bar.inferredRequestTime = true;
-        return bar;
-      });
+      return rows.reverse().map(row => ({ fromDate: row.from_date, open: row.open, high: row.high, low: row.low, close: row.close, volume: row.volume, fetchedAt: row.fetched_at, askedAt: row.asked_at }));
     },
     newestCandleDate(instrumentId: number, interval: CandleInterval): string | null {
       const row = db.prepare('SELECT MAX(from_date) AS newest FROM candles WHERE instrument_id = ? AND interval = ?').get(instrumentId, interval) as { newest: string | null };

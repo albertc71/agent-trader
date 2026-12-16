@@ -84,9 +84,9 @@ test('Formal lab market export: a past session last requested while forming is n
   }
 });
 
-// Files that predate request timestamps record only the answer. Only a new, timed read can confirm
-// one of those closes, even when the prices and volume are unchanged.
-test('Spec lab market export: an old file needs a recorded post-end request before a bar qualifies', t => {
+// The compatibility rule for files that predate request timestamps uses the reply time rather than
+// losing history that incremental polls will never request again.
+test('Spec lab market export: an old file keeps its session history using the reply time', t => {
   const dir = mkdtempSync(join(tmpdir(), 'lab-export-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'market.sqlite');
@@ -98,13 +98,9 @@ test('Spec lab market export: an old file needs a recorded post-end request befo
   } finally { old.close(); }
   const store = openMarketStore(file);
   try {
-    const at = new Date('2026-12-07T14:00:00Z');
-    const stocks: WatchedStock[] = [{ symbol: 'AAPL', market: 'US' }];
-    assert.deepEqual(exportMarket(store, stocks, at, dir), []);
-    assert.equal(existsSync(join(dir, 'bars', 'AAPL.csv')), false);
-    store.putCandles(1001, 'OneDay', daily.slice(-1), at.toISOString(), '2026-12-07T13:59:59Z');
-    assert.deepEqual(exportMarket(store, stocks, at, dir), [{ symbol: 'AAPL', bars: 1 }]);
-    assert.equal(importDataset(dir).firstDate, '2026-12-03');
+    exportMarket(store, [{ symbol: 'AAPL', market: 'US' }], new Date('2026-12-07T14:00:00Z'), dir);
+    const manifest = importDataset(dir);
+    assert.deepEqual(manifest.securities.map(s => [s.symbol, s.bars, s.firstDate, s.lastDate]), [['AAPL', 59, '2026-09-11', '2026-12-03']]);
   } finally { store.close(); }
 });
 
