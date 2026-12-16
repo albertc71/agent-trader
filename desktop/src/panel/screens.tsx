@@ -216,7 +216,7 @@ function Orders({ t, target, go }: ScreenProps) {
               f.slippageBps == null ? "--" : <span title={bpsTitle}>{f.slippageBps.toFixed(2)} bps</span>,
               f.realizedPnlCents == null ? "--" : signedUsd(f.realizedPnlCents),
               f.kind === "open" ? <>
-                {signedSignal(f.strategyId) !== null && <>Signal {signedSignal(f.strategyId)} · plan: </>}{reason(entries, f.entryCondition)}
+                {signedSignal(f.strategyId) !== null ? <>Signal {signedSignal(f.strategyId)}</> : reason(entries, f.entryCondition)}
                 {f.conviction != null && <> · <Term name="Conviction" /> {fixed(f.conviction)}</>}
               </> : reason(exits, f.exitReason),
               <span title={`Git commit: ${f.gitHead ?? "--"} · Risk configuration SHA-256: ${f.riskConfigSha256 ?? "--"}`}>

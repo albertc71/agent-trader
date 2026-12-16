@@ -9,6 +9,10 @@
 //   npm run lab -- approve <trial number> --operator <name> --confirm
 //   npm run lab -- registry
 //   npm run lab -- parity <strategy id> --dataset <folder> [--data data]
+//   npm run lab -- promote <strategy id> --operator <name> --confirm [--dataset <folder>]
+//   npm run lab -- drift --dataset <folder>
+// promote and drift judge a paper stage on the Demo journal under --data and a pilot or scale stage on
+// the Real journal under --real-data (default data-real).
 // Options: --journal <folder> (default journal), --registry <file> (default registry/approved.json),
 // --ladder <file> (default registry/ladder.json), --venue <name> (default etoro), --stress <n> (default 2),
 // --notional-usd <n> (default 50).
@@ -18,7 +22,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import type { MarketCosts } from '../src/broker/adapter.ts';
 import { ETORO } from '../src/broker/adapters/etoro/venue.ts';
-import { refuseRecordedIbkrStores } from '../src/environment.ts';
+import { ENVIRONMENT_DEFAULTS, refuseRecordedIbkrStores } from '../src/environment.ts';
 import { costLegs } from '../src/lab/backtest.ts';
 import { importDataset, loadDataset } from '../src/lab/data.ts';
 import type { Dataset } from '../src/lab/data.ts';
@@ -26,8 +30,11 @@ import { DEFAULT_OPTIONS } from '../src/lab/gates.ts';
 import { atr, bollinger, directional, ema, rsi } from '../src/lab/indicators.ts';
 import { readJournal } from '../src/lab/journal.ts';
 import { exportMarket } from '../src/lab/market-export.ts';
-import { demoteForDrift, LADDER_RULES, loadLadder, parityDays, promote } from '../src/lab/ladder.ts';
+import { stageDays } from '../src/lab/stage-evidence.ts';
+import type { FillRow } from '../src/orders/journal.ts';
+import { demoteForDrift, loadLadder, promote } from '../src/lab/ladder.ts';
 import { parityReplay } from '../src/lab/parity.ts';
+import type { ParityDay } from '../src/lab/ladder.ts';
 import type { ApprovedEntry } from '../src/lab/registry.ts';
 import { KEY_STORE } from '../src/keystore.ts';
 import { approve, credentialKeys, generateOperatorKey, loadRegistry, PUBLIC_ENTRY } from '../src/lab/registry.ts';
@@ -39,7 +46,8 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   dataset: { type: 'string' }, out: { type: 'string' }, db: { type: 'string', default: 'data/market.sqlite' }, at: { type: 'string' },
   last: { type: 'string', default: '5' }, assume: { type: 'string', multiple: true, default: [] }, seed: { type: 'string', default: 'agent-trader-lab' },
   'is-permutations': { type: 'string' }, 'wf-permutations': { type: 'string' }, author: { type: 'string', default: 'operator' },
-  operator: { type: 'string' }, confirm: { type: 'boolean', default: false }, data: { type: 'string', default: 'data' },
+  operator: { type: 'string' }, confirm: { type: 'boolean', default: false }, data: { type: 'string', default: ENVIRONMENT_DEFAULTS.demo.dataDir },
+  'real-data': { type: 'string', default: ENVIRONMENT_DEFAULTS.real.dataDir },
   journal: { type: 'string', default: 'journal' }, registry: { type: 'string', default: join('registry', 'approved.json') }, ladder: { type: 'string', default: join('registry', 'ladder.json') },
   venue: { type: 'string', default: ETORO }, stress: { type: 'string', default: '2' }, 'notional-usd': { type: 'string', default: '50' } } });
 const [command, ...rest] = positionals;
@@ -61,17 +69,13 @@ async function keyring() {
 }
 
 // The approved strategy replayed beside the live fills the order journal attributes to it.
-async function parityOf(entry: ApprovedEntry, dataset: Dataset) {
-  const path = join(values.data as string, 'orders.sqlite');
-  const { openJournal } = await import('../src/orders/journal.ts');
-  const orders = openJournal(path, undefined, { recoverSaved: false });
-  const fills = orders.fills(1_000_000);
-  orders.close();
+function parityOf(entry: ApprovedEntry, dataset: Dataset, fills: FillRow[]) {
   const saved = entry.costs as { venue: string; notionalCents: number; assumed: Record<string, Partial<MarketCosts>> };
   return parityReplay(entry, dataset.securities, fills,
     market => costLegs(costsFor(saved.venue), market, saved.notionalCents, 1, saved.assumed[market] ?? {}));
 }
 
+const folders = () => ({ demo: values.data as string, real: values['real-data'] as string });
 const tradingDays = (dataset: Dataset) => [...new Set(dataset.securities.flatMap(security => security.bars.map(bar => bar.date)))].sort();
 // A refusal - an unmeasured cost, a file changed after import, a registry that fails its signature -
 // is the command's answer, so it prints as one line rather than a stack trace.
@@ -171,9 +175,13 @@ switch (command) {
     const strategyId = rest[0];
     if (!strategyId || !values.dataset) throw new Error('Name the strategy id and --dataset');
     refuseRecordedIbkrStores([join(values.data, 'orders.sqlite')]);
+    const { openJournal } = await import('../src/orders/journal.ts');
+    const orders = openJournal(join(values.data, 'orders.sqlite'), undefined, { recoverSaved: false });
+    const fills = orders.fills(1_000_000);
+    orders.close();
     const entry = loadRegistry(values.registry as string, credentialKeys(await keyring()).publicKeyPem()).find(e => e.strategyId === strategyId);
     if (!entry) throw new Error(`${strategyId} is not in the signed registry`);
-    const report = await parityOf(entry, loadDataset(values.dataset));
+    const report = parityOf(entry, loadDataset(values.dataset), fills);
 
     if (report.status === 'no-live-trades') {
       console.log(`${strategyId}: the order journal holds no live trade attributed to it; nothing to compare`);
@@ -202,10 +210,11 @@ switch (command) {
     const keys = credentialKeys(await keyring());
     const registry = loadRegistry(values.registry as string, keys.publicKeyPem());
     const entry = registry.find(e => e.strategyId === strategyId);
-    let days: ReturnType<typeof parityDays> = [];
-    if (entry && values.dataset) {
+    let days: ParityDay[] = [];
+    const at = loadLadder(values.ladder as string, keys.publicKeyPem()).stages.get(strategyId);
+    if (entry && values.dataset && at && at.stage !== 'none') {
       const dataset = loadDataset(values.dataset);
-      days = parityDays(await parityOf(entry, dataset), tradingDays(dataset), '0000-00-00', LADDER_RULES.toleranceBps);
+      days = stageDays(at.stage, folders(), fills => parityOf(entry, dataset, fills), tradingDays(dataset));
     }
     const event = promote({ path: values.ladder as string, strategyId, operator: values.operator.trim(), now: new Date(), registry, days }, keys);
     console.log(`PROMOTED ${strategyId} from ${event.from} to ${event.to} by ${event.operator}: ${event.reason}`);
@@ -221,9 +230,11 @@ switch (command) {
       if (at.stage === 'none') continue;
       const entry = registry.find(e => e.strategyId === strategyId);
       if (!entry) throw new Error(`${strategyId} is on the ladder but not in the signed registry`);
-      const days = parityDays(await parityOf(entry, dataset), tradingDays(dataset), '0000-00-00', LADDER_RULES.toleranceBps);
       let event: ReturnType<typeof demoteForDrift>;
-      try { event = demoteForDrift({ path: values.ladder as string, strategyId, now: new Date(), trial: entry.journal.sha256, days }, keys.publicKeyPem()); } catch (error) {
+      try {
+        const days = stageDays(at.stage, folders(), fills => parityOf(entry, dataset, fills), tradingDays(dataset));
+        event = demoteForDrift({ path: values.ladder as string, strategyId, now: new Date(), trial: entry.journal.sha256, days }, keys.publicKeyPem());
+      } catch (error) {
         console.log(`${strategyId}: NOT CHECKED: ${error instanceof Error ? error.message : 'the drift check failed'}`);
         process.exitCode = 1;
         continue;

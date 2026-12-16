@@ -1,5 +1,5 @@
 // Fixture rationale: recorded eToro answers. On Demo the plan names a pullback to the 20-day average, which
-// does not hold at the quoted price, so only a registry strategy can supply the code signal; the Real runs
+// does not hold at the quoted price, so only a registry strategy can supply the chart signal; the Real runs
 // name a breakout above the prior day's high instead, which holds as well as the strategy's own signal. The
 // strategies come from signed scratch files through the real reader; the fill is a priced, timed one.
 import assert from 'node:assert/strict';
@@ -73,7 +73,39 @@ interface RealDrive {
   tick(): Promise<void>;
   setNow(iso: string): void;
 }
-async function run(approved: (() => LiveStrategies) | undefined, breakout: boolean, beforeWrite?: () => void, real?: (drive: RealDrive) => Promise<void>, schedule?: DecisionSchedule) {
+interface Setup {
+  planEntry?: SessionPlan['stocks'][string]['entryCondition'];
+  // Jev's entry_match for the entry text it was asked about.
+  entryMatch?: (entry: string) => number;
+  // A screen of the plan's condition, cached before the engine starts its second check.
+  planScreen?: boolean;
+  // An earlier buy of the strategy in the journal the engine starts on, closed by the venue.
+  earlier?: { boughtAt: string; closedAt: string; netProfitUsd: number };
+}
+
+// Writes the earlier buy as a previous run of the engine left it: sent, filled, and closed by the venue.
+async function seedBuy(journal: ReturnType<typeof openJournal>, setNow: (iso: string) => void, earlier: NonNullable<Setup['earlier']>) {
+  setNow(earlier.boughtAt);
+  const venue = {
+    async open() { return { orderId: 66001 }; },
+    async lookupOpen(expected: { orderId: number }) {
+      return { state: closed ? 'filled-closed' : 'filled', orderId: expected.orderId, positionId: 55001, fill: { price: 200, units: 0.2, at: earlier.boughtAt, conversionRate: 1, feesUsd: 0 } };
+    },
+    async portfolio() { return { cashCents: 0, heldOrders: [], positions: [] }; },
+    async closedPositions() {
+      return [{ positionId: 55001, instrument: aapl, units: 0.2, closeRate: 200 + earlier.netProfitUsd * 5, closedAt: earlier.closedAt, exit: 'other', stopLossRate: 190, takeProfitRate: 220, netProfitUsd: earlier.netProfitUsd, feesUsd: 0 }];
+    },
+  } as unknown as BrokerAdapter;
+  let closed = false;
+  await journal.submitOpen(venue, { symbol: 'AAPL', instrument: aapl, units: 0.2, limitRate: 200, stopLossRate: 190, takeProfitRate: 220 }, { strategyId: NAMED });
+  await journal.reconcile(venue);
+  closed = true;
+  setNow(earlier.closedAt);
+  await journal.reconcile(venue);
+}
+
+async function run(approved: (() => LiveStrategies) | undefined, breakout: boolean, beforeWrite?: () => void, real?: (drive: RealDrive) => Promise<void>, schedule?: DecisionSchedule, setup: Setup = {}) {
+  const asked: { entry: string; signalSession: unknown }[] = [];
   let approvedNow = approved;
   const stores: { close(): void }[] = [];
   const dir = mkdtempSync(join(tmpdir(), 'agent-trader-registry-'));
@@ -111,11 +143,15 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
           ? { ticker_forward: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} }, ticker_reversed: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
             material: { type: 'noul', noul: 0.7 }, direction: { type: 'choice', choice: 'positive', confidence: 0.8, probabilities: {} }, contradicts: { type: 'noul', noul: 0.05 },
             promo: { type: 'noul', noul: 0.1 }, escalate: { type: 'noul', noul: 0.2 } }
-          : { entry_match: { type: 'noul', noul: 0.9 }, invalidated: { type: 'noul', noul: 0.05 } };
+          : { entry_match: { type: 'noul', noul: chartMatch(request.state as any) }, invalidated: { type: 'noul', noul: 0.05 } };
         return { model: 'jev-latest', answers: answers as any, usage: { input_tokens: 80, output_tokens: 5 } };
       },
     },
   });
+  function chartMatch(state: { plan: { entry: string }; last_finished_session?: unknown }) {
+    asked.push({ entry: state.plan.entry, signalSession: state.last_finished_session });
+    return setup.entryMatch?.(state.plan.entry) ?? 0.9;
+  }
   const plannerStore = openPlannerStore(join(dir, 'planner.sqlite'));
   const jevStore = openJevStore(join(dir, 'jev.sqlite'));
   const journal = openJournal(join(dir, 'orders.sqlite'), () => new Date(nowMs));
@@ -130,7 +166,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     const plan: SessionPlan = {
       version: 'tradingagents-v0.7.1', date: '2026-12-07', market: opts.market, generatedAt: new Date(nowMs).toISOString(), trigger: opts.trigger, mode: 'jev-only',
       marketView: 'US tech leadership', noTradeReasons: [],
-      stocks: { AAPL: { symbol: 'AAPL', rating: 'Buy', conviction: 0.8, thesis: 'Leader', entryCondition: real ? 'breakout_above_prior_high' : 'pullback_to_20_avg', invalidation: 'Break below prior-day low', positionSharePct: real ? 10 : 4 } },
+      stocks: { AAPL: { symbol: 'AAPL', rating: 'Buy', conviction: 0.8, thesis: 'Leader', entryCondition: setup.planEntry ?? (real ? 'breakout_above_prior_high' : 'pullback_to_20_avg'), invalidation: 'Break below prior-day low', positionSharePct: real ? 10 : 4 } },
       ratings: { AAPL: 'Buy' }, usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
     };
     plannerStore.savePlan(plan);
@@ -147,6 +183,11 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
   });
   try {
     if (!real) service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: real ? 500_000 : 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
+    if (setup.earlier) {
+      const startedAt = nowMs;
+      await seedBuy(journal, iso => { nowMs = Date.parse(iso); }, setup.earlier);
+      nowMs = startedAt;
+    }
     await service.start();
     await service.flush();
     if (real) {
@@ -156,18 +197,20 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
       await service.tick();
       await service.flush();
       nowMs = Date.parse('2026-12-07T14:45:00.000Z');
+      if (setup.planScreen) jevStore.recordChartScreen({ symbol: 'AAPL', result: { entryMatch: 0.99, invalidated: 0.01, model: 'jev-latest', inputTokens: 80, outputTokens: 5, costMicros: 4 }, at: new Date(nowMs) });
       await service.tick();
       await service.flush();
     }
     await service.reconcile();
-    const intent = journal.recent(5).find(i => i.kind === 'open');
+    // The order this run sent, not one seeded before it.
+    const intent = journal.recent(5).find(i => i.kind === 'open' && i.orderId !== 66001);
     const fills = journal.fills();
     // The ladder's parity evidence: the journal's own fills replayed against the same daily bars with
     // the backtest, for this strategy and for one that never traded.
     const bars = dailyBars(1001, breakout, real !== undefined).map(bar => ({ date: bar.fromDate.slice(0, 10), open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume }));
     const securities = [{ symbol: 'AAPL', market: 'us', firstDate: bars[0].date, lastDate: bars.at(-1)!.date, delisted: false, bars }];
     const days = (id: string) => parityDays(parityReplay({ ...entry, strategyId: id }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50);
-    return { opens: opens.length, intent: intent ?? null, attribution: intent ? journal.attributionOf(intent.id) : null, events: loopStore.events(50), fills, ownDays: days(entry.strategyId), otherDays: days('other@9'), reusedIdDays: parityDays(parityReplay({ ...entry, journal: { seq: 1, sha256: 'e'.repeat(64) } }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50) };
+    return { asked, opens: opens.length, intent: intent ?? null, attribution: intent ? journal.attributionOf(intent.id) : null, events: loopStore.events(50), fills, ownDays: days(entry.strategyId), otherDays: days('other@9'), reusedIdDays: parityDays(parityReplay({ ...entry, journal: { seq: 1, sha256: 'e'.repeat(64) } }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50) };
   } finally {
     await service.stop();
     journal.close();
@@ -248,6 +291,44 @@ test('Registry trading: a registry file rewritten with its keys in another order
     writeFileSync(paths.registry, JSON.stringify(file));
   };
   assert.equal((await run(() => readLiveStrategies(paths, () => KEYS.pub, 'demo'), true, reorder)).opens, 1);
+});
+
+// The words Jev reads for the strategy's rule, typed from its settings: a five-session breakout with no trend filter.
+const SIGNED_RULE = 'Breakout: the daily close is above the highest high of the 5 sessions before it';
+
+test('Registry trading: Jev screens the signed rule in place of the plan\'s condition, and a screen of the plan\'s condition does not serve the signed buy', async t => {
+  const agreed = await run(signed(t, 'paper'), true, undefined, undefined, undefined, { entryMatch: entry => (entry === SIGNED_RULE ? 0.9 : 0.1) });
+  assert.equal(agreed.opens, 1);
+  assert.deepEqual(agreed.asked[0], { entry: SIGNED_RULE, signalSession: 'code found the signed rule true at its close' });
+  assert.equal(agreed.attribution?.entryCondition, null);
+
+  const refused = await run(signed(t, 'paper'), true, undefined, undefined, undefined, { planScreen: true, entryMatch: entry => (entry === SIGNED_RULE ? 0.1 : 0.9) });
+  assert.equal(refused.opens, 0);
+});
+
+test('Registry trading: a plan that names no chart setup does not veto the signed rule', async t => {
+  assert.equal((await run(signed(t, 'paper'), true, undefined, undefined, undefined, { planEntry: 'none' })).opens, 1);
+});
+
+test('Registry trading: an engine that starts on a journal holding today\'s buy for the signal does not buy it again, though the position closed', async t => {
+  const today = { boughtAt: '2026-12-07T09:00:00.000Z', closedAt: '2026-12-07T09:30:00.000Z', netProfitUsd: 2 };
+  assert.equal((await run(signed(t, 'paper'), true, undefined, undefined, undefined, { earlier: today })).opens, 0);
+  // Friday's buy used Thursday's signal, not Friday's.
+  const friday = { boughtAt: '2026-12-04T15:00:00.000Z', closedAt: '2026-12-04T16:00:00.000Z', netProfitUsd: 2 };
+  assert.equal((await run(signed(t, 'paper'), true, undefined, undefined, undefined, { earlier: friday })).opens, 1);
+});
+
+test('Registry trading: after a losing close in the journal the signed cooldown holds the stock for its sessions', async t => {
+  const lost = { boughtAt: '2026-12-04T15:00:00.000Z', closedAt: '2026-12-04T16:00:00.000Z', netProfitUsd: -2 };
+  const cooled = (cooldownBars: number) => {
+    const paths = scratch(t);
+    const cooling = { ...entry, chosen: { ...chosen, cooldownLosses: 1, cooldownBars } };
+    writeRegistry(paths.registry, [cooling]);
+    climb(paths, [cooling], cooling.strategyId, 'paper');
+    return run(() => readLiveStrategies(paths, () => KEYS.pub, 'demo'), true, undefined, undefined, undefined, { earlier: lost });
+  };
+  assert.equal((await cooled(1)).opens, 0);
+  assert.equal((await cooled(0)).opens, 1);
 });
 
 // The same registry and ladder files, as a Real engine reads them, with the strategy's trial replaced by

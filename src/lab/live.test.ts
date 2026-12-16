@@ -6,8 +6,10 @@ import assert from 'node:assert/strict';
 import { createPrivateKey, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { entrySignalNow, readLiveStrategies, strategiesFor, TRADES_FROM } from './live.ts';
-import type { FinishedBar } from './live.ts';
+import { entryHold, entrySignalNow, readLiveStrategies, strategiesFor, TRADES_FROM } from './live.ts';
+import type { FinishedBar, StrategyBuy } from './live.ts';
+import { simulate } from './backtest.ts';
+import { tradingHours } from '../market/calendar.ts';
 import type { LadderEvent, Stage } from './ladder.ts';
 import { canonical } from './registry.ts';
 import { promote } from './ladder.ts';
@@ -170,3 +172,59 @@ test('Entry signal: a missing session gives no signal at the end, is not bridged
   assert.equal(entrySignalNow(A, 'US', sessions(105).filter(bar => bar.date >= '2026-12-02'), '2026-12-14'), false);
   assert.equal(entrySignalNow(A, 'US', sessions(105).filter(bar => bar.date >= '2026-11-27'), '2026-12-14'), true);
 });
+
+// Intent: a signed strategy takes one buy per daily signal and honours its loss cooldown as the
+// backtest that approved it does. The expected entries are the backtester's own.
+test('Live strategies: a buy is held by the loss cooldown exactly when the backtest takes no entry, over every short run of wins, losses and open days', () => {
+  // NYSE sessions around Thanksgiving, so a closed day and a weekend fall inside a cooldown.
+  const dates: string[] = [];
+  for (let time = Date.parse('2026-11-18T00:00:00Z'); dates.length < 10; time += 86_400_000) {
+    const date = new Date(time).toISOString().slice(0, 10);
+    if (tradingHours('US', date) !== null) dates.push(date);
+  }
+  assert.ok(!dates.includes('2026-11-26'));
+  const days = [{ high: 100.5, low: 99.5 }, { high: 101.5, low: 99.5 }, { high: 100.5, low: 98.5 }];
+  const signals = { entry: dates.map(() => true), exit: dates.map(() => false), atr: dates.map(() => 1) };
+  let compared = 0;
+  let held = 0;
+  for (let run = 0; run < days.length ** 8; run++) {
+    // The first bar only signals and the last only ends the range.
+    const bars = dates.map((date, i) => ({ date, open: 100, close: 100, volume: 1, ...days[i === 0 || i === 9 ? 0 : Math.floor(run / days.length ** (i - 1)) % days.length] }));
+    for (const cooldownLosses of [0, 1, 2, 3]) {
+      for (const cooldownBars of [0, 1, 3]) {
+        const { trades } = simulate('AAPL', bars, signals, { from: dates[0], to: dates[9], legs: { buyBps: 0, sellBps: 0, financingBpsPerDay: 0, weekendMultiplier: 1 },
+          delisted: false, cooldownLosses, cooldownBars, stopAtr: 1, targetAtr: 1, maxHoldBars: 50 });
+        const entry = entryOf('x@1', 'd', { cooldownLosses, cooldownBars });
+        for (let k = 1; k < 9; k++) {
+          // A stock still held at the start of the day is skipped by the loop before any rule is asked.
+          if (trades.some(trade => trade.entryDate < dates[k] && trade.exitDate >= dates[k])) continue;
+          const buys: StrategyBuy[] = trades.filter(trade => trade.exitDate < dates[k]).map((trade, i) => ({
+            orderedAt: `${trade.entryDate}T14:45:00.000Z`, mayHaveFilled: true, positionId: i + 1, closedAt: `${trade.exitDate}T20:00:00.000Z`,
+            pnlCents: trade.netReturn < 0 ? -100 : 100, updatedAt: `${trade.exitDate}T20:00:00.000Z` }));
+          const backtestEnters = trades.some(trade => trade.entryDate === dates[k]);
+          assert.equal(entryHold(entry, 'US', buys, dates[k]), backtestEnters ? null : 'cooldown',
+            `run ${run} losses ${cooldownLosses} bars ${cooldownBars} day ${k}`);
+          compared++;
+          if (!backtestEnters) held++;
+        }
+      }
+    }
+  }
+  assert.ok(compared > 100_000 && held > 1_000, `${compared} compared, ${held} held`);
+});
+
+test('Live strategies: an order that may have filled today uses up the signal; one that never filled does not', () => {
+  const entry = entryOf('x@1', 'd', { cooldownLosses: 0, cooldownBars: 0 });
+  const buy = (orderedAt: string, mayHaveFilled: boolean): StrategyBuy => ({ orderedAt, mayHaveFilled, positionId: null, closedAt: null, pnlCents: null, updatedAt: orderedAt });
+  assert.equal(entryHold(entry, 'US', [buy('2026-12-07T14:45:00.000Z', true)], '2026-12-07'), 'bought');
+  assert.equal(entryHold(entry, 'US', [buy('2026-12-07T14:45:00.000Z', false)], '2026-12-07'), null);
+  assert.equal(entryHold(entry, 'US', [buy('2026-12-04T14:45:00.000Z', true)], '2026-12-07'), null);
+});
+
+test('Live strategies: a closed buy whose result is not recorded counts as a loss for the cooldown', () => {
+  const entry = entryOf('x@1', 'd', { cooldownLosses: 1, cooldownBars: 2 });
+  const unrecorded: StrategyBuy = { orderedAt: '2026-12-04T14:45:00.000Z', mayHaveFilled: true, positionId: 88001, closedAt: null, pnlCents: null, updatedAt: '2026-12-04T18:00:00.000Z' };
+  assert.equal(entryHold(entry, 'US', [unrecorded], '2026-12-07'), 'cooldown');
+  assert.equal(entryHold(entry, 'US', [unrecorded], '2026-12-09'), null);
+});
+

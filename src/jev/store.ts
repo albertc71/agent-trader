@@ -51,7 +51,10 @@ CREATE TABLE IF NOT EXISTS chart_screens (
   entry_match REAL NOT NULL,
   invalidated REAL NOT NULL,
   input_tokens INTEGER,
-  cost_micros INTEGER NOT NULL
+  cost_micros INTEGER NOT NULL,
+  -- The signed rule, its finished session comparisons and the veto that were asked about; NULL when the
+  -- plan's condition was.
+  question TEXT
 );
 CREATE INDEX IF NOT EXISTS chart_screens_by_symbol_at ON chart_screens (symbol, screened_at);
 CREATE TABLE IF NOT EXISTS legacy_screen_fences (generation TEXT PRIMARY KEY, last_news INTEGER NOT NULL, last_chart INTEGER NOT NULL);
@@ -63,6 +66,14 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000;');
   initializeLegacyStore(db, dbPath, SCHEMA, owner);
+  // A file written before signed rules were screened gains the column; its rows were plan screens.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!(db.prepare('PRAGMA table_info(chart_screens)').all() as { name: string }[]).some(column => column.name === 'question')) {
+      db.exec('ALTER TABLE chart_screens ADD COLUMN question TEXT');
+    }
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
   db.exec('PRAGMA journal_mode = WAL;');
   if (legacyGeneration) db.prepare('INSERT OR IGNORE INTO legacy_screen_fences SELECT ?, (SELECT COALESCE(MAX(id), 0) FROM news_screens), (SELECT COALESCE(MAX(id), 0) FROM chart_screens)').run(legacyGeneration);
   const fence = legacyGeneration ? db.prepare('SELECT last_news, last_chart FROM legacy_screen_fences WHERE generation = ?').get(legacyGeneration) as { last_news: number; last_chart: number } : { last_news: 0, last_chart: 0 };
@@ -86,8 +97,8 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
   `);
   const insertChartStmt = db.prepare(`
     INSERT INTO chart_screens (
-      screened_at, london_date, symbol, entry_match, invalidated, input_tokens, cost_micros
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      screened_at, london_date, symbol, entry_match, invalidated, input_tokens, cost_micros, question
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const recentNewsStmt = db.prepare(`
     SELECT screened_at, contradicts, promo
@@ -98,7 +109,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
   const latestChartStmt = db.prepare(`
     SELECT screened_at, entry_match, invalidated
     FROM chart_screens
-    WHERE symbol = ? AND id > ?
+    WHERE symbol = ? AND id > ? AND question IS ?
     ORDER BY id DESC
     LIMIT 1
   `);
@@ -166,7 +177,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
     }
   }
 
-  function recordChartScreen(params: { symbol: string; result: ChartScreenResult; at: Date }): number {
+  function recordChartScreen(params: { symbol: string; result: ChartScreenResult; at: Date; question?: string | null }): number {
     const info = insertChartStmt.run(
       params.at.toISOString(),
       londonDate(params.at),
@@ -175,6 +186,7 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
       params.result.invalidated,
       params.result.inputTokens,
       params.result.costMicros,
+      params.question ?? null,
     );
     return Number(info.lastInsertRowid);
   }
@@ -199,8 +211,10 @@ export function openJevStore(dbPath: string, legacyGeneration?: string | null, o
     symbol: string,
     now: Date,
     maxAgeMs = DEFAULT_CHART_MAX_AGE_MS,
+    // A screen answers only the question it was asked: the plan's condition, or one signed question.
+    question: string | null = null,
   ): { screenedAt: string; entryMatch: number; invalidated: number } | null {
-    const row = latestChartStmt.get(symbol, fence.last_chart) as {
+    const row = latestChartStmt.get(symbol, fence.last_chart, question) as {
       screened_at: string;
       entry_match: number;
       invalidated: number;

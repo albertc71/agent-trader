@@ -74,9 +74,9 @@ export function evaluateBuyCandidate(params: {
   now: Date;
   maxOrderCents?: number | null;
   // An approved strategy, at a ladder stage that trades this account, whose entry rule holds for the
-  // stock now. Its code signal stands in for the code check of the plan's named chart condition; the
-  // plan must still rate the stock a buy and name an entry for Jev to screen, and the Jev screen, the
-  // news block and every risk gate still apply.
+  // stock now. Its signed rule replaces the plan's named chart condition, so `chartScreen` must be the
+  // screen of that rule; the plan must still rate the stock a buy, and the Jev screen, the news block
+  // and every risk gate still apply.
   registryStrategyId?: string | null;
 }): BuyCandidateDecision {
   const { stock, plan, snapshot, chartScreen, news, account, stockInputs, riskConfig, now, maxOrderCents } = params;
@@ -94,7 +94,7 @@ export function evaluateBuyCandidate(params: {
   if (!riskConfig.buyRatings.includes(planned.rating)) {
     return { propose: false, reason: `Plan rating is ${planned.rating}` };
   }
-  if (planned.entryCondition === 'none') {
+  if (registryStrategyId === null && planned.entryCondition === 'none') {
     return { propose: false, reason: 'Plan entryCondition is none' };
   }
   if (!(planned.conviction > 0)) {

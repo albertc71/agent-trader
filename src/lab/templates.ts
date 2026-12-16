@@ -158,6 +158,16 @@ function highestBefore(bars: readonly SignalBar[], i: number, lookback: number):
 const above = (value: number, level: number | null) => level !== null && value > level;
 const below = (value: number | null, level: number) => value !== null && value < level;
 
+// The entry rule `signals` applies with these settings, in words for a reader that sees no bars.
+export function describeEntry(kind: TemplateKind, p: Params): string {
+  const breakout = `the daily close is above the highest high of the ${p.lookback} sessions before it`;
+  const dip = `the ${p.rsiPeriod}-day RSI is under ${p.rsiBelow}`;
+  if (kind === 'breakout') return `Breakout: ${breakout}${p.trendPeriod > 0 ? `, and above its ${p.trendPeriod}-day exponential average` : ''}`;
+  if (kind === 'pullback') return `Pullback: the daily close is above its ${p.trendPeriod}-day exponential average, and ${dip}`;
+  if (kind === 'gap-hold') return `Gap that held: the session opened at least ${p.gapAtr} average true ranges above the prior close, closed at or above its open, and never traded back to the prior close`;
+  return `Regime: the daily close is above its ${p.trendPeriod}-day exponential average; while the stock is trending (ADX from ${p.adxEnter}, until under ${p.adxExit}) ${breakout}, and otherwise ${dip}`;
+}
+
 // Each bar's signals, worked out from that bar and the ones before it only.
 export function signals(kind: TemplateKind, p: Params, bars: readonly SignalBar[]): Signals {
   const closes = bars.map(bar => bar.close);

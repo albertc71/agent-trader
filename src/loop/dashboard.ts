@@ -282,7 +282,7 @@ function render(state) {
       fills.slice(0, 15).map(f => '<tr><td class="mono">' + shortTime(f.executedAt) + '</td><td>' + esc(f.kind) + '</td><td class="mono">' +
         esc(f.symbol ?? '--') + '</td><td>' + f.units + '</td><td>' + f.price + '</td><td>' + (f.slippageBps == null ? '--' : f.slippageBps.toFixed(2) + ' bps') +
         '</td><td class="' + (f.realizedPnlCents == null ? '' : f.realizedPnlCents >= 0 ? 'pos' : 'neg') + '">' + (f.realizedPnlCents == null ? '--' : usd(f.realizedPnlCents)) +
-        '</td><td>' + esc(f.kind === 'open' ? (f.strategyId && f.strategyId.indexOf('#') >= 0 ? 'signal ' + f.strategyId.split('#')[0] + ' · plan: ' : '') + (f.entryCondition ?? '--') + (f.conviction == null ? '' : ' · conv ' + f.conviction.toFixed(2)) : (f.exitReason ?? '--')) +
+        '</td><td>' + esc(f.kind === 'open' ? (f.strategyId && f.strategyId.indexOf('#') >= 0 ? 'signal ' + f.strategyId.split('#')[0] : (f.entryCondition ?? '--')) + (f.conviction == null ? '' : ' · conv ' + f.conviction.toFixed(2)) : (f.exitReason ?? '--')) +
         '</td><td class="mono">' + esc((f.strategyId ?? '--').replace(/#([0-9a-f]{12})[0-9a-f]+$/, '#$1')) + (f.planSeq == null ? '' : ' #' + f.planSeq) +
         '</td><td class="mono">' + esc((f.gitHead ?? '--').slice(0, 8) + ' / ' + (f.riskConfigSha256 ?? '--').slice(0, 8)) + '</td></tr>').join('') +
       '</tbody></table>';

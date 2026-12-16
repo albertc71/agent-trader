@@ -54,7 +54,7 @@ import { closedBarRead, decisionBarEnd, decisionGate, scheduleCron } from './dec
 import { checkSchedule, DECISION_WINDOW_MS, decisionAhead } from '../schedule/config.ts';
 import type { DecisionSchedule, ScheduleReview } from '../schedule/config.ts';
 import { evaluateBuyCandidate, evaluateChartCondition } from './strategy.ts';
-import { entrySignalNow } from '../lab/live.ts';
+import { entryHold, entrySignalNow, signedEntryText } from '../lab/live.ts';
 import type { LiveStrategies } from '../lab/live.ts';
 import { attributedStrategy, canonical } from '../lab/registry.ts';
 import type { ApprovedEntry } from '../lab/registry.ts';
@@ -924,7 +924,7 @@ export function createTradingService(options: TradingServiceOptions) {
   async function screenChartsWithJev(
     plans: { uk: SessionPlan | null; us: SessionPlan | null },
     snapshotsBySymbol: Map<string, Snapshot>,
-    registrySignals: ReadonlyMap<string, unknown>,
+    registrySignals: ReadonlyMap<string, ApprovedEntry>,
   ) {
     if (!jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
     const now = nowDate();
@@ -932,22 +932,25 @@ export function createTradingService(options: TradingServiceOptions) {
     for (const stock of stocks) {
       const plan = stock.market === 'UK' ? plans.uk : plans.us;
       const planned = plan?.stocks[stock.symbol];
-      if (!planned || !riskConfig.buyRatings.includes(planned.rating) || planned.entryCondition === 'none') continue;
+      const signed = registrySignals.get(stock.symbol);
+      if (!planned || !riskConfig.buyRatings.includes(planned.rating) || (!signed && planned.entryCondition === 'none')) continue;
       const snapshot = snapshotsBySymbol.get(stock.symbol);
       if (!snapshot?.buckets || snapshot.session !== 'open') continue;
-      if (!registrySignals.has(stock.symbol) && !evaluateChartCondition(planned.entryCondition, snapshot)) continue;
+      if (!signed && !evaluateChartCondition(planned.entryCondition, snapshot)) continue;
 
-      const existing = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
+      const strategyId = signed ? attributedStrategy(signed) : null;
+      const existing = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS, strategyId);
       if (existing) continue;
 
       try {
         const result = await jevScreener.screenChart({
           symbol: stock.symbol,
           buckets: snapshot.buckets,
-          entry: planned.entryCondition,
+          entry: signed ? signedEntryText(signed) : planned.entryCondition,
           invalidation: planned.invalidation,
+          ...(signed && { signalSession: 'code found the signed rule true at its close' }),
         }, spendCap);
-        jevStore.recordChartScreen({ symbol: stock.symbol, result, at: now });
+        jevStore.recordChartScreen({ symbol: stock.symbol, result, at: now, strategyId });
         loopStore.logEvent(
           at,
           'jev-chart',
@@ -1507,8 +1510,9 @@ export function createTradingService(options: TradingServiceOptions) {
         }
         // The approved strategies that may trade this account, read fresh each check so a demotion below the
         // account's stage or a registry that stops verifying takes effect at once, and each stock's first one whose entry rule
-        // holds at its last finished daily bar. A signal stands in for the code check of the plan's named
-        // chart condition and tags the order, so the fill is the evidence the ladder's parity replay reads.
+        // holds at its last finished daily bar and has not been used or cooled down. The signed rule then
+        // decides the chart in place of the plan's named condition, for code and for Jev, and tags the order,
+        // so the fill is the evidence the ladder's parity replay reads.
         const approved = options.approvedStrategies?.() ?? { strategies: [], problem: null };
         if (approved.problem !== lastRegistryProblem) {
           lastRegistryProblem = approved.problem;
@@ -1520,7 +1524,9 @@ export function createTradingService(options: TradingServiceOptions) {
             const instrumentId = decided.get(stock.symbol)?.snapshot.instrumentId ?? null;
             if (instrumentId === null) continue;
             const bars = marketStore.candles(instrumentId, 'OneDay', at, REGISTRY_DAILY_BARS).map(bar => ({ ...bar, date: bar.fromDate.slice(0, 10) }));
-            const hit = approved.strategies.find(({ entry }) => entrySignalNow(entry, stock.market, bars, at.slice(0, 10)));
+            const today = at.slice(0, 10);
+            const hit = approved.strategies.find(({ entry }) => entrySignalNow(entry, stock.market, bars, today)
+              && entryHold(entry, stock.market, journal.strategyBuys(attributedStrategy(entry), stock.symbol), today) === null);
             if (hit) registrySignals.set(stock.symbol, hit.entry);
           }
         }
@@ -1558,7 +1564,7 @@ export function createTradingService(options: TradingServiceOptions) {
             const elig = eligibilityBySymbol.get(stock.symbol);
             const signalled = registrySignals.get(stock.symbol);
             const registryStrategyId = signalled ? attributedStrategy(signalled) : null;
-            const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS);
+            const chartScreen = jevStore.latestChartScreen(stock.symbol, now, DEFAULT_CHART_MAX_AGE_MS, registryStrategyId);
             const news = jevStore.recentNewsForRiskEngine(stock.symbol, now, riskConfig.newsBlockMinutes);
 
             const stockInputs: StockInputs = {
@@ -1654,7 +1660,8 @@ export function createTradingService(options: TradingServiceOptions) {
                   attribution: {
                     strategyId: decision.strategyId ?? (plan ? `plan:${plan.mode}` : null),
                     planSeq: stock.market === 'UK' ? planSeqs.uk : planSeqs.us,
-                    entryCondition: decision.entryCondition,
+                    // A signed buy's chart rule is the strategy's; the plan's condition played no part.
+                    entryCondition: decision.strategyId === null ? decision.entryCondition : null,
                     conviction: decision.conviction,
                     ...provenance,
                   },

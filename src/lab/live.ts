@@ -10,7 +10,7 @@ import { loadLadder, STAGES } from './ladder.ts';
 import type { Stage, StageAt } from './ladder.ts';
 import { loadRegistry } from './registry.ts';
 import type { ApprovedEntry } from './registry.ts';
-import { signals } from './templates.ts';
+import { describeEntry, signals } from './templates.ts';
 import type { SignalBar, TemplateKind } from './templates.ts';
 
 export interface LiveStrategy {
@@ -99,4 +99,58 @@ export function entrySignalNow(entry: ApprovedEntry, market: Market, bars: reado
   if (run.length < 2 * Math.max(1, ...periods)) return false;
   const sig = signals(kind, entry.chosen, run);
   return sig.entry[run.length - 1] === true && sig.atr[run.length - 1] !== null;
+}
+
+// The signed rule as the Jev screen reads it.
+export function signedEntryText(entry: ApprovedEntry): string {
+  return describeEntry((entry.template as { kind: TemplateKind }).kind, entry.chosen);
+}
+
+// One buy order this strategy's signal placed for one stock, as the order journal has it.
+export interface StrategyBuy {
+  orderedAt: string;
+  // False only when the journal shows no order can have filled.
+  mayHaveFilled: boolean;
+  // Null while the journal has no position for the order.
+  positionId: number | null;
+  // The latest recorded close of the position and the net result of all its closes; null while none
+  // is recorded or a result is unknown.
+  closedAt: string | null;
+  pnlCents: number | null;
+  updatedAt: string;
+}
+
+// Sessions on the exchange after `from` up to and including `to`, counted no further than `enough`.
+function sessionsAfter(market: Market, from: string, to: string, enough: number): number {
+  let count = 0;
+  for (let time = Date.parse(`${from}T00:00:00Z`) + DAY_MS; time <= Date.parse(`${to}T00:00:00Z`) && count < enough; time += DAY_MS) {
+    if (tradingHours(market, new Date(time).toISOString().slice(0, 10)) !== null) count++;
+  }
+  return count;
+}
+
+// Why the strategy takes no entry in a stock today although its rule holds, or null when it may. The
+// signal is the last finished session's, so it is today's: one order that may have filled today uses
+// it up. The loss cooldown is the backtest's (src/lab/backtest.ts): after cooldownLosses losing
+// trades in a row, no entry until more than cooldownBars sessions have passed since the close. `buys`
+// are of a stock not held now, so each position in them is closed; one whose result the journal does
+// not have yet counts as a loss, since it may be one.
+export function entryHold(entry: ApprovedEntry, market: Market, buys: readonly StrategyBuy[], today: string): 'bought' | 'cooldown' | null {
+  if (buys.some(buy => buy.mayHaveFilled && buy.orderedAt.slice(0, 10) === today)) return 'bought';
+  const { cooldownLosses, cooldownBars } = entry.chosen;
+  if (!(cooldownLosses > 0)) return null;
+  const closed = buys.filter(buy => buy.mayHaveFilled && buy.positionId !== null)
+    .map(buy => ({ on: (buy.closedAt ?? buy.updatedAt).slice(0, 10), lost: buy.pnlCents === null || buy.pnlCents < 0 }))
+    .sort((a, b) => a.on.localeCompare(b.on));
+  let losses = 0;
+  let blockedSince: string | null = null;
+  for (const trade of closed) {
+    losses = trade.lost ? losses + 1 : 0;
+    if (losses >= cooldownLosses) {
+      blockedSince = trade.on;
+      losses = 0;
+    }
+  }
+  if (blockedSince === null) return null;
+  return sessionsAfter(market, blockedSince, today, cooldownBars + 1) > cooldownBars ? null : 'cooldown';
 }

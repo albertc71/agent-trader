@@ -203,9 +203,9 @@ test('Formal verification (bounded, all 5 ratings x 4 entryConditions x 2 chartS
   assert.equal(cases, 240);
 });
 
-// Rule: an approved strategy's code signal replaces only the code check of the plan's named chart
-// condition; the plan's rating and entry, the Jev screen and the news block still decide.
-test('Registry strategy: its signal replaces only the code check of the plan\'s chart condition; rating, entry, Jev and news still decide', () => {
+// Intent: when a plan and a signed strategy disagree, the signed rule decides the chart; the plan's
+// rating, the Jev screen of that rule and the news block still decide.
+test('Registry strategy: its signed rule replaces the plan\'s chart condition; rating, Jev and news still decide', () => {
   const now = new Date('2026-12-07T15:00:00.000Z');
   const jev = { screenedAt: '2026-12-07T14:58:00.000Z', entryMatch: 0.9, invalidated: 0.1 };
   const base = { stock: { symbol: 'AAPL', market: 'US' as const, cik: 320193 }, snapshot: makeSnapshot({ priorHigh: 'below prior-day high' }), chartScreen: jev, news: [], account, stockInputs, riskConfig, now };
@@ -215,8 +215,9 @@ test('Registry strategy: its signal replaces only the code check of the plan\'s 
   const decision = evaluateBuyCandidate({ ...base, plan: makePlan('breakout_above_prior_high'), registryStrategyId: 'breakout-20@1' });
   assert.equal(decision.propose, true);
   if (decision.propose) assert.equal(decision.strategyId, 'breakout-20@1');
-  // The plan must still name an entry for Jev to screen.
-  assert.deepEqual(evaluateBuyCandidate({ ...base, plan: makePlan('none'), registryStrategyId: 'breakout-20@1' }), { propose: false, reason: 'Plan entryCondition is none' });
+  // A plan that names no chart setup does not veto the signed one.
+  assert.equal(evaluateBuyCandidate({ ...base, plan: makePlan('none'), registryStrategyId: 'breakout-20@1' }).propose, true);
+  assert.deepEqual(evaluateBuyCandidate({ ...base, plan: makePlan('none') }), { propose: false, reason: 'Plan entryCondition is none' });
 
   assert.deepEqual(evaluateBuyCandidate({ ...base, plan: makePlan('pullback_to_20_avg', 'Hold'), registryStrategyId: 'breakout-20@1' }), { propose: false, reason: 'Plan rating is Hold' });
   assert.deepEqual(evaluateBuyCandidate({ ...base, plan: makePlan('pullback_to_20_avg'), chartScreen: null, registryStrategyId: 'breakout-20@1' }), { propose: false, reason: 'No fresh Jev chart screen' });
