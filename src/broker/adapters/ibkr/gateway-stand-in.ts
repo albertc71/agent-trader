@@ -115,13 +115,17 @@ export function createGatewayStandIn(script: {
         if (left !== expect.lot.units) stale('the lot holds other units');
       }
       if (expect && 'buy' in expect) {
-        const { account, conId, cash, working, held } = expect.buy;
-        const buying = (rows: readonly IbOrderStatus[]) => JSON.stringify(rows.filter(row => !row.completed && row.action !== 'SELL' && !ended.includes(row.status)));
-        const holdings = (script.positions ?? []).filter(item => item.account === account && item.conId === conId);
-        if (JSON.stringify((script.summary ?? []).filter(row => row.tag !== 'NetLiquidation')) !== JSON.stringify(cash) || buying(state.statuses) !== buying(working) ||
-            holdings.length > 1 || (holdings[0]?.pos ?? 0) !== held) {
+        const { account, cash, orders: checked, executionIds, holdings } = expect.buy;
+        const moving = (rows: readonly IbOrderStatus[]) => JSON.stringify(rows.filter(row => row.filled > 0 || (!row.completed && row.action !== 'SELL' && !ended.includes(row.status))));
+        const listed = new Set(state.executions.map(item => item.execId));
+        const moved = holdings.some(({ conId, pos }) => {
+          const rows = (script.positions ?? []).filter(item => item.account === account && item.conId === conId);
+          return rows.length > 1 || (rows[0]?.pos ?? 0) !== pos;
+        });
+        if (JSON.stringify((script.summary ?? []).filter(row => row.tag !== 'NetLiquidation')) !== JSON.stringify(cash) || moving([...state.statuses, ...state.completed]) !== moving(checked) ||
+            listed.size !== new Set(executionIds).size || !executionIds.every(id => listed.has(id)) || moved) {
           calls.push('place-refused');
-          throw new NotSentError('The account\'s cash, working buys or holding changed after the buy was checked');
+          throw new NotSentError('The account\'s cash, orders, fills or holdings changed after the buy was checked');
         }
       }
       if (expect && 'editOrders' in expect) {

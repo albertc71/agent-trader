@@ -5,6 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,6 +18,14 @@ import { createIbkrPaperLoop } from './paper-loop.ts';
 import { createOrderFlowMonitor } from './order-flow.ts';
 import type { Setup, Stand } from './live-test-engine.ts';
 import { ibkrKey } from './venue.ts';
+
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const { port } = server.address() as AddressInfo;
+  await new Promise(done => server.close(done));
+  return port;
+}
 
 // A buy of F placed by hand at IBKR and still working.
 const byHand = (extra: { lmtPrice?: number }) =>
@@ -156,8 +166,9 @@ test('the live engine takes only a live account over a stand-in, holds its own f
   const real = { ...stand.standIn.gateway } as typeof stand.standIn.gateway;
   delete (real as unknown as Record<symbol, unknown>)[Object.getOwnPropertySymbols(real)[0]];
   await assert.rejects(() => createIbkrLiveLoop({ ...stand.loopOptions, gateway: real }), /only over a stand-in/);
-  await stand.start();
-  await assert.rejects(() => createIbkrLiveLoop({ ...stand.loopOptions, dataDir: `${stand.dataDir}-second` }), /A live IBKR engine already runs on this computer/);
+  const machineLockPort = await freePort();
+  await stand.start({ machineLockPort });
+  await assert.rejects(() => createIbkrLiveLoop({ ...stand.loopOptions, machineLockPort, dataDir: `${stand.dataDir}-second` }), /A live IBKR engine already runs on this computer/);
 });
 
 test('rejection halt: five orders IBKR rejects in a row turn the kill switch on, and a buy that would otherwise be asked for is not', async t => {
@@ -573,7 +584,10 @@ test('day loss at the write: a fall read after the buy was judged holds it by th
     const account = engine.service.getState().account;
     assert.deepEqual([account.dayPaused, account.drawdownHalted], [paused, halted], `bid ${bid}`);
     // The dashboard shows the reading the rules ran on.
-    assert.deepEqual([account.equityCents, account.positions[0].currentPrice, Date.parse(account.at!) > judged], [equity, Math.round((bid + 0.01) * 100) / 100, true], `bid ${bid}`);
+    // Four shares at the ask.
+    const value = bid === 9.5 ? 3804 : bid === 8.5 ? 3404 : 2284;
+    assert.deepEqual([account.equityCents, account.positions[0].currentPrice, account.positions[0].valueCents, Date.parse(account.at!) > judged],
+      [equity, Math.round((bid + 0.01) * 100) / 100, value, true], `bid ${bid}`);
     await engine.close();
   }
 });
@@ -604,6 +618,28 @@ test('cash already promised: cash, a working buy or a holding that changes durin
     const engine = await stand.start();
     await assert.rejects(() => engine.broker.open(order(), 'changed'), /changed after the buy was checked/, name);
     assert.equal(stand.standIn.placed.length, 0, name);
+    await engine.close();
+  }
+});
+
+test('day loss at the write: a stop that fills during the wait for the next order number refuses the buy at dispatch', async t => {
+  // Four F stopped out at US$5.70, while the cash still reads as before. IBKR may show the fill in any one of
+  // the order's status, its executions or the holding first.
+  const signs: [string, (stand: Stand, stop: number) => void][] = [
+    ['status', (stand, stop) => { Object.assign(stand.standIn.state.statuses.find(item => item.orderId === stop)!, { filled: 4, remaining: 0, status: 'Filled' }); }],
+    ['execution', (stand, stop) => { stand.standIn.state.executions.push({ execId: `0001.${stop}.01`, orderId: stop, permId: 7000 + stop, clientId: CLIENT, conId: FORD.conId,
+      account: ACCOUNT, side: 'SLD', shares: 4, price: 5.7, at: new Date(stand.clock.nowMs).toISOString(), commission: 0.35, commissionCurrency: 'USD' }); }],
+    ['holding', stand => { stand.positions[0].pos = 0; }],
+  ];
+  for (const [name, fill] of signs) {
+    const stand = await setup(t);
+    const next = stand.standIn.gateway.nextOrderId.bind(stand.standIn.gateway);
+    let stop: number | null = null;
+    stand.standIn.gateway.nextOrderId = async () => { if (stop !== null) fill(stand, stop); return next(); };
+    const engine = await stand.start();
+    stop = (await ownLot(stand, engine)).stop.orderId;
+    await assert.rejects(() => engine.broker.open(order({}, ATT), 'stopped'), /changed after the buy was checked/, name);
+    assert.equal(stand.standIn.placed.length, 1, name);
     await engine.close();
   }
 });
@@ -675,6 +711,30 @@ test('US$250 open: a buy whose fill IBKR reports before its executions holds buy
     assert.equal(stand.standIn.placed.length, 2, report.status);
     await engine.broker.close(lot.positionId, FORD_KEY, 'exit');
     assert.equal(stand.standIn.placed.length, 3, report.status);
+    await engine.close();
+  }
+});
+
+test('day loss: a stop, target or sale whose fill IBKR reports before its execution holds buys, and not other exits', async t => {
+  // Four F bought at US$12 are stopped out at US$5.70, a US$25.20 loss before fees, while the holding lags.
+  for (const [role, filled] of [['stop', 4], ['target', 2], ['sale', 4]] as const) {
+    const stand = await setup(t);
+    const engine = await stand.start();
+    const ford = await ownLot(stand, engine);
+    stand.clock.nowMs += 60_000;
+    const other = await ownLot(stand, engine, 4, ATT);
+    let target = ford[role === 'target' ? 'target' : 'stop'];
+    if (role === 'sale') {
+      await engine.broker.close(ford.positionId, FORD_KEY, 'leave');
+      target = stand.standIn.placed.at(-1)!.orders[0];
+      stand.standIn.state.statuses.push({ orderId: target.orderId, permId: 7000 + target.orderId, clientId: CLIENT, conId: FORD.conId, account: ACCOUNT, action: 'SELL', status: 'Submitted', filled: 0, remaining: 4, avgFillPrice: 0, lmtPrice: target.lmtPrice });
+    }
+    Object.assign(stand.standIn.state.statuses.find(item => item.orderId === target.orderId)!, { filled, remaining: 4 - filled, status: filled === 4 ? 'Filled' : 'Submitted' });
+    const sent = stand.standIn.placed.length;
+    await assert.rejects(() => engine.broker.open(order({}, GM), 'blind'), /executions do not match/, role);
+    assert.equal(stand.standIn.placed.length, sent, role);
+    await engine.broker.close(other.positionId, ibkrKey(ATT.conId), 'exit');
+    assert.equal(stand.standIn.placed.length, sent + 1, role);
     await engine.close();
   }
 });

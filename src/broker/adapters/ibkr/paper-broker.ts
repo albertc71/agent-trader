@@ -81,6 +81,9 @@ export interface PaperReading {
   positions: Portfolio['positions'];
   venuePositions: { account: string; conId: number; pos: number; avgCost: number }[];
   working: IbOrderStatus[];
+  // Every order row and execution id this reading rests on.
+  statuses: IbOrderStatus[];
+  executionIds: string[];
   // Net liquidation in US dollars from the same account read as the cash, or null when it is not readable.
   equityDollars: number | null;
   // Live engine only. Why the buying power cannot be read, or why IBKR does not corroborate every own lot: either
@@ -232,8 +235,10 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const intent = (orderId: number, role: OwnIntent['role'], side: OwnIntent['side']): OwnIntent => ({ clientId, orderId, role, lotId, account: session.account, contractId: contract.conId, side, units: order.units });
     const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: notionalCents(order.units, limit) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
     r.ledger.addIntents(intents);
-    const expectation: IbBuyExpectation | undefined = funds && { buy: { account: session.account, conId: contract.conId, cash: funds.cashRows,
-      working: funds.working, held: funds.venuePositions.find(item => item.conId === contract.conId)?.pos ?? 0 } };
+    // The stock bought and every stock the book holds, as the buy was checked.
+    const expectation: IbBuyExpectation | undefined = funds && { buy: { account: session.account, cash: funds.cashRows, orders: funds.statuses, executionIds: funds.executionIds,
+      holdings: [...new Set([contract.conId, ...funds.positions.map(item => ibkrContractId(item.instrument)!)])]
+        .map(conId => ({ conId, pos: funds.venuePositions.find(item => item.conId === conId)?.pos ?? 0 })) } };
     // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
     let prePassed = false;
     try {
@@ -861,7 +866,7 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     try { money = options.isa ? await sterlingMoney(r) : await dollarMoney(r); } catch (error) { unreadable(error); }
     const countsBefore = new Map(closeCounts);
     const statuses = await allStatuses(r);
-    const { lots, trusted } = await lotsNow(r, statuses);
+    const { lots, trusted, executions } = await lotsNow(r, statuses);
     const venuePositions = await ownPositions(r);
     const ownBuys = ledger.intents()
       .filter(item => item.role === 'open' && item.limitCents !== undefined && !TERMINAL.includes(statusOf(ledger, statuses, item)?.status ?? 'PendingSubmit'));
@@ -873,10 +878,11 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       try {
         // A status that reports a fill its executions do not show yet, or shows less of, leaves those shares in
         // neither the lots nor the working buys, so the open cap cannot be judged until they agree.
-        for (const item of ledger.intents().filter(intent => intent.role === 'open')) {
+        // The same holds for a stop, target or sale: its loss stays out of the book until its execution arrives.
+        for (const item of ledger.intents()) {
           const executed = unitsOf(trustedFor(trusted, item));
           if (relatedRows(ledger, statuses, item).related.some(report => report.filled !== executed)) {
-            throw new Error('IBKR reports a fill of a buy that its executions do not match yet');
+            throw new Error('IBKR reports a fill of an order of this engine that its executions do not match yet');
           }
         }
         heldOrders = [];
@@ -930,7 +936,8 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     keepProtectionRecord(r, statuses, lots, countsBefore);
     r.check();
     return { cashCents: cashError !== null ? 0 : Math.max(0, Math.floor(money.cashDollars * 100 + 1e-6) - held), heldOrders, positions, venuePositions, working: statuses.filter(item => !item.completed),
-      equityDollars: money.equityDollars, cashError, shortfall, cashAsOfMs: money.cashAsOfMs, cashRows: money.cashRows };
+      equityDollars: money.equityDollars, cashError, shortfall, cashAsOfMs: money.cashAsOfMs, cashRows: money.cashRows,
+      statuses, executionIds: executions.map(item => item.execId) };
   }
 
   return Object.freeze({

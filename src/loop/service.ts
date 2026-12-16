@@ -644,7 +644,10 @@ export function createTradingService(options: TradingServiceOptions) {
     const at = nowIso();
     riskEngine.markEquity({ at, equityCents, cashCents: 0, heldOrders: [], positions });
     // The dashboard shows the reading the rules just ran on, beside any pause or halt it caused.
-    lastAccount = { ...lastAccount, at, equityCents, positions: lastAccount.positions.map(item => ({ ...item, currentPrice: byId.get(item.positionId)?.price ?? item.currentPrice })) };
+    lastAccount = { ...lastAccount, at, equityCents, positions: lastAccount.positions.map(item => {
+      const mark = byId.get(item.positionId);
+      return mark ? { ...item, currentPrice: mark.price, valueCents: mark.valueCents } : item;
+    }) };
   }
 
   function readyForPlan(market: 'uk' | 'us', catchUp: boolean, at: Date) {

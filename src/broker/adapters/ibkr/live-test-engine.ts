@@ -3,8 +3,6 @@
 
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPoller } from '../../../market/poller.ts';
@@ -47,14 +45,6 @@ export interface Setup {
   commission?: number | null;
   commissionCurrency?: string;
   quotes?: Record<number, IbQuote>;
-}
-
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
-  const { port } = server.address() as AddressInfo;
-  await new Promise(done => server.close(done));
-  return port;
 }
 
 // The whole engine as createIbkrLiveLoop builds it, with the raw broker and stores a check reads and drives.
@@ -105,7 +95,7 @@ export async function setup(t: { after(fn: () => unknown): void }, options: Setu
   });
   const dataDir = join(root, 'data-ibkr-real');
   const loopOptions: IbkrLiveLoopOptions = { dataDir, gateway: standIn.gateway, account: ACCOUNT, clientId: CLIENT, isa: options.isa, armRealOrders: options.armed ?? true,
-    clock, stocks: SHARES.map(item => ({ symbol: item.symbol, market: 'US' as const })), schedule: { mode: 'every-check' }, machineLockPort: await freePort() };
+    clock, stocks: SHARES.map(item => ({ symbol: item.symbol, market: 'US' as const })), schedule: { mode: 'every-check' }, machineLockPort: 0 };
   const open: { close(): Promise<void> }[] = [];
   t.after(async () => { for (const engine of open.splice(0)) await engine.close(); });
   const start = async (extra: Partial<IbkrLiveLoopOptions> = {}) => {
