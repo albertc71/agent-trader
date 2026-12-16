@@ -2,8 +2,8 @@
 // rest, sized from the units left, once the journal's terminal-partial close is resolved, including on a halt or a
 // flatten. The bounded checks own which sale endings free the lot (sale-release-formal.test.ts) and when IBKR's
 // position lets the rest be sold (part-sold-resale-formal.test.ts); these follow it through the order journal and the
-// risk engine of the trading loop. The live engine shares the sale code and reads the holding with its own check, so
-// one example follows it there too.
+// risk engine of the trading loop. The live engine shares the sale code but keeps such a lot for a person, as it did
+// before; one example holds it to that.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -39,7 +39,9 @@ async function partSoldLoop(dir: string) {
   let at = NOW;
   const clock = { now: () => at, sleep: async (ms: number) => { at += ms; } };
   const positions = [{ account: ACCOUNT, conId: 265598, pos: 4, avgCost: 238.85 }];
-  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, positions, accountValues: [{ tag: 'TradingType-S', value: 'STKNOPT', currency: '' }] });
+  const hook: { afterCall?: (call: string) => void } = {};
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, positions, accountValues: [{ tag: 'TradingType-S', value: 'STKNOPT', currency: '' }],
+    afterCall: call => hook.afterCall?.(call) });
   const loop = createIbkrPaperLoop({ dataDir: join(dir, 'loop'), gateway: standIn.gateway, account: ACCOUNT, clientId: 3, protection: 'verified', clock,
     stocks: [{ symbol: 'AAPL', market: 'US' }], riskConfig: loadRiskConfig(), plannerConfig: loadPlannerConfig() });
   standIn.managedAccounts(ACCOUNT);
@@ -58,7 +60,7 @@ async function partSoldLoop(dir: string) {
   positions[0].pos = 3;
   await loop.service.reconcile();
   const sales = () => standIn.placed.filter(item => item.orders[0].orderType === 'MKT').map(item => [item.orders[0].orderId, item.orders[0].totalQuantity]);
-  return { standIn, loop, clock, positions, firstClose: first.intent!, firstSale, sales };
+  return { standIn, loop, clock, positions, hook, firstClose: first.intent!, firstSale, sales };
 }
 
 test('a part-sold lot\'s rest waits for a person to resolve its close, then a flatten close sells the 3 shares left once', async t0 => {
@@ -132,7 +134,30 @@ test('a part-sold lot\'s rest is not sold while IBKR shows the account holds few
   assert.deepEqual(t.sales(), [[t.firstSale, 4], [rest.intent!.orderId!, 3]]);
 });
 
-test('on the live engine, a part-sold lot\'s rest is sold once its close is resolved, and not while IBKR holds fewer shares than it', async t => {
+test('a part-sold lot\'s rest is not sold when the shares are sold by hand just after IBKR\'s position was read, and is sold once they are back', async t0 => {
+  const dir = mkdtempSync(join(tmpdir(), 'ibkr-part-sold-'));
+  t0.after(() => rmSync(dir, { recursive: true, force: true }));
+  const t = await partSoldLoop(dir);
+  t0.after(() => t.loop.close());
+  t.loop.journal.operatorResolve(t.firstClose.id, 'tester', 'IBKR shows 1 of 4 sold and the rest cancelled');
+  t.loop.service.riskEngine.setFlatten(true, 'test');
+  // The position read answers 3; a person sells the 3 by hand right after it, while the close goes on.
+  let reads = 0;
+  t.hook.afterCall = call => { if (call === 'positions') { reads += 1; t.positions[0].pos = 0; } };
+  const refused = await t.loop.service.riskEngine.placeClose(t.loop.journal, t.loop.broker, POSITION, MARKET, 'flatten');
+  t.hook.afterCall = undefined;
+  assert.equal(reads, 1);
+  assert.equal(refused.intent?.state, 'refused');
+  assert.match(refused.intent!.detail!, /The lot changed after the sale was sized: the account no longer holds the shares/);
+  assert.deepEqual(t.sales(), [[t.firstSale, 4]]);
+  // Nothing was sent, so the lot stays free: once IBKR's position shows the 3 shares again, the next flatten close sells them.
+  t.positions[0].pos = 3;
+  const rest = await t.loop.service.riskEngine.placeClose(t.loop.journal, t.loop.broker, POSITION, MARKET, 'flatten');
+  assert.equal(rest.intent?.state, 'accepted');
+  assert.deepEqual(t.sales(), [[t.firstSale, 4], [rest.intent!.orderId!, 3]]);
+});
+
+test('on the live engine, a part-filled sale keeps its lot for a person: once its close is resolved, no second sale goes out', async t => {
   const stand = await setup(t);
   const engine = await stand.start();
   const lot = await ownLot(stand, engine);
@@ -147,17 +172,25 @@ test('on the live engine, a part-sold lot\'s rest is sold once its close is reso
   stand.positions[0].pos = 3;
   await engine.journal.reconcile(engine.broker);
   assert.equal(engine.journal.get(first.id)!.state, 'terminal-partial');
-  await assert.rejects(() => engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY), /An unresolved intent already covers position/);
-  engine.journal.operatorResolve(first.id, 'tester', 'IBKR shows 1 of 4 sold and the rest cancelled; the engine sells the rest');
-  const sales = () => stand.standIn.placed.filter(item => item.orders[0].orderType === 'MKT').map(item => item.orders[0].totalQuantity);
-  // A person sold the rest by hand.
-  stand.positions[0].pos = 0;
-  const refused = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
-  assert.equal(refused.state, 'refused');
-  assert.match(refused.detail!, /IBKR holds 0 shares of contract 9599491, fewer than the 3 this engine bought; nothing is sold/);
-  assert.deepEqual(sales(), [4]);
-  stand.positions[0].pos = 3;
-  const rest = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
-  assert.equal(rest.state, 'accepted', rest.detail ?? '');
-  assert.deepEqual(sales(), [4, 3]);
+  engine.journal.operatorResolve(first.id, 'tester', 'IBKR shows 1 of 4 sold and the rest cancelled');
+  const again = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
+  assert.deepEqual([again.state, again.detail], ['refused', 'A sale of this lot is already open']);
+  assert.deepEqual(stand.standIn.placed.filter(item => item.orders[0].orderType === 'MKT').map(item => item.orders[0].totalQuantity), [4]);
+});
+
+test('on the live engine, a sale IBKR cancelled with nothing sold frees its lot, and the next close goes out though Gateway no longer lists that sale', async t => {
+  const stand = await setup(t);
+  const engine = await stand.start();
+  const lot = await ownLot(stand, engine);
+  const first = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
+  assert.equal(first.state, 'accepted', first.detail ?? '');
+  const [sale] = stand.standIn.placed.at(-1)!.orders;
+  stand.standIn.state.statuses.push({ orderId: sale.orderId, permId: 7000 + sale.orderId, clientId: CLIENT, conId: FORD.conId, account: LIVE_ACCOUNT, action: 'SELL',
+    status: 'Cancelled', filled: 0, remaining: 4, avgFillPrice: 0 });
+  await engine.journal.reconcile(engine.broker);
+  assert.equal(engine.journal.get(first.id)!.state, 'cancelled');
+  stand.standIn.state.statuses = stand.standIn.state.statuses.filter(item => item.orderId !== sale.orderId);
+  const again = await engine.journal.submitClose(engine.broker, lot.positionId, FORD_KEY);
+  assert.equal(again.state, 'accepted', again.detail ?? '');
+  assert.deepEqual(stand.standIn.placed.filter(item => item.orders[0].orderType === 'MKT').map(item => item.orders[0].totalQuantity), [4, 4]);
 });
