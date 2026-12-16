@@ -406,6 +406,8 @@ test('Formal signed cooldown (bounded, 3 points x 2 results = 6 cases): reconcil
   for (const [point, netProfitUsd, opens] of expected) {
     const result = await run(cooling(t), true, undefined, undefined, undefined, { late: { point, netProfitUsd } });
     assert.equal(result.opens, opens, `${point}, ${netProfitUsd}`);
+    // A held stock is refused before admission: no order is journalled for it, not even a refused one.
+    if (opens === 0) assert.equal(result.intent, null, `${point}, ${netProfitUsd}`);
   }
 });
 
