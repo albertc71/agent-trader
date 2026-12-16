@@ -256,3 +256,30 @@ test('Spec transport: 409, 408, 5xx, timeouts, and error PreTradeDisclaimers ext
     BrokerUnconfirmedError,
   );
 });
+
+// Intent: AGT-265 session pause needs a 401 or an Akamai block to be recognised even when the body never
+// arrives whole, and an ordinary Saxo permission error in JSON must not read as an edge block.
+test('Spec transport: a 401 or Akamai 403 is recognised from its headers when the body stalls or is too large, and a JSON 403 is not an edge block', async () => {
+  const call = (answer: Answer, deadlineMs = 30) => {
+    const { request } = scriptedRequest(() => answer);
+    return createSaxoTransport({ request, standInOrigin: 'http://127.0.0.1:1', deadlineMs })({ ...saxoRoutes.balancesMe(), credentials: creds, requestId }).catch(e => e);
+  };
+  const stalled401 = await call({ status: 401, body: 'partial', headers: { 'content-type': 'application/json' }, stall: true });
+  assert.ok(stalled401 instanceof SaxoStatusError);
+  assert.equal(stalled401.denial, 'unauthorized');
+  const stalledAkamai = await call({ status: 403, body: '<HTML>Acc', headers: { 'content-type': 'text/html', 'x-akamai-request-id': '1a2b' }, stall: true });
+  assert.ok(stalledAkamai instanceof SaxoStatusError);
+  assert.equal(stalledAkamai.denial, 'akamai');
+  const oversized401 = await call({ status: 401, body: Buffer.alloc(1_100_000, 97), headers: { 'content-type': 'text/plain' } });
+  assert.ok(oversized401 instanceof SaxoStatusError);
+  assert.equal(oversized401.denial, 'unauthorized');
+  // Saxo's own permission answer is JSON, even when it passed the edge and carries its header.
+  const json403 = await call({ status: 403, body: '{"ErrorInfo":{"ErrorCode":"Forbidden"}}', headers: { 'content-type': 'application/json', 'x-akamai-request-id': '1a2b' } });
+  assert.ok(json403 instanceof SaxoStatusError);
+  assert.equal(json403.denial, null);
+  // A stalled answer with no refusing status stays unknown.
+  assert.ok(await call({ status: 200, body: '{"a"', stall: true }) instanceof BrokerUnconfirmedError);
+  // The Akamai request id's value is not searched for the word.
+  const plain403 = await call({ status: 403, body: 'nope', headers: { 'content-type': 'text/plain', 'x-request-id': 'akamai' } });
+  assert.equal((plain403 as SaxoStatusError).denial, null);
+});

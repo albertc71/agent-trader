@@ -21,7 +21,8 @@ export interface OAuthRecordedRequest {
   at: number;
 }
 
-export interface OAuthReply { status: number; body?: unknown; headers?: Record<string, string> }
+// gate holds the answer until it resolves, so a test can pause a request in flight; drop closes the connection with no answer.
+export interface OAuthReply { status: number; body?: unknown; headers?: Record<string, string>; gate?: Promise<void>; drop?: boolean }
 
 interface RefreshGrant { clientId: string; challenge: string; expiresAt: number; used: boolean }
 
@@ -75,7 +76,8 @@ export function createSaxoOAuthStandIn(options: OAuthStandInOptions = {}) {
   }
 
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    let url: URL;
+    try { url = new URL(req.url ?? '/', 'http://127.0.0.1'); } catch { res.writeHead(400).end(); return; }
     if (req.method === 'GET' && url.pathname === '/authorize') {
       const q = url.searchParams;
       const redirect = q.get('redirect_uri') ?? '';
@@ -100,8 +102,12 @@ export function createSaxoOAuthStandIn(options: OAuthStandInOptions = {}) {
         const form = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString('utf8')));
         requests.push({ path: url.pathname, form, at: now() });
         const reply = queued.shift() ?? token(form);
-        res.writeHead(reply.status, { 'content-type': 'application/json', ...(reply.headers ?? {}) });
-        res.end(typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body ?? {}));
+        const send = () => {
+          if (reply.drop) { req.socket.destroy(); return; }
+          res.writeHead(reply.status, { 'content-type': 'application/json', ...(reply.headers ?? {}) });
+          res.end(typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body ?? {}));
+        };
+        if (reply.gate) void reply.gate.then(send); else send();
       });
       return;
     }
@@ -128,6 +134,8 @@ export function createSaxoOAuthStandIn(options: OAuthStandInOptions = {}) {
     // The next token request gets this answer instead of the real one.
     replyNext(reply: OAuthReply) { queued.push(reply); },
     omitExpiryFields(value = true) { omitExpiry = value; },
+    // Forgets queued answers, codes, grants and the request log, so one case cannot leak into the next.
+    reset() { queued.length = 0; codes.clear(); refreshGrants.clear(); requests.length = 0; omitExpiry = false; },
     // Fetches the authorize URL as a browser would and returns the redirect it sends back; the
     // test then delivers it to the loopback listener. Production never does this: a person signs in.
     async authorizeRedirect(authorize: string): Promise<string> {

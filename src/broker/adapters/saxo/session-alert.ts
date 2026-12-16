@@ -1,8 +1,8 @@
 // How a paused Saxo session reaches the person: a small alert file the desktop reads (so its banner
 // shows "Sign in to Saxo UK" while the session needs them) and an operating-system notification.
-import { execFile } from 'node:child_process';
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { notifyRestart } from '../../../watchdog/local.ts';
 import type { SaxoEnvironment } from './venue.ts';
 
 export const SIGN_IN_TITLE = 'Sign in to Saxo UK';
@@ -21,40 +21,31 @@ export interface SaxoSessionNotifier {
   notice(environment: SaxoEnvironment, message: string): void;
 }
 
-export type RunCommand = (file: string, args: string[]) => void;
+export type Notify = (notice: { title: string; body: string }, onError: (message: string) => void) => void;
 
-const runDetached: RunCommand = (file, args) => {
-  execFile(file, args, { timeout: 10_000 }, () => undefined);
-};
+// The operator-local notification the engine watchdog already uses: a Windows toast or the Linux
+// notification service, shown only on this computer's own desktop.
+const defaultNotify: Notify = (notice, onError) => notifyRestart(notice, onError);
 
-// Arguments go in an array with no shell, and the texts are fixed strings, never Saxo's words.
-export function osNotificationCommand(platform: NodeJS.Platform, title: string, message: string): [string, string[]] | null {
-  if (platform === 'linux') return ['notify-send', ['--app-name=agent-trader', title, message]];
-  if (platform === 'darwin') return ['osascript', ['-e', `display notification "${message}" with title "${title}"`]];
-  if (platform === 'win32') return ['msg', ['*', '/TIME:60', `${title}: ${message}`]];
-  return null;
-}
-
-export function createFileNotifier({ file, run = runDetached, platform = process.platform }: {
+export function createFileNotifier({ file, notify = defaultNotify }: {
   file: (environment: SaxoEnvironment) => string;
-  run?: RunCommand;
-  platform?: NodeJS.Platform;
+  notify?: Notify;
 }): SaxoSessionNotifier {
-  function notify(message: string) {
-    const command = osNotificationCommand(platform, SIGN_IN_TITLE, message);
-    if (!command) return;
-    try { run(command[0], command[1]); } catch { /* the alert file still carries it */ }
+  // The two channels are independent: a file that cannot be written must not hide the notification, and
+  // the other way round. Their failures are swallowed because a pause stands without either.
+  function tell(body: string) {
+    try { notify({ title: SIGN_IN_TITLE, body }, () => undefined); } catch { /* the alert file still carries it */ }
   }
   return {
     alert(alert) {
+      tell('Saxo trading is paused until you sign in again');
       const path = file(alert.environment);
       mkdirSync(dirname(path), { recursive: true });
       const temp = `${path}.tmp`;
       writeFileSync(temp, JSON.stringify(alert));
       renameSync(temp, path);
-      notify('Saxo trading is paused until you sign in again');
     },
     clear(environment) { rmSync(file(environment), { force: true }); },
-    notice(_environment, message) { notify(message); },
+    notice(_environment, message) { tell(message); },
   };
 }

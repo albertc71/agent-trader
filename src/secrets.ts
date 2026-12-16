@@ -149,6 +149,9 @@ export type SaxoEnvironmentName = keyof typeof SAXO_ENTRIES;
 
 export interface SaxoStoredSession {
   version: 1;
+  // Counts writes of this record. A writer whose copy is older than the stored one is stale and must
+  // adopt the stored record instead of overwriting it (the engine and the sign-in command share it).
+  revision: number;
   accessToken: string;
   refreshToken: string;
   codeVerifier: string;
@@ -159,8 +162,13 @@ export interface SaxoStoredSession {
   accessExpiresAt: number;
   refreshExpiresAt: number;
   accountKey: string | null;
-  // When the signed-in account, its sub-type and the order journal were last confirmed; null until then.
+  // The AccountKey, AccountSubType and ClientKey the signed-in account was confirmed against; trading
+  // needs it to equal the configured identity, so a changed configuration is unconfirmed.
+  confirmedIdentity: string | null;
   confirmedAt: number | null;
+  // Set before a refresh token is spent and cleared when the rotated record is stored. Found set on
+  // load, the grant may be spent and its successor lost, so only a fresh sign-in recovers.
+  rotating: boolean;
   // Why trading is paused; persisted so a restart cannot lift a pause by itself.
   pause: { reason: string; at: number } | null;
   // True from a browser sign-in until the account and journal are confirmed; kept in the store so a
@@ -177,15 +185,44 @@ export function parseSaxoSession(raw: string | null): SaxoStoredSession | null {
   let value: any;
   try { value = JSON.parse(raw); } catch { return null; }
   if (!value || typeof value !== 'object' || value.version !== 1) return null;
-  const ok = usable(value.accessToken) && usable(value.refreshToken) && usable(value.codeVerifier) &&
+  const ok = Number.isSafeInteger(value.revision) && value.revision >= 0 &&
+    usable(value.accessToken) && usable(value.refreshToken) && usable(value.codeVerifier) &&
     epoch(value.issuedAt) && seconds(value.expiresInSeconds) && seconds(value.refreshExpiresInSeconds) &&
     epoch(value.accessExpiresAt) && epoch(value.refreshExpiresAt) &&
     (value.accountKey === null || usable(value.accountKey)) &&
+    (value.confirmedIdentity === null || typeof value.confirmedIdentity === 'string') &&
     (value.confirmedAt === null || epoch(value.confirmedAt)) &&
+    typeof value.rotating === 'boolean' &&
     (value.pause === null || (value.pause && typeof value.pause.reason === 'string' && epoch(value.pause.at))) &&
     typeof value.signInPending === 'boolean' &&
     (value.lastWeeklyNoticeOn === null || typeof value.lastWeeklyNoticeOn === 'string');
   return ok ? value as SaxoStoredSession : null;
+}
+
+const other = (environment: SaxoEnvironmentName): SaxoEnvironmentName => environment === 'sim' ? 'live' : 'sim';
+
+const readEntry = (Entry: EntryConstructor, name: string) => {
+  const value = new Entry(SERVICE, name).getPassword();
+  return usable(value) ? value : null;
+};
+
+// Every secret an environment holds, in any slot: its app key, tokens and code_verifier. SIM and LIVE
+// values are issued separately, so one value found in both environments, in any slots, means a
+// credential sits in the wrong environment (a SIM refresh token used as the LIVE client_id, say).
+function credentialValues(appKey: string | null, session: SaxoStoredSession | null): string[] {
+  return [appKey, session?.accessToken, session?.refreshToken, session?.codeVerifier].filter((v): v is string => typeof v === 'string' && v !== '');
+}
+
+function refuseOverlap(Entry: EntryConstructor, environment: SaxoEnvironmentName, candidate: { appKey?: string; session?: SaxoStoredSession }): void {
+  const there = other(environment);
+  const theirs = new Set(credentialValues(readEntry(Entry, SAXO_ENTRIES[there].appKey), readSaxoSession(Entry, there)));
+  const ours = credentialValues(
+    candidate.appKey ?? readEntry(Entry, SAXO_ENTRIES[environment].appKey),
+    candidate.session ?? readSaxoSession(Entry, environment),
+  );
+  if (ours.some(value => theirs.has(value))) {
+    throw new Error(`A Saxo ${environment.toUpperCase()} credential equals a ${there.toUpperCase()} one; store each application's own key and sign in to each environment separately`);
+  }
 }
 
 export function readSaxoAppKey(Entry: EntryConstructor, environment: SaxoEnvironmentName): string {
@@ -196,10 +233,7 @@ export function readSaxoAppKey(Entry: EntryConstructor, environment: SaxoEnviron
 }
 
 export function storeSaxoAppKey(Entry: EntryConstructor, environment: SaxoEnvironmentName, key: string): string {
-  if (environment === 'live') {
-    const sim = new Entry(SERVICE, SAXO_ENTRIES.sim.appKey).getPassword();
-    if (usable(sim) && sim === key) throw new Error('The Saxo LIVE app key equals the SIM app key; store the LIVE application\'s own key');
-  }
+  if (usable(key)) refuseOverlap(Entry, environment, { appKey: key });
   return storeKey(Entry, SAXO_ENTRIES[environment].appKey, `Saxo ${environment.toUpperCase()} app`, key);
 }
 
@@ -212,24 +246,14 @@ export function readSaxoSession(Entry: EntryConstructor, environment: SaxoEnviro
 export function writeSaxoSession(Entry: EntryConstructor, environment: SaxoEnvironmentName, session: SaxoStoredSession): void {
   const entry = new Entry(SERVICE, SAXO_ENTRIES[environment].session);
   const text = JSON.stringify(session);
-  if (environment === 'live') refuseSimTokens(Entry, session);
+  refuseOverlap(Entry, environment, { session });
   entry.setPassword(text);
   if (entry.getPassword() !== text) throw new Error(`${KEY_STORE} did not keep the Saxo ${environment.toUpperCase()} session`);
 }
 
-function refuseSimTokens(Entry: EntryConstructor, live: SaxoStoredSession): void {
-  const sim = readSaxoSession(Entry, 'sim');
-  if (!sim) return;
-  if (live.accessToken === sim.accessToken || live.refreshToken === sim.refreshToken || live.codeVerifier === sim.codeVerifier) {
-    throw new Error('A Saxo LIVE token or code_verifier equals a SIM one; sign in to LIVE with the LIVE application');
-  }
-}
-
-// A LIVE session starts only with its own app key and no key, token or code_verifier equal to a SIM one.
+// A LIVE session starts only with its own app key and no key, token or code_verifier, in any slot,
+// equal to a SIM one.
 export function checkSaxoLiveSeparate(Entry: EntryConstructor): void {
-  const live = readSaxoAppKey(Entry, 'live');
-  const simKey = new Entry(SERVICE, SAXO_ENTRIES.sim.appKey).getPassword();
-  if (usable(simKey) && simKey === live) throw new Error('The Saxo LIVE app key equals the SIM app key; store the LIVE application\'s own key');
-  const session = readSaxoSession(Entry, 'live');
-  if (session) refuseSimTokens(Entry, session);
+  readSaxoAppKey(Entry, 'live');
+  refuseOverlap(Entry, 'live', {});
 }

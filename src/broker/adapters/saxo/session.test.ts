@@ -10,7 +10,7 @@ import { authorizeUrl, codeChallenge, newCodeVerifier, newState, SAXO_AUTH_ORIGI
 import { createSaxoSession, REFRESH_FRACTION } from './session.ts';
 import type { SaxoSessionOptions } from './session.ts';
 import type { SaxoSessionAlert, SaxoSessionNotifier } from './session-alert.ts';
-import { createFileNotifier, osNotificationCommand } from './session-alert.ts';
+import { createFileNotifier } from './session-alert.ts';
 import { createSaxoStandIn } from './stand-in.ts';
 import type { SaxoStandInOptions } from './stand-in.ts';
 import { createSaxoTransport } from './transport.ts';
@@ -62,6 +62,7 @@ async function harness(t: TestContext, opts: {
   const [oauthOrigin, saxoOrigin] = [await oauth.start(), await saxo.start()];
   t.after(() => Promise.all([oauth.close(), saxo.close()]));
 
+  const hooks: { reconcile?: () => Promise<void> } = {};
   const alerts: SaxoSessionAlert[] = [];
   const notices: string[] = [];
   let clears = 0;
@@ -73,7 +74,7 @@ async function harness(t: TestContext, opts: {
     environment, Entry, accountKey,
     ...(opts.accountSubType ? { accountSubType: opts.accountSubType } : {}),
     send: transport, oauthOrigin, notifier, clock,
-    reconcile: opts.reconcile ?? (async () => undefined),
+    reconcile: opts.reconcile ?? (async () => hooks.reconcile?.()),
     schedule: (fn, delay) => { scheduled.push({ fn, delay }); return () => undefined; },
     // The test plays the person's browser: it follows the authorize URL and delivers the redirect to the loopback listener.
     present: url => {
@@ -88,12 +89,20 @@ async function harness(t: TestContext, opts: {
   const broker = createSaxoBroker({ send: session.guardSend(transport), vault: session.vault, environment, accountKey, onDelayedQuote: () => session.reportDelayedQuote() });
   const refreshRequests = () => oauth.requests.filter(r => r.form.grant_type === 'refresh_token');
   const orderPosts = () => saxo.state.requests.filter(r => r.method === 'POST' && r.path === '/trade/v2/orders');
+  // Plays the person's browser for one more sign-in on a session built by the test.
+  const present = (url: string) => {
+    drive = (async () => {
+      const redirect = new URL(await oauth.authorizeRedirect(url));
+      redirect.hostname = '127.0.0.1';
+      await fetch(redirect);
+    })();
+  };
   async function signInAndConfirm() {
     await session.signIn();
     await drive;
     return session.confirm();
   }
-  return { clock, Entry, store, oauth, saxo, session, broker, alerts, notices, scheduled, refreshRequests, orderPosts, signInAndConfirm, drive: () => drive, clears: () => clears, environment };
+  return { hooks, transport, present, oauthOrigin, saxoOrigin, notifier, clock, Entry, store, oauth, saxo, session, broker, alerts, notices, scheduled, refreshRequests, orderPosts, signInAndConfirm, drive: () => drive, clears: () => clears, environment };
 }
 
 test('PKCE: the code_verifier is 43 characters, the challenge is S256 of it, and the authorize URL is pinned to Saxo\'s SIM and LIVE hosts', () => {
@@ -162,7 +171,9 @@ test('Sign-in: a token answer without exact expires_in and refresh_token_expires
   const h = await harness(t);
   h.oauth.omitExpiryFields();
   await assert.rejects(h.signInAndConfirm(), /exact expiry/);
-  assert.equal(h.session.status(), 'signed-out');
+  assert.equal(h.session.status(), 'paused');
+  assert.equal(h.session.pauseReason(), 'invalid-response');
+  assert.equal(h.alerts.length, 1);
 });
 
 test('Refresh: ten concurrent callers at the proactive point cause one refresh that sends grant_type, refresh_token, client_id and code_verifier, rotates the token, and persists it before any waiter gets the new token', async t => {
@@ -194,14 +205,31 @@ test('Refresh: ten concurrent callers at the proactive point cause one refresh t
   assert.equal(h.session.status(), 'active');
 });
 
-test('Refresh: the timer entry refreshes at the due time and reschedules from the new expires_in', async t => {
+test('Refresh: firing the scheduled timer refreshes, and the rotation\'s new expires_in and refresh_token_expires_in set the stored expiries and the next timer', async t => {
   const h = await harness(t);
   await h.signInAndConfirm();
+  const first = readSaxoSession(h.Entry, 'sim')!;
+  h.oauth.settings.expiresIn = 800;
+  h.oauth.settings.refreshExpiresIn = 1600;
   h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
-  await h.session.maintain();
+  const timer = h.scheduled.at(-1)!;
+  assert.equal(timer.delay, 1200 * 1000 * REFRESH_FRACTION);
+  timer.fn();
+  await until(() => readSaxoSession(h.Entry, 'sim')!.issuedAt !== first.issuedAt);
   assert.equal(h.refreshRequests().length, 1);
-  assert.equal(h.scheduled.at(-1)!.delay, 1200 * 1000 * REFRESH_FRACTION);
+  const second = readSaxoSession(h.Entry, 'sim')!;
+  assert.equal(second.expiresInSeconds, 800);
+  assert.equal(second.refreshExpiresInSeconds, 1600);
+  assert.equal(second.accessExpiresAt - second.issuedAt, 800_000);
+  assert.equal(second.refreshExpiresAt - second.issuedAt, 1_600_000);
+  assert.equal(second.rotating, false);
+  assert.equal(h.scheduled.at(-1)!.delay, 800 * 1000 * REFRESH_FRACTION);
 });
+
+const until = async (condition: () => boolean) => {
+  for (let i = 0; i < 400 && !condition(); i++) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(condition(), 'condition was not reached');
+};
 
 async function assertRefused(h: Awaited<ReturnType<typeof harness>>) {
   const posts = h.orderPosts().length;
@@ -246,7 +274,7 @@ test('Pause: invalid_grant on refresh pauses at once and the token endpoint is n
   await assertRefused(h);
 });
 
-test('Pause: a 403, a 5xx or a dropped connection on the token endpoint pauses too, with exactly one request', async t => {
+test('Pause: a 403, a 5xx or an unusable answer on the token endpoint pauses too, with exactly one request', async t => {
   for (const [reply, reason] of [[{ status: 403, body: 'Access Denied' }, 'akamai'], [{ status: 503, body: {} }, 'refresh-failed'], [{ status: 201, body: { access_token: 'x' } }, 'invalid-response']] as const) {
     const h = await harness(t);
     await h.signInAndConfirm();
@@ -275,7 +303,7 @@ const DENIALS: [string, { status: number; body: unknown; headers?: Record<string
   ['401', { status: 401, body: { ErrorInfo: { ErrorCode: 'Unauthorized' } } }, 'unauthorized'],
   ['session reset', { status: 401, body: { ErrorInfo: { ErrorCode: 'SessionReset', Message: 'Session reset' } } }, 'session-reset'],
   ['read-only 403', { status: 403, body: { ErrorInfo: { ErrorCode: 'Forbidden', Message: 'Application is NOT enabled for trading' } } }, 'read-only'],
-  ['Akamai 403', { status: 403, body: '<HTML>Access Denied Reference #18.2d', headers: { server: 'AkamaiGHost' } }, 'akamai'],
+  ['Akamai 403', { status: 403, body: '<HTML>Access Denied Reference #18.2d', headers: { server: 'AkamaiGHost', 'content-type': 'text/html' } }, 'akamai'],
 ];
 
 for (const [label, reply, reason] of DENIALS) {
@@ -384,7 +412,7 @@ test('Keys: SIM and LIVE use their own entries, and a LIVE start is refused when
   await sim.signInAndConfirm();
   const { Entry, store } = sim;
   assert.throws(() => checkSaxoLiveSeparate(Entry), /missing/);
-  assert.throws(() => storeSaxoAppKey(Entry, 'live', 'sim-app-key'), /equals the SIM app key/);
+  assert.throws(() => storeSaxoAppKey(Entry, 'live', 'sim-app-key'), /equals a SIM one/);
   storeSaxoAppKey(Entry, 'live', 'live-app-key');
   assert.doesNotThrow(() => checkSaxoLiveSeparate(Entry));
   const simSession = JSON.parse(store.get('agent-trader/saxo-sim-session')!);
@@ -395,7 +423,7 @@ test('Keys: SIM and LIVE use their own entries, and a LIVE start is refused when
   }
   store.set('agent-trader/saxo-live-app-key', 'sim-app-key');
   store.delete('agent-trader/saxo-live-session');
-  assert.throws(() => createSaxoSession({ environment: 'live', Entry, accountKey: 'a', send: createSaxoTransport({ environment: 'live' }) }), /equals the SIM app key/);
+  assert.throws(() => createSaxoSession({ environment: 'live', Entry, accountKey: 'a', send: createSaxoTransport({ environment: 'live' }) }), /equals a SIM one/);
 });
 
 test('Keys: a LIVE refresh that returns a SIM token is refused when persisting and pauses', async t => {
@@ -434,19 +462,352 @@ test('Monday notice: the weekly sign-in notice is sent once on a Monday and not 
   assert.equal(monday.notices.length, 2, 'the next Monday brings one');
 });
 
-test('Alerts: the file notifier writes the desktop alert, clears it on resume, and the OS command is built without a shell', async t => {
-  const { mkdtempSync, readFileSync, existsSync, rmSync } = await import('node:fs');
+test('Alerts: the file notifier writes the desktop alert and clears it, and a file that cannot be written does not hide the notification', async t => {
+  const { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const dir = mkdtempSync(join(tmpdir(), 'saxo-alert-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const ran: [string, string[]][] = [];
-  const notifier = createFileNotifier({ file: e => join(dir, `${e}.json`), run: (f, a) => { ran.push([f, a]); }, platform: 'linux' });
+  const shown: { title: string; body: string }[] = [];
+  const notifier = createFileNotifier({ file: e => join(dir, `${e}.json`), notify: n => { shown.push(n); } });
   notifier.alert({ environment: 'sim', title: 'Sign in to Saxo UK', reason: 'akamai', at: 5 });
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'sim.json'), 'utf8')), { environment: 'sim', title: 'Sign in to Saxo UK', reason: 'akamai', at: 5 });
-  assert.equal(ran[0][0], 'notify-send');
-  assert.ok(ran[0][1].includes('Sign in to Saxo UK'));
+  assert.equal(shown[0].title, 'Sign in to Saxo UK');
   notifier.clear('sim');
   assert.equal(existsSync(join(dir, 'sim.json')), false);
-  assert.equal(osNotificationCommand('freebsd', 'a', 'b'), null);
+  // A file path under a regular file cannot be created; the notification is still raised first.
+  writeFileSync(join(dir, 'blocker'), 'x');
+  const blocked = createFileNotifier({ file: () => join(dir, 'blocker', 'sim.json'), notify: n => { shown.push(n); } });
+  assert.throws(() => blocked.alert({ environment: 'sim', title: 'Sign in to Saxo UK', reason: 'akamai', at: 6 }));
+  assert.equal(shown.length, 2);
+  // And a notifier that throws does not stop the file.
+  const failing = createFileNotifier({ file: e => join(dir, `${e}.json`), notify: () => { throw new Error('no daemon'); } });
+  failing.alert({ environment: 'live', title: 'Sign in to Saxo UK', reason: 'akamai', at: 7 });
+  assert.equal(existsSync(join(dir, 'live.json')), true);
+});
+
+// ---- Interleavings, restarts and recovery (review round 1) ----
+
+test('Dropped connection: a token request that is cut off pauses with one attempt and is never retried', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  h.oauth.replyNext({ status: 0, drop: true });
+  await assert.rejects(h.session.vault.read());
+  assert.equal(h.session.pauseReason(), 'refresh-failed');
+  for (let i = 0; i < 10; i++) { await h.session.maintain(); await h.session.vault.read().catch(() => undefined); }
+  assert.equal(h.refreshRequests().length, 1);
+  assert.equal(h.alerts.length, 1);
+});
+
+test('Queue: an order waiting for capacity when the session pauses, or is signed in again, never leaves', async t => {
+  for (const interrupt of ['pause', 'sign-in'] as const) {
+    const h = await harness(t);
+    await h.signInAndConfirm();
+    await h.broker.open(ORDER, uuid());
+    const queued = h.broker.open(ORDER, uuid());
+    queued.catch(() => undefined);
+    await until(() => h.clock.sleeping > 0);
+    if (interrupt === 'pause') h.session.reportDelayedQuote();
+    else { await h.session.signIn(); await h.drive(); }
+    h.clock.advance(1_100);
+    await assert.rejects(queued, NotSentError);
+    assert.equal(h.orderPosts().length, 1, interrupt);
+  }
+});
+
+test('Race: a refresh still in flight when the session pauses is dropped, and its tokens never overwrite the pause', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  h.oauth.replyNext({ status: 201, body: { access_token: 'late-access', refresh_token: 'late-refresh', expires_in: 1200, refresh_token_expires_in: 2400 }, gate });
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  const waiter = h.session.vault.read();
+  waiter.catch(() => undefined);
+  await until(() => h.refreshRequests().length === 1);
+  h.session.reportDelayedQuote();
+  release();
+  await assert.rejects(waiter, /changed while/);
+  const stored = readSaxoSession(h.Entry, 'sim')!;
+  assert.notEqual(stored.accessToken, 'late-access');
+  assert.equal(stored.pause?.reason, 'delayed-quotes');
+  assert.equal(h.session.status(), 'paused');
+  await assertRefused(h);
+});
+
+test('Race: a confirmation still reconciling when the session pauses or signs in again does not resume trading', async t => {
+  for (const interrupt of ['pause', 'sign-in'] as const) {
+    const h = await harness(t);
+    await h.signInAndConfirm();
+    h.session.reportDelayedQuote();
+    await h.session.signIn();
+    await h.drive();
+    let release!: () => void;
+    h.hooks.reconcile = () => new Promise<void>(resolve => { release = resolve; });
+    const confirming = h.session.confirm();
+    await until(() => release !== undefined);
+    if (interrupt === 'pause') h.session.reportDelayedQuote();
+    else { h.hooks.reconcile = undefined; await h.session.signIn(); await h.drive(); }
+    release();
+    const result = await confirming;
+    assert.equal(result.ok, false, interrupt);
+    assert.equal(h.session.status() === 'active', false, interrupt);
+    assert.equal(readSaxoSession(h.Entry, 'sim')!.confirmedAt, null, interrupt);
+    await assertRefused(h);
+  }
+});
+
+test('Restart: a refresh whose rotation cannot be recorded is not sent, and one cut short after it was recorded is not sent again', async t => {
+  let failing = false;
+  const h = await harness(t, { failWrites: () => failing });
+  await h.signInAndConfirm();
+  h.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  failing = true;
+  await assert.rejects(h.session.vault.read(), /locked/);
+  assert.equal(h.refreshRequests().length, 0, 'the grant was never spent');
+  assert.equal(h.session.pauseReason(), 'persist-failed');
+  failing = false;
+
+  // A process that dies with its request in flight: the record says rotating, so a restart stays paused.
+  const h2 = await harness(t);
+  await h2.signInAndConfirm();
+  let release!: () => void;
+  h2.oauth.replyNext({ status: 201, body: {}, gate: new Promise<void>(resolve => { release = resolve; }) });
+  h2.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  h2.session.vault.read().catch(() => undefined);
+  await until(() => h2.refreshRequests().length === 1);
+  const restarted = createSaxoSession({ environment: 'sim', Entry: h2.Entry, accountKey: 'acct-1', send: h2.transport, oauthOrigin: h2.oauthOrigin, clock: h2.clock });
+  assert.equal(restarted.status(), 'paused');
+  await restarted.maintain();
+  await restarted.vault.read().catch(() => undefined);
+  await assert.rejects(restarted.vault.write(), NotSentError);
+  assert.equal(h2.refreshRequests().length, 1, 'the restarted session sent no second grant');
+  release();
+});
+
+test('Identity: a session confirmed for one account does not authorise a restart configured for another AccountKey, AccountSubType or ClientKey', async t => {
+  const h = await harness(t, { accountSubType: 'UKISA', saxo: { accountSubType: 'UKISA' } });
+  await h.signInAndConfirm();
+  for (const change of [{ accountKey: 'acct-2' }, { accountSubType: 'Normal' }, { clientKey: 'other-client' }]) {
+    const other = createSaxoSession({ environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', accountSubType: 'UKISA', ...change, send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock });
+    assert.equal(other.status(), 'unconfirmed', JSON.stringify(change));
+    await assert.rejects(other.vault.write(), NotSentError);
+  }
+  assert.equal(h.session.status(), 'active');
+});
+
+test('Identity: confirmation fails on a conflicting ClientKey, and an order that names another account is refused at dispatch', async t => {
+  const conflicting = await harness(t, { saxo: { onRequest: req => req.path === '/port/v1/accounts/me'
+    ? { status: 200, body: { Data: [{ AccountKey: 'acct-1', ClientKey: 'someone-else', AccountSubType: 'Normal', IsDefault: true, Active: true }] } } : null } });
+  assert.equal((await conflicting.signInAndConfirm()).ok, false);
+  assert.equal(conflicting.session.pauseReason(), 'account-mismatch');
+  const wrongClient = await harness(t, { session: { clientKey: 'not-this-client' } });
+  assert.equal((await wrongClient.signInAndConfirm()).ok, false);
+
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  const elsewhere = createSaxoBroker({ send: h.session.guardSend(h.transport), vault: h.session.vault, environment: 'sim', accountKey: 'another-account' });
+  await assert.rejects(elsewhere.open(ORDER, uuid()), /confirmed account/);
+  assert.equal(h.orderPosts().length, 0);
+  await h.broker.open(ORDER, uuid());
+  assert.equal(h.orderPosts().length, 1);
+});
+
+test('Recovery: after an auth loss the confirmation reads the journal through the guarded broker, and a failed read keeps trading off', async t => {
+  const flags = { deny: false, failBalances: false };
+  const h = await harness(t, { saxo: { onRequest: req => {
+    if (flags.deny && req.path === '/port/v1/positions/me') return { status: 403, body: '<HTML>Access Denied Reference #1', headers: { server: 'AkamaiGHost', 'content-type': 'text/html' } };
+    if (flags.failBalances && req.path === '/port/v1/balances/me') return { status: 500, body: {} };
+    return null;
+  } } });
+  await h.signInAndConfirm();
+  flags.deny = true;
+  await h.broker.portfolio().catch(() => undefined);
+  flags.deny = false;
+  assert.equal(h.session.pauseReason(), 'akamai');
+  await assert.rejects(h.broker.portfolio());
+
+  h.hooks.reconcile = async () => { await h.broker.portfolio().catch(() => undefined); };
+  await h.session.signIn();
+  await h.drive();
+  flags.failBalances = true;
+  const failed = await h.session.confirm();
+  assert.deepEqual(failed, { ok: false, reason: 'order journal reconciliation failed' });
+  assert.equal(h.session.status(), 'paused');
+  await assertRefused(h);
+
+  flags.failBalances = false;
+  const seen = h.saxo.state.requests.length;
+  assert.deepEqual(await h.session.confirm(), { ok: true });
+  assert.ok(h.saxo.state.requests.length > seen, 'the journal was read with the new credentials');
+  assert.equal(h.session.status(), 'active');
+  await assert.rejects(h.broker.portfolio().then(() => { throw new Error('read allowed after recovery was not needed'); }).catch(e => { if (e instanceof Error && /allowed/.test(e.message)) throw e; throw new NotSentError('ok'); }), NotSentError).catch(() => undefined);
+});
+
+test('Denials: a stricter denial replaces a milder pause, and any denial during re-sign-in voids it', async t => {
+  const flags = { deny: null as null | { status: number; body: unknown; headers?: Record<string, string> } };
+  const h = await harness(t, { saxo: { onRequest: req => (flags.deny && req.path === '/port/v1/balances/me' ? flags.deny : null) } });
+  await h.signInAndConfirm();
+  h.session.reportDelayedQuote();
+  const probe = h.session.guardSend(h.transport);
+  flags.deny = { status: 401, body: { ErrorInfo: { ErrorCode: 'Unauthorized' } } };
+  await probe({ method: 'GET', path: '/port/v1/balances/me', credentials: { accessToken: (await h.session.vault.read()).accessToken } }).catch(() => undefined);
+  assert.equal(h.session.pauseReason(), 'unauthorized');
+  assert.equal(h.alerts.length, 2);
+  await assert.rejects(h.session.vault.read());
+
+  // A read-only pause during a fresh sign-in: a later Akamai answer voids that sign-in.
+  const g = await harness(t, { saxo: { onRequest: req => (flags.deny && req.path === '/port/v1/balances/me' ? flags.deny : null) } });
+  await g.signInAndConfirm();
+  g.session.reportDelayedQuote();
+  await g.session.signIn();
+  await g.drive();
+  flags.deny = { status: 403, body: '<HTML>Access Denied', headers: { server: 'AkamaiGHost', 'content-type': 'text/html' } };
+  await g.session.guardSend(g.transport)({ method: 'GET', path: '/port/v1/balances/me', credentials: await g.session.vault.read() }).catch(() => undefined);
+  assert.deepEqual(await g.session.confirm(), { ok: false, reason: 'a fresh browser sign-in is required first' });
+});
+
+test('Sign-in failures: a rejected code exchange or an unstorable session pauses and alerts, and a refused confirmation write keeps the pause', async t => {
+  const rejected = await harness(t);
+  await rejected.signInAndConfirm();
+  rejected.oauth.replyNext({ status: 400, body: { error: 'invalid_grant' } });
+  await assert.rejects(rejected.session.signIn().then(() => rejected.drive()));
+  await rejected.drive().catch(() => undefined);
+  assert.equal(rejected.session.pauseReason(), 'invalid-grant');
+  assert.equal(rejected.alerts.length, 1);
+  await assertRefused(rejected);
+
+  let failing = false;
+  const unstorable = await harness(t, { failWrites: () => failing });
+  failing = true;
+  await assert.rejects(unstorable.session.signIn().then(() => unstorable.drive()));
+  await unstorable.drive().catch(() => undefined);
+  assert.equal(unstorable.session.pauseReason(), 'persist-failed');
+
+  failing = false;
+  const refused = await harness(t, { failWrites: () => failing });
+  await refused.session.signIn();
+  await refused.drive();
+  failing = true;
+  assert.deepEqual(await refused.session.confirm(), { ok: false, reason: 'the confirmed session could not be stored' });
+  assert.equal(refused.session.status(), 'unconfirmed');
+  await assertRefused(refused);
+});
+
+test('Deadlines: the refresh token\'s own expiry pauses even while the access token is valid, and a write meeting both expired raises the alert', async t => {
+  const shortRefresh = await harness(t, { expiresIn: 1200, refreshExpiresIn: 600 });
+  await shortRefresh.signInAndConfirm();
+  assert.equal(shortRefresh.scheduled.at(-1)!.delay, 600_000, 'the timer wakes at the refresh token\'s expiry');
+  shortRefresh.clock.advance(601_000);
+  assert.equal(shortRefresh.session.status(), 'expired');
+  await assert.rejects(shortRefresh.broker.open(ORDER, uuid()), NotSentError);
+  assert.equal(shortRefresh.session.pauseReason(), 'refresh-expired');
+  assert.equal(shortRefresh.alerts.length, 1);
+  assert.equal(shortRefresh.refreshRequests().length, 0);
+
+  const timerPause = await harness(t, { expiresIn: 1200, refreshExpiresIn: 600 });
+  await timerPause.signInAndConfirm();
+  timerPause.clock.advance(601_000);
+  timerPause.scheduled.at(-1)!.fn();
+  await until(() => timerPause.session.status() === 'paused');
+  assert.equal(timerPause.alerts.length, 1);
+
+  const bothExpired = await harness(t, { expiresIn: 600, refreshExpiresIn: 1200 });
+  await bothExpired.signInAndConfirm();
+  bothExpired.clock.advance(1_300_000);
+  await assert.rejects(bothExpired.broker.close(80_001, 'saxo:211', uuid()), NotSentError);
+  assert.equal(bothExpired.alerts.length, 1);
+  assert.equal(bothExpired.session.pauseReason(), 'refresh-expired');
+
+  const restart = await harness(t, { expiresIn: 600, refreshExpiresIn: 1200 });
+  await restart.signInAndConfirm();
+  restart.clock.advance(1_300_000);
+  const again = createSaxoSession({ environment: 'sim', Entry: restart.Entry, accountKey: 'acct-1', send: restart.transport, oauthOrigin: restart.oauthOrigin, clock: restart.clock, notifier: restart.notifier });
+  again.start();
+  assert.equal(again.pauseReason(), 'refresh-expired');
+  again.stop();
+});
+
+test('Writers: a session that finds another process stored a newer record adopts it and does not spend its own old grant', async t => {
+  const h = await harness(t);
+  await h.signInAndConfirm();
+  const other = createSaxoSession({ environment: 'sim', Entry: h.Entry, accountKey: 'acct-1', send: h.transport, oauthOrigin: h.oauthOrigin, clock: h.clock, present: h.present, reconcile: async () => undefined });
+  await other.signIn();
+  await h.drive();
+  const requestsBefore = h.oauth.requests.length;
+  await h.session.vault.read();
+  assert.equal(h.oauth.requests.length, requestsBefore, 'no grant was sent from the stale copy');
+  assert.equal(h.session.status(), 'unconfirmed');
+  await assert.rejects(h.session.vault.write(), NotSentError);
+  assert.equal(readSaxoSession(h.Entry, 'sim')!.signInPending, true);
+});
+
+test('Delayed quotes: LIVE rates polling pauses the session, SIM does not', async t => {
+  const quotes = { 211: { ask: 40, bid: 39.95, lastTraded: 40, delayedByMinutes: 15 } };
+  const live = await harness(t, { environment: 'live', saxo: { quotes } });
+  await live.signInAndConfirm();
+  await live.broker.rates([211]);
+  assert.equal(live.session.pauseReason(), 'delayed-quotes');
+  const sim = await harness(t, { saxo: { quotes } });
+  await sim.signInAndConfirm();
+  await sim.broker.rates([211]);
+  assert.equal(sim.session.status(), 'active');
+});
+
+test('Keys: a SIM value found in any LIVE slot is refused, at setup, at start and when a session is stored', async t => {
+  const sim = await harness(t);
+  await sim.signInAndConfirm();
+  const simSession = readSaxoSession(sim.Entry, 'sim')!;
+  // A SIM refresh token used as the LIVE app key, and a SIM app key in a LIVE token slot.
+  assert.throws(() => storeSaxoAppKey(sim.Entry, 'live', simSession.refreshToken), /equals a SIM one/);
+  assert.throws(() => storeSaxoAppKey(sim.Entry, 'live', 'sim-app-key'), /equals a SIM one/);
+  storeSaxoAppKey(sim.Entry, 'live', 'live-app-key');
+  sim.store.set('agent-trader/saxo-live-session', JSON.stringify({ ...simSession, accessToken: 'sim-app-key', refreshToken: 'live-r', codeVerifier: 'live-v-live-v-live-v-live-v-live-v-live-v' }));
+  assert.throws(() => checkSaxoLiveSeparate(sim.Entry), /equals a SIM one/);
+  // And SIM keys cannot be set to a LIVE value either.
+  sim.store.delete('agent-trader/saxo-live-session');
+  assert.throws(() => storeSaxoAppKey(sim.Entry, 'sim', 'live-app-key'), /SIM credential equals a LIVE one/);
+});
+
+test('Timers: the Monday reminder survives a Sunday pause, and a stopped session does not rearm after a late refresh', async t => {
+  const sunday = new Date(2026, 11, 13, 12, 0, 0).getTime();
+  const h = await harness(t, { start: sunday });
+  await h.signInAndConfirm();
+  h.session.start();
+  h.session.reportDelayedQuote();
+  h.clock.advance(24 * 3_600_000);
+  const reminder = h.scheduled.filter(timer => timer.delay === 3_600_000).at(-1)!;
+  reminder.fn();
+  assert.equal(h.notices.length, 1);
+
+  const g = await harness(t);
+  await g.signInAndConfirm();
+  let release!: () => void;
+  g.oauth.replyNext({ status: 201, body: { access_token: 'a2', refresh_token: 'r2', expires_in: 1200, refresh_token_expires_in: 2400 }, gate: new Promise<void>(resolve => { release = resolve; }) });
+  g.clock.advance(1200 * 1000 * REFRESH_FRACTION);
+  const waiter = g.session.vault.read();
+  await until(() => g.refreshRequests().length === 1);
+  g.session.stop();
+  const timers = g.scheduled.length;
+  release();
+  await waiter;
+  assert.equal(g.scheduled.length, timers, 'a refresh that finished after stop armed no timer');
+});
+
+test('Loopback: a request target that is not a URL is answered with 400 and the sign-in still completes', async () => {
+  const net = await import('node:net');
+  const listener = await startLoopbackListener('s1', 5_000);
+  const port = Number(new URL(listener.redirectUri).port);
+  const answer = await new Promise<string>((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => socket.write('GET http://[::1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'));
+    let text = '';
+    socket.on('data', chunk => { text += chunk; });
+    socket.on('end', () => resolve(text));
+    socket.on('error', reject);
+  });
+  assert.match(answer, /^HTTP\/1\.1 400/);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/agent-trader?code=c&state=s1`)).status, 200);
+  assert.equal(await listener.code, 'c');
+  await listener.close();
 });

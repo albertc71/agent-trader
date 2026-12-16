@@ -57,7 +57,9 @@ export async function startLoopbackListener(state: string, timeoutMs = 300_000):
   let port = 0;
   const server = http.createServer((req, res) => {
     const host = req.headers.host ?? '';
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    // A request target that is not a URL is a probe, never the sign-in: answer it and carry on.
+    let url: URL;
+    try { url = new URL(req.url ?? '/', 'http://localhost'); } catch { res.writeHead(400).end(); return; }
     // Only the browser's own redirect to this exact path and Host is answered; anything else gets 404
     // and never touches the sign-in, so a probe or a DNS-rebinding page cannot complete or cancel it.
     const hostOk = host === `localhost:${port}` || host === `127.0.0.1:${port}`;

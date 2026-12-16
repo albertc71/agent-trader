@@ -1065,12 +1065,19 @@ export function createSaxoBroker({
     }
 
     for (let i = 0; i < patches.length; i++) {
-      await send({
-        ...saxoRoutes.editOrder(),
-        credentials: creds,
-        requestId: i === 0 ? requestId : randomUUID(),
-        body: patches[i],
-      });
+      try {
+        await send({
+          ...saxoRoutes.editOrder(),
+          credentials: creds,
+          requestId: i === 0 ? requestId : randomUUID(),
+          body: patches[i],
+        });
+      } catch (error) {
+        // Once one PATCH was accepted the edit is half done, so a refusal of the next leg must not read as
+        // "nothing sent": the journal settles it against the working orders instead.
+        if (i > 0 && error instanceof NotSentError) throw unconfirmed(`stop edit partly applied: ${error.message}`);
+        throw error;
+      }
     }
     return { accepted: true };
   }
@@ -1132,6 +1139,7 @@ export function createSaxoBroker({
       // Reject delayed quotes on LIVE buys/quotes so delayed prices never enter live decisions.
       const delayed = quote.DelayedByMinutes ?? item.DelayedByMinutes;
       if (environment === 'live' && (typeof delayed !== 'number' || !Number.isFinite(delayed) || delayed > 0)) {
+        onDelayedQuote?.(uic, typeof delayed === 'number' && Number.isFinite(delayed) ? delayed : null);
         continue;
       }
 

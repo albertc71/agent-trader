@@ -44,19 +44,22 @@ export type SaxoSend = (input: SaxoSendInput) => Promise<unknown>;
 // the session cannot go on trading until a person signs in again or fixes the app's rights.
 export type SaxoDenial = 'unauthorized' | 'session-reset' | 'read-only' | 'akamai';
 
-// 403 from the Akamai edge is an HTML or plain-text page, not Saxo's JSON ErrorInfo; its answer
-// carries Akamai's server header or an Access Denied reference. Matching only the shape keeps a
-// real Saxo permission 403 (JSON) from being read as an IP block.
-export function classifyDenial(status: number, text: string, headers: IncomingHttpHeaders): SaxoDenial | null {
-  const edge = `${headerFirst(headers.server) ?? ''} ${headerFirst(headers['x-akamai-request-id']) ?? ''}`;
-  if (status === 403 && /not\s*enabled\s*for\s*trading|NotEnabledForTrading/i.test(text)) return 'read-only';
-  if (status === 401 || status === 403) {
-    if (/session[\s_-]*reset|SessionReset/i.test(text)) return 'session-reset';
+// A 403 from the Akamai edge is an HTML or plain-text page, not Saxo's JSON ErrorInfo. Akamai marks its
+// answers with a header; a JSON answer is Saxo's own permission error even when it came through the
+// edge, so only a non-JSON 403 counts. text is null when the body never arrived whole: the status and
+// headers alone still carry a 401 and an Akamai page.
+export function classifyDenial(status: number, text: string | null, headers: IncomingHttpHeaders): SaxoDenial | null {
+  const type = headerFirst(headers['content-type']) ?? '';
+  const jsonType = /json/i.test(type);
+  const edgeHeader = headers['x-akamai-request-id'] !== undefined || headers['akamai-grn'] !== undefined || /akamai/i.test(headerFirst(headers.server) ?? '');
+  if (text !== null) {
+    if (status === 403 && /not\s*enabled\s*for\s*trading|NotEnabledForTrading/i.test(text)) return 'read-only';
+    if ((status === 401 || status === 403) && /session[\s_-]*reset|SessionReset/i.test(text)) return 'session-reset';
   }
   if (status === 403) {
-    const trimmed = text.trimStart();
-    const json = trimmed.startsWith('{') || trimmed.startsWith('[');
-    if (/akamai/i.test(edge) || (!json && /access denied|reference\s*#|akamai/i.test(text))) return 'akamai';
+    const trimmed = text?.trimStart() ?? null;
+    const json = jsonType || (trimmed !== null && (trimmed.startsWith('{') || trimmed.startsWith('[')));
+    if (!json && (edgeHeader || (text !== null && /access denied|reference\s*#|akamai/i.test(text)))) return 'akamai';
   }
   if (status === 401) return 'unauthorized';
   return null;
@@ -279,7 +282,13 @@ export function createSaxoTransport({
   function once(url: URL, method: Method, headers: Record<string, string>, payload: string | undefined, group: SaxoServiceGroup, orderWrite: boolean): Promise<unknown> {
     return new Promise((resolve, reject) => {
       let settled = false;
+      let headerDenial: SaxoDenial | null = null;
+      let headerStatus = 0;
       let req: ReturnType<RequestFn> | undefined;
+      // A response that ends badly after its headers is still a refusal when the headers say so.
+      const incomplete = (reason: string) => headerDenial
+        ? new SaxoStatusError(headerStatus, null, null, null, [], headerDenial)
+        : unconfirmed(reason);
       const finish = (error: Error | null, value?: unknown) => {
         if (settled) return;
         settled = true;
@@ -291,10 +300,11 @@ export function createSaxoTransport({
           resolve(value);
         }
       };
-      const timer = setTimeout(() => finish(unconfirmed('no answer within the deadline')), deadlineMs);
+      const timer = setTimeout(() => finish(incomplete('no answer within the deadline')), deadlineMs);
       try {
         req = requester(url, { method, headers }, res => {
           const status = res.statusCode;
+          if (Number.isInteger(status) && (status === 401 || status === 403)) { headerStatus = status!; headerDenial = classifyDenial(status!, null, res.headers); }
           const rateWait = Number.isInteger(status) ? applyRateLimitHeaders(res.headers, group, orderWrite, status!) : null;
           const chunks: Buffer[] = [];
           let size = 0;
@@ -302,12 +312,12 @@ export function createSaxoTransport({
             size += chunk.length;
             if (size > MAX_BODY_BYTES) {
               res.destroy();
-              finish(unconfirmed('answer larger than 1 MB'));
+              finish(incomplete('answer larger than 1 MB'));
               return;
             }
             chunks.push(chunk);
           });
-          res.on('error', () => finish(unconfirmed('answer interrupted')));
+          res.on('error', () => finish(incomplete('answer interrupted')));
           res.on('end', () => {
             const text = Buffer.concat(chunks).toString('utf8');
             if (!Number.isInteger(status)) {
