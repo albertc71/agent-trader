@@ -160,11 +160,12 @@ function engineCard(mode: IbkrMode) {
       const recordedDraft = sessionPlans?.draft;
       const stocks = sessionPlans?.symbols.map(symbol => ({ symbol, market: marketOfSymbol(symbol) }));
       const runLivePlanner: NonNullable<Parameters<typeof createIbkrLiveLoop>[0]["runLivePlanner"]> | undefined = !sessionPlans ? undefined
-        : recordedDraft ? async ({ market, trigger, now }) => {
+        : recordedDraft ? async ({ market, trigger, now, perStockPct }) => {
           if (market !== recordedDraft.market) throw new Error("The recording has no draft for this market.");
           const at = now();
           return { ...parseSessionPlan(recordedDraft.output, { date: londonDate(at), market, trigger, generatedAt: at.toISOString(),
-            mode: "providers", symbols: sessionPlans.symbols.filter(symbol => marketOfSymbol(symbol).toLowerCase() === market), usage: emptyUsage() }), liveCodexDraft: randomUUID() };
+            mode: "providers", symbols: sessionPlans.symbols.filter(symbol => marketOfSymbol(symbol).toLowerCase() === market), usage: emptyUsage() },
+            { perStockPct }), liveCodexDraft: randomUUID() };
         } : async input => (await import("../../src/planner/live-codex.ts")).draftLiveCodexPlan(input);
       const live = await createIbkrLiveLoop({ ...common, clientId: 4, armRealOrders: armed, riskConfigPath: config("risk-ibkr-real.json"),
         plannerConfigPath: config("planner.json"), stocks,

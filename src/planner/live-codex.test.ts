@@ -8,8 +8,10 @@ import { draftLiveCodexPlan } from './live-codex.ts';
 
 const beforeOpen = new Date('2026-12-04T14:10:00.000Z');
 const atOpen = new Date('2026-12-04T14:30:00.000Z');
+const routes = parseLlmConfig({ allowFableModels: false, roles: Object.fromEntries(PLANNER_ROLES.map(role => [role,
+  { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'low', maxOutputTokens: 4096 }])) }).roles;
 const setup = (mode: PlannerConfig['mode']) => ({
-  config: { ...loadPlannerConfig(), mode }, market: 'us' as const, trigger: 'scheduled' as const,
+  config: { ...loadPlannerConfig(), mode }, perStockPct: 25, market: 'us' as const, trigger: 'scheduled' as const,
   stocks: [{ symbol: 'AAPL', market: 'US' as const, price: 235.1, account: 'acct-not-for-model', position: 'lot-not-for-model', order: 'order-not-for-model' }], now: () => beforeOpen,
 });
 
@@ -28,33 +30,49 @@ test('Live planning refuses Claude before discovery and sends Codex only public 
         } }) };
     },
   };
-  const roles = parseLlmConfig({ allowFableModels: false, roles: Object.fromEntries(PLANNER_ROLES.map(role => [role,
-    { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'low', maxOutputTokens: 4096 }])) }).roles;
   for (const mode of ['claude-cli', 'claude-api', 'jev-only'] as const) {
-    await assert.rejects(draftLiveCodexPlan({ ...setup(mode), routes: roles }, cli), /only accepts Codex CLI/);
+    await assert.rejects(draftLiveCodexPlan({ ...setup(mode), routes }, cli), /only accepts Codex CLI/);
   }
   await assert.rejects(draftLiveCodexPlan(setup('providers'), cli), /only accepts Codex CLI/);
   for (const role of PLANNER_ROLES) for (const provider of PROVIDERS.filter(item => item !== 'codex-cli')) {
-    await assert.rejects(draftLiveCodexPlan({ ...setup('providers'), routes: { ...roles, [role]: { ...roles[role], provider } } }, cli), /only accepts Codex CLI/);
+    await assert.rejects(draftLiveCodexPlan({ ...setup('providers'), routes: { ...routes, [role]: { ...routes[role], provider } } }, cli), /only accepts Codex CLI/);
   }
   assert.equal(discoveries, 0);
-  const plan = await draftLiveCodexPlan({ ...setup('providers'), routes: roles }, cli);
+  const plan = await draftLiveCodexPlan({ ...setup('providers'), routes }, cli);
   assert.equal(requests.length, 1);
   assert.deepEqual(JSON.parse(requests[0].request), { market: 'us', symbols: ['AAPL'] });
   assert.equal(plan.stocks.AAPL.rating, 'Hold');
   assert.equal(plan.stocks.AAPL.positionSharePct, 0);
   assert.ok(plan.liveCodexDraft);
   let at = beforeOpen;
-  await assert.rejects(draftLiveCodexPlan({ ...setup('providers'), routes: roles, now: () => at }, {
+  await assert.rejects(draftLiveCodexPlan({ ...setup('providers'), routes, now: () => at }, {
     ...cli,
     async send(program, request) { at = atOpen; return cli.send(program, request); },
   }), /did not finish before/);
 });
 
+// The live plan contract uses the engine's own ceiling in both the output schema and the local check.
+test('Live planning accepts a literal share at a tighter Real limit and refuses one basis point more', async () => {
+  const input = { ...setup('providers'), routes, perStockPct: 12.5 };
+  const draft = (positionSharePct: number) => draftLiveCodexPlan(input, {
+    installed: () => ({ command: ['stand-in'], env: {} }),
+    state: async () => ({ state: 'ready' as const, note: 'ready' }),
+    async send(_, request) {
+      assert.partialDeepStrictEqual(request.outputSchema, { properties: { stocks: { properties: {
+        AAPL: { properties: { positionSharePct: { type: 'number', minimum: 0, maximum: 12.5 } } },
+      } } } });
+      return { model: 'gpt-6-luna', usage: { inputTokens: 65, outputTokens: 70, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+        text: JSON.stringify({ marketView: 'Watch the regular session.', noTradeReasons: [], stocks: {
+          AAPL: { rating: 'Buy', conviction: 0.8, thesis: 'Breakout', entryCondition: 'breakout_above_prior_high', invalidation: 'Below prior low', positionSharePct },
+        } }) };
+    },
+  });
+  assert.equal((await draft(12.5)).stocks.AAPL.positionSharePct, 12.5);
+  await assert.rejects(draft(12.51), /positionSharePct/);
+});
+
 // Cancelling a queued live draft must not contact Codex or interrupt the active draft.
 test('Live planning serializes Codex calls and never sends an aborted queued draft', async () => {
-  const routes = parseLlmConfig({ allowFableModels: false, roles: Object.fromEntries(PLANNER_ROLES.map(role => [role,
-    { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'low', maxOutputTokens: 4096 }])) }).roles;
   const active = new AbortController();
   const queued = new AbortController();
   let sent!: () => void;

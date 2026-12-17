@@ -42,6 +42,8 @@ The caps are the `real` block of `config/risk-ibkr-real.json`, the engine's own 
 
 ## Cost cap and commission plan
 
+A reviewed plan’s `positionSharePct` is a percentage of the engine’s own book, not a percentage of the per-stock cap. The engine rejects a draft above `perStockPct` (25% by default). At full conviction on a US$250 book, 25% gives US$62.50 before the US$50 order cap. At US$12 a share that allows four whole shares (US$48). A 5% draft still allows only US$12.50 before rounding, or one such share.
+
 Under a US$50 order cap, a minimum commission decides what can be bought. A US$1.00 minimum (IBKR's fixed US pricing) is at least 2% of the order, so every buy is refused. A US$0.35 minimum (tiered pricing) is the whole 1% limit on a US$35 order, which leaves no room for a spread or a conversion charge: with a US$0.04 spread the smallest order that passes is US$39, before any conversion. An order of exactly US$50 is within the cap. Shares are whole, so only a stock priced at US$50 or less can be bought.
 
 ## Before a live connection
