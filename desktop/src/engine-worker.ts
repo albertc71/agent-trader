@@ -53,6 +53,7 @@ const options = {
 
 let runtime: Runtime | null = null;
 let search: ReturnType<typeof createSearch> | null = null;
+const pendingSearchStarts = new Set<NodeJS.Immediate>();
 // Why the engine is not running, such as another engine holding data/engine.lock or a refused config.
 let refused: string | null = null;
 let starting: Promise<void> | null = null;
@@ -121,8 +122,11 @@ function boot(): Promise<void> {
 async function shutdown(restart = false): Promise<void> {
   await starting;
   // The indexer and search read the stores, so they stop before the stores close.
-  await search?.close();
+  const closingSearch = search;
   search = null;
+  for (const pending of pendingSearchStarts) clearImmediate(pending);
+  pendingSearchStarts.clear();
+  await closingSearch?.close();
   closingRuntime = runtime;
   runtime = null;
   const closingApprovals = approvals;
@@ -304,13 +308,18 @@ const handlers: Record<string, (input: unknown) => unknown> = {
   // A quit during a restart waits for the restart, then stops the engine it started, so that engine's
   // work in flight finishes too rather than being cut off when the app exits.
   async "trader.stop"() {
-    await restarting;
-    await shutdown();
-    return true;
+    try {
+      await restarting;
+      await shutdown();
+      return true;
+    } finally {
+      // The watchdog still needs beats while a restart or a slow final tick drains.
+      stopHeartbeat();
+    }
   },
 };
 
-beatEvery(tell, () => clock());
+const stopHeartbeat = beatEvery(tell, () => clock());
 void boot();
 
 // Requests are awaited so a slow tick does not hold the others, such as HALT.
@@ -319,7 +328,14 @@ process.parentPort.on("message", async ({ data }: { data: Message }) => {
   try {
     if (!Object.hasOwn(handlers, name)) throw new Error(`Unknown agent-trader request: ${name}`);
     process.parentPort.postMessage({ id, ok: true, value: await handlers[name](input) });
-    if (name === "trader.state" && search) setImmediate(search.start);
+    if (name === "trader.state" && search) {
+      const { start } = search;
+      const pending = setImmediate(() => {
+        pendingSearchStarts.delete(pending);
+        start();
+      });
+      pendingSearchStarts.add(pending);
+    }
   } catch (error) {
     process.parentPort.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error) });
   }

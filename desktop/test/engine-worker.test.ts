@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import type { EngineMessage } from "../../src/watchdog/messages.ts";
+import { BEAT_EVERY_MS } from "../../src/watchdog/supervisor.ts";
 import type { TraderState } from "../src/panel/model.ts";
 import type { Answer } from "../src/requests.ts";
 import { recordedPlanReview, recordedRun } from "./recorded-run.ts";
@@ -116,35 +118,75 @@ for (const halt of [false, true]) {
   });
 }
 
+async function panelWorker(t: TestContext, root: string, args: string[]) {
+  const port = new EventEmitter();
+  const { argv } = process;
+  let id = 0, beats = 0;
+  async function request(name: string, input?: unknown): Promise<unknown> {
+    const reply = once(port, String(++id));
+    port.emit("message", { data: { id, name, input } });
+    const [answer] = await reply as [Answer];
+    if (!answer.ok) throw new Error(answer.message);
+    return answer.value;
+  }
+  const parentPort = {
+    on: (event: string, listener: (event: unknown) => void) => port.on(event, listener),
+    postMessage(message: EngineMessage | (Answer & { id: number })) {
+      if ("id" in message) port.emit(String(message.id), message);
+      else if (message.type === "beat") beats++;
+    },
+  };
+  Object.assign(process, { argv: [...argv.slice(0, 2), ...args, "--await-panel"], parentPort });
+  let stopped = false;
+  async function stop() {
+    if (stopped) return;
+    stopped = true;
+    try {
+      if (port.listenerCount("message")) await request("trader.stop");
+    } finally {
+      process.argv = argv;
+      Reflect.deleteProperty(process, "parentPort");
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+  t.after(stop);
+  await import(`../src/engine-worker.ts?run=${path.basename(root)}`);
+  return { request, stop, beats: () => beats };
+}
+
+// A stopped worker must not post beats to the next test's port, or to no port between tests.
+for (const restart of [false, true]) for (const polls of [0, 1, 2]) {
+  test(`worker stop leaves no callbacks after ${restart ? "restart" : "boot"} (state requests: ${polls})`, async t => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-worker-"));
+    const worker = await panelWorker(t, root, recordedRun(root).args);
+    if (restart) await worker.request("trader.restart");
+    t.mock.timers.tick(BEAT_EVERY_MS);
+    assert.equal(worker.beats(), 1);
+
+    // A state reply defers starting the history index until the next turn. Stop in that gap.
+    const schedule = setImmediate;
+    let lateStarts = 0;
+    const jobs = t.mock.method(globalThis, "setImmediate", (callback: () => void) => schedule(() => {
+      if (!process.parentPort) lateStarts++;
+      callback();
+    }));
+    for (let i = 0; i < polls; i++) await worker.request("trader.state");
+    jobs.mock.restore();
+    await worker.stop();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(lateStarts, 0);
+    t.mock.timers.tick(BEAT_EVERY_MS);
+    assert.equal(worker.beats(), 1);
+  });
+}
+
 // VISION.md requires the desktop worker to approve only the displayed plan and only before the session opens.
 for (const late of [false, true]) {
   test(`Live plan worker ${late ? "refuses the same ID at the bell" : "refuses malformed or stale IDs and accepts the current ID"}`, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-worker-plan-"));
     const args = recordedPlanReview(root, late ? "2026-12-07T14:30:00.000Z" : "2026-12-07T14:20:00.000Z");
-    const port = new EventEmitter();
-    const { argv } = process;
-    let id = 0;
-    async function request(name: string, input?: unknown): Promise<unknown> {
-      const reply = once(port, String(++id));
-      port.emit("message", { data: { id, name, input } });
-      const [answer] = await reply as [Answer];
-      if (!answer.ok) throw new Error(answer.message);
-      return answer.value;
-    }
-    const parentPort = {
-      on: (event: string, listener: (event: unknown) => void) => port.on(event, listener),
-      postMessage(answer: Answer & { id: number }) { port.emit(String(answer.id), answer); },
-    };
-    Object.assign(process, { argv: [...argv.slice(0, 2), ...args, "--await-panel"], parentPort });
-    t.after(async () => {
-      try { if (port.listenerCount("message")) await request("trader.stop"); }
-      finally {
-        process.argv = argv;
-        Reflect.deleteProperty(process, "parentPort");
-        fs.rmSync(root, { recursive: true, force: true });
-      }
-    });
-    await import(`../src/engine-worker.ts?run=${path.basename(root)}`);
+    const { request } = await panelWorker(t, root, args);
     const state = await request("trader.state") as TraderState;
     const plan = state.plans.liveReview?.us;
     assert.ok(plan);
