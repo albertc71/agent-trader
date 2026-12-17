@@ -163,7 +163,8 @@ export function createSearch(history: History) {
   const searched = [...new Set(history.searchable.map(list => history.indexes[list]))];
   const logged = [...new Set(history.logged.map(list => history.indexes[list]))];
   let indexer: ReturnType<typeof startIndexer> | undefined;
-  let closed = false, warmed = false, asked = 0;
+  let closed = false, asked = 0;
+  let warmup: Promise<void> | undefined;
   let failure: Error | undefined;
   const waiting: { ask: number; resolve: () => void; reject: (error: Error) => void }[] = [];
   function fail(error: Error) {
@@ -172,10 +173,9 @@ export function createSearch(history: History) {
   }
   function answered(ask: number) {
     for (let i = waiting.length - 1; i >= 0; i--) if (waiting[i].ask <= ask) waiting.splice(i, 1)[0].resolve();
-    if (warmed) return;
-    warmed = true;
+    if (closed || warmup) return;
     // The first search would otherwise prepare every statement while someone waits for it.
-    void setImmediate().then(() => {
+    warmup = setImmediate().then(() => {
       if (!closed) read({ query: "aapl" });
     }).catch(() => {});
   }
@@ -228,6 +228,8 @@ export function createSearch(history: History) {
       for (const request of waiting.splice(0)) request.resolve();
       indexer?.worker.postMessage("stop");
       await indexer?.exited;
+      // The first reply can queue work on this thread just before the indexer exits.
+      await warmup;
       for (const index of indexes) index.close();
     },
   };

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import timers from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import type { EngineMessage } from "../../src/watchdog/messages.ts";
 import { BEAT_EVERY_MS } from "../../src/watchdog/supervisor.ts";
 import type { TraderState } from "../src/panel/model.ts";
@@ -180,6 +183,36 @@ for (const restart of [false, true]) for (const polls of [0, 1, 2]) {
     assert.equal(worker.beats(), 1);
   });
 }
+
+// The first index reply can leave a search warm-up queued past thread exit. Stop must drain it too.
+test("worker stop waits for the first search warm-up even when the indexer exits first", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-worker-"));
+  const worker = await panelWorker(t, root, recordedRun(root).args);
+  const sent = t.mock.method(Worker.prototype, "postMessage");
+  await worker.request("trader.state");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const indexer = sent.mock.calls[0].this;
+  assert.ok(indexer instanceof Worker);
+  const exited = once(indexer, "exit");
+  const order: string[] = [];
+  const warmup = t.mock.method(timers, "setImmediate", async () => {
+    await exited;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    order.push("warm-up");
+  });
+  // Search uses a named import, which does not follow the mock or its restoration automatically.
+  syncBuiltinESMExports();
+  try {
+    await once(indexer, "message");
+    await worker.stop();
+    order.push("stop");
+    await warmup.mock.calls[0].result;
+    assert.deepEqual(order, ["warm-up", "stop"]);
+  } finally {
+    warmup.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 // VISION.md requires the desktop worker to approve only the displayed plan and only before the session opens.
 for (const late of [false, true]) {
