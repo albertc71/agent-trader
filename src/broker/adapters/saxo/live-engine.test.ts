@@ -9,7 +9,7 @@ import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chmodSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import { claimStores, ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, ForeignStoreOwnerError, storeOwner } from '../../../environment.ts';
@@ -783,7 +783,7 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   mixedNowMs = usOpenMs;
   await hMixed.service.tick();
   assert.match(hMixed.service.getState().aiPausedFor ?? '', /all three roles on codex-cli/i);
-  assert.equal(hMixed.realStore.pending(new Date(usOpenMs)).length, 1, 'An already-approved pre-open draft still trades regardless of drafting route pause');
+  assert.equal(hMixed.realStore.pending(new Date(usOpenMs)).length, 1, 'An already-approved pre-open draft still reaches order approval regardless of drafting route pause');
 
   let unapprovedNowMs = preOpenMs;
   const hUnapproved = openSaxoLiveHarness({
@@ -1094,7 +1094,7 @@ test('Spec saxo-live CLI & recorded fixtures: rejects live start-engine and bare
   assert.equal((await recRt.broker.closedPositions('2026-12-07T00:00:00.000Z'))[0].instrument, 'saxo:2568');
 });
 
-test('Spec saxo-live stand-in offline boundary: armed stand-in never discovers or runs live codex CLI and uses only injected offline drafter', async t => {
+test('Spec saxo-live stand-in offline boundary: armed stand-in does not invoke live codex CLI doubles on PATH and uses only injected offline drafter', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'saxo-live-offline-draft-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const markerPath = join(dir, 'codex-invoked.log');
@@ -1118,8 +1118,14 @@ test('Spec saxo-live stand-in offline boundary: armed stand-in never discovers o
   const fakeCodex = join(fakeCodexDir, 'codex');
   writeFileSync(fakeCodex, `#!/bin/sh\necho invoked >> ${JSON.stringify(markerPath)}\nexit 1\n`);
   chmodSync(fakeCodex, 0o755);
+  mkdirSync(join(fakeCodexDir, 'node_modules', '@openai', 'codex', 'bin'), { recursive: true });
+  writeFileSync(join(fakeCodexDir, 'codex.cmd'), '@echo off\r\nexit /b 1\r\n');
+  writeFileSync(
+    join(fakeCodexDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js'),
+    `require('node:fs').appendFileSync(${JSON.stringify(markerPath)}, 'invoked\\n'); process.exit(1);\n`,
+  );
   const prevPath = process.env.PATH ?? '';
-  process.env.PATH = `${fakeCodexDir}:${prevPath}`;
+  process.env.PATH = fakeCodexDir;
   t.after(() => { process.env.PATH = prevPath; });
 
   const preOpenMs = Date.parse('2026-12-07T14:15:00.000Z');
@@ -1167,10 +1173,11 @@ test('Spec saxo-live stand-in offline boundary: armed stand-in never discovers o
   await rtNoDrafter.saxoSession!.confirm();
   await rtNoDrafter.service.tick();
   await rtNoDrafter.service.flush();
+  assert.equal(rtNoDrafter.now(), preOpenMs, 'Runtime now() uses effective stand-in test clock');
   assert.equal(rtNoDrafter.service.getState().aiPausedFor, null);
   assert.equal(rtNoDrafter.service.getState().plans.liveReview?.us ?? null, null);
   await rtNoDrafter.close();
-  assert.throws(() => readFileSync(markerPath, 'utf8'), /ENOENT/);
+  assert.throws(() => readFileSync(markerPath, 'utf8'), /ENOENT/, 'Inert codex double on isolated PATH must not be invoked');
 
   let offlineDraftCalls = 0;
   const rtOfflineDouble = await createRuntime({

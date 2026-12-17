@@ -369,6 +369,8 @@ export async function createRuntime(options: RuntimeOptions) {
       riskStore.close();
     };
 
+    const standInSaxo = isSaxoLive && Boolean(saxo?.standInOrigin);
+    const effectiveClock = customClock ?? (standInSaxo ? saxo?.clock : undefined);
     let service: ReturnType<typeof createTradingService>;
     try {
       service = createTradingService({
@@ -396,10 +398,10 @@ export async function createRuntime(options: RuntimeOptions) {
         feedPlanning,
         feedHistory: feedStore && feedPlanStore ? { store: feedStore, plans: feedPlanStore } : undefined,
         feedScreens: feedScreens ?? undefined,
-        clock: customClock ?? saxo?.clock,
+        clock: effectiveClock,
         runPlanner: customRunPlanner,
         runLivePlanner: environment === 'real'
-          ? (fixturesPath ? customLivePlanner ?? null : saxo?.standInOrigin ? saxo.runLivePlanner ?? null : draftLiveCodexPlan)
+          ? (fixturesPath ? customLivePlanner ?? null : standInSaxo ? saxo?.runLivePlanner ?? null : draftLiveCodexPlan)
           : null,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
@@ -440,8 +442,8 @@ export async function createRuntime(options: RuntimeOptions) {
       lock,
       environment,
       haltFile: join(dataDir, 'HALT'),
-      // The engine's clock in milliseconds: the recording's on recorded answers, else the computer's.
-      now: (): number => (customClock ?? systemClock).now(),
+      // The engine's clock in milliseconds: the recording's on recorded answers (or stand-in test clock), else the computer's.
+      now: (): number => (effectiveClock ?? systemClock).now(),
       // Stops the loop, waits for every tick, reconcile and planner call already running, then closes
       // the stores and lets the lock go, in that order, so no write lands after its store closed.
       close(): Promise<void> {

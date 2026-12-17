@@ -904,7 +904,6 @@ export function createTradingService(options: TradingServiceOptions) {
         if (!clock) return null;
         const plan = await runPlanner({ config: plannerConfig, market: 'us', trigger, snapshots: [], store: context.plans,
           apiKey: anthropicApiKey, llmConfig, readLlmKey, spendCap, now: clock, date,
-          refuseClaudeRoutes: isSaxoLive,
           licensedFeed: { binding: context.binding, generation, datasets: Object.keys(TIINGO_PRODUCTS) as FeedDataset[], snapshots: feedSnapshots } });
         if (!isFeedPlan(plan)) throw new Error('Unverified feed plan');
         feedActivePlan = plan;
