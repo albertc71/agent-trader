@@ -1,7 +1,8 @@
 import { candidates, historyIndex } from '../history-index.ts';
+import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
-import { initializeLegacyStore, isIbkrOwner, type IsolatedOwner } from '../environment.ts';
+import { assertLegacyStore, assertOwnedStore, initializeLegacyStore, isIbkrOwner, type IsolatedOwner } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, BrokerUnconfirmedError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
@@ -221,11 +222,13 @@ function toIntent(row: Record<string, any>): Intent {
     createdAt: row.created_at, updatedAt: row.updated_at };
 }
 
-// Why an intent cannot be settled by lookup, or null when a lookup can still settle it. Only these
-// may be resolved by a person. For Saxo, an open without an order number is still looked up by
-// ExternalReference on reconcile and is left to a person here only while that lookup has not settled it.
+// A Saxo open without an order number is still looked up by ExternalReference on reconcile.
+// A person can release it only while that lookup has not settled it.
 export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: IsolatedOwner): string | null {
-  if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) return 'unknown with no order number to look up';
+  if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) {
+    if (owner === 'saxo-sim' && intent.kind === 'open') return 'unknown with no order number; Saxo can still match the intent id as ExternalReference. Check it before resolving';
+    return 'unknown with no order number to look up';
+  }
   if (intent.kind === 'close' && intent.state === 'terminal-partial') {
     if (owner === 'ibkr-recorded') return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person, and once resolved the next close of the position sells it';
     if (isIbkrOwner(owner)) return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person';
@@ -237,11 +240,49 @@ export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, 
 
 type OpenedFill = { price: number; units: number; conversion_rate: number; fees_usd: number };
 
+type PracticeOwner = 'ibkr-recorded' | 'saxo-sim';
+
+function checkPracticeFile(path: string) {
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (!file) throw new Error(`No order journal at ${path}`);
+  // A link to another folder's journal would put the lock and SQLite's WAL beside the wrong file.
+  if (!file.isFile() || file.nlink !== 1) throw new Error(`Expected a regular order journal without links at ${path}`);
+}
+
+// Even a refused read-write open can checkpoint another engine's WAL on close. Check read-only
+// before creating a lock in the folder, then again under the lock before opening for writes.
+export function checkOperatorJournal(path: string, owner?: PracticeOwner) {
+  if (owner) checkPracticeFile(path);
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+  try {
+    if (owner) assertOwnedStore(db, path, owner);
+    else assertLegacyStore(db, path);
+  } finally { db.close(); }
+}
+
+// A recovery command must not claim an empty store, upgrade a schema or recover mid-send intents.
+export function openPracticeJournalForOperator(path: string, owner: PracticeOwner, access: 'read' | 'resolve'):
+    Pick<Journal, 'unresolved' | 'awaitingCloseRecord' | 'untimedCloses' | 'operatorResolve' | 'operatorActions' | 'close'> {
+  if (access === 'resolve') checkOperatorJournal(path, owner);
+  else checkPracticeFile(path);
+  const db = new DatabaseSync(path, { readOnly: access === 'read' });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;');
+    assertOwnedStore(db, path, owner);
+    return journalOn(db, () => new Date(), { owner, recoverSaved: false, recoverOwnBook: true });
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 // recoverSaved: false opens the journal for reading and operator actions beside a running service,
 // whose saved intents may be mid-send and must not be turned unknown. recoverOwnBook: a Real
 // engine's loss limits need the cost even while a position is held, and value closes recorded before
 // that cost arrived. Demo needs the opening units once closed to time the last part of the exit.
-export function openJournal(path: string, now: () => Date = () => new Date(), options: { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: IsolatedOwner } = {}) {
+type JournalOptions = { recoverSaved?: boolean; recoverOwnBook?: boolean; owner?: IsolatedOwner };
+
+export function openJournal(path: string, now: () => Date = () => new Date(), options: JournalOptions = {}) {
   const db = new DatabaseSync(path);
   cacheStatements(db);
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
@@ -255,6 +296,10 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
 
+  return journalOn(db, now, options);
+}
+
+function journalOn(db: DatabaseSync, now: () => Date, options: JournalOptions) {
   const stamp = () => now().toISOString();
   const insertEvent = db.prepare('INSERT INTO intent_events (intent_id, at, state, detail) VALUES (?, ?, ?, ?)');
   const getRow = db.prepare('SELECT * FROM intents WHERE id = ?');
@@ -279,9 +324,8 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
     }
   }
 
-  // Releases an intent no lookup can settle, after a person checked it in eToro. The state check
-  // and both writes share one transaction, so an intent a reconcile round settles meanwhile is not
-  // resolved over.
+  // The state check and audit writes share one transaction so a person cannot release an
+  // intent that settled between listing it and confirming the release.
   function operatorResolve(intentId: string, operator: string, reason: string): Intent {
     if (!operator.trim()) throw new Error('An operator name is required');
     if (!reason.trim()) throw new Error('A reason is required');
