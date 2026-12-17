@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { IBKR_MODES, type IbkrMode } from "../ibkr-requests";
 import type { IbkrCard } from "../ibkr-worker";
 import { PlanCard } from "./plan-card";
-import { orderKinds, orderStates } from "./words";
+import { orderKinds, orderStates, pauseReason } from "./words";
 
 const LABEL = { paper: "IBKR Paper", live: "IBKR Live" } as const;
 const JOURNALS = ["Orders", "Fills", "Not settled"] as const;
@@ -107,7 +107,7 @@ function IbkrPanel() {
   const requiredWord = confirm?.command === "resume" ? "RESUME" : confirm?.command === "start" ? "ARM RECORDED LIVE" : null;
   const selected = selection && snapshot?.[selection.mode].engine;
   const real = snapshot?.live.engine?.real;
-  const plans = snapshot?.live.engine?.plans;
+  const { plans, aiPausedFor, lastLoopError } = snapshot?.live.engine ?? {};
 
   return <main className="mx-auto flex max-w-6xl flex-col gap-5 p-6 text-sm">
     <header className="flex flex-wrap items-start justify-between gap-3">
@@ -158,6 +158,11 @@ function IbkrPanel() {
     </div>
     {plans && <section aria-labelledby="ibkr-plans-heading" className="space-y-3">
       <h2 id="ibkr-plans-heading" className="text-base font-semibold">IBKR Live · Session plans</h2>
+      {aiPausedFor && <p className="text-sm text-muted-foreground" role="status">Session planner paused · {pauseReason(aiPausedFor)}</p>}
+      {lastLoopError && <div className="text-sm [overflow-wrap:anywhere]" role="status">
+        <p>Last engine error: {lastLoopError.summary}</p>
+        <p className="text-muted-foreground">{asTime(lastLoopError.at)}{lastLoopError.detail && <> · {lastLoopError.detail}</>}</p>
+      </div>}
       {(["uk", "us"] as const).map(market => <PlanCard key={market} label={`${market.toUpperCase()} session`}
         plan={plans[market]} review={plans.liveReview?.[market]} busy={busy.live !== 0 || Boolean(readFailure)}
         approve={(market, id) => { void run("live", "plan-approval", { market, id }); }} />)}

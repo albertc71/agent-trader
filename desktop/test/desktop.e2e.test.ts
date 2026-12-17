@@ -1282,21 +1282,40 @@ test("closing the window during a restart stops the restarted engine before the 
   lock.release();
 });
 
+async function armRecordedLive(page: Page) {
+  const card = page.getByRole("region", { name: "IBKR Live", exact: true });
+  await card.getByRole("button", { name: "Arm recorded Live" }).click();
+  const confirm = page.getByRole("dialog");
+  await confirm.getByRole("textbox").fill("ARM RECORDED LIVE");
+  await confirm.getByRole("button", { name: "Arm and start" }).click();
+  await card.getByText("Recorded session confirmed", { exact: true }).waitFor();
+  return card;
+}
+
+// Explain why there is no plan when drafting is held or the replay draft is invalid.
+test("IBKR Live shows a held session planner and an invalid draft error", { timeout: 120_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-ibkr-plan-notice-"));
+  const recording = await recordedIbkrPlan(root, t, 25);
+  const plans = (page: Page) => page.getByRole("region", { name: "IBKR Live · Session plans" });
+  const held = await launch(t, root, recording.args);
+  await held.page.getByRole("region", { name: "IBKR Live", exact: true }).getByRole("button", { name: "Start held" }).click();
+  await plans(held.page).getByText("Session planner paused · Real order writes are not armed", { exact: true }).waitFor();
+  await shot(held.page, "ibkr-plan-held");
+  await held.quit();
+
+  const armed = await launch(t, root, recording.args);
+  await armRecordedLive(armed.page);
+  await plans(armed.page).getByText("Last engine error: Live session plan unavailable", { exact: true }).waitFor();
+  await plans(armed.page).getByText(/Plan positionSharePct for F must be from 0 to 5/).waitFor();
+  await shot(armed.page, "ibkr-plan-error");
+});
+
 // VISION.md: an IBKR Live order from a session plan must retain the ID approved in the desktop.
 test("IBKR Live approves the reviewed desktop draft before opening and journals that same plan on the buy", { timeout: 180_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-ibkr-plan-"));
   const recording = await recordedIbkrPlan(root, t);
-  const arm = async (page: Page) => {
-    const card = page.getByRole("region", { name: "IBKR Live", exact: true });
-    await card.getByRole("button", { name: "Arm recorded Live" }).click();
-    const confirm = page.getByRole("dialog");
-    await confirm.getByRole("textbox").fill("ARM RECORDED LIVE");
-    await confirm.getByRole("button", { name: "Arm and start" }).click();
-    await card.getByText("Recorded session confirmed", { exact: true }).waitFor();
-    return card;
-  };
   const before = await launch(t, root, recording.args);
-  await arm(before.page);
+  await armRecordedLive(before.page);
   const plan = before.page.getByTestId("plan-us");
   await plan.getByRole("cell", { name: "F", exact: true }).waitFor();
   await plan.getByRole("cell", { name: "Buy", exact: true }).waitFor();
@@ -1322,7 +1341,7 @@ test("IBKR Live approves the reviewed desktop draft before opening and journals 
   // Move the replay clock to the scheduled intraday decision, keeping the same approval store.
   recording.openMarket();
   const after = await launch(t, root, recording.args);
-  const card = await arm(after.page);
+  const card = await armRecordedLive(after.page);
   assert.match(await refuse(after.page, "live", id!), /approval window/);
   const approvals = after.page.getByRole("region", { name: "IBKR Live · First-ten approvals" });
   const buy = approvals.getByRole("row").filter({ has: after.page.getByRole("cell", { name: "F", exact: true }) });
@@ -1330,7 +1349,9 @@ test("IBKR Live approves the reviewed desktop draft before opening and journals 
   await buy.getByRole("button", { name: "Approve", exact: true }).click();
   await card.getByRole("button", { name: "Orders", exact: true }).click();
   const orders = after.page.getByRole("region", { name: "IBKR Live · Orders" });
-  await orders.getByRole("row").filter({ hasText: "F" }).getByText("Accepted", { exact: true }).waitFor({ timeout: 50_000 });
+  const accepted = orders.getByRole("row").filter({ has: orders.getByRole("cell", { name: "F", exact: true }) })
+    .filter({ has: orders.getByRole("cell", { name: "Accepted", exact: true }) });
+  await accepted.scrollIntoViewIfNeeded({ timeout: 50_000 });
   await shot(after.page, "ibkr-plan-order");
   await after.quit();
   const journal = openJournal(recording.journal, undefined, { owner: "ibkr-real-recorded" });

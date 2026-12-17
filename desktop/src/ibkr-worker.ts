@@ -77,6 +77,8 @@ export type IbkrCard = {
     };
     older: Pick<DashboardState["older"], "orders" | "fills">;
     plans?: DashboardState["plans"];
+    aiPausedFor?: DashboardState["aiPausedFor"];
+    lastLoopError?: DashboardState["lastLoopError"];
     real: null | Pick<NonNullable<DashboardState["real"]>, "ordersArmed" | "approvalsLeft" | "approvals" | "recentApprovals">;
   };
 };
@@ -180,11 +182,11 @@ function engineCard(mode: IbkrMode) {
         approveSessionPlan: sessionPlans ? service.approveSessionPlan : undefined,
         start() { void service.start().catch((error: unknown) => { startError = problem(error); }); },
         read() {
-          const { status, orders, older, killSwitch, flatten, real, plans } = service.getState();
+          const { status, orders, older, killSwitch, flatten, real, plans, aiPausedFor, lastLoopError } = service.getState();
           return { status: { lastError: startError ?? status.lastError }, session: supervisor.status(), killSwitch, flatten,
             orders: { recentIntents: orders.recentIntents, fills: orders.fills, unresolved: holds(orders.unresolved) },
             older: { orders: older.orders, fills: older.fills },
-            ...(sessionPlans ? { plans } : {}),
+            ...(sessionPlans ? { plans, aiPausedFor, lastLoopError } : {}),
             real: real && { ordersArmed: real.ordersArmed, approvalsLeft: real.approvalsLeft, approvals: real.approvals, recentApprovals: real.recentApprovals } };
         } };
     }

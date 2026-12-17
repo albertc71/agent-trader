@@ -22,7 +22,9 @@ For a confirmed session, `managedAccounts` contains the one expected account and
 
 ### Review an IBKR Live session plan
 
-Add `sessionPlans: { "symbols": ["F"] }` to `live.json` to select approved session plans for that replay instead of signed strategies. Configure the planner's `providers` mode and set all three roles to `codex-cli`; other routes cannot draft a live plan. The request includes only the market and public symbols. To replay without launching Codex, include `sessionPlans.draft` with `market` (`uk` or `us`) and `output` (the recorded planner response containing `marketView`, `noTradeReasons` and `stocks`). Start the replay before the exchange opens and within the configured planning window.
+To select approved plans instead of signed strategies, add `"sessionPlans": { "symbols": ["F"] }` to `live.json` and include its `at` replay timestamp. Set `at` inside the planning window and before the exchange opens. Select **Arm recorded Live** to draft a new plan; **Start held** pauses drafting but still lets you review and approve a saved draft before the bell.
+
+For Codex drafting, use the planner's `providers` mode and set `analyst`, `researcher`, and `manager` to `codex-cli` in `llm.json`. Other routes cannot draft a live plan. The request includes only the market and public symbols. To replay without launching Codex, include `sessionPlans.draft` with `market` (`uk` or `us`) and `output` (a recorded response with `marketView`, `noTradeReasons` and `stocks`).
 
 Review the stocks, ratings and entry conditions in **IBKR Live · Session plans**, then approve the displayed draft before the deadline. Approval does not arm the engine or approve an order. After the exchange opens, each buy still has to pass the chart, risk and first-ten order checks. If the draft changes or expires, the replay does not fall back to a signed strategy.
 
