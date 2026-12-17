@@ -35,7 +35,7 @@ const KILL_WAIT_MS = 10_000;
 // quit is asked for again once the last request a quit waits on has answered. The engine watchdog
 // starts the engine again when its heartbeat goes missing. haltOwedPath is a file beside the engine's
 // stores that holds a HALT no engine has confirmed yet.
-export function createRequests(options: { fork: (halt: boolean, awaitPanel: boolean) => EngineProcess; quit: () => void; watchdog: WatchdogSetup; haltOwedPath: string }) {
+export function createRequests(options: { fork: (halt: boolean, awaitPanel: boolean) => EngineProcess; quit: () => void; watchdog: WatchdogSetup; haltOwedPath: string; acknowledgeHaltOnReady?: boolean }) {
   let quitting = false;
   // Opening the app is a person's start: its first request, which main sends as it opens, starts the engine.
   let opened = false;
@@ -126,7 +126,7 @@ export function createRequests(options: { fork: (halt: boolean, awaitPanel: bool
         } else if (message.type === "ready") {
           // An engine started with HALT turns it on before its first ready report, and its store keeps it;
           // a HALT pressed after that report is owed until it is answered.
-          if (halt) {
+          if (halt && options.acknowledgeHaltOnReady !== false) {
             halt = false;
             owe(false);
           }

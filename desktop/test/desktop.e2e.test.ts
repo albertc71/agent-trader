@@ -29,6 +29,8 @@ import { restartGateFiles } from "../src/restart-gate.ts";
 import { privateDisplay } from "./private-display.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
 import { desktop, freePort, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
+import { recordedIbkr } from "./recorded-ibkr.ts";
+import type { IbkrCard } from "../src/ibkr-worker.ts";
 
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
 const packaged = process.env.AGENT_TRADER_DESKTOP_EXE;
@@ -121,7 +123,7 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   if (diagnostic) child.stderr!.off("data", diagnostic.observe).resume();
   // The debugger can answer before the window has created or loaded its page.
   page = context.pages()[0] ?? (await context.waitForEvent("page"));
-  await page.waitForURL(/panel\.html$/);
+  await page.waitForURL(args.includes("--ibkr") ? /ibkr\.html$/ : /panel\.html$/);
   if (shotScale > 0) {
     // Width and height 0 keep the window's own size, so the narrow-window step still narrows the layout.
     const cdp = await page.context().newCDPSession(page);
@@ -1258,6 +1260,120 @@ test("closing the window during a restart stops the restarted engine before the 
   assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false, "the restarted engine let engine.lock go");
   const lock = acquireEngineLock(run.data);
   lock.release();
+});
+
+// AGT-257: launch both IBKR engines, surface a Gateway lapse, and use only the selected engine’s journal and controls.
+test("the IBKR window keeps recorded engines, journals, controls and first-ten approvals separate", { timeout: 360_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-ibkr-"));
+  const { args, data, positionId, awaitingId } = await recordedIbkr(root, t);
+  const actionError = (page: Page, input: Record<string, unknown>) => page.evaluate(async payload => {
+    try { await window.traderRequest("ibkr.action", payload); return "accepted"; }
+    catch (error) { return (error as Error).message; }
+  }, input);
+  const held = await launch(t, root, args);
+  const liveCard = held.page.getByRole("region", { name: "IBKR Live" });
+  const paperCard = held.page.getByRole("region", { name: "IBKR Paper" });
+  await liveCard.getByText("Stopped", { exact: true }).waitFor();
+  await paperCard.getByText("Stopped", { exact: true }).waitFor();
+  await shot(held.page, "ibkr-engines");
+  await paperCard.getByRole("button", { name: "Start Paper" }).click();
+  await paperCard.getByText("Sign in to IB Gateway", { exact: true }).waitFor();
+  await liveCard.getByRole("button", { name: "Start held" }).click();
+  await liveCard.getByText("Recorded session confirmed", { exact: true }).waitFor();
+  await liveCard.getByText("Orders held", { exact: true }).waitFor();
+  await shot(held.page, "ibkr-sign-in");
+
+  await liveCard.getByRole("button", { name: "Orders", exact: true }).click();
+  let history = held.page.getByRole("region", { name: "IBKR Live · Orders" });
+  await history.getByRole("row").filter({ has: held.page.getByRole("cell", { name: "F", exact: true }) }).waitFor();
+  await shot(held.page, "ibkr-orders");
+  await liveCard.getByRole("button", { name: "Fills", exact: true }).click();
+  history = held.page.getByRole("region", { name: "IBKR Live · Fills" });
+  const bought = history.getByRole("row").filter({ has: held.page.getByRole("cell", { name: "F", exact: true }) });
+  await bought.waitFor();
+  assert.deepEqual((await bought.getByRole("cell").allTextContents()).slice(0, 5), ["F", "Buy", "1", "12", String(positionId)]);
+  await shot(held.page, "ibkr-fills");
+  await liveCard.getByRole("button", { name: "Not settled", exact: true }).click();
+  history = held.page.getByRole("region", { name: "IBKR Live · Not settled" });
+  await history.getByRole("cell", { name: String(awaitingId), exact: true }).waitFor();
+  await shot(held.page, "ibkr-not-settled");
+  for (const [screen, empty] of [["Orders", "No orders recorded."], ["Fills", "No fills recorded."], ["Not settled", "No unsettled orders."]]) {
+    await paperCard.getByRole("button", { name: screen, exact: true }).click();
+    await held.page.getByRole("region", { name: `IBKR Paper · ${screen}` }).getByText(empty).waitFor();
+  }
+
+  await paperCard.getByRole("button", { name: "HALT", exact: true }).click();
+  await paperCard.getByText("HALT on", { exact: true }).waitFor();
+  assert.equal(await paperCard.getByRole("button", { name: "Flatten", exact: true }).isDisabled(), true);
+  assert.equal(await liveCard.getByText("HALT on", { exact: true }).count(), 0);
+  assert.match(await actionError(held.page, { mode: "paper", command: "flatten" }), /HALT freezes every order/);
+  assert.match(await actionError(held.page, { mode: "paper", command: "resume", confirm: "resume" }), /Type RESUME/);
+  await paperCard.getByRole("button", { name: "Resume", exact: true }).click();
+  let dialog = held.page.getByRole("dialog");
+  await dialog.getByRole("textbox").fill("resume");
+  assert.equal(await dialog.getByRole("button", { name: "Resume" }).isDisabled(), true);
+  await dialog.getByRole("textbox").fill("RESUME");
+  await dialog.getByRole("button", { name: "Resume" }).click();
+  await paperCard.getByText("HALT on", { exact: true }).waitFor({ state: "hidden" });
+  const globalHalt = path.join(data, "HALT");
+  fs.writeFileSync(globalHalt, "Watchdog HALT\n");
+  await paperCard.getByText("HALT on", { exact: true }).waitFor();
+  await liveCard.getByText("HALT on", { exact: true }).waitFor();
+  assert.match(await actionError(held.page, { mode: "live", command: "resume", confirm: "RESUME" }), /HALT file is still in force/);
+  fs.rmSync(globalHalt);
+  await held.quit();
+
+  const owed = path.join(data, "desktop-live-halt-owed");
+  const sharedOwed = path.join(data, "desktop-halt-owed");
+  fs.writeFileSync(owed, "A Live HALT whose engine did not answer\n");
+  fs.writeFileSync(sharedOwed, "A shared HALT whose engine did not answer\n");
+
+  const armed = await launch(t, root, args);
+  const { page } = armed;
+  const card = page.getByRole("region", { name: "IBKR Live" });
+  await card.getByRole("button", { name: "Arm recorded Live" }).click();
+  assert.equal(fs.existsSync(owed), true, "the desktop worker being ready does not acknowledge an engine’s HALT");
+  assert.equal(fs.existsSync(sharedOwed), true, "the desktop worker being ready does not clear the shared marker either");
+  fs.rmSync(sharedOwed);
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.getByRole("button", { name: "Arm and start" }).isDisabled(), true);
+  await dialog.getByRole("textbox").fill("ARM RECORDED LIVE");
+  await dialog.getByRole("button", { name: "Arm and start" }).click();
+  await card.getByText("Recorded session confirmed", { exact: true }).waitFor();
+  await card.getByText("HALT on", { exact: true }).waitFor();
+  assert.equal(fs.existsSync(owed), false, "the Live engine has kept the outstanding HALT in its own risk store");
+  await card.getByRole("button", { name: "Resume", exact: true }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox").fill("RESUME");
+  await dialog.getByRole("button", { name: "Resume", exact: true }).click();
+  await card.getByRole("button", { name: "Flatten", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Flatten", exact: true }).click();
+  await card.getByText("Flatten on", { exact: true }).waitFor();
+  const approvals = page.getByRole("region", { name: "IBKR Live · First-ten approvals" });
+  const close = approvals.getByRole("row").filter({ hasText: `Close position ${positionId}` });
+  await close.getByRole("button", { name: "Decline" }).waitFor();
+  const secondClose = approvals.getByRole("row").filter({ has: page.getByRole("cell", { name: "T", exact: true }) });
+  await secondClose.getByRole("button", { name: "Approve", exact: true }).waitFor();
+  assert.equal(await close.getByRole("cell", { name: "USD 12.00", exact: true }).count(), 1);
+  await shot(page, "ibkr-approval");
+  const { first, second } = await page.evaluate(async () => {
+    const state = await window.traderRequest("ibkr.state") as { live: IbkrCard };
+    const approvals = state.live.engine?.real?.approvals;
+    return { first: approvals?.find(item => item.kind === "close" && item.symbol === "F"),
+      second: approvals?.find(item => item.kind === "close" && item.symbol === "T") };
+  });
+  assert.ok(first?.token);
+  assert.ok(second?.token);
+  const reply = (mode: string, id: number) => actionError(page, { mode, command: "approval", id, token: first.token, approve: true });
+  assert.match(await reply("paper", first.id), /Paper does not take/);
+  assert.notEqual(await reply("live", second.id), "accepted", "the Ford token cannot approve the AT&T close");
+  await close.getByRole("button", { name: "Decline" }).click();
+  await approvals.getByRole("list", { name: "Recent approval answers" }).getByText("F · close · declined").waitFor();
+  assert.notEqual(await reply("live", first.id), "accepted", "a used approval token cannot authorize the close");
+  await secondClose.getByRole("button", { name: "Approve", exact: true }).click();
+  const answers = approvals.getByRole("list", { name: "Recent approval answers" });
+  await answers.getByText(/^T · close · (approved|used)$/).waitFor();
+  await armed.quit();
 });
 
 // Intent: the approved plan's installer packs the app with Packdeck's fuses, which docs/operator-reference.md describes:

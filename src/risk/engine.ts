@@ -379,6 +379,7 @@ export interface EngineOptions {
   config: RiskConfig;
   store: RiskStore;
   haltFile: string;
+  additionalHaltFiles?: readonly string[];
   now?: () => Date;
   // Reads the halt file's status; statSync unless a test stands in a disk whose reads fail.
   statHalt?: (path: string) => unknown;
@@ -403,15 +404,17 @@ export interface EngineOptions {
   beforeLossRead?: () => void;
 }
 
-export function createRiskEngine({ config, store, haltFile, now = () => new Date(), statHalt = statSync, inHours = () => true, real = null, allowedLiveBuySources, sessionOpen, writeHold, buyHold, beforeLossRead }: EngineOptions) {
+export function createRiskEngine({ config, store, haltFile, additionalHaltFiles = [], now = () => new Date(), statHalt = statSync, inHours = () => true, real = null, allowedLiveBuySources, sessionOpen, writeHold, buyHold, beforeLossRead }: EngineOptions) {
   const hoursOpen = (symbol: unknown, at: Date) => typeof symbol === 'string' && inHours(symbol, at);
 
   // A halt file, or a switch state that cannot be read or is anything but a plain on or off, counts
   // as on.
   function killSwitch(): { on: boolean; reasons: string[] } {
     const reasons: string[] = [];
-    try { statHalt(haltFile); reasons.push(`halt file ${haltFile} exists`); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reasons.push(`halt file ${haltFile} cannot be read`);
+    for (const file of [haltFile, ...additionalHaltFiles]) {
+      try { statHalt(file); reasons.push(`halt file ${file} exists`); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reasons.push(`halt file ${file} cannot be read`);
+      }
     }
     try {
       const button = store.get('killSwitch');
