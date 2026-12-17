@@ -24,6 +24,8 @@ The Saxo UK adapter (`src/broker/adapters/saxo/`) implements `BrokerAdapter<numb
 
 All SQLite stores (`market.sqlite`, `orders.sqlite`, `risk.sqlite`, `loop.sqlite`, `jev.sqlite`, `planner.sqlite`) support owner `'saxo-sim'` in `src/environment.ts`. Legacy Demo/Real commands (`assertLegacyStore`) refuse `'saxo-sim'` stores with `ForeignStoreOwnerError`. `src/ops/readings.ts` checks `market-data` failures across the active venue's `fetch_log` source (for example `'saxo'`), and `readOps(..., { owner: 'saxo-sim' })` verifies the `'saxo-sim'` owner stamp on each SQLite file.
 
+`npm run orders -- list --engine saxo-sim` shows the holds in the Sim journal. Before releasing one, check the broker (including `ExternalReference` for an open without an order number) and stop the engine. See [release and audit instructions](operator-reference.md#release-a-stuck-ibkr-paper-or-saxo-sim-order).
+
 ## Model data fence
 
 `src/broker/model-fence.ts` (`assertNoSaxoDataForModel` / `SaxoModelFenceError`) blocks any Saxo market, account, position, order or code-only snapshot data from reaching any AI model path (`src/planner/agents.ts`, `src/planner/claude-api.ts`, `src/planner/claude-cli.ts`, `src/planner/subscription-clis.ts`, `src/jev/client.ts`, `src/llm/caller.ts`). Market stores stamped `'saxo-sim'` mark `buildSnapshot` outputs as code-only in `src/market/snapshot.ts`, and `src/loop/service.ts` skips planner/screener model sends whenever the market store is code-only or the broker venue is `'saxo'`.
