@@ -1307,12 +1307,12 @@ test("IBKR Live approves the reviewed desktop draft before opening and journals 
     return state.live.engine?.plans?.liveReview?.us?.id;
   });
   assert.match(id ?? "", /^[a-f0-9]{64}$/);
-  const refuse = async (mode: "paper" | "live", wrongId: string) => before.page.evaluate(async input => {
+  const refuse = async (page: Page, mode: "paper" | "live", wrongId: string) => page.evaluate(async input => {
     try { await window.traderRequest("ibkr.action", input); return "accepted"; }
     catch (error) { return (error as Error).message; }
   }, { mode, command: "plan-approval", market: "us", id: wrongId });
-  assert.match(await refuse("live", "f".repeat(64)), /plan changed|approval window/);
-  assert.match(await refuse("paper", id!), /Paper does not take/);
+  assert.match(await refuse(before.page, "live", "f".repeat(64)), /plan changed|approval window/);
+  assert.match(await refuse(before.page, "paper", id!), /Paper does not take/);
   await shot(before.page, "ibkr-plan-pending");
   await plan.getByRole("button", { name: "Approve US session plan" }).click();
   await plan.getByText("Approved for this session. Order checks still apply.", { exact: true }).waitFor();
@@ -1323,6 +1323,7 @@ test("IBKR Live approves the reviewed desktop draft before opening and journals 
   recording.openMarket();
   const after = await launch(t, root, recording.args);
   const card = await arm(after.page);
+  assert.match(await refuse(after.page, "live", id!), /approval window/);
   const approvals = after.page.getByRole("region", { name: "IBKR Live · First-ten approvals" });
   const buy = approvals.getByRole("row").filter({ has: after.page.getByRole("cell", { name: "F", exact: true }) });
   await buy.getByText(`via plan:${id}`, { exact: false }).waitFor({ timeout: 50_000 });

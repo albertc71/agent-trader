@@ -54,9 +54,11 @@ export async function recordedIbkrPlan(root: string, t: { after(fn: () => unknow
       `${FORD.conId}:${barSizeSetting}`, await stand.standIn.gateway.historicalData({ contract: FORD, barSizeSetting, durationStr: "1 M" }),
     ]))),
   };
+  const stock = { ...draft.stocks.F, positionSharePct: 5 };
   function at(ms: number) {
+    gateway.quotes[FORD.conId] = { ...gateway.quotes[FORD.conId], sourceTimeMs: ms };
     fs.writeFileSync(path.join(recordings, "live.json"), JSON.stringify({ account: ACCOUNT, managedAccounts: ACCOUNT, at: new Date(ms).toISOString(), gateway,
-      sessionPlans: { symbols: ["F"], draft: { market: "us", output: { marketView: draft.marketView, noTradeReasons: [], stocks: draft.stocks } } } }));
+      sessionPlans: { symbols: ["F"], draft: { market: "us", output: { marketView: draft.marketView, noTradeReasons: [], stocks: { F: stock } } } } }));
   }
   at(Date.parse(draft.generatedAt));
   return { args: ["--ibkr", "--ibkr-recordings", recordings, "--data", data],
