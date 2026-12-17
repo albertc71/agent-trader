@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { claimStore, storeOwner } from '../environment.ts';
 import { acquireEngineLock } from '../loop/engine-lock.ts';
-import { openJournal } from './journal.ts';
+import { openJournal, openPracticeJournalForOperator } from './journal.ts';
 import { AAPL, tempDir } from './test-journal.ts';
 
 const engines = [
@@ -19,6 +19,7 @@ function orders(cwd: string, ...args: string[]) {
   const result = spawnSync(process.execPath, [resolve('scripts/orders.ts'), ...args], { cwd, encoding: 'utf8' });
   assert.ifError(result.error);
   assert.equal(result.signal, null);
+  if (result.status !== 0) assert.equal(result.stdout, '', args.join(' '));
   return result;
 }
 
@@ -42,12 +43,49 @@ test('bounded: the three orders commands address only the selected practice engi
       } else {
         assert.equal(result.status, 1, `${engine.name} ${owner} ${args[0]}`);
         assert.match(result.stderr, /belongs to/);
-        assert.equal(result.stdout, '');
+        assert.equal(existsSync(join(dir, 'engine.lock')), false);
         assert.deepEqual(readFileSync(file), before);
       }
       assert.equal(storeOwner(file), owner);
     }
   }
+});
+
+test('refusing a foreign, invalid or busy release does not checkpoint a pending WAL', async t => {
+  const source = join(tempDir(t), 'orders.sqlite');
+  const journal = openJournal(source, undefined, { owner: 'saxo-sim' });
+  const dir = tempDir(t);
+  const file = join(dir, 'orders.sqlite');
+  try {
+    const close = await journal.submitClose({ close: lost }, 31, 'saxo:211');
+    // Copy while the connection is open: like an interrupted process, leave commits in the WAL.
+    for (const suffix of ['', '-wal']) copyFileSync(source + suffix, file + suffix);
+    const before = readFileSync(file);
+    const wal = readFileSync(file + '-wal');
+    assert.ok(wal.length > 0);
+    const refused = (error: RegExp, ...args: string[]) => {
+      const result = orders(dir, '--data', dir, ...args);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, error);
+      assert.ok(before.equals(readFileSync(file)), 'database changed on refusal');
+      assert.ok(wal.equals(readFileSync(file + '-wal')), 'WAL changed on refusal');
+    };
+    const release = ['resolve', close.id, ...confirmed];
+    refused(/belongs to/, '--engine', 'ibkr-paper', ...release);
+    refused(/cannot be opened/, ...release);
+    refused(/Commands:/, '--engine', 'saxo-sim', 'invalid');
+    refused(/--confirm is required/, '--engine', 'saxo-sim', 'resolve', close.id, '--reason', 'Checked');
+    refused(/operator name is required/, '--engine', 'saxo-sim', 'resolve', close.id, '--reason', 'Checked', '--confirm', '--operator', ' ');
+    assert.equal(existsSync(join(dir, 'engine.lock')), false);
+    const lock = acquireEngineLock(dir);
+    try {
+      refused(/Another trading engine already runs/, '--engine', 'saxo-sim', ...release);
+      // The file encountered under the lock might not be the one checked before taking it.
+      assert.throws(() => openPracticeJournalForOperator(file, 'ibkr-recorded', 'resolve'), /belongs to/);
+      assert.ok(before.equals(readFileSync(file)));
+      assert.ok(wal.equals(readFileSync(file + '-wal')));
+    } finally { lock.release(); }
+  } finally { journal.close(); }
 });
 
 for (const engine of engines) {
@@ -58,6 +96,7 @@ for (const engine of engines) {
     const file = join(dir, 'orders.sqlite');
     assert.match(orders(root, 'resolve', 'missing', ...confirmed, '--engine', engine.name).stderr, /No order journal/);
     assert.equal(existsSync(file), false);
+    assert.equal(existsSync(join(dir, 'engine.lock')), false);
     writeFileSync(file, '');
     assert.match(orders(root, 'list', '--engine', engine.name).stderr, /belongs to a Demo engine/);
     assert.equal(readFileSync(file).length, 0);

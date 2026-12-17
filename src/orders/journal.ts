@@ -2,7 +2,7 @@ import { candidates, historyIndex } from '../history-index.ts';
 import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { cacheStatements } from '../sqlite.ts';
-import { assertOwnedStore, initializeLegacyStore, isIbkrOwner, type IsolatedOwner } from '../environment.ts';
+import { assertLegacyStore, assertOwnedStore, initializeLegacyStore, isIbkrOwner, type IsolatedOwner } from '../environment.ts';
 import { randomUUID } from 'node:crypto';
 import { BrokerStatusError, BrokerUnconfirmedError, NotSentError, refusedBeforeExecution } from '../broker/errors.ts';
 import { instrumentKey, isInstrumentKey } from '../broker/adapter.ts';
@@ -240,14 +240,31 @@ export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, 
 
 type OpenedFill = { price: number; units: number; conversion_rate: number; fees_usd: number };
 
-// A recovery command must not claim an empty store, upgrade a schema or recover mid-send intents.
-// Check the stamp on the very connection used for the action, not just on a preliminary file read.
-export function openPracticeJournalForOperator(path: string, owner: 'ibkr-recorded' | 'saxo-sim', access: 'read' | 'resolve'):
-    Pick<Journal, 'unresolved' | 'awaitingCloseRecord' | 'untimedCloses' | 'operatorResolve' | 'operatorActions' | 'close'> {
+type PracticeOwner = 'ibkr-recorded' | 'saxo-sim';
+
+function checkPracticeFile(path: string) {
   const file = lstatSync(path, { throwIfNoEntry: false });
   if (!file) throw new Error(`No order journal at ${path}`);
   // A link to another folder's journal would put the lock and SQLite's WAL beside the wrong file.
   if (!file.isFile() || file.nlink !== 1) throw new Error(`Expected a regular order journal without links at ${path}`);
+}
+
+// Even a refused read-write open can checkpoint another engine's WAL on close. Check read-only
+// before creating a lock in the folder, then again under the lock before opening for writes.
+export function checkOperatorJournal(path: string, owner?: PracticeOwner) {
+  if (owner) checkPracticeFile(path);
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+  try {
+    if (owner) assertOwnedStore(db, path, owner);
+    else assertLegacyStore(db, path);
+  } finally { db.close(); }
+}
+
+// A recovery command must not claim an empty store, upgrade a schema or recover mid-send intents.
+export function openPracticeJournalForOperator(path: string, owner: PracticeOwner, access: 'read' | 'resolve'):
+    Pick<Journal, 'unresolved' | 'awaitingCloseRecord' | 'untimedCloses' | 'operatorResolve' | 'operatorActions' | 'close'> {
+  if (access === 'resolve') checkOperatorJournal(path, owner);
+  else checkPracticeFile(path);
   const db = new DatabaseSync(path, { readOnly: access === 'read' });
   try {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;');
