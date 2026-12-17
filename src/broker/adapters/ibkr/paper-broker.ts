@@ -370,8 +370,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       const contract = await contractOf(r, instrument);
       // The first reservation is the lot's one durable owner, so a second close, or a restart, cannot sell it
       // twice. Whoever holds it releases it on every path that ends before the sale can have been sent; once it may
-      // have been sent, only its own lookup frees the lot, when IBKR shows that sale ended with nothing filled, or
-      // cancelled after it sold part and every fill of it is trusted and valued.
+      // have been sent, only its own lookup frees the lot, when IBKR shows that sale ended with nothing filled, or, on
+      // the paper engine only, cancelled after it sold part and every fill of it is trusted and valued. The live engine
+      // keeps a part-sold lot reserved, so its rest stays with a person.
       try { r.ledger.reserveSale(opened.lotId); } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open'); }
       let orderId: number;
       let sale: OwnIntent;
