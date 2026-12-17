@@ -28,6 +28,8 @@ import { hasClaudePlannerRoute, isCodexPlanner, runSessionPlan } from '../../../
 import { DEFAULT_PLANNER_CONFIG_PATH, loadPlannerConfig } from '../../../planner/config.ts';
 import { emptyUsage, PLAN_VERSION, type SessionPlan } from '../../../planner/schema.ts';
 import { openPlannerStore } from '../../../planner/store.ts';
+import { attributedStrategy } from '../../../lab/registry.ts';
+import { climb, entryOf, KEYS, scratch, writeRegistry } from '../../../lab/test-registry.ts';
 import { DEFAULT_SAXO_LIVE_CONFIG_PATH, loadRealRiskConfig } from '../../../real/config.ts';
 import { createRealGuard, judgeCosts } from '../../../real/guard.ts';
 import { openRealStore } from '../../../real/store.ts';
@@ -765,6 +767,76 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   await hApproved.service.tick();
   assert.equal(hApproved.loopStore.events(20).filter(e => e.kind === 'blocked').length, 0, `Events: ${JSON.stringify(hApproved.loopStore.events(20))}`);
   assert.equal(hApproved.realStore.pending(new Date(usOpenMs)).length, 1, 'Approved non-Saxo Codex plan passed gate and requested Real approval');
+
+  // D) Rejecting callback + liveSignedStrategiesActive + caller-supplied approvedStrategies + unapproved plan/screen MUST NOT fall back to legacy strategies or open an approval/order without valid signed files.
+  let legacyStrategyReads = 0;
+  const legacyEntry = entryOf('breakout-saxo@1', 'a', { atrPeriod: 3, lookback: 5, trendPeriod: 0, stopAtr: 1, targetAtr: 2, maxHoldBars: 1 });
+  const hLegacyAttempt = openSaxoLiveHarness({
+    standInOrigin: origin,
+    nowMs: () => usOpenMs,
+    armRealOrders: true,
+    plannerMode: 'codex',
+    schedule: { mode: 'every-check' },
+    stocks: [{ symbol: 'AAPL', market: 'US' }],
+    liveSignedStrategiesActive: true,
+    liveCodexPlanApproved: () => false,
+    extraService: {
+      approvedStrategies: () => { legacyStrategyReads++; return { strategies: [{ entry: legacyEntry, stage: 'pilot' }], problem: null }; },
+    },
+  });
+  t.after(() => hLegacyAttempt.close());
+  seedBuyInputs(hLegacyAttempt);
+  await hLegacyAttempt.service.tick();
+  assert.equal(legacyStrategyReads, 0, 'Real Saxo never reads caller-supplied approvedStrategies even with a Codex callback');
+  assert.equal(hLegacyAttempt.realStore.pending(new Date(usOpenMs)).length, 0, 'No Real approval requested without verified signed files or approved Codex plan');
+  assert.equal(standIn.state.requests.filter(r => r.method === 'POST' && r.path === '/trade/v2/orders').length, 0);
+
+  // E) Due signed strategy exit still executes even when liveCodexPlanApproved callback is installed and returns false.
+  const exitFiles = scratch(t);
+  writeRegistry(exitFiles.registry, [legacyEntry]);
+  climb({ ladder: exitFiles.ladder }, [legacyEntry], legacyEntry.strategyId, 'pilot');
+  let exitNowMs = usOpenMs;
+  const exitStandIn = createSaxoStandIn({
+    accountKey: TEST_ACCOUNT,
+    clientKey: TEST_CLIENT,
+    accountSubType: 'UKISA',
+    currency: 'GBP',
+    cashBalance: 1_000,
+    quotes: { 211: { ask: 8, bid: 7.95, lastTraded: 8, delayedByMinutes: 0 } },
+    candles: { 211: { 1440: usBars.daily, 5: usBars.fiveMin } },
+    now: () => exitNowMs,
+  });
+  const exitOrigin = await exitStandIn.start();
+  t.after(() => exitStandIn.close());
+  const hExit = openSaxoLiveHarness({
+    standInOrigin: exitOrigin,
+    nowMs: () => exitNowMs,
+    armRealOrders: true,
+    plannerMode: 'codex',
+    schedule: { mode: 'every-check' },
+    stocks: [{ symbol: 'AAPL', market: 'US' }],
+    liveCodexPlanApproved: () => false,
+    extraService: {
+      signedStrategies: { registry: exitFiles.registry, ladder: exitFiles.ladder, publicKeyPem: () => KEYS.pub },
+    },
+  });
+  t.after(() => hExit.close());
+  const openedIntent = await hExit.journal.submitOpen(
+    { open: (order, reqId) => hExit.broker.open(order, reqId) },
+    { symbol: 'AAPL', instrument: 'saxo:211', units: 2, limitRate: 8, stopLossRate: 7, takeProfitRate: 10 },
+  );
+  assert.ok(openedIntent);
+  hExit.journal.recordAttribution(openedIntent.id, { strategyId: attributedStrategy(legacyEntry) });
+  await hExit.journal.reconcile({
+    portfolio: () => hExit.broker.portfolio(),
+    lookupOpen: expected => hExit.broker.lookupOpen(expected),
+    lookupClose: orderId => hExit.broker.lookupClose(orderId),
+    closedPositions: since => hExit.broker.closedPositions(since),
+  });
+  exitNowMs = Date.parse('2026-12-08T15:00:00.000Z');
+  await hExit.service.tick();
+  const exitApprovals = hExit.realStore.pending(new Date(exitNowMs));
+  assert.ok(exitApprovals.some(a => a.kind === 'close' && a.symbol === 'AAPL'), 'Due signed strategy exit runs independently of liveCodexPlanApproved');
 
   // Verify model fence + Claude refusal independently.
   const snap = buildSnapshot(hApproved.marketStore, { symbol: 'VOD.L', market: 'UK' }, new Date(LONDON_OPEN));
