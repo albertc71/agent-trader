@@ -1349,8 +1349,8 @@ test("IBKR Live approves the reviewed desktop draft before opening and journals 
   await buy.getByRole("button", { name: "Approve", exact: true }).click();
   await card.getByRole("button", { name: "Orders", exact: true }).click();
   const orders = after.page.getByRole("region", { name: "IBKR Live · Orders" });
-  const accepted = orders.getByRole("row").filter({ has: orders.getByRole("cell", { name: "F", exact: true }) })
-    .filter({ has: orders.getByRole("cell", { name: "Accepted", exact: true }) });
+  const accepted = orders.getByRole("row").filter({ has: after.page.getByRole("cell", { name: "F", exact: true }) })
+    .filter({ has: after.page.getByRole("cell", { name: "Accepted", exact: true }) });
   await accepted.scrollIntoViewIfNeeded({ timeout: 50_000 });
   await shot(after.page, "ibkr-plan-order");
   await after.quit();
