@@ -911,7 +911,7 @@ export function createTradingService(options: TradingServiceOptions) {
   }
 
   async function screenNewsWithJev(account: AccountInputs, snapshotsBySymbol: Map<string, Snapshot>) {
-    if (!jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
+    if (real || !jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
     const now = nowDate();
     const at = now.toISOString();
     const today = londonDate(now);
@@ -1061,7 +1061,7 @@ export function createTradingService(options: TradingServiceOptions) {
     snapshotsBySymbol: Map<string, Snapshot>,
     registrySignals: ReadonlyMap<string, Signal>,
   ) {
-    if (!jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
+    if (codeOnly || !jevScreener || ibkrCodeOnly || saxoCodeOnly) return;
     const now = nowDate();
     const at = now.toISOString();
     for (const stock of stocks) {
@@ -1716,7 +1716,7 @@ export function createTradingService(options: TradingServiceOptions) {
             }
           }
         }
-        if (!pausedFor && !licensedPlanning) await screenChartsWithJev(plans, screened, registrySignals);
+        if (!codeOnly && !pausedFor && !licensedPlanning) await screenChartsWithJev(plans, screened, registrySignals);
         if (valuationComplete && licensedPlanning && !pausedFor && planEntries.us) {
           await placeFeedBuys(now, account, planEntries.us.plan, planEntries.us.seq);
         }
@@ -1933,10 +1933,7 @@ export function createTradingService(options: TradingServiceOptions) {
   }
 
   async function flush() {
-    for (const call of livePlannerCalls.values()) call.abort();
     await Promise.allSettled([startPromise, tickPromise, reconcilePromise]);
-    for (const call of livePlannerCalls.values()) call.abort();
-    if (planOnly) await Promise.allSettled([...plannerInFlight.values()]);
     await Promise.allSettled([feedScreenPromise, filingsPromise]);
     await Promise.allSettled([...plannerInFlight.values()]);
     if (options.feedScheduler) await Promise.allSettled([options.feedScheduler.drain()]);

@@ -14,7 +14,7 @@ import { runInNewContext } from 'node:vm';
 import { storeOwner } from '../../../environment.ts';
 import { createDashboardServer } from '../../../loop/dashboard.ts';
 import { createIbkrLiveLoop, IBKR_LIVE_DEFAULTS } from './live-loop.ts';
-import { ACCOUNT, approveAll, ATT, CLIENT, FORD, FORD_KEY, fillLastBracket, fillLastSale, GBPUSD, GM, KO, live, money, ownLot, permitBuy, readMarket, seedLiveDraft, setup, US_OPEN, VOD } from './live-test-engine.ts';
+import { ACCOUNT, approveAll, ATT, CLIENT, FORD, FORD_KEY, fillLastBracket, fillLastSale, GBPUSD, GM, ibkrDraft, KO, live, money, ownLot, permitBuy, readMarket, seedLiveDraft, setup, US_OPEN, VOD } from './live-test-engine.ts';
 import type { IbExecution } from './gateway.ts';
 import { createIbkrPaperLoop } from './paper-loop.ts';
 import { createOrderFlowMonitor } from './order-flow.ts';
@@ -499,10 +499,37 @@ test('IBKR Live never falls back to a signed signal when the selected plan is un
   await permitBuy(stand, engine);
   const id = seedLiveDraft(stand, engine, 'F', false);
   await engine.service.tick();
-  assert.equal(engine.service.getState().plans.liveReview?.us?.status, 'closed');
   assert.deepEqual(engine.service.getState().real?.approvals, []);
+  assert.equal(engine.service.getState().plans.liveReview?.us?.status, 'closed');
   assert.equal(engine.service.approveSessionPlan('us', id), false);
   assert.equal(stand.standIn.placed.length, 0);
+});
+
+// A reviewable draft must survive draining outstanding work, but shutdown must cancel it.
+test('IBKR Live drains its asynchronous draft on flush and cancels it on stop', async t => {
+  for (const operation of ['flush', 'stop'] as const) {
+    const stand = await setup(t);
+    stand.clock.nowMs = Date.parse('2026-12-07T14:15:00.000Z');
+    let finish: (() => void) | undefined;
+    let observed: AbortSignal | undefined;
+    const engine = await stand.start({ liveBuySource: 'approved-plan', runLivePlanner: ({ signal, now }) => new Promise((resolve, reject) => {
+      observed = signal;
+      const draft = ibkrDraft('F', now());
+      finish = () => resolve(draft);
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }) });
+    await engine.service.tick();
+    assert.ok(observed && finish, operation);
+    const draining = engine.service[operation]();
+    try {
+      await new Promise<void>(done => setImmediate(done));
+      assert.equal(observed.aborted, operation === 'stop', operation);
+    } finally {
+      finish();
+      await draining;
+    }
+    assert.equal(engine.service.getState().plans.liveReview?.us?.status ?? null, operation === 'flush' ? 'pending' : null);
+  }
 });
 
 // VISION.md distinguishes a reviewed session plan from a signed strategy; the dashboard names the source.
@@ -517,15 +544,22 @@ test('the IBKR dashboard labels an approved-plan order with the short plan ID', 
   t.after(() => server.close());
   const script = /<script>([\s\S]*?)<\/script>/.exec(await (await fetch(url)).text())?.[1];
   assert.ok(script);
-  const elements = new Map<string, { dataset: object; addEventListener: () => void; innerHTML: string }>();
+  const elements = new Map<string, { dataset: object; addEventListener: () => void; innerHTML: string; textContent: string }>();
   const document = { getElementById(id: string) {
-    if (!elements.has(id)) elements.set(id, { dataset: {}, addEventListener() {}, innerHTML: '' });
+    if (!elements.has(id)) elements.set(id, { dataset: {}, addEventListener() {}, innerHTML: '', textContent: '' });
     return elements.get(id);
   } };
-  await runInNewContext(`${script}\nrefresh()`, { document, fetch: (path: string) => fetch(new URL(path, url)), setInterval() {} });
+  const refresh = () => runInNewContext(`${script}\nrefresh()`, { document, fetch: (path: string) => fetch(new URL(path, url)), setInterval() {} });
+  await refresh();
   const rows = elements.get('approvals-container')!.innerHTML;
   assert.ok(rows.includes(`Buy on approved plan <span class="mono">${id.slice(0, 12)}</span>`), rows);
   assert.ok(!rows.includes(id), rows);
+  assert.match(elements.get('status-line')!.textContent, /^Buy source: approved session plan \|/);
+  assert.doesNotMatch(elements.get('status-line')!.textContent, /Jev/);
+  engine.service.setKillSwitch(true, 'operator');
+  await refresh();
+  assert.match(elements.get('halt-line')!.textContent, /Session planner paused: kill switch on/);
+  assert.doesNotMatch(elements.get('halt-line')!.textContent, /Jev/);
 });
 
 test('held marks: a held stock with no current quote leaves the book unvalued, and the open cap holds at the write', async t => {

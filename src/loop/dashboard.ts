@@ -207,7 +207,7 @@ function render(state) {
   pill.textContent = s.running ? 'running' : 'stopped';
   pill.className = 'pill ' + (s.running ? 'ok' : 'warn');
   document.getElementById('status-line').textContent =
-    (s.liveBuySource === 'signed-strategy' ? 'Buy source: signed strategies' : 'Planner: ' + s.plannerMode + ' | Jev: ' + (s.jevConfigured ? 'configured' : 'unconfigured')) +
+    (s.liveBuySource === 'signed-strategy' ? 'Buy source: signed strategies' : s.liveBuySource === 'approved-plan' ? 'Buy source: approved session plan' : 'Planner: ' + s.plannerMode + ' | Jev: ' + (s.jevConfigured ? 'configured' : 'unconfigured')) +
     ' | Last tick: ' + shortTime(s.lastTickAt) + ' | Last reconcile: ' + shortTime(s.lastReconcileAt) +
     (s.lastError ? ' | Error: ' + s.lastError : '');
 
@@ -238,7 +238,7 @@ function render(state) {
       : state.real.approvalsLeft > 0 ? '; each close waits for your approval below and for its market\\'s regular session' : '; each close waits for its market\\'s regular session')
     : 'resting orders cancelled, positions closed'));
   if (!fl.readable) haltLines.push('Flatten state cannot be read: buys blocked');
-  if (state.aiPausedFor && s.liveBuySource !== 'signed-strategy') haltLines.push('Planner and Jev paused: ' + state.aiPausedFor);
+  if (state.aiPausedFor && s.liveBuySource !== 'signed-strategy') haltLines.push((s.liveBuySource === 'approved-plan' ? 'Session planner paused: ' : 'Planner and Jev paused: ') + state.aiPausedFor);
   document.getElementById('halt-line').textContent = haltLines.join(' | ');
 
   const a = state.account;
