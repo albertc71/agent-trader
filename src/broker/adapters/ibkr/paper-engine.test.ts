@@ -74,7 +74,11 @@ test('Approved offline paper plan: the engine keeps its own folder, port, stores
   const realRecorded = join(dir, 'real-recorded-risk.sqlite');
   claimStore(realRecorded, 'real-recorded');
   assert.throws(() => openRiskStore(realRecorded, 'ibkr-recorded'), /belongs to a recorded Real engine/);
-  assert.equal(new DatabaseSync(demoStore, { readOnly: true }).prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'store_environment'").get()!.n, 0);
+  // Windows refuses to delete an open file, so the after hook's folder removal needs this handle closed.
+  const demoRead = new DatabaseSync(demoStore, { readOnly: true });
+  try {
+    assert.equal(demoRead.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'store_environment'").get()!.n, 0);
+  } finally { demoRead.close(); }
 });
 
 test('Approved offline paper plan: the quote gate refuses every buy while ask provenance is unverified', async t => {
