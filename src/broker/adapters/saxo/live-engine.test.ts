@@ -1097,8 +1097,9 @@ test('Spec saxo-live CLI & recorded fixtures: rejects live start-engine and bare
 });
 
 test('Spec saxo-live stand-in offline boundary: armed stand-in does not invoke live codex CLI doubles on PATH and uses only injected offline drafter', async t => {
+  const defer = cleanupStack(t);
   const dir = mkdtempSync(join(tmpdir(), 'saxo-live-offline-draft-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  defer(() => rmSync(dir, { recursive: true, force: true }));
   const markerPath = join(dir, 'codex-invoked.log');
   writeFileSync(join(dir, 'planner.json'), JSON.stringify({
     ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH),
@@ -1116,7 +1117,7 @@ test('Spec saxo-live stand-in offline boundary: armed stand-in does not invoke l
     },
   }));
   const fakeCodexDir = mkdtempSync(join(tmpdir(), 'fake-codex-bin-'));
-  t.after(() => rmSync(fakeCodexDir, { recursive: true, force: true }));
+  defer(() => rmSync(fakeCodexDir, { recursive: true, force: true }));
   const fakeCodex = join(fakeCodexDir, 'codex');
   writeFileSync(fakeCodex, `#!/bin/sh\necho invoked >> ${JSON.stringify(markerPath)}\nexit 1\n`);
   chmodSync(fakeCodex, 0o755);
@@ -1128,7 +1129,7 @@ test('Spec saxo-live stand-in offline boundary: armed stand-in does not invoke l
   );
   const prevPath = process.env.PATH ?? '';
   process.env.PATH = fakeCodexDir;
-  t.after(() => { process.env.PATH = prevPath; });
+  defer(() => { process.env.PATH = prevPath; });
 
   const preOpenMs = Date.parse('2026-12-07T14:15:00.000Z');
   const standIn = createSaxoStandIn({
@@ -1140,10 +1141,10 @@ test('Spec saxo-live stand-in offline boundary: armed stand-in does not invoke l
     now: () => preOpenMs,
   });
   const standInOrigin = await standIn.start();
-  t.after(() => standIn.close());
+  defer(() => standIn.close());
   const oauth = createSaxoOAuthStandIn({ appKey: 'standin-saxo-live-app-key', tokenPrefix: 'live' });
   const oauthOrigin = await oauth.start();
-  t.after(() => oauth.close());
+  defer(() => oauth.close());
   const Entry = memoryEntry();
   storeSaxoAppKey(Entry, 'live', 'standin-saxo-live-app-key');
   storeSaxoAppKey(Entry, 'sim', 'standin-saxo-sim-app-key');
@@ -1171,6 +1172,9 @@ test('Spec saxo-live stand-in offline boundary: armed stand-in does not invoke l
       clock,
     },
   });
+  // Registered before the first await, so a failure closes the runtime's SQLite files before the folder's
+  // removal; close() answers the same promise again after the test's own close below.
+  defer(() => rtNoDrafter.close());
   await rtNoDrafter.saxoSession!.signIn();
   await rtNoDrafter.saxoSession!.confirm();
   await rtNoDrafter.service.tick();
@@ -1208,6 +1212,7 @@ test('Spec saxo-live stand-in offline boundary: armed stand-in does not invoke l
       },
     },
   });
+  defer(() => rtOfflineDouble.close());
   await rtOfflineDouble.saxoSession!.signIn();
   await rtOfflineDouble.saxoSession!.confirm();
   await rtOfflineDouble.service.tick();
