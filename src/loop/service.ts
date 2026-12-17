@@ -792,7 +792,8 @@ export function createTradingService(options: TradingServiceOptions) {
       const call = new AbortController();
       livePlannerCalls.set(market, call);
       try {
-        const plan = await runLivePlanner({ config: plannerConfig, routes: llmConfig?.roles, signal: call.signal, market, trigger, stocks, now: clock });
+        const plan = await runLivePlanner({ config: plannerConfig, routes: llmConfig?.roles, signal: call.signal,
+          market, trigger, stocks, now: clock, perStockPct: riskConfig.perStockPct });
         if (call.signal.aborted) return null;
         plannerStore.savePlan(plan);
         loopStore.logEvent(nowIso(), 'planner', null, `Codex drafted the ${market.toUpperCase()} session plan for desktop review`);

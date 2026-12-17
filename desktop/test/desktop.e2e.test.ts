@@ -1292,10 +1292,10 @@ async function armRecordedLive(page: Page) {
   return card;
 }
 
-// Explain why there is no plan when drafting is held or the replay draft is invalid.
+// The Real allocation limit must reject the whole draft before it can be approved.
 test("IBKR Live shows a held session planner and an invalid draft error", { timeout: 120_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-ibkr-plan-notice-"));
-  const recording = await recordedIbkrPlan(root, t, 25);
+  const recording = await recordedIbkrPlan(root, t, 25.01);
   const plans = (page: Page) => page.getByRole("region", { name: "IBKR Live · Session plans" });
   const held = await launch(t, root, recording.args);
   await held.page.getByRole("region", { name: "IBKR Live", exact: true }).getByRole("button", { name: "Start held" }).click();
@@ -1306,19 +1306,21 @@ test("IBKR Live shows a held session planner and an invalid draft error", { time
   const armed = await launch(t, root, recording.args);
   await armRecordedLive(armed.page);
   await plans(armed.page).getByText("Last engine error: Live session plan unavailable", { exact: true }).waitFor();
-  await plans(armed.page).getByText(/Plan positionSharePct for F must be from 0 to 5/).waitFor();
+  await plans(armed.page).getByText(/Plan positionSharePct for F must be from 0 to 25$/).waitFor();
+  assert.equal(await plans(armed.page).getByRole("button", { name: "Approve US session plan" }).count(), 0);
   await shot(armed.page, "ibkr-plan-error");
 });
 
-// VISION.md: an IBKR Live order from a session plan must retain the ID approved in the desktop.
+// VISION.md and the IBKR cost limits: a 25% draft must retain its approved ID and fit the US$50 order cap.
 test("IBKR Live approves the reviewed desktop draft before opening and journals that same plan on the buy", { timeout: 180_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-ibkr-plan-"));
-  const recording = await recordedIbkrPlan(root, t);
+  const recording = await recordedIbkrPlan(root, t, 25);
   const before = await launch(t, root, recording.args);
   await armRecordedLive(before.page);
   const plan = before.page.getByTestId("plan-us");
   await plan.getByRole("cell", { name: "F", exact: true }).waitFor();
   await plan.getByRole("cell", { name: "Buy", exact: true }).waitFor();
+  await plan.getByRole("cell", { name: "25%", exact: true }).waitFor();
   await plan.getByText("Above the previous day’s high", { exact: true }).waitFor();
   await plan.getByText(/Approval closes at 09:30 New York/).waitFor();
   const id = await before.page.evaluate(async () => {
@@ -1346,6 +1348,9 @@ test("IBKR Live approves the reviewed desktop draft before opening and journals 
   const approvals = after.page.getByRole("region", { name: "IBKR Live · First-ten approvals" });
   const buy = approvals.getByRole("row").filter({ has: after.page.getByRole("cell", { name: "F", exact: true }) });
   await buy.getByText(`via plan:${id}`, { exact: false }).waitFor({ timeout: 50_000 });
+  await buy.getByRole("cell", { name: "4 / 12", exact: true }).waitFor();
+  await buy.scrollIntoViewIfNeeded();
+  await shot(after.page, "ibkr-plan-size");
   await buy.getByRole("button", { name: "Approve", exact: true }).click();
   await card.getByRole("button", { name: "Orders", exact: true }).click();
   const orders = after.page.getByRole("region", { name: "IBKR Live · Orders" });
@@ -1359,7 +1364,9 @@ test("IBKR Live approves the reviewed desktop draft before opening and journals 
     const entry = journal.recent(5).find(row => row.kind === "open");
     assert.equal(entry?.state, "accepted");
     assert.equal(journal.attributionOf(entry!.id)?.planId, id);
-    t.diagnostic(JSON.stringify({ recordedOrder: entry?.orderId, symbol: "F", shownDraft: id, journalDraft: journal.attributionOf(entry!.id)?.planId }));
+    const { units, limitRate } = entry!.payload as { units: number; limitRate: number };
+    assert.deepEqual({ units, limitRate }, { units: 4, limitRate: 12 });
+    t.diagnostic(JSON.stringify({ recordedOrder: entry?.orderId, symbol: "F", units, limitRate, shownDraft: id, journalDraft: journal.attributionOf(entry!.id)?.planId }));
   } finally { journal.close(); }
 });
 

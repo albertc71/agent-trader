@@ -40,8 +40,10 @@ export async function recordedIbkr(root: string, t: { after(fn: () => unknown): 
   return { positionId: position.positionId, awaitingId: awaiting.orderId, data, args: ["--ibkr", "--ibkr-recordings", recordings, "--data", data] };
 }
 
-export async function recordedIbkrPlan(root: string, t: { after(fn: () => unknown): void }, positionSharePct = 5) {
-  const stand = await setup(t, { commission: 0.02 });
+export async function recordedIbkrPlan(root: string, t: { after(fn: () => unknown): void }, positionSharePct: number) {
+  // The tiered US minimum rules out one US$12 share but permits four under the 1% cost limit.
+  const commission = 0.35;
+  const stand = await setup(t, { commission });
   const recordings = path.join(root, "ibkr-recordings");
   const data = path.join(root, "plan-data");
   fs.mkdirSync(recordings);
@@ -49,7 +51,7 @@ export async function recordedIbkrPlan(root: string, t: { after(fn: () => unknow
   const gateway = {
     contracts: [FORD], summary: stand.summary, quotes: { [FORD.conId]: stand.quotes[FORD.conId] },
     accountValues: await stand.standIn.gateway.accountValues(),
-    whatIf: { commission: 0.02, commissionCurrency: "USD" },
+    whatIf: { commission, commissionCurrency: "USD" },
     bars: Object.fromEntries(await Promise.all(["1 day", "5 mins"].map(async barSizeSetting => [
       `${FORD.conId}:${barSizeSetting}`, await stand.standIn.gateway.historicalData({ contract: FORD, barSizeSetting, durationStr: "1 M" }),
     ]))),

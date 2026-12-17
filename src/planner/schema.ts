@@ -1,5 +1,4 @@
-import { RATINGS } from '../risk/config.ts';
-import type { Rating } from '../risk/config.ts';
+import { MAX_PER_STOCK_PCT, RATINGS, type Rating, type RiskConfig } from '../risk/config.ts';
 import type { LlmPlannerMode, PlannerMode } from './config.ts';
 import type { FeedDataset } from '../market/clearance.ts';
 
@@ -94,7 +93,19 @@ export interface PlanEnvelope {
 
 const BUY_PERMITTED = new Set<Rating>(['Buy', 'Overweight']);
 
-function parseStockEntry(symbol: string, raw: unknown): PlannedStock {
+// Both Demo and Real use providers mode. Only the live engine supplies a limit, never the reply or the route.
+type LiveLimits = Pick<RiskConfig, 'perStockPct'>;
+
+function shareLimit(live?: LiveLimits): number {
+  if (live === undefined) return MAX_POSITION_SHARE_PCT;
+  const { perStockPct } = live;
+  if (!Number.isFinite(perStockPct) || perStockPct <= 0 || perStockPct > MAX_PER_STOCK_PCT) {
+    throw new RangeError(`Live perStockPct must be positive and at most ${MAX_PER_STOCK_PCT}`);
+  }
+  return perStockPct;
+}
+
+function parseStockEntry(symbol: string, raw: unknown, maxShare: number): PlannedStock {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new TypeError(`Plan entry for ${symbol} must be an object`);
   }
@@ -118,8 +129,8 @@ function parseStockEntry(symbol: string, raw: unknown): PlannedStock {
   if (!invalidation) throw new TypeError(`Plan invalidation for ${symbol} must be a non-empty string`);
 
   const rawShare = obj.positionSharePct;
-  if (typeof rawShare !== 'number' || !Number.isFinite(rawShare) || rawShare < 0 || rawShare > MAX_POSITION_SHARE_PCT) {
-    throw new RangeError(`Plan positionSharePct for ${symbol} must be from 0 to ${MAX_POSITION_SHARE_PCT}`);
+  if (typeof rawShare !== 'number' || !Number.isFinite(rawShare) || rawShare < 0 || rawShare > maxShare) {
+    throw new RangeError(`Plan positionSharePct for ${symbol} must be from 0 to ${maxShare}`);
   }
   // Non-buy ratings never carry a buy allocation.
   const positionSharePct = BUY_PERMITTED.has(rating as Rating) ? rawShare : 0;
@@ -135,7 +146,8 @@ function parseStockEntry(symbol: string, raw: unknown): PlannedStock {
   };
 }
 
-export function parseSessionPlan(raw: unknown, envelope: PlanEnvelope): SessionPlan {
+export function parseSessionPlan(raw: unknown, envelope: PlanEnvelope, live?: LiveLimits): SessionPlan {
+  const maxShare = shareLimit(live);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new TypeError('Session plan JSON must be an object');
   }
@@ -155,7 +167,7 @@ export function parseSessionPlan(raw: unknown, envelope: PlanEnvelope): SessionP
   const stocks: Record<string, PlannedStock> = {};
   const ratings: Record<string, Rating> = {};
   for (const symbol of envelope.symbols) {
-    const parsed = parseStockEntry(symbol, rawStocks[symbol]);
+    const parsed = parseStockEntry(symbol, rawStocks[symbol], maxShare);
     stocks[symbol] = parsed;
     ratings[symbol] = parsed.rating;
   }
@@ -176,7 +188,7 @@ export function parseSessionPlan(raw: unknown, envelope: PlanEnvelope): SessionP
   };
 }
 
-export function sessionPlanJsonSchema(symbols: string[]): Record<string, unknown> {
+export function sessionPlanJsonSchema(symbols: string[], live?: LiveLimits): Record<string, unknown> {
   const stockEntrySchema = {
     type: 'object',
     properties: {
@@ -185,7 +197,8 @@ export function sessionPlanJsonSchema(symbols: string[]): Record<string, unknown
       thesis: { type: 'string' },
       entryCondition: { type: 'string', enum: [...ENTRY_CONDITIONS] },
       invalidation: { type: 'string' },
-      positionSharePct: { type: 'number' },
+      // Demo also routes to providers that reject numeric constraints in structured output.
+      positionSharePct: { type: 'number', ...(live ? { minimum: 0, maximum: shareLimit(live) } : {}) },
     },
     required: ['rating', 'conviction', 'thesis', 'entryCondition', 'invalidation', 'positionSharePct'],
     additionalProperties: false,

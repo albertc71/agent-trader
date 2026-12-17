@@ -7,6 +7,7 @@ export const DEFAULT_CONFIG_PATH = fileURLToPath(new URL('../../config/risk.json
 
 export const RATINGS = ['Buy', 'Overweight', 'Hold', 'Underweight', 'Sell'] as const;
 export type Rating = typeof RATINGS[number];
+export const MAX_PER_STOCK_PCT = 25;
 
 export interface RiskConfig {
   quoteMaxAgeSeconds: number;
@@ -44,7 +45,7 @@ const FIELDS: Field[] = [
   { name: 'newsBlockMinutes', label: 'How long such a news item blocks buys on its stock', unit: 'min', gate: '5 two signals', min: 0, max: 1440, integer: true },
   { name: 'escalateScore', label: 'Jev escalate score that asks for a re-plan', unit: '', gate: 'Jev fast lane', min: 0, max: 1 },
   { name: 'maxEscalationsPerDay', label: 'Most Jev re-plan escalations in a London day', unit: 'escalations', gate: 'Jev fast lane', min: 0, max: 24, integer: true },
-  { name: 'perStockPct', label: 'Largest buy per stock', unit: '% of equity', gate: '6 size caps', min: 0.01, max: 25, hundredths: true },
+  { name: 'perStockPct', label: 'Largest buy per stock', unit: '% of equity', gate: '6 size caps', min: 0.01, max: MAX_PER_STOCK_PCT, hundredths: true },
   { name: 'grossPct', label: 'Largest total invested', unit: '% of equity', gate: '6 size caps', min: 0.01, max: 100, hundredths: true },
   { name: 'maxPositions', label: 'Most open positions', unit: 'positions', gate: '6 size caps', min: 1, max: 50, integer: true },
   { name: 'dayLossPausePct', label: 'Day loss that pauses buys until the next day', unit: '% of day start', gate: '7 loss rules', min: 0.01, max: 100, hundredths: true },
