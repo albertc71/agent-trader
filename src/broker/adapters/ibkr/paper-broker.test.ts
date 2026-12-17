@@ -9,6 +9,7 @@ import { withSendCheck } from '../../budget.ts';
 import { NotSentError } from '../../errors.ts';
 import type { BrokerAdapter, OpenOrder } from '../../adapter.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
+import { createOrderFlowMonitor, watchOrderFlow } from './order-flow.ts';
 import { createPaperIbkrBroker, MAX_UNITS_PER_ORDER, roundToTick } from './paper-broker.ts';
 import { createPaperSession } from './paper-session.ts';
 import type { IbOrder, IbExecution, IbGateway, IbOrderStatus } from './gateway.ts';
@@ -577,6 +578,133 @@ test('Approved offline paper plan: one execution id reported with different cont
 });
 
 const CASH = { summary: [{ tag: 'TotalCashValue', value: '10000', currency: 'USD' }] };
+
+// The order-flow monitor repeats the caller's check after saving the count, still before the Gateway write.
+function watched(t: ReturnType<typeof build>) {
+  const clock = pacedClock();
+  const gateway = watchOrderFlow(t.gateway, createOrderFlowMonitor({ now: clock.now }));
+  const broker = createPaperIbkrBroker({ gateway, session: t.session, ledger: t.ledger, clientId: 3, baseCurrency: 'USD', protection: 'verified', clock });
+  return { broker, gateway };
+}
+
+// VISION.md: only a definitely unsent write leaves its subject free; a lost reply must never allow a resend.
+for (const kind of ['buy', 'cancel'] as const) test(`bounded check: IBKR ${kind} preparation cannot lock the journal, but a lost reply does`, async ctx => {
+  const preparation = kind === 'buy' ? ['contract', 'priceIncrements', 'nextOrderId', 'addIntents'] as const
+    : ['intents', 'openOrderStatuses', 'completedOrders', 'bindings'] as const;
+  for (const fault of [...preparation, 'paced check', 'caller check', 'recheck', 'refusal', 'lost reply'] as const) {
+    const t = build();
+    const journal = openJournal(':memory:', undefined, { owner: 'ibkr-recorded' });
+    try {
+      t.managedAccounts(ACCOUNT);
+      if (kind === 'cancel') {
+        await t.broker.open(order, 'a');
+        t.state.statuses = [status({ status: 'Submitted', filled: 0, remaining: 4 })];
+      }
+      const timeout = () => { throw new Error('Request timed out'); };
+      if (fault === 'intents' || fault === 'bindings' || fault === 'addIntents') ctx.mock.method(t.ledger, fault, timeout, { times: 1 });
+      const { broker, gateway } = watched(t);
+      if (fault === 'contract' || fault === 'priceIncrements' || fault === 'nextOrderId' || fault === 'openOrderStatuses' || fault === 'completedOrders') {
+        ctx.mock.method(gateway, fault, async () => timeout(), { times: 1 });
+      }
+      let attempts = 0;
+      const write = async (send: () => Promise<void>) => {
+        attempts++;
+        if (attempts === 1 && fault === 'refusal') throw new NotSentError('Order changed');
+        await send();
+        if (fault === 'lost reply') timeout();
+      };
+      const { place, cancel } = t.gateway;
+      t.gateway.place = (...args) => write(() => place(...args));
+      t.gateway.cancel = (...args) => write(() => cancel(...args));
+      let checks = 0;
+      const check = () => {
+        checks++;
+        if ((checks === 1 && fault === 'caller check') || (checks === 2 && fault === 'recheck')) timeout();
+      };
+      const submit = () => kind === 'buy'
+        ? journal.submitOpen({ open: (o, id, link) => broker.open(o, id, n => { check(); link?.(n); }) }, order)
+        : journal.submitCancel({ cancel: (n, id) => broker.cancel(n, id, check) }, { orderId: 100, instrument: order.instrument });
+      const first = await withSendCheck(() => {
+        if (fault === 'paced check' && t.calls.at(-1) === (kind === 'buy' ? 'nextOrderId' : 'completedOrders')) timeout();
+      }, submit);
+      const lost = fault === 'lost reply';
+      assert.equal(first.state, lost ? 'unknown' : 'refused', fault);
+      assert.match(first.detail!, fault === 'refusal' ? /Order changed/ : /Request timed out/, fault);
+      assert.equal(attempts, lost || fault === 'refusal' ? 1 : 0, fault);
+      assert.equal(t.ledger.intents().length, kind === 'cancel' || lost ? 3 : 0, fault);
+      if (lost) {
+        if (kind === 'buy') assert.equal(first.orderId, 100);
+        await assert.rejects(submit, /unresolved intent/);
+        assert.equal(attempts, 1);
+      } else {
+        assert.equal((await submit()).state, 'accepted', fault);
+        assert.equal(kind === 'buy' ? t.placed.length : t.cancelled.length, 1, fault);
+      }
+    } finally { journal.close(); t.lots.close(); }
+  }
+});
+
+// VISION.md and the paper engine's sale reservation: a returned cancel is not dispatch of the sale.
+test('bounded check: IBKR close refuses pre-sale failures but holds a lost cancel or sale reply', async ctx => {
+  const guards = ['target check', 'target recheck', 'stop check', 'stop recheck', 'sale check', 'sale recheck'] as const;
+  const faults = ['intents', ...guards, 'target reply', 'stop reply', 'pending cancel', 'openOrderStatuses', 'completedOrders',
+    'verify fills', 'size lot', 'markSale', 'sale refusal', 'sale reply'] as const;
+  for (const fault of faults) {
+    const t = await heldLot();
+    const journal = openJournal(':memory:', undefined, { owner: 'ibkr-recorded' });
+    try {
+      const timeout = () => { throw new Error('Request timed out'); };
+      if (fault === 'intents' || fault === 'markSale') ctx.mock.method(t.ledger, fault, timeout, { times: 1 });
+      const { cancel, place, executions } = t.gateway;
+      let reads = 0;
+      t.gateway.executions = async () => {
+        if (t.cancelled.length === 2) {
+          reads++;
+          if ((reads === 1 && fault === 'verify fills') || (reads === 2 && fault === 'size lot')) timeout();
+        }
+        return executions();
+      };
+      t.gateway.cancel = async (...args) => {
+        await cancel(...args);
+        if (args[0] === 102 && fault === 'target reply') timeout();
+        if (args[0] !== 101) return;
+        if (fault === 'stop reply') timeout();
+        if (fault === 'pending cancel') t.state.statuses[1].status = 'PendingCancel';
+        if (fault === 'openOrderStatuses' || fault === 'completedOrders') ctx.mock.method(gateway, fault, async () => timeout(), { times: 1 });
+      };
+      let attempts = 0;
+      t.gateway.place = async (...args) => {
+        attempts++;
+        if (attempts === 1 && fault === 'sale refusal') throw new NotSentError('Lot changed');
+        await place(...args);
+        if (fault === 'sale reply') timeout();
+      };
+      const { broker, gateway } = watched(t);
+      let checks = 0;
+      const submit = () => journal.submitClose({ close: (n, key, id, link) => broker.close(n, key, id, saleId => {
+        if (fault === guards[checks++]) timeout();
+        link?.(saleId);
+      }) }, 100, order.instrument);
+      const first = await submit();
+      const lost = fault.endsWith('reply');
+      assert.equal(first.state, lost ? 'unknown' : 'refused', fault);
+      assert.equal(attempts, fault === 'sale reply' || fault === 'sale refusal' ? 1 : 0, fault);
+      const missing = fault === 'intents' || fault === 'target check' || fault === 'target recheck' ? []
+        : fault === 'target reply' || fault === 'stop check' || fault === 'stop recheck' ? ['target'] : ['stop', 'target'];
+      assert.deepEqual(broker.unprotected().flatMap(item => item.missing), missing, fault);
+      assert.equal(t.ledger.intents().some(item => item.role === 'sale'), fault === 'sale reply', fault);
+      if (lost) {
+        assert.equal(first.orderId, fault === 'sale reply' ? 103 : null, fault);
+        await assert.rejects(submit, /unresolved intent/, fault);
+        if (fault === 'sale reply') await assert.rejects(() => broker.close(100, order.instrument, 'again'), /already open/);
+      } else {
+        if (fault === 'pending cancel') t.state.statuses[1].status = 'Cancelled';
+        assert.equal((await submit()).state, 'accepted', fault);
+        assert.equal(t.placed.length, 2, `${fault}: one bracket, one sale`);
+      }
+    } finally { journal.close(); t.lots.close(); }
+  }
+});
 
 // VISION.md forbids resending an unknown order: the old rates do not rule out a delayed edit.
 test('bounded check: only a definitely unsent stop or target edit leaves the journal free for a fresh edit', async ctx => {

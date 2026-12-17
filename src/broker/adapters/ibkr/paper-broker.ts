@@ -207,48 +207,65 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     return { executions, trusted, lots: projectRecordedLots(session.account, ledger.bindings(), trusted, trusted) };
   }
 
+  const unsent = (error: unknown) => error instanceof NotSentError ? error : new NotSentError(error instanceof Error ? error.message : 'IBKR could not be read');
+
+  function beforeDispatch<T>(check: () => T): T {
+    try { return check(); } catch (error) { throw unsent(error); }
+  }
+
+  // The order-flow monitor runs the guard again after saving its count. Even though the paced check
+  // has passed, a failure in this second check still stops the write before it reaches Gateway.
+  const recheck = (r: Request, beforeWrite?: () => void) => () => beforeDispatch(() => { beforeWrite?.(); r.check(); });
+
   async function open(order: OpenOrder, requestId: string, beforeWrite?: (orderId?: number) => void, funds?: PaperReading) {
-    refuseUnverified();
-    // A buy needs a confirmed, reconfirmed session; the check runs again at the write so a hold that begins
-    // while the request is being prepared still stops it. Closes never come through here.
-    session.assertBuyAllowed();
-    const r = begin();
-    if (!Number.isSafeInteger(order.units) || order.units < 1 || order.units > MAX_UNITS_PER_ORDER) throw new NotSentError('IBKR buys are whole shares within the per-order maximum');
-    if (!(order.stopLossRate > 0 && order.stopLossRate < order.limitRate && order.limitRate < order.takeProfitRate)) throw new NotSentError('Stop, limit and target are out of order');
-    const contract = await contractOf(r, order.instrument);
-    const increments = await r.g.priceIncrements(contract.conId);
-    const limit = roundToTick(order.limitRate, increments, 'down');
-    // The caps judged this limit; the one the parent carries must be the same price, never a second rounding of it.
-    if (limit !== order.limitRate) throw new NotSentError('IBKR order limit is not on a tick, so it is not the price the caps judged');
-    const stop = roundToTick(order.stopLossRate, increments, 'up');
-    const target = roundToTick(order.takeProfitRate, increments, 'up');
-    if (!(stop < limit && limit < target)) throw new NotSentError('Rounded stop, limit and target are out of order');
-    const parentId = await r.g.nextOrderId();
-    const base = { account: session.account, totalQuantity: order.units, orderRef: requestId.slice(0, 64) };
-    const orders: IbOrder[] = [
-      { ...base, orderId: parentId, action: 'BUY', orderType: 'LMT', lmtPrice: limit, tif: 'IOC', transmit: false },
-      { ...base, orderId: parentId + 1, parentId, action: 'SELL', orderType: 'STP', auxPrice: stop, tif: 'GTC', transmit: false },
-      { ...base, orderId: parentId + 2, parentId, action: 'SELL', orderType: 'LMT', lmtPrice: target, tif: 'GTC', transmit: true },
-    ];
-    // The intents are durable before anything is written, so a restart still knows these orders are ours.
-    const lotId = `lot-${parentId}`;
-    const intent = (orderId: number, role: OwnIntent['role'], side: OwnIntent['side']): OwnIntent => ({ clientId, orderId, role, lotId, account: session.account, contractId: contract.conId, side, units: order.units });
-    const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: notionalCents(order.units, limit) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
-    r.ledger.addIntents(intents);
-    // The stock bought and every stock the book holds, as the buy was checked.
-    const expectation: IbBuyExpectation | undefined = funds && { buy: { account: session.account, cash: funds.cashRows, orders: funds.statuses, executions: funds.executions,
-      holdings: [...new Set([contract.conId, ...funds.positions.map(item => ibkrContractId(item.instrument)!)])]
-        .map(conId => ({ conId, pos: funds.venuePositions.find(item => item.conId === conId)?.pos ?? 0 })) } };
-    // The caller's guard runs last, immediately before the write, and the identity is read once more after it.
-    let prePassed = false;
+    let saved: OwnIntent[] | undefined;
+    let dispatching: number | undefined;
     try {
-      await withPreSend(() => { beforeWrite?.(parentId); r.check(); session.assertBuyAllowed(); prePassed = true; }, () => gateway.place(contract, orders, expectation), () => { beforeWrite?.(); r.check(); });
+      refuseUnverified();
+      // A buy needs a confirmed, reconfirmed session; the check runs again at the write so a hold that begins
+      // while the request is being prepared still stops it. Closes never come through here.
+      session.assertBuyAllowed();
+      const r = begin();
+      if (!Number.isSafeInteger(order.units) || order.units < 1 || order.units > MAX_UNITS_PER_ORDER) throw new NotSentError('IBKR buys are whole shares within the per-order maximum');
+      if (!(order.stopLossRate > 0 && order.stopLossRate < order.limitRate && order.limitRate < order.takeProfitRate)) throw new NotSentError('Stop, limit and target are out of order');
+      const contract = await contractOf(r, order.instrument);
+      const increments = await r.g.priceIncrements(contract.conId);
+      const limit = roundToTick(order.limitRate, increments, 'down');
+      // The caps judged this limit; the one the parent carries must be the same price, never a second rounding of it.
+      if (limit !== order.limitRate) throw new NotSentError('IBKR order limit is not on a tick, so it is not the price the caps judged');
+      const stop = roundToTick(order.stopLossRate, increments, 'up');
+      const target = roundToTick(order.takeProfitRate, increments, 'up');
+      if (!(stop < limit && limit < target)) throw new NotSentError('Rounded stop, limit and target are out of order');
+      const parentId = await r.g.nextOrderId();
+      const base = { account: session.account, totalQuantity: order.units, orderRef: requestId.slice(0, 64) };
+      const orders: IbOrder[] = [
+        { ...base, orderId: parentId, action: 'BUY', orderType: 'LMT', lmtPrice: limit, tif: 'IOC', transmit: false },
+        { ...base, orderId: parentId + 1, parentId, action: 'SELL', orderType: 'STP', auxPrice: stop, tif: 'GTC', transmit: false },
+        { ...base, orderId: parentId + 2, parentId, action: 'SELL', orderType: 'LMT', lmtPrice: target, tif: 'GTC', transmit: true },
+      ];
+      // The intents are durable before anything is written, so a restart still knows these orders are ours.
+      const lotId = `lot-${parentId}`;
+      const intent = (orderId: number, role: OwnIntent['role'], side: OwnIntent['side']): OwnIntent => ({ clientId, orderId, role, lotId, account: session.account, contractId: contract.conId, side, units: order.units });
+      const intents = [{ ...intent(parentId, 'open', 'BOT'), limitCents: notionalCents(order.units, limit) }, intent(parentId + 1, 'stop', 'SLD'), intent(parentId + 2, 'target', 'SLD')];
+      r.ledger.addIntents(intents);
+      saved = intents;
+      // The stock bought and every stock the book holds, as the buy was checked.
+      const expectation: IbBuyExpectation | undefined = funds && { buy: { account: session.account, cash: funds.cashRows, orders: funds.statuses, executions: funds.executions,
+        holdings: [...new Set([contract.conId, ...funds.positions.map(item => ibkrContractId(item.instrument)!)])]
+          .map(conId => ({ conId, pos: funds.venuePositions.find(item => item.conId === conId)?.pos ?? 0 })) } };
+      await withPreSend(
+        () => { beforeWrite?.(parentId); r.check(); session.assertBuyAllowed(); dispatching = parentId; },
+        () => gateway.place(contract, orders, expectation), recheck(r, beforeWrite),
+      );
+      return { orderId: parentId };
     } catch (error) {
-      // Refused before anything left: the intents describe orders that were never sent, so they go.
-      if (!prePassed || error instanceof NotSentError) { ledger.dropIntents(intents); throw error; }
-      throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR', parentId);
+      if (dispatching !== undefined && !(error instanceof NotSentError)) {
+        throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR', dispatching);
+      }
+      // An insert that failed may have collided with another bracket. Only drop the intents we saved.
+      if (saved) ledger.dropIntents(saved);
+      throw unsent(error);
     }
-    return { orderId: parentId };
   }
 
   // The fill only when every execution is in dollars (contract and commission) and carries a readable time.
@@ -339,14 +356,12 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     if (reason !== null) throw new NotSentError(`${reason}; nothing is sold`);
   }
 
-  const unsent = (error: unknown) => error instanceof NotSentError ? error : new NotSentError(error instanceof Error ? error.message : 'IBKR could not be read');
-
   async function close(positionId: number, instrument: InstrumentKey, requestId: string, beforeWrite?: (orderId?: number) => void) {
     refuseUnverified();
-    const r = begin();
+    const r = beforeDispatch(begin);
     const conId = ibkrContractId(instrument);
     if (conId === null) throw new NotSentError('Not an IBKR instrument');
-    const opened = ownIntent(ledger, clientId, positionId);
+    const opened = beforeDispatch(() => ownIntent(ledger, clientId, positionId));
     if (!opened || opened.role !== 'open' || opened.contractId !== conId || opened.account !== session.account) throw new NotSentError('The journal owns no such lot');
     if (editingLots.has(opened.lotId)) throw new NotSentError('A stop edit of this lot is already in progress');
     // Only the first close holds the lot, so a second one cannot end the first one's hold on it.
@@ -359,8 +374,9 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const cancelled: ProtectiveLeg[] = [];
     let endedBefore: ProtectiveLeg[] = [];
     const legOf = (intent: OwnIntent): ProtectiveLeg => intent.role === 'stop' ? 'stop' : 'target';
-    // Set ahead of the first cancel or sale: until then a failed read has sent nothing.
-    let writing = false;
+    // Only a write still awaiting its reply can be uncertain. A returned cancel is not a sale:
+    // a later read or guard failure must leave the lot available for a fresh close.
+    let dispatching = false;
     try {
       let statuses = await allStatuses(r);
       const first = await lotsNow(r, statuses);
@@ -409,17 +425,17 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         const stopLast = [...live].sort((a, b) => Number(a.guard.role === 'stop') - Number(b.guard.role === 'stop'));
         for (const { guard, status } of stopLast) {
           r.check();
-          let passed = false;
           try {
             await withPreSend(
-              () => { beforeWrite?.(); r.check(); passed = true; writing = true; },
+              () => { beforeWrite?.(); r.check(); dispatching = true; },
               () => gateway.cancel(guard.orderId, clientId, { permId: status.permId, conId, account: session.account, action: 'SELL' }),
-              () => { beforeWrite?.(); r.check(); },
+              recheck(r, beforeWrite),
             );
           } catch (error) {
-            if (passed && !(error instanceof NotSentError)) cancelled.push(legOf(guard));
+            if (dispatching && !(error instanceof NotSentError)) cancelled.push(legOf(guard));
             throw error;
           }
+          dispatching = false;
           cancelled.push(legOf(guard));
         }
         statuses = await allStatuses(r);
@@ -448,22 +464,21 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         } };
       } catch (error) { ledger.releaseSale(opened.lotId); throw error; }
       const lotUnits = sale.units;
-      let prePassed = false;
-      writing = true;
       try {
         await withPreSend(
-          () => { beforeWrite?.(orderId); r.check(); prePassed = true; },
+          () => { beforeWrite?.(orderId); r.check(); dispatching = true; },
           () => gateway.place(contract, [{ orderId, action: 'SELL', orderType: 'MKT', totalQuantity: lotUnits, tif: 'DAY', transmit: true, account: session.account, orderRef: requestId.slice(0, 64) }], expectation!),
-          () => { beforeWrite?.(); r.check(); },
+          recheck(r, beforeWrite),
         );
       } catch (error) {
-        if (!prePassed || error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
+        if (!dispatching || error instanceof NotSentError) { ledger.releaseSale(opened.lotId); throw error; }
         throw new BrokerUnconfirmedError(error instanceof Error ? error.message : 'unreadable', 'IBKR', orderId);
       }
       return { orderId };
     } catch (error) {
-      if (cancelled.length > 0) noteUnprotected(opened, cancelled, (['stop', 'target'] as const).filter(leg => cancelled.includes(leg) || endedBefore.includes(leg)), error);
-      throw writing ? error : unsent(error);
+      const failure = dispatching ? error : unsent(error);
+      if (cancelled.length > 0) noteUnprotected(opened, cancelled, (['stop', 'target'] as const).filter(leg => cancelled.includes(leg) || endedBefore.includes(leg)), failure);
+      throw failure;
     } finally {
       closingLots.delete(opened.lotId);
       countClose(opened.lotId);
@@ -517,18 +532,23 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
 
   async function cancel(orderId: number, _requestId: string, beforeWrite?: () => void) {
     refuseUnverified();
-    const r = begin();
-    const intent = ownIntent(ledger, clientId, orderId);
-    if (!intent || intent.account !== session.account) throw new NotSentError('IBKR order is not one this engine sent');
-    const row = statusOf(ledger, await allStatuses(r).catch((error: unknown) => { throw unsent(error); }), intent);
-    if (!row) throw new NotSentError('IBKR order is not one this engine sent');
-    // The cancel names the order that was checked, and the gateway refuses it if another now carries the number.
-    await withPreSend(
-      () => { beforeWrite?.(); r.check(); },
-      () => gateway.cancel(orderId, clientId, { permId: row.permId, conId: intent.contractId, account: session.account, action: intent.side === 'BOT' ? 'BUY' : 'SELL' }),
-      () => { beforeWrite?.(); r.check(); },
-    );
-    return { accepted: true as const };
+    let dispatching = false;
+    try {
+      const r = begin();
+      const intent = ownIntent(ledger, clientId, orderId);
+      if (!intent || intent.account !== session.account) throw new NotSentError('IBKR order is not one this engine sent');
+      const row = statusOf(ledger, await allStatuses(r), intent);
+      if (!row) throw new NotSentError('IBKR order is not one this engine sent');
+      // The cancel names the order that was checked, and the gateway refuses it if another now carries the number.
+      await withPreSend(
+        () => { beforeWrite?.(); r.check(); dispatching = true; },
+        () => gateway.cancel(orderId, clientId, { permId: row.permId, conId: intent.contractId, account: session.account, action: intent.side === 'BOT' ? 'BUY' : 'SELL' }),
+        recheck(r, beforeWrite),
+      );
+      return { accepted: true as const };
+    } catch (error) {
+      throw dispatching ? error : unsent(error);
+    }
   }
 
   const isLseContract = (contract: IbContract) =>
