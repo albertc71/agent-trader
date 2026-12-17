@@ -556,7 +556,7 @@ export function openMarketStore(path: string, owner?: IsolatedOwner) {
     db,
     close: () => db.close(),
   };
-  if (owner === 'saxo-sim' || owner === 'saxo-live' || owner === 'saxo-live-recorded') codeOnlyStores.add(store);
+  if (owner === 'saxo-sim' || owner === 'saxo-sim-recorded' || owner === 'saxo-live' || owner === 'saxo-live-recorded') codeOnlyStores.add(store);
   return store;
 }
 

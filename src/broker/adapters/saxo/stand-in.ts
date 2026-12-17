@@ -31,6 +31,9 @@ export interface StandInDisclaimer {
   DisclaimerToken: string;
   Title: string;
   Body: string;
+  IsBlocking?: boolean;
+  Conditions?: { Label: string; Type: 'Checkbox' | 'UserInput'; InputText?: string }[];
+  ResponseOptions?: { Label: string; ResponseType: string }[];
 }
 
 export interface StandInRecordedRequest {
@@ -49,7 +52,17 @@ export interface StandInOverrideReply {
   body?: unknown;
 }
 
+export interface SaxoStandInHistory {
+  nextOrderId: number;
+  nextPositionId: number;
+  openOrders: Record<string, unknown>[];
+  positions: Record<string, unknown>[];
+  closedPositions: Record<string, unknown>[];
+  auditActivities: Record<string, unknown>[];
+}
+
 export interface SaxoStandInOptions {
+  history?: SaxoStandInHistory;
   accountKey?: string;
   clientKey?: string;
   accountSubType?: string;
@@ -122,10 +135,12 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
     fxQuotes.set(pair.toUpperCase(), { ...q, uic: q.uic ?? 31 });
   }
 
+  const history = options.history ? structuredClone(options.history) : undefined;
+  const acceptedDisclaimers = new Set<string>();
   const state = {
     cashBalance: options.cashBalance ?? 100_000,
-    nextOrderId: 50_001,
-    nextPositionId: 80_001,
+    nextOrderId: history?.nextOrderId ?? 50_001,
+    nextPositionId: history?.nextPositionId ?? 80_001,
     instruments: [...(options.instruments ?? DEFAULT_INSTRUMENTS)],
     quotes: new Map<number, StandInQuote>(Object.entries(options.quotes ?? {}).map(([k, v]) => [Number(k), { ...v }])),
     fxQuotes,
@@ -135,10 +150,10 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
     disclaimers: new Map<number, StandInDisclaimer[]>(Object.entries(options.disclaimers ?? {}).map(([k, v]) => [Number(k), [...v]])),
     precheckDisclaimers: new Map<number, string[]>(Object.entries(options.precheckDisclaimers ?? {}).map(([k, v]) => [Number(k), [...v]])),
     placeDisclaimers: new Map<number, string[]>(Object.entries(options.placeDisclaimers ?? {}).map(([k, v]) => [Number(k), [...v]])),
-    openOrders: [] as Record<string, any>[],
-    positions: [] as Record<string, any>[],
-    closedPositions: [] as Record<string, any>[],
-    auditActivities: [] as Record<string, any>[],
+    openOrders: (history?.openOrders ?? []) as Record<string, any>[],
+    positions: (history?.positions ?? []) as Record<string, any>[],
+    closedPositions: (history?.closedPositions ?? []) as Record<string, any>[],
+    auditActivities: (history?.auditActivities ?? []) as Record<string, any>[],
     requests: [] as StandInRecordedRequest[],
   };
 
@@ -552,6 +567,24 @@ export function createSaxoStandIn(options: SaxoStandInOptions = {}) {
         else rows = [...state.disclaimers.values()].flat();
         if (tokens) rows = rows.filter(d => tokens.includes(d.DisclaimerToken));
         sendJson(res, 200, { Data: rows });
+        return;
+      }
+      if (recorded.method === 'POST' && path === '/dm/v2/disclaimers') {
+        const reply = body && typeof body === 'object' ? body as Record<string, unknown> : {};
+        const { DisclaimerContext, DisclaimerToken, ResponseType, UserInput } = reply;
+        const context = typeof DisclaimerContext === 'string' ? /^ctx-(pre|place)-(\d+)$/.exec(DisclaimerContext) : null;
+        const expectedTokens = context && (context[1] === 'pre' ? state.precheckDisclaimers : state.placeDisclaimers).get(Number(context[2]));
+        const notice = context && state.disclaimers.get(Number(context[2]))?.find(row => row.DisclaimerToken === DisclaimerToken);
+        const expected = notice && notice.Conditions?.find(condition => condition.Type === 'UserInput')?.InputText;
+        const key = `${DisclaimerContext}:${DisclaimerToken}`;
+        if (!notice || notice.IsBlocking !== false || typeof DisclaimerToken !== 'string' || !expectedTokens?.includes(DisclaimerToken) ||
+            ResponseType !== 'Accepted' || !notice.ResponseOptions?.some(option => option.ResponseType === ResponseType) ||
+            UserInput !== expected || acceptedDisclaimers.has(key)) {
+          sendJson(res, 400, { ErrorInfo: { ErrorCode: 'InvalidRequest' } });
+          return;
+        }
+        acceptedDisclaimers.add(key);
+        res.writeHead(204).end();
         return;
       }
       if (recorded.method === 'POST' && path === '/trade/v2/orders/precheck') {

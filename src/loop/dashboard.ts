@@ -1,3 +1,5 @@
+import type { SaxoDisclaimerReview } from '../broker/adapters/saxo/disclaimer-review.ts';
+import { saxoDisclaimerPage } from './saxo-disclaimer-view.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
@@ -233,7 +235,9 @@ function render(state) {
   if (ks.on) haltLines.push('Kill switch: ' + ks.reasons.join('; '));
   // A Real engine shows only what flatten asks for: its cancels and closes may be held, waiting for
   // approval or for a session, so the line never says they happened.
-  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, ' + (state.real
+  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, ' + (saxoDashboard
+    ? flatScope + '; ' + (configuredSaxo ? 'broker order writes are held' : 'check the journal for confirmed outcomes')
+    : state.real
     ? 'cancels of this engine\\'s resting orders and closes of the positions it opened requested' + (!state.real.ordersArmed ? '; orders are not armed, so none is sent'
       : state.real.approvalsLeft > 0 ? '; each close waits for your approval below and for its market\\'s regular session' : '; each close waits for its market\\'s regular session')
     : 'resting orders cancelled, positions closed'));
@@ -410,7 +414,9 @@ async function toggle(path, on) {
 document.getElementById('kill-btn').addEventListener('click', (e) => toggle('/api/kill-switch', e.currentTarget.dataset.nextOn === 'true'));
 document.getElementById('flatten-btn').addEventListener('click', (e) => {
   const on = e.currentTarget.dataset.nextOn === 'true';
-  if (on && !window.confirm(realEngine
+  if (on && !window.confirm(saxoDashboard
+    ? flatScope + '. ' + (configuredSaxo ? 'Broker order writes are held.' : 'Check the journal for confirmed outcomes.') + ' Continue?'
+    : realEngine
     ? 'Flatten cancels this engine\\'s resting orders and closes the positions it opened; positions you opened yourself stay. While its first orders need approval, each close waits for yours. Continue?'
     : 'Flatten cancels the app\\'s resting orders and closes every open position on the Demo account. Continue?')) return;
   toggle('/api/flatten', on);
@@ -452,7 +458,8 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
 // Approving a Real buy also needs the request's own single-use token, which only the page that shows
 // the request holds, and an Origin header naming this dashboard: a request with no Origin, which
 // the other writes accept from tools such as curl, is refused for an approval.
-export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment; standIn?: string; broker?: 'etoro' | 'saxo' } = {}) {
+export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment; standIn?: string; broker?: 'etoro' | 'saxo'; saxoDisclaimers?: SaxoDisclaimerReview;
+  saxoDesktop?: { engine: 'sim' | 'live'; recorded: boolean; mayPoll(): boolean } } = {}) {
   const csrfToken = randomBytes(24).toString('hex');
   const offCode = options.offCode ?? randomBytes(5).toString('hex');
   const digest = (text: string) => createHash('sha256').update(text).digest();
@@ -464,8 +471,18 @@ export function createDashboardServer(controller: DashboardController, options: 
     .replace('Send this real-money order once it passes every check again?', `Send this order to the ${options.standIn} once it passes every check again? No real money moves.`);
   const finalHtml = options.broker === 'saxo'
     ? page.replace('Quoted costs', "Saxo's quoted costs")
+      .replace('<body>', options.saxoDisclaimers ? '<body><p><a href="/disclaimers">Review Saxo disclaimers</a></p>' : '<body>')
     : page.replace('Quoted costs', "eToro's quoted costs");
-  const htmlWithToken = finalHtml.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
+  const desktopHtml = options.saxoDesktop ? finalHtml.replace(
+    "const offCode = window.prompt('Enter the off code printed in the console when agent-trader started');",
+    "const offCode = null; window.alert('Use typed Resume on the owning Saxo desktop card.');",
+  ) : finalHtml;
+  const htmlWithToken = desktopHtml.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};
+const saxoDashboard = ${options.broker === 'saxo'};
+const configuredSaxo = ${Boolean(options.saxoDesktop && !options.saxoDesktop.recorded)};
+const flatScope = ${JSON.stringify(options.environment === 'real'
+    ? 'Requests cancellation of this engine’s resting orders and closure of positions it opened'
+    : 'Requests cancellation of the app’s resting orders and closure of every position on the Sim account')};`);
   let boundPort: number | null = null;
 
   function isAllowedHost(hostHeader: string | undefined): boolean {
@@ -492,6 +509,16 @@ export function createDashboardServer(controller: DashboardController, options: 
         res.end(htmlWithToken);
         return;
       }
+      if (options.saxoDisclaimers && req.method === 'GET' && url === '/disclaimers') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+          'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${csrfToken}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` });
+        res.end(saxoDisclaimerPage(csrfToken, options.saxoDesktop?.engine ?? (options.environment === 'real' ? 'live' : 'sim'), options.saxoDesktop?.recorded ?? false));
+        return;
+      }
+      if (options.saxoDisclaimers && req.method === 'GET' && url === '/api/saxo-disclaimers') {
+        sendJson(res, 200, options.saxoDisclaimers.list());
+        return;
+      }
       if (req.method === 'GET' && url === '/api/state') {
         sendJson(res, 200, controller.getState());
         return;
@@ -503,6 +530,23 @@ export function createDashboardServer(controller: DashboardController, options: 
           return;
         }
       }
+      if (options.saxoDisclaimers && req.method === 'POST' && url === '/api/saxo-disclaimers') {
+        if (boundPort === null || req.headers.origin !== `http://127.0.0.1:${boundPort}`) {
+          sendJson(res, 403, { error: 'Review the disclaimer on this dashboard page' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        try {
+          if (body.action === 'accept') await options.saxoDisclaimers.accept(body);
+          else if (body.action === 'dismiss') options.saxoDisclaimers.dismiss(body.id);
+          else { sendJson(res, 400, { error: 'Choose accept or dismiss' }); return; }
+        } catch (error) {
+          sendJson(res, 409, { error: error instanceof Error ? error.message : 'Saxo disclaimer response refused' });
+          return;
+        }
+        sendJson(res, 200, options.saxoDisclaimers.list());
+        return;
+      }
       if (req.method === 'POST' && (url === '/api/kill-switch' || url === '/api/flatten')) {
         const body = await readJsonBody(req);
         if (typeof body.on !== 'boolean') {
@@ -510,6 +554,14 @@ export function createDashboardServer(controller: DashboardController, options: 
           return;
         }
         const name = url === '/api/flatten' ? 'flatten' : 'kill switch';
+        if (options.saxoDesktop && !body.on) {
+          sendJson(res, 403, { error: 'Use typed Resume on the owning Saxo desktop card.' });
+          return;
+        }
+        if (options.saxoDesktop && url === '/api/flatten' && !options.saxoDesktop.mayPoll()) {
+          sendJson(res, 409, { error: 'Confirm Saxo sign-in and feed permission on the owning desktop card.' });
+          return;
+        }
         if (!body.on && !offCodeMatches(body.offCode)) {
           controller.noteDashboardRefusal?.(`${name.replace(' ', '-')}-off`, body.offCode === undefined ? 'no off code given' : 'wrong off code');
           sendJson(res, 403, { error: `Turning ${name} off needs the off code printed in the console when agent-trader started` });
@@ -522,6 +574,10 @@ export function createDashboardServer(controller: DashboardController, options: 
         return;
       }
       if (req.method === 'POST' && url === '/api/approvals') {
+        if (options.saxoDesktop && !options.saxoDesktop.mayPoll()) {
+          sendJson(res, 409, { error: 'Confirm Saxo sign-in and feed permission on the owning desktop card.' });
+          return;
+        }
         // Only this dashboard's own page, on its own port, answers approvals: no other origin, and no
         // request without one, even where the other routes let a bare 127.0.0.1 through.
         if (boundPort === null || req.headers.origin !== `http://127.0.0.1:${boundPort}`) {
@@ -546,6 +602,10 @@ export function createDashboardServer(controller: DashboardController, options: 
         return;
       }
       if (req.method === 'POST' && url === '/api/tick') {
+        if (options.saxoDesktop && !options.saxoDesktop.mayPoll()) {
+          sendJson(res, 409, { error: 'Confirm Saxo sign-in and feed permission on the owning desktop card.' });
+          return;
+        }
         await controller.tick();
         sendJson(res, 200, controller.getState());
         return;

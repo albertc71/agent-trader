@@ -13,6 +13,8 @@ import { loadKeyStore, type EntryConstructor } from '../keystore.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import { assertSaxoRunBinding } from '../broker/adapters/saxo/desktop-account.ts';
+import { createSaxoDisclaimerReview, type SaxoDisclaimerReview } from '../broker/adapters/saxo/disclaimer-review.ts';
 import { createSaxoBroker } from '../broker/adapters/saxo/broker.ts';
 import { createSaxoSession, type SaxoSession } from '../broker/adapters/saxo/session.ts';
 import { createFileNotifier, type SaxoSessionNotifier } from '../broker/adapters/saxo/session-alert.ts';
@@ -85,10 +87,15 @@ export interface RuntimeOptions {
   machineLockPort?: number;
   // A Real engine places, cancels, closes and edits no order unless it is started armed for the pilot.
   armRealOrders?: boolean;
+  additionalHaltFiles?: readonly string[];
   // Which broker the runtime drives ('etoro' default, or 'saxo' for the isolated Saxo UK Live engine).
   broker?: 'etoro' | 'saxo';
   saxo?: {
     accountMode?: SaxoAccountMode;
+    recordedReview?: boolean;
+    // A held desktop account session runs no model or licensed feed calls.
+    desktopSession?: boolean;
+    marketDataPermitted?: () => boolean;
     accountKey?: string;
     clientKey?: string;
     entry?: EntryConstructor;
@@ -143,7 +150,12 @@ export async function createRuntime(options: RuntimeOptions) {
   const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath, registryPath, ladderPath, maxOrderCents = null, fixturesPath, log = console.log,
     environment = 'demo', broker: brokerKind = 'etoro', saxo, armRealOrders = false } = options;
   if (brokerKind !== 'etoro' && brokerKind !== 'saxo') throw new Error(`Unknown broker ${String(brokerKind)}`);
-  if (brokerKind === 'saxo' && environment !== 'real') throw new Error('Saxo runtime requires --env real');
+  if (saxo?.desktopSession && (brokerKind !== 'saxo' || !saxo.accountKey || !saxo.marketDataPermitted)) throw new Error('Configured Saxo desktop requires an account feed-permission check');
+  if (saxo?.recordedReview && (brokerKind !== 'saxo' || !saxo.standInOrigin || !saxo.oauthOrigin || !saxo.entry || fixturesPath !== undefined)) {
+    throw new Error('Recorded Saxo review requires loopback broker and OAuth stand-ins with an isolated key store.');
+  }
+  if (brokerKind === 'saxo' && environment !== 'real' && !saxo?.recordedReview && !saxo?.desktopSession) throw new Error('Saxo runtime requires --env real');
+  assertSaxoRunBinding(dataDir, saxo?.desktopSession ? { mode: environment === 'real' ? 'live' : 'sim', accountKey: saxo.accountKey! } : undefined);
   const machineLockPort = options.machineLockPort ?? (brokerKind === 'saxo' ? SAXO_LIVE_LOCK_PORT : REAL_LOCK_PORT);
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
@@ -170,11 +182,13 @@ export async function createRuntime(options: RuntimeOptions) {
   async function build() {
     // Every store is claimed for this engine before any is opened, so a Real engine never writes into
     // a Demo folder, a Demo engine into a Real one, or a live engine into a recorded or foreign broker run's.
-    const isSaxoLive = brokerKind === 'saxo' && environment === 'real';
-    const owner = isSaxoLive
-      ? (fixturesPath ? SAXO_LIVE_DEFAULTS.recordedOwner : SAXO_LIVE_DEFAULTS.owner)
+    const isSaxo = brokerKind === 'saxo';
+    const isSaxoLive = isSaxo && environment === 'real';
+    const saxoEnvironment = isSaxoLive ? 'live' : 'sim';
+    const owner = isSaxo
+      ? (isSaxoLive ? (fixturesPath || saxo?.recordedReview ? SAXO_LIVE_DEFAULTS.recordedOwner : SAXO_LIVE_DEFAULTS.owner) : saxo?.recordedReview ? 'saxo-sim-recorded' : 'saxo-sim')
       : (environment === 'real' && fixturesPath ? 'real-recorded' : environment);
-    const isolatedOwner: IsolatedOwner | undefined = isSaxoLive ? owner as IsolatedOwner : undefined;
+    const isolatedOwner: IsolatedOwner | undefined = isSaxo ? owner as IsolatedOwner : undefined;
     claimStores([...STORES, ...(environment === 'real' ? ['real.sqlite'] : [])].map(name => join(dataDir, name)), owner);
     const realConfig = environment === 'real' ? loadRealRiskConfig(riskConfigPath) : null;
     const riskConfig = realConfig ? realConfig.risk : loadRiskConfig(riskConfigPath);
@@ -194,9 +208,10 @@ export async function createRuntime(options: RuntimeOptions) {
     // A refused schedule file stops the start too: a schedule the check refuses is never run.
     const schedule = loadScheduleConfig(scheduleConfigPath ?? (isSaxoLive ? DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH : environment === 'real' ? DEFAULT_REAL_SCHEDULE_CONFIG_PATH : DEFAULT_SCHEDULE_CONFIG_PATH));
 
-    const saxoAccountMode: SaxoAccountMode = saxo?.accountMode ?? SAXO_LIVE_DEFAULTS.accountMode;
+    const saxoAccountMode: SaxoAccountMode = saxo?.accountMode ?? (isSaxoLive ? SAXO_LIVE_DEFAULTS.accountMode : 'general');
     let broker: BrokerAdapter;
     let saxoSession: SaxoSession | null = null;
+    let saxoDisclaimers: SaxoDisclaimerReview | null = null;
     let finnhub: Finnhub | null = null;
     let edgar: Edgar | null = null;
     let jevScreener: JevScreener | null = null;
@@ -218,25 +233,31 @@ export async function createRuntime(options: RuntimeOptions) {
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
       customLivePlanner = recorded.runLivePlanner;
-    } else if (isSaxoLive) {
+    } else if (isSaxo) {
       if (!saxo?.entry) Entry = await loadKeyStore();
       const accountKey = saxo?.accountKey ?? (saxo?.standInOrigin ? 'saxo-live-acct-1' : undefined);
       if (!accountKey) throw new Error('Saxo Live requires an accountKey');
       const rawTransport = createSaxoTransport({
-        environment: 'live',
+        environment: saxoEnvironment,
+        clock: saxo?.clock,
         liveOrdersArmed: armRealOrders,
         standInOrigin: saxo?.standInOrigin,
+        operatorDisclaimerResponses: saxo?.recordedReview || saxo?.desktopSession,
+        marketDataPermitted: saxo?.marketDataPermitted,
       });
       const notifier = saxo?.sessionNotifier ?? createFileNotifier({
         file: env => join(resolve(dataDir), `saxo-${env}-alert.json`),
       });
       saxoSession = createSaxoSession({
-        environment: 'live',
+        environment: saxoEnvironment,
+        clock: saxo?.clock,
+        signInTimeoutMs: saxo?.recordedReview ? 10_000 : undefined,
         Entry: saxo?.entry ?? Entry!,
         accountKey,
         accountSubType: saxoAccountMode === 'isa' ? 'UKISA' : undefined,
         accountCurrency: saxoAccountMode === 'isa' ? 'GBP' : undefined,
         clientKey: saxo?.clientKey,
+        requireConfirmedReads: saxo?.desktopSession,
         send: rawTransport,
         guard: saxo?.sessionGuard,
         notifier,
@@ -255,10 +276,14 @@ export async function createRuntime(options: RuntimeOptions) {
           return !failed;
         },
       });
+      const send = saxoSession.guardSend(rawTransport);
+      if (saxo?.recordedReview || saxo?.desktopSession) saxoDisclaimers = createSaxoDisclaimerReview(send, saxo.clock?.now);
       broker = createSaxoBroker({
-        send: saxoSession.guardSend(rawTransport),
+        send,
         vault: saxoSession.vault,
-        environment: 'live',
+        environment: saxoEnvironment,
+        now: saxo?.clock?.now,
+        observeDisclaimers: saxoDisclaimers?.receive,
         accountMode: saxoAccountMode,
         accountKey,
         clientKey: saxo?.clientKey,
@@ -309,7 +334,7 @@ export async function createRuntime(options: RuntimeOptions) {
 
     const riskStore = openRiskStore(join(dataDir, 'risk.sqlite'), isolatedOwner);
     const marketStore = openMarketStore(join(dataDir, 'market.sqlite'), isolatedOwner);
-    const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { recoverOwnBook: environment === 'real', owner: isolatedOwner });
+    const journal = openJournal(join(dataDir, 'orders.sqlite'), undefined, { recoverOwnBook: environment === 'real' || isSaxo, owner: isolatedOwner });
     journalRef = journal;
     const jevStore = openJevStore(join(dataDir, 'jev.sqlite'), feedPolicy.source === 'legacy' ? feedPolicy.generation : null, isolatedOwner);
     const plannerStore = openPlannerStore(join(dataDir, 'planner.sqlite'), undefined, feedPolicy.source === 'legacy' ? feedPolicy.generation : null, isolatedOwner);
@@ -320,7 +345,7 @@ export async function createRuntime(options: RuntimeOptions) {
     let feedScreens: ReturnType<typeof openRegisteredFeedScreenStore> | null = null;
     let feedPlanning: Parameters<typeof createTradingService>[0]['feedPlanning'];
     let feedScheduler: ReturnType<typeof createFeedScheduler> | undefined;
-    if (Entry && feedPolicy.source === 'tiingo' && !policyUnreadable) {
+    if (Entry && !saxo?.desktopSession && feedPolicy.source === 'tiingo' && !policyUnreadable) {
       try {
         const registry = openFeedCopyRegistry(dataDir);
         const disabled = registry.isDisabled();
@@ -369,7 +394,7 @@ export async function createRuntime(options: RuntimeOptions) {
       riskStore.close();
     };
 
-    const standInSaxo = isSaxoLive && Boolean(saxo?.standInOrigin);
+    const standInSaxo = isSaxo && Boolean(saxo?.standInOrigin);
     const effectiveClock = customClock ?? (standInSaxo ? saxo?.clock : undefined);
     let service: ReturnType<typeof createTradingService>;
     try {
@@ -390,6 +415,7 @@ export async function createRuntime(options: RuntimeOptions) {
         llmConfig,
         readLlmKey: Entry ? credentialKeyReader(Entry) : undefined,
         haltFile: join(dataDir, 'HALT'),
+        additionalHaltFiles: options.additionalHaltFiles,
         maxOrderCents,
         schedule,
         provenance: readProvenance(riskConfigPath, plannerConfigPath),
@@ -401,7 +427,7 @@ export async function createRuntime(options: RuntimeOptions) {
         clock: effectiveClock,
         runPlanner: customRunPlanner,
         runLivePlanner: environment === 'real'
-          ? (fixturesPath ? customLivePlanner ?? null : standInSaxo ? saxo?.runLivePlanner ?? null : draftLiveCodexPlan)
+          ? (fixturesPath ? customLivePlanner ?? null : standInSaxo || saxo?.desktopSession ? saxo?.runLivePlanner ?? null : draftLiveCodexPlan)
           : null,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
@@ -413,7 +439,7 @@ export async function createRuntime(options: RuntimeOptions) {
           ...(isSaxoLive ? { accountMode: saxoAccountMode } : {}),
         } : null,
         // A recorded run reads no key, so it reads no registry and no strategy trades in it.
-        approvedStrategies: Entry ? () => readLiveStrategies(
+        approvedStrategies: Entry && !saxo?.desktopSession ? () => readLiveStrategies(
           { registry: registryPath ?? join('registry', 'approved.json'), ladder: ladderPath ?? join('registry', 'ladder.json') },
           () => credentialKeys(Entry).publicKeyPem(), environment) : undefined,
       });
@@ -438,6 +464,7 @@ export async function createRuntime(options: RuntimeOptions) {
       service,
       broker,
       saxoSession,
+      saxoDisclaimers,
       marketStore,
       lock,
       environment,

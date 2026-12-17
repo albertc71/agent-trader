@@ -5,12 +5,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { SaxoEnvironment } from './venue.ts';
-
-export const SAXO_AUTH_ORIGIN: Readonly<Record<SaxoEnvironment, string>> = Object.freeze({
-  sim: 'https://sim.logonvalidation.net',
-  live: 'https://live.logonvalidation.net',
-});
+import { SAXO_AUTH_ORIGIN, type SaxoEnvironment } from './venue.ts';
+export { SAXO_AUTH_ORIGIN } from './venue.ts';
 
 // The registered AppUrl is http://localhost/agent-trader with no port; Saxo accepts any port on a
 // loopback redirect, so the listener takes a free one and the redirect_uri adds it.

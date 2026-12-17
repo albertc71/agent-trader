@@ -56,7 +56,7 @@ await build({
   banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
   // The installed engine runs outside any checkout, so the commit its orders record is stamped in here.
   define: builtFrom ? { AGENT_TRADER_BUILT_FROM: JSON.stringify(builtFrom) } : {},
-  entryPoints: [path.join(root, "src/engine-worker.ts"), path.join(root, "src/ibkr-worker.ts")],
+  entryPoints: [path.join(root, "src/engine-worker.ts"), path.join(root, "src/ibkr-worker.ts"), path.join(root, "src/saxo-worker.ts")],
   outdir: dist,
   outExtension: { ".js": ".mjs" },
 });
@@ -66,6 +66,6 @@ await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/prelo
 // The installed app has no repository to read config from; main.ts copies these into its own folder on
 // first start.
 fs.mkdirSync(path.join(dist, "config"), { recursive: true });
-for (const file of ["risk.json", "risk-real.json", "risk-ibkr-real.json", "planner.json", "llm.json", "schedule.json", "schedule-real.json"]) fs.copyFileSync(path.join(root, "..", "config", file), path.join(dist, "config", file));
-await buildUi(["panel", "ibkr"].map(name => path.join(root, `src/panel/${name}.tsx`)), path.join(dist, "panel"));
-for (const name of ["panel", "ibkr"]) fs.copyFileSync(path.join(root, `src/panel/${name}.html`), path.join(dist, `panel/${name}.html`));
+for (const file of ["risk.json", "risk-real.json", "risk-ibkr-real.json", "risk-saxo-live.json", "schedule-saxo-live.json", "planner.json", "llm.json", "schedule.json", "schedule-real.json"]) fs.copyFileSync(path.join(root, "..", "config", file), path.join(dist, "config", file));
+await buildUi(["panel", "ibkr", "saxo"].map(name => path.join(root, `src/panel/${name}.tsx`)), path.join(dist, "panel"));
+for (const name of ["panel", "ibkr", "saxo"]) fs.copyFileSync(path.join(root, `src/panel/${name}.html`), path.join(dist, `panel/${name}.html`));

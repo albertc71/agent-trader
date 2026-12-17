@@ -3,6 +3,8 @@ data/
 data-real/
 data-ibkr/
 data-ibkr-real/
+saxo-desktop-accounts/
+saxo-desktop-controls/
 *.sqlite
 *.sqlite-*
 .research-worktree

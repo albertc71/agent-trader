@@ -51,6 +51,7 @@ export interface SaxoSessionOptions {
   accountSubType?: string;
   accountCurrency?: string;
   clientKey?: string;
+  requireConfirmedReads?: boolean;
   // Unguarded transport for the two confirmation reads.
   send: SaxoSend;
   // Order-journal reconciliation that must finish before trading resumes. It answers true only when every
@@ -541,7 +542,12 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     if (recovery.getStore() && (!inRecovery() || (input.query?.AccountKey !== undefined && input.query.AccountKey !== accountKey))) {
       throw new NotSentError('Saxo recovery read does not belong to the sign-in and account being confirmed');
     }
-    if (readOnly) return;
+    if (readOnly) {
+      if (options.requireConfirmedReads && (rec.accountKey !== accountKey || (status !== 'active' && !inRecovery()))) {
+        throw new NotSentError('Saxo reads require the current verified account');
+      }
+      return;
+    }
     if (status !== 'active') throw new NotSentError('Saxo order writes are refused until the session is signed in and confirmed');
     if (isOrderWrite(input) || input.path === '/trade/v2/orders/precheck') {
       if (!namesConfirmedAccount(input)) throw new NotSentError('Saxo order does not name the confirmed account');
@@ -571,7 +577,8 @@ export function createSaxoSession(options: SaxoSessionOptions) {
   // shows the market-data entitlement is back.
   function reportDelayedQuote() { raisePause('delayed-quotes'); }
 
-  async function signIn(): Promise<void> {
+  async function signIn(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const attempt = ++signInAttempt;
     const clientId = appKey();
     if (environment === 'live') checkSaxoLiveSeparate(Entry);
@@ -585,12 +592,20 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     const state = newState();
     const listener = await startLoopbackListener(state, options.signInTimeoutMs);
     let code: string;
+    let abort: (() => void) | undefined;
     try {
+      signal?.throwIfAborted();
+      const cancelled = signal && new Promise<never>((_, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener('abort', abort, { once: true });
+      });
       options.present?.(authorizeUrl({ environment, clientId, redirectUri: listener.redirectUri, challenge: codeChallenge(verifier), state, origin }).toString());
-      code = await listener.code;
+      code = await (cancelled ? Promise.race([listener.code, cancelled]) : listener.code);
     } finally {
+      if (abort) signal?.removeEventListener('abort', abort);
       await listener.close();
     }
+    signal?.throwIfAborted();
     // A pause raised during the browser step is what this sign-in answers, except an Akamai block, which
     // only a browser sign-in begun after it answers. One raised during the exchange, a later attempt or
     // another process's sign-in overtakes it.
@@ -820,6 +835,12 @@ export function createSaxoSession(options: SaxoSessionOptions) {
   return Object.freeze({
     status: () => read().status,
     pauseReason: () => read().stop?.reason ?? null,
+    details() {
+      const { status, rec, stop } = read();
+      return { status, reason: stop?.reason ?? null, accessExpiresAt: rec?.accessExpiresAt ?? null,
+        refreshExpiresAt: rec?.refreshExpiresAt ?? null, nextRefreshAt: rec && !stop ? refreshDueAt(rec) : null,
+        refreshing: !!rec?.rotating, lastWeeklyNoticeOn: noticeDay };
+    },
     vault,
     guardSend,
     reportDelayedQuote,

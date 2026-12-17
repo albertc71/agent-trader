@@ -228,13 +228,13 @@ function toIntent(row: Record<string, any>): Intent {
 // A person can release it only while that lookup has not settled it.
 export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, owner?: IsolatedOwner): string | null {
   if ((intent.kind === 'open' || intent.kind === 'close') && intent.state === 'unknown' && !intent.orderId) {
-    if (owner === 'saxo-sim' && intent.kind === 'open') return 'unknown with no order number; Saxo can still match the intent id as ExternalReference. Check it before resolving';
+    if ((owner === 'saxo-sim' || owner === 'saxo-sim-recorded') && intent.kind === 'open') return 'unknown with no order number; Saxo can still match the intent id as ExternalReference. Check it before resolving';
     return 'unknown with no order number to look up';
   }
   if (intent.kind === 'close' && intent.state === 'terminal-partial') {
     if (owner === 'ibkr-recorded') return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person, and once resolved the next close of the position sells it';
     if (isIbkrOwner(owner)) return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person';
-    if (owner === 'saxo-sim' || owner === 'saxo-live' || owner === 'saxo-live-recorded') return 'close ended part-filled; its fill is saved and Saxo is not asked again, so the unsold rest is left to a person';
+    if (owner === 'saxo-sim' || owner === 'saxo-sim-recorded' || owner === 'saxo-live' || owner === 'saxo-live-recorded') return 'close ended part-filled; its fill is saved and Saxo is not asked again, so the unsold rest is left to a person';
     return 'close ended part-filled; eToro is not asked again';
   }
   return null;

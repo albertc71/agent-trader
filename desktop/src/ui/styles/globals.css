@@ -234,3 +234,39 @@ body:has(.command-palette) [data-slot="dialog-overlay"],
 .command-palette {
   animation: none;
 }
+
+.saxo-disclaimer {
+  color: var(--foreground);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  width: min(40rem, 90vw);
+  margin: auto;
+  padding: 1.25rem;
+}
+.saxo-disclaimer::backdrop { background: rgb(0 0 0 / 0.55); }
+.saxo-disclaimer h2 { font-size: 1.125rem; font-weight: 600; margin-bottom: 0.75rem; }
+.saxo-disclaimer-text { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.75rem; }
+.saxo-disclaimer-text :is(p, ul, ol, h2, h3) + * { margin-top: 0.6em; }
+.saxo-disclaimer-text :is(ul, ol) { padding-inline-start: 1.5em; }
+.saxo-disclaimer-text ul { list-style: disc; }
+.saxo-disclaimer-text ol { list-style: decimal; }
+.saxo-disclaimer p[role] { margin: 0.5rem 0; }
+.saxo-disclaimer [role=alert] { color: var(--destructive); }
+.saxo-disclaimer-condition { display: block; margin-bottom: 0.5rem; }
+.saxo-disclaimer-condition input[type=text] {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--input);
+  border-radius: var(--radius);
+}
+.saxo-disclaimer-buttons { display: flex; justify-content: flex-end; gap: 0.5rem; }
+.saxo-disclaimer-buttons button {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.35rem 0.75rem;
+}
+.saxo-disclaimer-buttons .saxo-disclaimer-accept { color: var(--primary-foreground); background: var(--primary); }
+.saxo-disclaimer-buttons button:disabled { opacity: 0.55; }
