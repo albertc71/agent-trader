@@ -230,7 +230,7 @@ export function stuckReason(intent: Pick<Intent, 'kind' | 'state' | 'orderId'>, 
     return 'unknown with no order number to look up';
   }
   if (intent.kind === 'close' && intent.state === 'terminal-partial') {
-    if (owner === 'ibkr-recorded') return 'close ended part-filled; its fill is saved and IBKR is not asked again. After release, the next eligible close can sell the shares left';
+    if (owner === 'ibkr-recorded') return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person, and once resolved the next close of the position sells it';
     if (isIbkrOwner(owner)) return 'close ended part-filled; its fill is saved and IBKR is not asked again, so the unsold rest is left to a person';
     if (owner === 'saxo-sim') return 'close ended part-filled; its fill is saved and Saxo is not asked again, so the unsold rest is left to a person';
     return 'close ended part-filled; eToro is not asked again';
