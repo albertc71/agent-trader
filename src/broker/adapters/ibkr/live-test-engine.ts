@@ -11,6 +11,7 @@ import { createPoller } from '../../../market/poller.ts';
 import { londonDate } from '../../../risk/store.ts';
 import { tradingHours } from '../../../market/calendar.ts';
 import { climb, entryOf, KEYS, writeRegistry } from '../../../lab/test-registry.ts';
+import { cleanupStack } from '../../test-cleanup.ts';
 import { createGatewayStandIn } from './gateway-stand-in.ts';
 import type { IbContract, IbExecution, IbGateway, IbOrderStatus, IbQuote } from './gateway.ts';
 import { ibkrLiveEngine } from './live-loop.ts';
@@ -68,8 +69,9 @@ async function wholeEngine(options: IbkrLiveLoopOptions) {
 }
 
 export async function setup(t: { after(fn: () => unknown): void }, options: Setup = {}) {
+  const defer = cleanupStack(t);
   const root = mkdtempSync(join(tmpdir(), 'ibkr-live-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  defer(() => rmSync(root, { recursive: true, force: true }));
   const clock = { nowMs: US_OPEN, now() { return this.nowMs; }, async sleep(ms: number) { this.nowMs += ms; } };
   const currency = options.isa ? 'GBP' : 'USD';
   const bars = (count: number, stepMs: number, close: number) => Array.from({ length: count }, (_, index) => {
@@ -115,17 +117,15 @@ export async function setup(t: { after(fn: () => unknown): void }, options: Setu
   const dataDir = join(root, 'data-ibkr-real');
   const loopOptions: IbkrLiveLoopOptions = { dataDir, gateway: standIn.gateway, account: ACCOUNT, clientId: CLIENT, isa: options.isa, armRealOrders: options.armed ?? true,
     clock, signedStrategies: { registry, ladder, publicKeyPem: () => KEYS.pub }, stocks: SHARES.map(item => ({ symbol: item.symbol, market: 'US' as const })), schedule: { mode: 'every-check' }, machineLockPort: 0 };
-  const open: { close(): Promise<void> }[] = [];
-  t.after(async () => { for (const engine of open.splice(0)) await engine.close(); });
   const start = async (extra: Partial<IbkrLiveLoopOptions> = {}) => {
     const engine = await wholeEngine({ ...loopOptions, ...extra });
-    standIn.managedAccounts(ACCOUNT);
     let closed = false;
     const handle = { ...engine, close: async () => { if (!closed) { closed = true; await engine.close(); } } };
-    open.push(handle);
+    defer(handle.close);
+    standIn.managedAccounts(ACCOUNT);
     return handle;
   };
-  return { standIn, positions, quotes, summary, clock, dataDir, start, loopOptions, registry, ladder, entry, signalled };
+  return { standIn, positions, quotes, summary, clock, dataDir, start, defer, loopOptions, registry, ladder, entry, signalled };
 }
 
 export type Stand = Awaited<ReturnType<typeof setup>>;

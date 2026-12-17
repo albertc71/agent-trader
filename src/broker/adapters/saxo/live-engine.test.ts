@@ -41,6 +41,7 @@ import { DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH, loadScheduleConfig, type Decisi
 import { storeSaxoAppKey } from '../../../secrets.ts';
 import type { Entry } from '../../../keyring.ts';
 import { NotSentError } from '../../errors.ts';
+import { cleanupStack } from '../../test-cleanup.ts';
 import { createSaxoBroker, type SaxoVault } from './broker.ts';
 import { createSaxoOAuthStandIn } from './oauth-stand-in.ts';
 import { createFileSessionGuard } from './session-guard.ts';
@@ -305,8 +306,9 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
   assert.notEqual(SAXO_LIVE_LOCK_PORT, REAL_LOCK_PORT);
   assert.equal(SAXO_REAL_WRITES_ENABLED, false);
 
+  const defer = cleanupStack(t);
   const dir = mkdtempSync(join(tmpdir(), 'saxo-live-iso-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  defer(() => rmSync(dir, { recursive: true, force: true }));
 
   const marker = join(dir, 'owner.sqlite');
   claimStores([marker], 'saxo-live');
@@ -328,16 +330,14 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
 
   const standIn = createSaxoStandIn({ accountKey: TEST_ACCOUNT, clientKey: TEST_CLIENT, accountSubType: 'UKISA', currency: 'GBP' });
   const standInOrigin = await standIn.start();
-  t.after(() => standIn.close());
+  defer(() => standIn.close());
   const entry = memoryEntry();
   storeSaxoAppKey(entry, 'live', 'iso-live-app-key');
   storeSaxoAppKey(entry, 'sim', 'iso-sim-app-key');
   const guardDir1 = mkdtempSync(join(tmpdir(), 'saxo-live-guard1-'));
+  defer(() => rmSync(guardDir1, { recursive: true, force: true }));
   const guardDir2 = mkdtempSync(join(tmpdir(), 'saxo-live-guard2-'));
-  t.after(() => {
-    rmSync(guardDir1, { recursive: true, force: true });
-    rmSync(guardDir2, { recursive: true, force: true });
-  });
+  defer(() => rmSync(guardDir2, { recursive: true, force: true }));
   const lockPort = await freePort();
   const runtimeDir1 = join(dir, 'rt1');
   const runtimeDir2 = join(dir, 'rt2');
@@ -362,7 +362,7 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
       sessionGuard: createFileSessionGuard('live', guardDir1),
     },
   });
-  t.after(() => rt1.close());
+  defer(() => rt1.close());
 
   await assert.rejects(() => createRuntime({
     environment: 'real',
@@ -385,7 +385,7 @@ test('Spec saxo-live isolation: defaults, store owners, ops readings, dashboard 
 
   const dashboard = createDashboardServer(rt1.service, { environment: 'real', broker: 'saxo' });
   const addr = await dashboard.listen(0);
-  t.after(() => dashboard.close());
+  defer(() => dashboard.close());
   const html = await fetch(addr.url).then(r => r.text());
   const apiState = await fetch(`${addr.url}/api/state`).then(r => r.json()) as Record<string, any>;
   assert.equal(apiState.real?.venue, 'saxo');
@@ -428,7 +428,8 @@ test('Spec saxo-live arming & Real caps: holds all order writes unless started a
     quotes: { 2568: { ask: 70, bid: 69.9, lastTraded: 70, delayedByMinutes: 0 } },
   });
   const origin = await standIn.start();
-  t.after(() => standIn.close());
+  const defer = cleanupStack(t);
+  defer(() => standIn.close());
 
   // 1) Unarmed transport refuses every order POST/PATCH/DELETE.
   const unarmed = createSaxoTransport({ environment: 'live', liveOrdersArmed: false, standInOrigin: origin });
@@ -446,11 +447,11 @@ test('Spec saxo-live arming & Real caps: holds all order writes unless started a
   // 2) Armed vs Real caps on RealGuard: $50 max order, first-10 approval, 5 rejections, and missing availableCash refusal.
   const realLimits = loadRealRiskConfig(DEFAULT_SAXO_LIVE_CONFIG_PATH).real;
   const dir = mkdtempSync(join(tmpdir(), 'saxo-caps-live-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  defer(() => rmSync(dir, { recursive: true, force: true }));
   const realStore = openRealStore(join(dir, 'real.sqlite'), 'saxo-live');
-  t.after(() => realStore.close());
+  defer(() => realStore.close());
   const journal = openJournal(join(dir, 'orders.sqlite'), () => new Date(LONDON_OPEN), { recoverOwnBook: true, owner: 'saxo-live' });
-  t.after(() => journal.close());
+  defer(() => journal.close());
 
   const validQuote = {
     charges: [
@@ -1057,8 +1058,9 @@ test('Spec saxo-live CLI & recorded fixtures: rejects live start-engine and bare
   await assert.rejects(() => execFileAsync('node', ['scripts/saxo-live.ts']), (err: any) => err.code === 1 && /--stand-in/.test(err.stderr ?? ''));
   await assert.rejects(() => execFileAsync('node', ['scripts/start-engine.ts', '--broker', 'saxo', '--env', 'real']), (err: any) => err.code === 1);
 
+  const defer = cleanupStack(t);
   const dir = mkdtempSync(join(tmpdir(), 'saxo-live-cli-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  defer(() => rmSync(dir, { recursive: true, force: true }));
   const lockPort = await freePort();
   const res = await execFileAsync('node', ['scripts/saxo-live.ts', '--stand-in', '--once', '--data', join(dir, 'standin-data'), '--port', '0', '--lock-port', String(lockPort)], { timeout: 20_000 });
   const summary = JSON.parse(res.stdout.trim().split('\n').at(-1)!);
@@ -1085,7 +1087,7 @@ test('Spec saxo-live CLI & recorded fixtures: rejects live start-engine and bare
     riskConfigPath: DEFAULT_SAXO_LIVE_CONFIG_PATH, plannerConfigPath: DEFAULT_PLANNER_CONFIG_PATH, llmConfigPath: DEFAULT_LLM_CONFIG_PATH, scheduleConfigPath: DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH,
     fixturesPath: fxPath, machineLockPort: recLock, saxo: { accountMode: 'isa' },
   });
-  t.after(() => recRt.close());
+  defer(() => recRt.close());
   assert.equal(storeOwner(join(recDir, 'orders.sqlite')), 'saxo-live-recorded');
   const qc = await recRt.broker.quoteCosts!({ symbol: 'VOD.L', instrument: 'saxo:2568', units: 1, limitRate: 70, stopLossRate: 68, takeProfitRate: 73 });
   assert.equal(qc.estimatedCashRequired, 25);
