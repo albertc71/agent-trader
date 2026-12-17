@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
 import { app, BrowserWindow, ipcMain, nativeTheme, Notification, session, shell, utilityProcess } from "electron";
-import { ensureSaxoDirectory } from "../../src/broker/adapters/saxo/desktop-account.ts";
+import { ensureSaxoDirectory, saxoAccountBinding } from "../../src/broker/adapters/saxo/desktop-account.ts";
 import { createRequests, type EngineProcess } from "./requests.ts";
 import { launchSaxoBrowser, openSaxoAuthorize, saxoHaltMarker, saxoHaltTarget, saxoMode } from "./saxo-requests.ts";
 import type { SaxoCard } from "./saxo-worker.ts";
@@ -339,7 +339,10 @@ else {
       const ibkrTarget = ibkr && name === "ibkr.action" ? ibkrHaltTarget(input) : null;
       const saxoTarget = saxo && name === "saxo.action" ? saxoHaltTarget(input) : null;
       if (ibkrTarget || saxoTarget) {
-        const marker = path.join(replayControls, saxoTarget ? saxoHaltMarker(saxoTarget) : ibkrHaltMarker(ibkrTarget!));
+        const account = saxoTarget && values[`saxo-${saxoTarget}-account`];
+        if (saxoTarget && !saxoReplay && !account) return { ok: false, message: "No account configured for this Saxo engine." };
+        const marker = path.join(replayControls, saxoTarget
+          ? saxoHaltMarker(saxoTarget, saxoReplay ? null : saxoAccountBinding(saxoTarget, account!)) : ibkrHaltMarker(ibkrTarget!));
         try {
           fs.mkdirSync(replayControls, { recursive: true });
           try { fs.writeFileSync(marker, "HALT is owed until this engine keeps it.\n", { flag: "wx" }); }

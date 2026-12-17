@@ -235,7 +235,9 @@ function render(state) {
   if (ks.on) haltLines.push('Kill switch: ' + ks.reasons.join('; '));
   // A Real engine shows only what flatten asks for: its cancels and closes may be held, waiting for
   // approval or for a session, so the line never says they happened.
-  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, ' + (state.real
+  if (fl.on) haltLines.push('Flatten set by ' + fl.by + ' at ' + fl.at + ': buys blocked, ' + (saxoDashboard
+    ? flatScope + '; ' + (configuredSaxo ? 'broker order writes are held' : 'check the journal for confirmed outcomes')
+    : state.real
     ? 'cancels of this engine\\'s resting orders and closes of the positions it opened requested' + (!state.real.ordersArmed ? '; orders are not armed, so none is sent'
       : state.real.approvalsLeft > 0 ? '; each close waits for your approval below and for its market\\'s regular session' : '; each close waits for its market\\'s regular session')
     : 'resting orders cancelled, positions closed'));
@@ -412,7 +414,9 @@ async function toggle(path, on) {
 document.getElementById('kill-btn').addEventListener('click', (e) => toggle('/api/kill-switch', e.currentTarget.dataset.nextOn === 'true'));
 document.getElementById('flatten-btn').addEventListener('click', (e) => {
   const on = e.currentTarget.dataset.nextOn === 'true';
-  if (on && !window.confirm(realEngine
+  if (on && !window.confirm(saxoDashboard
+    ? flatScope + '. ' + (configuredSaxo ? 'Broker order writes are held.' : 'Check the journal for confirmed outcomes.') + ' Continue?'
+    : realEngine
     ? 'Flatten cancels this engine\\'s resting orders and closes the positions it opened; positions you opened yourself stay. While its first orders need approval, each close waits for yours. Continue?'
     : 'Flatten cancels the app\\'s resting orders and closes every open position on the Demo account. Continue?')) return;
   toggle('/api/flatten', on);
@@ -473,7 +477,12 @@ export function createDashboardServer(controller: DashboardController, options: 
     "const offCode = window.prompt('Enter the off code printed in the console when agent-trader started');",
     "const offCode = null; window.alert('Use typed Resume on the owning Saxo desktop card.');",
   ) : finalHtml;
-  const htmlWithToken = desktopHtml.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
+  const htmlWithToken = desktopHtml.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};
+const saxoDashboard = ${options.broker === 'saxo'};
+const configuredSaxo = ${Boolean(options.saxoDesktop && !options.saxoDesktop.recorded)};
+const flatScope = ${JSON.stringify(options.environment === 'real'
+    ? 'Requests cancellation of this engine’s resting orders and closure of positions it opened'
+    : 'Requests cancellation of the app’s resting orders and closure of every position on the Sim account')};`);
   let boundPort: number | null = null;
 
   function isAllowedHost(hostHeader: string | undefined): boolean {

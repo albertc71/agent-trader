@@ -6,7 +6,8 @@ export const SAXO_AUTHORIZE = {
   sim: `${SAXO_AUTH_ORIGIN.sim}/authorize`,
   live: `${SAXO_AUTH_ORIGIN.live}/authorize`,
 } as const;
-export const saxoHaltMarker = (mode: SaxoMode) => `desktop-saxo-${mode}-halt-owed`;
+export const saxoHaltMarker = (mode: SaxoMode, owner: string | null) =>
+  `desktop-saxo-${mode}-${owner === null ? 'recorded' : `configured-${owner}`}-halt-owed`;
 export const saxoMode = (value: unknown): value is SaxoMode => value === 'sim' || value === 'live';
 
 export function saxoHaltTarget(input: unknown): SaxoMode | null {

@@ -14,7 +14,7 @@ import { stuckReason } from '../../src/orders/journal.ts';
 import { storeSaxoAppKey } from '../../src/secrets.ts';
 import { watchdogFiles } from '../../src/watchdog/local.ts';
 import { beatEvery, type EngineMessage } from '../../src/watchdog/messages.ts';
-import { configuredSaxoStore, ensureSaxoDirectory } from '../../src/broker/adapters/saxo/desktop-account.ts';
+import { configuredSaxoStore, ensureSaxoDirectory, saxoAccountBinding } from '../../src/broker/adapters/saxo/desktop-account.ts';
 import { dispatchSaxo, SAXO_AUTHORIZE, SAXO_MODES, saxoHaltMarker, saxoMode, type SaxoMode } from './saxo-requests.ts';
 
 const { values } = parseArgs({ options: { data: { type: 'string' }, config: { type: 'string' }, recordings: { type: 'string' },
@@ -72,7 +72,7 @@ function engineCard(mode: SaxoMode) {
   const configuredAccount = values[`saxo-${mode}-account`];
   const available = file ? existsSync(file) : Boolean(configuredAccount);
   const replayFolder = path.join(data, mode === 'live' ? SAXO_LIVE_DEFAULTS.dataDir : SAXO_SIM_DEFAULTS.dataDir);
-  const marker = path.join(controls, saxoHaltMarker(mode));
+  const marker = path.join(controls, saxoHaltMarker(mode, recorded ? null : saxoAccountBinding(mode, configuredAccount ?? "")));
   const { haltPath, haltOwedPath } = watchdogFiles(controls);
   const halts = [haltPath, haltOwedPath, marker];
   let running: Awaited<ReturnType<typeof boot>> | null = null;

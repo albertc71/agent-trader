@@ -257,6 +257,7 @@ export async function createRuntime(options: RuntimeOptions) {
         accountSubType: saxoAccountMode === 'isa' ? 'UKISA' : undefined,
         accountCurrency: saxoAccountMode === 'isa' ? 'GBP' : undefined,
         clientKey: saxo?.clientKey,
+        requireConfirmedReads: saxo?.desktopSession,
         send: rawTransport,
         guard: saxo?.sessionGuard,
         notifier,

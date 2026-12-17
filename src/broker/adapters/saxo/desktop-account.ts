@@ -8,7 +8,7 @@ export function ensureSaxoDirectory(dir: string) {
   if (!lstatSync(dir).isDirectory()) throw new Error('Saxo requires a directory without links.');
 }
 
-const bindingFor = (mode: SaxoEnvironment, accountKey: string) =>
+export const saxoAccountBinding = (mode: SaxoEnvironment, accountKey: string) =>
   createHash('sha256').update(JSON.stringify(['configured-saxo', mode, accountKey])).digest('hex');
 
 export function assertSaxoRunBinding(folder: string, configured?: { mode: SaxoEnvironment; accountKey: string }) {
@@ -16,13 +16,13 @@ export function assertSaxoRunBinding(folder: string, configured?: { mode: SaxoEn
   const marker = lstatSync(owner, { throwIfNoEntry: false });
   if (!configured) {
     if (marker) throw new Error('This folder belongs to a configured Saxo desktop account.');
-  } else if (!marker?.isFile() || marker.nlink !== 1 || readFileSync(owner, 'utf8') !== bindingFor(configured.mode, configured.accountKey)) {
+  } else if (!marker?.isFile() || marker.nlink !== 1 || readFileSync(owner, 'utf8') !== saxoAccountBinding(configured.mode, configured.accountKey)) {
     throw new Error('Saxo refused an account folder without its original configured-account binding.');
   }
 }
 
 export function configuredSaxoStore(root: string, mode: SaxoEnvironment, accountKey: string) {
-  const binding = bindingFor(mode, accountKey);
+  const binding = saxoAccountBinding(mode, accountKey);
   const parent = path.join(root, 'saxo-desktop-accounts');
   ensureSaxoDirectory(parent);
   const folder = path.join(parent, `${mode}-${binding}`);

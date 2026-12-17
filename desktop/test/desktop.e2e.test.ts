@@ -1572,6 +1572,27 @@ test("the Saxo window keeps recorded engines, warnings and operator decisions se
   const dashboard = await nextWindow;
   await dashboard.getByRole("heading", { name: "Review Saxo disclaimers" }).waitFor();
   await dashboard.getByText("Saxo Sim · Recorded replay", { exact: true }).waitFor();
+  // Lose the acceptance acknowledgement after the review closes, without losing access to the engine controls.
+  await dashboard.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (input, init) => {
+      if (input !== "/api/saxo-disclaimers" || init?.method !== "POST") return original(input, init);
+      window.fetch = original;
+      return new Promise((_resolve, reject) => {
+        document.addEventListener("offline-saxo-receipt-lost", () => reject(new Error("Recorded acknowledgement lost")), { once: true });
+      });
+    };
+  });
+  await dashboard.getByRole("button", { name: "Review Settlement notice" }).click();
+  const waitingReview = dashboard.getByRole("dialog");
+  await waitingReview.getByRole("region", { name: "Saxo disclaimer text" }).press("End");
+  await waitingReview.getByRole("checkbox").check();
+  await waitingReview.getByRole("textbox").fill("User disclaimer accepted");
+  await waitingReview.getByRole("button", { name: "I Accept", exact: true }).click();
+  await waitingReview.getByRole("button", { name: "Dismiss" }).click();
+  await dashboard.getByText("Review closed. Saxo has not yet confirmed the response.").waitFor();
+  await dashboard.evaluate(() => document.dispatchEvent(new Event("offline-saxo-receipt-lost")));
+  await dashboard.getByText("Saxo did not confirm the response: Recorded acknowledgement lost").waitFor();
   await sim.getByRole("button", { name: "Review Settlement notice" }).click();
   await page.getByRole("dialog").getByText("Saxo Sim · Recorded replay", { exact: true }).waitFor();
   await completeReview(dashboard, "Settlement notice", "saxo-dashboard-disclaimer");
@@ -1584,7 +1605,7 @@ test("the Saxo window keeps recorded engines, warnings and operator decisions se
   assert.equal(await blocked.getByRole("button", { name: "I Accept" }).count(), 0);
   await shot(dashboard, "saxo-disclaimer-blocking");
   await blocked.getByRole("button", { name: "Dismiss" }).click();
-  await dashboard.getByText("Review dismissed. No response was sent to Saxo.").waitFor();
+  await dashboard.getByText("Review closed.", { exact: true }).waitFor();
   await dashboard.close();
   await held.quit();
 
@@ -1598,7 +1619,7 @@ test("the Saxo window keeps recorded engines, warnings and operator decisions se
   await armedCard.getByText("Recorded session confirmed", { exact: true }).waitFor();
   await armedCard.getByRole("button", { name: "Flatten" }).click();
   await armed.page.getByRole("dialog").getByRole("button", { name: "Flatten" }).click();
-  await armedCard.getByText("Flatten on", { exact: true }).waitFor();
+  await armedCard.getByText("Flatten requested", { exact: true }).waitFor();
   const approvals = armed.page.getByRole("region", { name: "Saxo Live · First-ten approvals" });
   const vod = approvals.getByRole("row").filter({ has: armed.page.getByRole("cell", { name: "VOD.L", exact: true }) });
   const barc = approvals.getByRole("row").filter({ has: armed.page.getByRole("cell", { name: "BARC.L", exact: true }) });
@@ -1700,10 +1721,10 @@ test("the installed app keeps its own config and data folder in its user data fo
 // The approved browser handoff uses the configured worker, not the separate replay IPC branch.
 test("configured Saxo starts after scoped feed consent and restores the confirmed session", { skip: Boolean(packaged), timeout: 120_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-configured-saxo-"));
-  const first = path.join(root, "first"), second = path.join(root, "second");
+  const first = path.join(root, "first"), second = path.join(root, "second"), third = path.join(root, "third");
   const data = path.join(root, "data"), captured = path.join(root, "authorize"), refuse = path.join(root, "refuse");
-  const vault = path.join(root, "test-vault.json");
-  for (const folder of [first, second, data]) fs.mkdirSync(folder);
+  const vault = path.join(root, "test-vault.json"), interruptHalt = path.join(root, "interrupt-halt");
+  for (const folder of [first, second, third, data]) fs.mkdirSync(folder);
   const accountKey = "saxo-live-acct-1", appKey = "stand-in-live-app-key";
   const simAccount = "saxo-sim-acct-1", simAppKey = "stand-in-sim-app-key";
   fs.writeFileSync(vault, JSON.stringify({ "saxo-live-app-key": appKey, "saxo-sim-app-key": simAppKey }));
@@ -1728,7 +1749,7 @@ test("configured Saxo starts after scoped feed consent and restores the confirme
     assert.equal(source.split(from).length, 2, `Replace one disposable I/O boundary: ${from}`);
     return source.replace(from, to);
   };
-  // Compile separate copies: replace only the browser sink, native vault and external wire destinations.
+  // Compile separate copies to replace external I/O and interrupt the handoff after keeping the HALT.
   // Neither a packaged binary nor the production main/worker takes a test flag to change these boundaries.
   await build({ bundle: true, platform: "node", target: "node22", format: "esm", logLevel: "warning",
     external: ["electron", "@napi-rs/keyring"], entryPoints: ["main", "saxo-worker"].map(name => path.join(desktop, `src/${name}.ts`)),
@@ -1743,6 +1764,12 @@ test("configured Saxo starts after scoped feed consent and restores the confirme
             fs.writeFileSync(${JSON.stringify(captured)}, url);
             if (fs.existsSync(${JSON.stringify(refuse)})) throw new Error('Browser sink refused launch');
           }`);
+          contents = replace(contents, '      return requests.request(name, input);\n    });', `
+            if (saxoTarget && fs.existsSync(${JSON.stringify(interruptHalt)})) {
+              return { ok: false, message: 'Recorded interruption after keeping HALT' };
+            }
+            return requests.request(name, input);
+          });`);
         } else if (file === path.join(desktop, "src", "saxo-worker.ts")) {
           contents = replace(contents, "entry: replay ? Entry : undefined", `entry: class {
             constructor(_service, account) { this.account = account; }
@@ -1818,13 +1845,30 @@ test("configured Saxo starts after scoped feed consent and restores the confirme
   await sim.getByText("Market-data permission required").waitFor();
   const simReads = () => simBroker.state.requests.filter(request => /^\/(ref|chart|trade\/v1)\//.test(request.path)).length;
   assert.equal(simReads(), 0, "Live permission did not unblock Sim polling");
+  fs.writeFileSync(interruptHalt, "stop before worker receives HALT");
+  await live.getByRole("button", { name: "HALT", exact: true }).click();
+  await page.getByText(/Recorded interruption after keeping HALT/).waitFor();
   await quit();
+  fs.rmSync(interruptHalt);
+  const other = await launch(t, second, args.map(arg => arg === accountKey ? "saxo-live-acct-2" : arg), app);
+  apps.push(other);
+  const otherCard = other.page.getByRole("region", { name: "Saxo Live", exact: true });
+  await otherCard.getByRole("button", { name: "Start held" }).click();
+  await otherCard.getByText("Market-data permission required").waitFor();
+  assert.equal(await otherCard.getByText("HALT on", { exact: true }).count(), 0);
+  await other.quit();
   const beforeRestart = marketReads();
-  const restarted = await launch(t, second, args, app);
+  const restarted = await launch(t, third, args, app);
   apps.push(restarted);
   const restartedCard = restarted.page.getByRole("region", { name: "Saxo Live", exact: true });
   await restartedCard.getByRole("button", { name: "Start held" }).click();
   await restartedCard.getByText("Session confirmed", { exact: true }).waitFor();
+  await restartedCard.getByText("HALT on", { exact: true }).waitFor();
+  await restartedCard.getByRole("button", { name: "Resume" }).click();
+  const resume = restarted.page.getByRole("dialog");
+  await resume.getByRole("textbox").fill("RESUME");
+  await resume.getByRole("button", { name: "Resume", exact: true }).click();
+  await restartedCard.getByText("HALT on", { exact: true }).waitFor({ state: "hidden" });
   await until("automatic restored-session polling", Date.now() + 10_000, () => marketReads() > beforeRestart);
   assert.equal(oauth.requests.length, 1, "restoring an eligible session did not perform another token exchange");
   const restoredSim = restarted.page.getByRole("region", { name: "Saxo Sim", exact: true });

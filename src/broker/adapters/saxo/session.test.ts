@@ -1933,3 +1933,26 @@ test('Akamai: a block reported at the headers and again at the end of one answer
   assert.equal((await h.session.verifyAccount()).ok, false);
   assert.equal(readSaxoSession(h.Entry, 'sim')!.revision, before + 1, 'an account read');
 });
+
+// VISION: one configured account's feed permission cannot travel with another account's bearer.
+test('Configured Saxo polling refuses another account’s replacement session', async t => {
+  const h = await harness(t, { accountKey: 'saxo-sim-acct-1', session: { requireConfirmedReads: true } });
+  assert.deepEqual(await h.signInAndConfirm(), { ok: true });
+  const charts = { method: 'GET' as const, path: '/chart/v3/charts', query: { Uic: '211', AssetType: 'Stock', Horizon: '5', Count: '2' } };
+  const send = h.session.guardSend(h.transport);
+  await send({ ...charts, credentials: await h.session.vault.read() });
+  const otherKey = 'saxo-sim-acct-2';
+  const otherBroker = createSaxoStandIn({ accountKey: otherKey });
+  const origin = await otherBroker.start();
+  t.after(() => otherBroker.close());
+  const other = createSaxoSession({ environment: 'sim', Entry: h.Entry, accountKey: otherKey, clock: h.clock,
+    guard: h.guard, send: createSaxoTransport({ standInOrigin: origin, clock: h.clock }),
+    oauthOrigin: h.oauthOrigin, present: h.present, reconcile: async () => true,
+    schedule: () => () => undefined });
+  await other.signIn();
+  await h.drive();
+  assert.deepEqual(await other.confirm(), { ok: true });
+  assert.equal(h.session.status(), 'unconfirmed');
+  await assert.rejects(async () => send({ ...charts, credentials: await h.session.vault.read() }), /current verified account/);
+  assert.equal(h.saxo.state.requests.filter(r => r.path === '/chart/v3/charts').length, 1);
+});

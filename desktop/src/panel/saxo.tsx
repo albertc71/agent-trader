@@ -18,15 +18,15 @@ type Confirm = { mode: SaxoMode; command: "resume" | "flatten" | "start" | "conf
 const receipt = (error: unknown) => error instanceof Error ? error.message : String(error);
 const money = (cents: number) => new Intl.NumberFormat("en-GB", { style: "currency", currency: "USD", currencyDisplay: "code" }).format(cents / 100);
 
-function DisclaimerModal({ notice, engine, decide, closed }: { notice: DisclaimerNotice; engine: string; decide: React.RefObject<DisclaimerDecision>; closed(): void }) {
+function DisclaimerModal({ notice, engine, decide, receipt, closed }: { notice: DisclaimerNotice; engine: string; decide: React.RefObject<DisclaimerDecision>; receipt(message: string): void; closed(): void }) {
   const root = React.useRef<HTMLDivElement>(null);
   const onClosed = React.useRef(closed);
   onClosed.current = closed;
   React.useEffect(() => {
     const target = root.current!;
-    renderSaxoDisclaimer(target, notice, engine, (action, input) => decide.current(action, input), () => onClosed.current());
+    renderSaxoDisclaimer(target, notice, engine, (action, input) => decide.current(action, input), receipt, () => onClosed.current());
     return () => { target.replaceChildren(); };
-  }, [notice, engine, decide]);
+  }, [notice, engine, decide, receipt]);
   return <div ref={root} />;
 }
 
@@ -120,7 +120,6 @@ function SaxoPanel() {
   decide.current = async (action, input) => {
     if (!review) return;
     await run(review.mode, `${action}-disclaimer`, input, true);
-    setReviewReceipt(action === "accept" ? "Saxo recorded your response. No order was sent again." : "Review dismissed. No response was sent to Saxo.");
   };
 
   return <main className="mx-auto flex max-w-6xl flex-col gap-5 p-6 text-sm">
@@ -147,7 +146,7 @@ function SaxoPanel() {
               {mode === "live" && <Badge variant="secondary">{engine?.real?.accountMode === "general" ? "Cash only" : "ISA · Cash only"}</Badge>}
               {engine?.real && <Badge variant="outline">{engine.real.ordersArmed ? "Recorded orders armed" : "Orders held"}</Badge>}
               {engine?.killSwitch.on && <Badge variant="destructive">HALT on</Badge>}
-              {engine?.flatten.on && <Badge variant="secondary">Flatten on</Badge>}
+              {engine?.flatten.on && <Badge variant="secondary">Flatten requested</Badge>}
             </div>
             {engine && <SaxoSessionDetails engine={engine} recorded={card.recorded} busy={disabled} signIn={() => { void run(mode, "sign-in"); }} />}
             {engine && !card.recorded && !engine.feedPermitted && <Alert variant="warning"><AlertTitle>Market-data permission required</AlertTitle>
@@ -155,7 +154,7 @@ function SaxoPanel() {
                 disabled={disabled} onClick={() => openConfirm({ mode, command: "confirm-feed" })}>Confirm feed permission</Button></AlertDescription></Alert>}
             {engine && engine.disclaimers.length > 0 && <Alert variant="warning"><AlertTitle>Saxo pre-trade disclaimers</AlertTitle>
               <AlertDescription><ul className="space-y-2">{engine.disclaimers.map(notice => <li key={notice.id}>
-                <Button variant="outline" size="sm" disabled={disabled} onClick={() => { setReviewReceipt(""); setReview({ mode, notice }); }}>Review {notice.title}</Button>
+                <Button variant="outline" size="sm" disabled={disabled} onClick={() => setReview({ mode, notice })}>Review {notice.title}</Button>
               </li>)}</ul></AlertDescription></Alert>}
             {engine?.status.lastError && <p role="status" className="text-muted-foreground">{engine.status.lastError}</p>}
             {card && !card.available && !engine && <p className="text-muted-foreground">{card.recorded ? "No recording configured for this engine." : "No Saxo account configured for this engine."}</p>}
@@ -181,7 +180,7 @@ function SaxoPanel() {
       })}
     </div>
     {reviewReceipt && <p role="status">{reviewReceipt}</p>}
-    {review && <DisclaimerModal key={review.notice.id} notice={review.notice} decide={decide}
+    {review && <DisclaimerModal key={review.notice.id} notice={review.notice} decide={decide} receipt={setReviewReceipt}
       engine={`${LABEL[review.mode]}${snapshot?.[review.mode].recorded ? " · Recorded replay" : ""}`}
       closed={() => setReview(current => current?.notice.id === review.notice.id ? null : current)} />}
     {real && <section aria-labelledby="approval-heading" className="space-y-3">
@@ -212,8 +211,8 @@ function SaxoPanel() {
           <DialogTitle>{confirm.command === "resume" ? "Resume" : confirm.command === "flatten" ? "Flatten" : confirm.command === "confirm-feed" ? "Confirm feed permission for" : "Arm recorded"} {LABEL[confirm.mode]}?</DialogTitle>
           <DialogDescription>{confirm.command === "resume" ? "This turns off this engine’s HALT switch and Flatten mode. A HALT file still keeps orders stopped."
             : confirm.command === "flatten" ? confirm.mode === "sim"
-              ? "Flatten cancels the app’s resting orders and closes every open position on the Sim account. It blocks buys until you resume."
-              : "Flatten blocks buys until you resume. Only positions opened by this engine can close, and Live closes may need approval."
+              ? `Flatten blocks buys and requests cancellation of the app’s resting orders and closure of every Sim position. ${snapshot?.sim.recorded ? "Replay affects only recorded positions." : "Broker order writes are held."}`
+              : `Flatten blocks buys and requests closure only of positions opened by this engine. ${snapshot?.live.recorded ? "Replay closes may require approval." : "Broker order writes are held."}`
             : confirm.command === "confirm-feed" ? "Confirm only if Saxo permits automated use for this account and you have any written permission the supplier or exchange requires. This is not permission to trade or share data with a model."
             : "This enables simulated order writes for the recorded Live engine only. Nothing is sent to Saxo."}</DialogDescription>
         </DialogHeader>

@@ -51,6 +51,7 @@ export interface SaxoSessionOptions {
   accountSubType?: string;
   accountCurrency?: string;
   clientKey?: string;
+  requireConfirmedReads?: boolean;
   // Unguarded transport for the two confirmation reads.
   send: SaxoSend;
   // Order-journal reconciliation that must finish before trading resumes. It answers true only when every
@@ -541,7 +542,12 @@ export function createSaxoSession(options: SaxoSessionOptions) {
     if (recovery.getStore() && (!inRecovery() || (input.query?.AccountKey !== undefined && input.query.AccountKey !== accountKey))) {
       throw new NotSentError('Saxo recovery read does not belong to the sign-in and account being confirmed');
     }
-    if (readOnly) return;
+    if (readOnly) {
+      if (options.requireConfirmedReads && (rec.accountKey !== accountKey || (status !== 'active' && !inRecovery()))) {
+        throw new NotSentError('Saxo reads require the current verified account');
+      }
+      return;
+    }
     if (status !== 'active') throw new NotSentError('Saxo order writes are refused until the session is signed in and confirmed');
     if (isOrderWrite(input) || input.path === '/trade/v2/orders/precheck') {
       if (!namesConfirmedAccount(input)) throw new NotSentError('Saxo order does not name the confirmed account');

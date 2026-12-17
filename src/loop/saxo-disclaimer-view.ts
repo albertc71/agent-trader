@@ -4,7 +4,7 @@ export type DisclaimerDecision = (action: 'accept' | 'dismiss', input: Record<st
 
 // Shared by Electron and the local dashboard. The template is inert; only approved elements and
 // text are copied out, never scripts, active links, styling, attributes or embedded resources.
-export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice, engine: string, decide: DisclaimerDecision, closed?: () => void) {
+export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice, engine: string, decide: DisclaimerDecision, receipt: (message: string) => void, closed?: () => void) {
   const doc = root.ownerDocument;
   const dialog = doc.createElement('dialog');
   dialog.className = 'saxo-disclaimer';
@@ -80,6 +80,7 @@ export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice
   let rendered = false;
   let readToEnd = false;
   let busy = false;
+  let attempted = false;
   function update() {
     if (rendered && body.scrollHeight - body.scrollTop - body.clientHeight <= 1) readToEnd = true;
     if (writable) {
@@ -91,20 +92,26 @@ export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice
   async function answer(action: 'accept' | 'dismiss') {
     update();
     if (action === 'dismiss') {
+      if (busy) receipt('Review closed. Saxo has not yet confirmed the response.');
+      else if (!attempted) receipt('Review closed.');
       dialog.close();
       if (!busy) await decide('dismiss', { id: notice.id }).catch(() => undefined);
       return;
     }
     if (busy || !writable || accept.disabled) return;
     busy = true;
+    attempted = true;
     error.textContent = '';
     update();
     try {
       await decide('accept', { id: notice.id, confirm: 'accept', readToEnd,
         checks: checks.map(check => check.checked), ...(text ? { userInput: text.input.value } : {}) });
-      dialog.close();
+      receipt('Saxo recorded your response. No order was sent again.');
+      if (dialog.open) dialog.close();
     } catch (failure) {
-      error.textContent = failure instanceof Error ? failure.message : String(failure);
+      const message = failure instanceof Error ? failure.message : String(failure);
+      receipt(`Saxo did not confirm the response: ${message}`);
+      error.textContent = message;
     } finally { busy = false; update(); }
   }
   form.addEventListener('submit', event => event.preventDefault());
@@ -166,16 +173,15 @@ async function refresh() {
             headers: { 'content-type': 'application/json', 'x-csrf-token': ${JSON.stringify(token)} },
             body: JSON.stringify({ ...input, action }) });
           if (!result.ok) throw new Error((await result.json()).error);
-          receipt.textContent = action === 'accept' ? 'Saxo recorded your response. No order was sent again.' : 'Review dismissed. No response was sent to Saxo.';
           entry.remove();
           list.dataset.ids = '';
           firstRead = true;
-        }));
+        }, message => { receipt.textContent = message; }));
         entry.append(button);
         list.append(entry);
       }
     }
-  } catch { receipt.textContent = 'Could not read Saxo disclaimers.'; }
+  } catch { if (!receipt.textContent) receipt.textContent = 'Could not read Saxo disclaimers.'; }
 }
 void refresh();
 setInterval(refresh, 2000);
