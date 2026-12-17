@@ -348,7 +348,7 @@ test('Formal verification (property, seed 202612163, 500 cases): judgeCosts conv
   assert.ok(okCount > 0 && rejCount > 0);
 });
 
-test('Formal verification (bounded, 13 checks): zero Saxo fields leak through model fence and non-Codex/Claude/Antigravity routes are refused', async t => {
+test('Formal verification (bounded, 14 checks): zero Saxo fields leak through model fence and non-codex-cli/Claude/Antigravity routes are refused', async t => {
   const basePlanner: PlannerConfig = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   const baseLlm = loadLlmConfig(DEFAULT_LLM_CONFIG_PATH);
   const makeLlm = (override: Partial<Record<string, Route>>): LlmConfig => {
@@ -400,6 +400,16 @@ test('Formal verification (bounded, 13 checks): zero Saxo fields leak through mo
         manager: { role: 'manager', provider: 'openai', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: true, rates: null },
       }),
       expectClaudeRefused: false,
+      expectCodexAllowed: false,
+    },
+    {
+      planner: { ...basePlanner, mode: 'providers' },
+      llm: makeLlm({
+        analyst: { role: 'analyst', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+        researcher: { role: 'researcher', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+        manager: { role: 'manager', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+      }),
+      expectClaudeRefused: false,
       expectCodexAllowed: true,
     },
   ];
@@ -444,5 +454,5 @@ test('Formal verification (bounded, 13 checks): zero Saxo fields leak through mo
       );
     }
   }
-  assert.equal(checkedFields + checkedRoutes, 13);
+  assert.equal(checkedFields + checkedRoutes, 14);
 });

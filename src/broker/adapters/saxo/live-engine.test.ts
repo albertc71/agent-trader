@@ -9,6 +9,7 @@ import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { chmodSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import { claimStores, ENVIRONMENT_DEFAULTS, EnvironmentMismatchError, ForeignStoreOwnerError, storeOwner } from '../../../environment.ts';
@@ -158,7 +159,7 @@ function openSaxoLiveHarness(options: {
   accountMode?: 'isa' | 'general';
   stocks?: { symbol: string; market: 'UK' | 'US' }[];
   liveBuySource?: 'signed-strategy' | 'approved-plan';
-  plannerMode?: 'codex' | 'grok' | 'jev-only' | 'claude-cli';
+  plannerMode?: 'codex' | 'mixed-codex' | 'grok' | 'jev-only' | 'claude-cli';
   schedule?: DecisionSchedule;
   customRunPlanner?: TradingServiceOptions['runPlanner'];
   approvedStrategies?: TradingServiceOptions['approvedStrategies'];
@@ -175,7 +176,7 @@ function openSaxoLiveHarness(options: {
   const plannerBase = loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH);
   const plannerConfig = options.plannerMode === 'claude-cli'
     ? { ...plannerBase, mode: 'claude-cli' as const }
-    : options.plannerMode === 'codex' || options.plannerMode === 'grok'
+    : options.plannerMode === 'codex' || options.plannerMode === 'mixed-codex' || options.plannerMode === 'grok'
       ? { ...plannerBase, mode: 'providers' as const, fallbackToJev: false }
       : { ...plannerBase, mode: 'jev-only' as const };
 
@@ -219,6 +220,11 @@ function openSaxoLiveHarness(options: {
   const codexLlm = makeLlmConfig({
     analyst: { role: 'analyst', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
     researcher: { role: 'researcher', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+    manager: { role: 'manager', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+  });
+  const mixedCodexLlm = makeLlmConfig({
+    analyst: { role: 'analyst', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+    researcher: { role: 'researcher', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
     manager: { role: 'manager', provider: 'openai', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: true, rates: null },
   });
   const grokLlm = makeLlmConfig({
@@ -238,7 +244,13 @@ function openSaxoLiveHarness(options: {
     riskConfig: risk,
     plannerConfig,
     schedule,
-    ...(options.plannerMode === 'codex' ? { llmConfig: codexLlm } : options.plannerMode === 'grok' ? { llmConfig: grokLlm } : {}),
+    ...(options.plannerMode === 'codex'
+      ? { llmConfig: codexLlm }
+      : options.plannerMode === 'mixed-codex'
+        ? { llmConfig: mixedCodexLlm }
+        : options.plannerMode === 'grok'
+          ? { llmConfig: grokLlm }
+          : {}),
     finnhub: null,
     edgar: null,
     jevScreener: null,
@@ -721,9 +733,13 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     analyst: { role: 'analyst', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
     researcher: { role: 'researcher', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
     manager: { role: 'manager', provider: 'openai', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: true, rates: null },
+  })), false, 'mixed codex-cli + openai API routes must NOT count as ready for live drafting');
+  assert.equal(isCodexPlanner({ ...basePlanner, mode: 'providers' }, makeLlmConfig({
+    analyst: { role: 'analyst', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+    researcher: { role: 'researcher', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
+    manager: { role: 'manager', provider: 'codex-cli', model: 'gpt-5.4', effort: 'medium', maxOutputTokens: 4000, family: 'openai', needsKey: false, rates: null },
   })), true);
 
-  // Reach AGT-263 shared livePlanGate & approvedPlanBuy inside service.tick().
   const preOpenMs = Date.parse('2026-12-07T14:15:00.000Z');
   const usOpenMs = Date.parse('2026-12-07T14:45:00.000Z');
   const usBars = makeBars(usOpenMs, 8, 7);
@@ -740,7 +756,6 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   const origin = await standIn.start();
   t.after(() => standIn.close());
 
-  // A) Grok planner even with liveBuySource='approved-plan' and pre-open Codex draft refuses planning/pauses on non-Codex routes without leaking task keys.
   let grokNowMs = preOpenMs;
   const hGrok = openSaxoLiveHarness({
     standInOrigin: origin, nowMs: () => grokNowMs, armRealOrders: true, plannerMode: 'grok',
@@ -751,11 +766,25 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   grokNowMs = usOpenMs;
   await hGrok.service.tick();
   const grokState = hGrok.service.getState();
-  assert.match(grokState.aiPausedFor ?? '', /Codex/i);
+  assert.match(grokState.aiPausedFor ?? '', /all three roles on codex-cli/i);
   assert.ok(!grokState.aiPausedFor!.includes('AGT-'), 'Pause message contains no internal task key');
   assert.equal(hGrok.realStore.pending(new Date(usOpenMs)).length, 0);
 
-  // B) Unapproved pre-open Codex draft MUST NOT request a Real approval or send a buy.
+  let mixedNowMs = preOpenMs;
+  const hMixed = openSaxoLiveHarness({
+    standInOrigin: origin, nowMs: () => mixedNowMs, armRealOrders: true, plannerMode: 'mixed-codex',
+    schedule: { mode: 'every-check' }, stocks: [{ symbol: 'AAPL', market: 'US' }], liveBuySource: 'approved-plan',
+  });
+  t.after(() => hMixed.close());
+  hMixed.plannerStore.savePlan(preOpenCodexDraftPlan('AAPL', 'Buy', 'us', preOpenMs));
+  const mixedReview = hMixed.service.getState().plans.liveReview?.us;
+  assert.ok(mixedReview);
+  assert.equal(hMixed.service.approveSessionPlan('us', mixedReview!.id), true);
+  mixedNowMs = usOpenMs;
+  await hMixed.service.tick();
+  assert.match(hMixed.service.getState().aiPausedFor ?? '', /all three roles on codex-cli/i);
+  assert.equal(hMixed.realStore.pending(new Date(usOpenMs)).length, 1, 'An already-approved pre-open draft still trades regardless of drafting route pause');
+
   let unapprovedNowMs = preOpenMs;
   const hUnapproved = openSaxoLiveHarness({
     standInOrigin: origin, nowMs: () => unapprovedNowMs, armRealOrders: true, plannerMode: 'codex',
@@ -765,9 +794,8 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   hUnapproved.plannerStore.savePlan(preOpenCodexDraftPlan('AAPL', 'Buy', 'us', preOpenMs));
   unapprovedNowMs = usOpenMs;
   await hUnapproved.service.tick();
-  assert.equal(hUnapproved.realStore.pending(new Date(usOpenMs)).length, 0, 'Unapproved draft requests zero buys');
+  assert.equal(hUnapproved.realStore.pending(new Date(usOpenMs)).length, 0);
 
-  // B2) Stored claude-cli plan under current Codex routes MUST STILL be refused by livePlanGate (origin check).
   let claudeNowMs = preOpenMs;
   const hStoredClaude = openSaxoLiveHarness({
     standInOrigin: origin, nowMs: () => claudeNowMs, armRealOrders: true, plannerMode: 'codex',
@@ -775,12 +803,11 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   });
   t.after(() => hStoredClaude.close());
   hStoredClaude.plannerStore.savePlan({ ...preOpenCodexDraftPlan('AAPL', 'Buy', 'us', preOpenMs), mode: 'claude-cli' });
-  assert.equal(hStoredClaude.service.getState().plans.liveReview?.us ?? null, null, 'claude-cli plan never enters liveReview');
+  assert.equal(hStoredClaude.service.getState().plans.liveReview?.us ?? null, null);
   claudeNowMs = usOpenMs;
   await hStoredClaude.service.tick();
-  assert.equal(hStoredClaude.realStore.pending(new Date(usOpenMs)).length, 0, 'Saved claude-cli plan under Codex settings requests zero buys');
+  assert.equal(hStoredClaude.realStore.pending(new Date(usOpenMs)).length, 0);
 
-  // B3) Providers-mode Tiingo feed plan cannot be approved for live execution or request/send a buy.
   let feedNowMs = preOpenMs;
   const hFeedPlan = openSaxoLiveHarness({
     standInOrigin: origin, nowMs: () => feedNowMs, armRealOrders: true, plannerMode: 'codex',
@@ -795,14 +822,13 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     result: { entryMatch: 0.92, invalidated: 0.05, model: 'test-model', inputTokens: 10, outputTokens: 20, costMicros: 1 },
     at: new Date(preOpenMs),
   });
-  assert.equal(hFeedPlan.service.getState().plans.liveReview?.us ?? null, null, 'providers-mode Tiingo feed plan never becomes a reviewable live draft');
+  assert.equal(hFeedPlan.service.getState().plans.liveReview?.us ?? null, null);
   feedNowMs = usOpenMs;
   await hFeedPlan.service.tick();
-  assert.equal(hFeedPlan.realStore.pending(new Date(usOpenMs)).length, 0, 'Providers-mode feed plan requests zero buys on Saxo Live');
+  assert.equal(hFeedPlan.realStore.pending(new Date(usOpenMs)).length, 0);
   assert.equal(standIn.state.requests.filter(r => r.method === 'POST' && r.path === '/trade/v2/orders').length, 0);
 
-  // C) Pre-open approved Codex draft passes deterministic chart/sizing WITHOUT Jev, renders accurate source/row/stop-target
-  // labels in the dashboard HTML DOM, and binds the exact SHA-256 planId & live chart condition before dispatch.
+  // Check approved pre-open draft without Jev, rendered dashboard labels, hash binding on the same row metadata, and chart re-verification at dispatch.
   let approvedNowMs = preOpenMs;
   let hApproved!: ReturnType<typeof openSaxoLiveHarness>;
   const codexBars = makeBars(usOpenMs, 10, 9);
@@ -844,7 +870,6 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   assert.equal(firstPending.length, 1, 'Approved Codex plan passed deterministic checks without Jev screen');
   assert.match(firstPending[0].decision ?? '', new RegExp(`via plan:${reviewBeforeOpen!.id}$`));
 
-  // Verify F20 rendered dashboard text using the served script DOM renderer.
   const approvedDash = createDashboardServer(hApproved.service, { environment: 'real', broker: 'saxo' });
   const dashAddr = await approvedDash.listen(0);
   t.after(() => approvedDash.close());
@@ -934,7 +959,6 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     `Expected chart/plan dispatch refusal, got events: ${JSON.stringify(hPrecheck.loopStore.events(10))}`,
   );
 
-  // D) Neither default Real Saxo (signed-strategy) nor approved-plan mode ever reads caller-supplied approvedStrategies.
   let legacyStrategyReads = 0;
   const legacyEntry = entryOf('breakout-saxo@1', 'a', { atrPeriod: 3, lookback: 5, trendPeriod: 0, stopAtr: 1, targetAtr: 2, maxHoldBars: 1 });
   for (const liveBuySource of [undefined, 'approved-plan'] as const) {
@@ -1015,7 +1039,7 @@ test('Spec saxo-live signed exits: due signed maxHoldBars close requests and exe
   await hExit.service.tick();
   const exitApprovals = hExit.realStore.pending(new Date(exitNowMs));
   const closeApproval = exitApprovals.find(a => a.kind === 'close' && a.symbol === 'AAPL');
-  assert.ok(closeApproval, 'Due signed strategy exit requested close approval independently of liveCodexPlanApproved');
+  assert.ok(closeApproval, 'Due signed strategy exit requested close approval without needing an approved session draft');
 
   const closeToken = hExit.service.getState().real!.approvals.find(a => a.id === closeApproval!.id)?.token;
   assert.ok(closeToken);
@@ -1068,4 +1092,119 @@ test('Spec saxo-live CLI & recorded fixtures: rejects live start-engine and bare
   assert.equal((await recRt.broker.lookupOpen({ orderId: 90001, instrument: 'saxo:2568' })).state, 'filled');
   assert.equal((await recRt.broker.lookupClose(90002)).state, 'filled');
   assert.equal((await recRt.broker.closedPositions('2026-12-07T00:00:00.000Z'))[0].instrument, 'saxo:2568');
+});
+
+test('Spec saxo-live stand-in offline boundary: armed stand-in never discovers or runs live codex CLI and uses only injected offline drafter', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'saxo-live-offline-draft-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const markerPath = join(dir, 'codex-invoked.log');
+  writeFileSync(join(dir, 'planner.json'), JSON.stringify({
+    ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH),
+    mode: 'providers',
+    fallbackToJev: false,
+  }));
+  const rawLlm = JSON.parse(readFileSync(DEFAULT_LLM_CONFIG_PATH, 'utf8')) as { allowFableModels: boolean; endpoints: object; roles: Record<string, Record<string, unknown>> };
+  writeFileSync(join(dir, 'llm.json'), JSON.stringify({
+    ...rawLlm,
+    roles: {
+      ...rawLlm.roles,
+      analyst: { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'medium', maxOutputTokens: 4096 },
+      researcher: { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'medium', maxOutputTokens: 4096 },
+      manager: { provider: 'codex-cli', model: 'gpt-6-luna', effort: 'medium', maxOutputTokens: 4096 },
+    },
+  }));
+  const fakeCodexDir = mkdtempSync(join(tmpdir(), 'fake-codex-bin-'));
+  t.after(() => rmSync(fakeCodexDir, { recursive: true, force: true }));
+  const fakeCodex = join(fakeCodexDir, 'codex');
+  writeFileSync(fakeCodex, `#!/bin/sh\necho invoked >> ${JSON.stringify(markerPath)}\nexit 1\n`);
+  chmodSync(fakeCodex, 0o755);
+  const prevPath = process.env.PATH ?? '';
+  process.env.PATH = `${fakeCodexDir}:${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const preOpenMs = Date.parse('2026-12-07T14:15:00.000Z');
+  const standIn = createSaxoStandIn({
+    accountKey: TEST_ACCOUNT,
+    clientKey: TEST_CLIENT,
+    accountSubType: 'UKISA',
+    currency: 'GBP',
+    cashBalance: 1_000,
+    now: () => preOpenMs,
+  });
+  const standInOrigin = await standIn.start();
+  t.after(() => standIn.close());
+  const oauth = createSaxoOAuthStandIn({ appKey: 'standin-saxo-live-app-key', tokenPrefix: 'live' });
+  const oauthOrigin = await oauth.start();
+  t.after(() => oauth.close());
+  const Entry = memoryEntry();
+  storeSaxoAppKey(Entry, 'live', 'standin-saxo-live-app-key');
+  storeSaxoAppKey(Entry, 'sim', 'standin-saxo-sim-app-key');
+
+  const clock = { now: () => preOpenMs, sleep: async () => {} };
+  const rtNoDrafter = await createRuntime({
+    environment: 'real',
+    broker: 'saxo',
+    dataDir: join(dir, 'data-default'),
+    riskConfigPath: DEFAULT_SAXO_LIVE_CONFIG_PATH,
+    plannerConfigPath: join(dir, 'planner.json'),
+    llmConfigPath: join(dir, 'llm.json'),
+    scheduleConfigPath: DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH,
+    armRealOrders: true,
+    machineLockPort: await freePort(),
+    saxo: {
+      accountMode: 'isa',
+      accountKey: TEST_ACCOUNT,
+      clientKey: TEST_CLIENT,
+      entry: Entry,
+      standInOrigin,
+      oauthOrigin,
+      sessionGuard: createFileSessionGuard('live', join(dir, 'guard-1')),
+      present: url => { void fetch(url).catch(() => undefined); },
+      clock,
+    },
+  });
+  await rtNoDrafter.saxoSession!.signIn();
+  await rtNoDrafter.saxoSession!.confirm();
+  await rtNoDrafter.service.tick();
+  await rtNoDrafter.service.flush();
+  assert.equal(rtNoDrafter.service.getState().aiPausedFor, null);
+  assert.equal(rtNoDrafter.service.getState().plans.liveReview?.us ?? null, null);
+  await rtNoDrafter.close();
+  assert.throws(() => readFileSync(markerPath, 'utf8'), /ENOENT/);
+
+  let offlineDraftCalls = 0;
+  const rtOfflineDouble = await createRuntime({
+    environment: 'real',
+    broker: 'saxo',
+    dataDir: join(dir, 'data-double'),
+    riskConfigPath: DEFAULT_SAXO_LIVE_CONFIG_PATH,
+    plannerConfigPath: join(dir, 'planner.json'),
+    llmConfigPath: join(dir, 'llm.json'),
+    scheduleConfigPath: DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH,
+    armRealOrders: true,
+    machineLockPort: await freePort(),
+    saxo: {
+      accountMode: 'isa',
+      accountKey: TEST_ACCOUNT,
+      clientKey: TEST_CLIENT,
+      entry: Entry,
+      standInOrigin,
+      oauthOrigin,
+      sessionGuard: createFileSessionGuard('live', join(dir, 'guard-2')),
+      present: url => { void fetch(url).catch(() => undefined); },
+      clock,
+      runLivePlanner: async ({ market }) => {
+        offlineDraftCalls++;
+        return preOpenCodexDraftPlan('AAPL', 'Buy', market, preOpenMs);
+      },
+    },
+  });
+  await rtOfflineDouble.saxoSession!.signIn();
+  await rtOfflineDouble.saxoSession!.confirm();
+  await rtOfflineDouble.service.tick();
+  await rtOfflineDouble.service.flush();
+  assert.equal(offlineDraftCalls, 1, 'Stand-in runtime calls only the explicit offline drafter double');
+  assert.ok(rtOfflineDouble.service.getState().plans.liveReview?.us, 'Offline double draft surfaces for pre-open review');
+  await rtOfflineDouble.close();
+  assert.throws(() => readFileSync(markerPath, 'utf8'), /ENOENT/);
 });

@@ -97,6 +97,9 @@ export interface RuntimeOptions {
     sessionGuard?: SaxoSessionGuard;
     sessionNotifier?: SaxoSessionNotifier;
     present?: (url: string) => void;
+    // Stand-in runs keep offline boundaries: only an explicit offline drafter or null is allowed there.
+    runLivePlanner?: typeof draftLiveCodexPlan | null;
+    clock?: Clock;
   };
 }
 
@@ -393,9 +396,11 @@ export async function createRuntime(options: RuntimeOptions) {
         feedPlanning,
         feedHistory: feedStore && feedPlanStore ? { store: feedStore, plans: feedPlanStore } : undefined,
         feedScreens: feedScreens ?? undefined,
-        clock: customClock,
+        clock: customClock ?? saxo?.clock,
         runPlanner: customRunPlanner,
-        runLivePlanner: environment === 'real' ? (fixturesPath ? customLivePlanner ?? null : draftLiveCodexPlan) : null,
+        runLivePlanner: environment === 'real'
+          ? (fixturesPath ? customLivePlanner ?? null : saxo?.standInOrigin ? saxo.runLivePlanner ?? null : draftLiveCodexPlan)
+          : null,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
         real: realConfig && realStore ? {

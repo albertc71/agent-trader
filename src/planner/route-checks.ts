@@ -6,7 +6,7 @@ export function isClaudeRoute(route: Route | undefined): boolean {
 }
 
 export function isCodexRoute(route: Route | undefined): boolean {
-  return !!route && (route.provider === 'codex-cli' || route.provider === 'openai');
+  return !!route && route.provider === 'codex-cli';
 }
 
 export function isCodexPlanner(config: PlannerConfig, llmConfig?: LlmConfig): boolean {

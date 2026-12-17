@@ -867,7 +867,7 @@ export function createTradingService(options: TradingServiceOptions) {
         return null;
       }
       if (planOnly && !isCodexPlanner(plannerConfig, llmConfig)) {
-        loopStore.logEvent(now.toISOString(), 'planner', null, 'Saxo Live refused planning: session plans require Codex CLI/OpenAI routes');
+        loopStore.logEvent(now.toISOString(), 'planner', null, 'Saxo Live refused planning: session plans require all three roles on codex-cli');
         return null;
       }
     }
@@ -891,13 +891,6 @@ export function createTradingService(options: TradingServiceOptions) {
     }
     if (signedOnly || !runPlanner || (real && options.feedPolicy?.source === 'tiingo')) return null;
     if (saxoCodeOnly && options.feedPolicy?.source !== 'tiingo') return null;
-    if (isSaxoLive) {
-      const claudeRefusal = hasClaudePlannerRoute(plannerConfig, llmConfig);
-      if (claudeRefusal) {
-        loopStore.logEvent(now.toISOString(), 'planner', null, `Saxo Live refused planning: ${claudeRefusal}`);
-        return null;
-      }
-    }
     if (licensedPlanning) {
       const context = options.feedPlanning;
       const generation = options.feedPolicy?.generation;
@@ -2071,7 +2064,7 @@ export function createTradingService(options: TradingServiceOptions) {
     if (isSaxoLive) {
       const claudeRefusal = hasClaudePlannerRoute(plannerConfig, llmConfig);
       if (claudeRefusal) return claudeRefusal;
-      if (planOnly && !isCodexPlanner(plannerConfig, llmConfig)) return 'Saxo Live session plans require Codex CLI/OpenAI routes';
+      if (planOnly && !isCodexPlanner(plannerConfig, llmConfig)) return 'Saxo Live session plans require all three roles on codex-cli';
     }
     if (real && !real.ordersArmed) return 'Real order writes are not armed';
     const switchState = state?.killSwitch ?? riskEngine.killSwitch();
