@@ -45,9 +45,11 @@ Object.assign(env, {
   npm_config_update_notifier: 'false', npm_config_cache: path.join(base, 'npm'), npm_config_offline: 'true',
   electron_config_cache: electron, ELECTRON_BUILDER_CACHE: path.join(base, 'builder'),
   PLATFORM_NPM: path.join(node, 'node_modules', 'npm', 'bin', 'npm-cli.js'), PLATFORM_PROBE: String(config.probe),
-  PLATFORM_SCOPE: config.scope, PLATFORM_ATTEMPT: path.join(out, 'credential-attempt'),
+  PLATFORM_SCOPE: config.scope, PLATFORM_FIXTURES: config.fixtures, PLATFORM_ATTEMPT: path.join(out, 'credential-attempt'),
 });
 
+try { fs.mkdirSync(config.fixtures); }
+catch { finish('fixtures'); process.exit(1); }
 const child = spawn(process.execPath, ['scripts/platform/worker.mjs'], {
   cwd: path.join(base, 'work'), env, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
 });

@@ -481,11 +481,11 @@ test('a read that fails before anything is written is a refusal, never an unknow
 test('what a launcher gets: no broker or journal to order through, and a page that says it is a stand-in', async t => {
   const stand = await setup(t);
   const engine = await createIbkrLiveLoop(stand.loopOptions);
-  t.after(() => engine.close());
+  stand.defer(() => engine.close());
   assert.deepEqual(Object.keys(engine).sort(), ['close', 'isa', 'limits', 'ordersArmed', 'owner', 'service']);
   const server = createDashboardServer(engine.service, { environment: 'real', standIn: 'IBKR stand-in' });
   const { url } = await server.listen(0);
-  t.after(() => server.close());
+  stand.defer(() => server.close());
   const page = await (await fetch(url)).text();
   assert.match(page, /IBKR stand-in: a scripted stand-in\. No order leaves this computer/);
   assert.match(page, /Send this order to the IBKR stand-in once it passes every check again\?/);
@@ -541,7 +541,7 @@ test('the IBKR dashboard labels an approved-plan order with the short plan ID', 
   await engine.service.tick();
   const server = createDashboardServer(engine.service, { environment: 'real', standIn: 'IBKR stand-in' });
   const { url } = await server.listen(0);
-  t.after(() => server.close());
+  stand.defer(() => server.close());
   const script = /<script>([\s\S]*?)<\/script>/.exec(await (await fetch(url)).text())?.[1];
   assert.ok(script);
   const elements = new Map<string, { dataset: object; addEventListener: () => void; innerHTML: string; textContent: string }>();
@@ -613,7 +613,7 @@ test('a later read that fails before the first cancel is a refusal too', async t
 test('the loaded limits cannot be changed through what a launcher gets', async t => {
   const stand = await setup(t);
   const engine = await createIbkrLiveLoop(stand.loopOptions);
-  t.after(() => engine.close());
+  stand.defer(() => engine.close());
   const state = engine.service.getState();
   for (const limits of [engine.limits, state.real!.limits]) assert.throws(() => { (limits as { approvalsRequired: number }).approvalsRequired = 0; }, TypeError);
   assert.throws(() => { (state.limits as { maxPositions: number }).maxPositions = 10; }, TypeError);

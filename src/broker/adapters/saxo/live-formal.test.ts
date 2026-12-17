@@ -15,6 +15,7 @@ import { DEFAULT_SAXO_LIVE_CONFIG_PATH, loadRealRiskConfig } from '../../../real
 import { createRealGuard, judgeCosts } from '../../../real/guard.ts';
 import { openRealStore } from '../../../real/store.ts';
 import { assertNoSaxoDataForModel } from '../../model-fence.ts';
+import { cleanupStack } from '../../test-cleanup.ts';
 import { createSaxoBroker, type SaxoVault } from './broker.ts';
 import { createSaxoStandIn } from './stand-in.ts';
 import { createSaxoTransport } from './transport.ts';
@@ -414,14 +415,15 @@ test('Formal verification (bounded, 14 checks): zero Saxo fields leak through mo
     },
   ];
 
+  const defer = cleanupStack(t);
   const tmp = mkdtempSync(join(tmpdir(), 'saxo-formal-vision-'));
-  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  defer(() => rmSync(tmp, { recursive: true, force: true }));
   const mkt = openMarketStore(join(tmp, 'market.sqlite'), 'saxo-live');
-  t.after(() => mkt.close());
+  defer(() => mkt.close());
   const codeOnlySnap = buildSnapshot(mkt, { symbol: 'VOD.L', market: 'UK' }, new Date(NOW_MS));
   assert.equal(isCodeOnlySnapshot(codeOnlySnap), true);
   const cleanMkt = openMarketStore(join(tmp, 'clean-market.sqlite'));
-  t.after(() => cleanMkt.close());
+  defer(() => cleanMkt.close());
   const cleanSnap = buildSnapshot(cleanMkt, { symbol: 'VOD.L', market: 'UK' }, new Date(NOW_MS + 60_000));
   assert.equal(isCodeOnlySnapshot(cleanSnap), false);
 

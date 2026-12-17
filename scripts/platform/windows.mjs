@@ -23,6 +23,7 @@ import { agent, monitor } from './guest.mjs';
 import { digest } from './results.mjs';
 import { snapshot } from './snapshot.mjs';
 import { auditWindows, readEvents } from './windows-audit.mjs';
+import { windowsFixtures } from './windows-fixtures.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const home = os.homedir();
@@ -258,6 +259,8 @@ async function round(scope, vm, user, summary, signal) {
     summary.os = `${facts.caption.replace(/^Microsoft /, '')} ${facts.release ?? ''} (build ${facts.build}.${facts.revision})`.replace(/\s+/g, ' ');
     summary.cpu = `${facts.cpu} (${facts.cores} logical processors)`;
 
+    const fixtures = await windowsFixtures(qmp, qga, user);
+    await devices(qmp, path.join(vm.dir, 'run'));
     summary.stage = 'stage';
     const base = `${facts.home}\\platform-run`;
     // The outside listener's port must also be free inside the guest, where the worker's probe lands.
@@ -277,7 +280,7 @@ async function round(scope, vm, user, summary, signal) {
       await qga.push(tar, `${base}\\stage\\payload.tar`);
       await qga.push(bootstrap, `${base}\\stage\\bootstrap.mjs`);
       const config = path.join(root, 'config.json');
-      fs.writeFileSync(config, JSON.stringify({ probe: probe.address().port, scope, git: 'C:\\Program Files\\Git\\cmd' }));
+      fs.writeFileSync(config, JSON.stringify({ probe: probe.address().port, scope, fixtures, git: 'C:\\Program Files\\Git\\cmd' }));
       await qga.push(config, `${base}\\stage\\config.json`);
       // Checked inside the guest before anything runs, as the guide asks of every staged file.
       const hashes = await qga.powershell(`

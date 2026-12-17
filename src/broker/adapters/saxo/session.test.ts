@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import type { TestContext } from 'node:test';
+import { cleanupStack } from '../../test-cleanup.ts';
 import { createSaxoBroker } from './broker.ts';
 import { createSaxoOAuthStandIn } from './oauth-stand-in.ts';
 import { authorizeUrl, codeChallenge, newCodeVerifier, newState, SAXO_AUTH_ORIGIN, startLoopbackListener } from './pkce.ts';
@@ -55,7 +55,7 @@ function memoryEntries(failWrites: () => boolean = () => false) {
   return { Entry, store };
 }
 
-async function harness(t: TestContext, opts: {
+async function harness(t: { after(fn: () => unknown): void }, opts: {
   environment?: SaxoEnvironment;
   start?: number;
   saxo?: SaxoStandInOptions;
@@ -1417,12 +1417,13 @@ test('Account reads: a blank ClientKey confirms nothing', async t => {
 });
 
 for (const event of ['a stop', 'a replacement sign-in'] as const) test(`Recovery: ${event} arriving during the journal round refuses the journal write it was about to make`, async t => {
+  const defer = cleanupStack(t);
   const dir = mkdtempSync(join(tmpdir(), 'saxo-journal-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  defer(() => rmSync(dir, { recursive: true, force: true }));
   const journal = openJournal(join(dir, 'orders.db'));
-  t.after(() => journal.close());
+  defer(() => journal.close());
   let arrive = () => {};
-  const h: Awaited<ReturnType<typeof harness>> = await harness(t, { reconcile: async stillCurrent => {
+  const h: Awaited<ReturnType<typeof harness>> = await harness({ after: defer }, { reconcile: async stillCurrent => {
     let failed = false;
     await journal.reconcile({ portfolio: async () => { const answer = await h.broker.portfolio(); arrive(); return answer; }, lookupOpen: h.broker.lookupOpen, lookupClose: h.broker.lookupClose, closedPositions: h.broker.closedPositions }, stillCurrent, () => { failed = true; });
     return !failed;
