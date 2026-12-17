@@ -173,10 +173,17 @@ function openSaxoLiveHarness(options: {
   const files = ['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite', 'real.sqlite'].map(f => join(dir, f));
   claimStores(files, owner);
 
-  const nowDate = () => new Date(options.nowMs());
+  let simElapsedMs = 0;
+  const simNowMs = () => options.nowMs() + simElapsedMs;
+  const simNowDate = () => new Date(simNowMs());
+  const simClock = {
+    now: simNowMs,
+    sleep: async (ms: number) => { simElapsedMs += Math.max(0, ms); },
+  };
+  const nowDate = simNowDate;
   const riskStore = keep(openRiskStore(join(dir, 'risk.sqlite'), owner));
   const marketStore = keep(openMarketStore(join(dir, 'market.sqlite'), owner));
-  const journal = keep(openJournal(join(dir, 'orders.sqlite'), nowDate, { recoverOwnBook: true, owner }));
+  const journal = keep(openJournal(join(dir, 'orders.sqlite'), simNowDate, { recoverOwnBook: true, owner }));
   const jevStore = keep(openJevStore(join(dir, 'jev.sqlite'), null, owner));
   const plannerStore = keep(openPlannerStore(join(dir, 'planner.sqlite'), undefined, null, owner));
   const loopStore = keep(openLoopStore(join(dir, 'loop.sqlite'), owner));
@@ -186,7 +193,7 @@ function openSaxoLiveHarness(options: {
     environment: 'live',
     liveOrdersArmed: options.armRealOrders ?? false,
     standInOrigin: options.standInOrigin,
-    clock: { now: options.nowMs, sleep: async () => {} },
+    clock: simClock,
   });
   const delayedReports: { uic: number; delay: number | null }[] = [];
   const broker = createSaxoBroker({
@@ -196,7 +203,7 @@ function openSaxoLiveHarness(options: {
     accountMode,
     accountKey: TEST_ACCOUNT,
     clientKey: TEST_CLIENT,
-    now: options.nowMs,
+    now: simNowMs,
     onDelayedQuote: (uic, delay) => delayedReports.push({ uic, delay }),
   });
 
@@ -228,7 +235,7 @@ function openSaxoLiveHarness(options: {
     jevScreener: null,
     stocks: options.stocks ?? [{ symbol: 'VOD.L', market: 'UK' }, { symbol: 'AAPL', market: 'US' }],
     haltFile: join(dir, 'HALT'),
-    clock: { now: options.nowMs, sleep: async () => {} },
+    clock: simClock,
     tickIntervalMs: 60_000,
     reconcileIntervalMs: 60_000,
     real: {
@@ -717,19 +724,26 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     accountSubType: 'UKISA',
     currency: 'GBP',
     cashBalance: 1_000,
-    quotes: { 211: { ask: 8, bid: 7.95, lastTraded: 8, delayedByMinutes: 0 } },
+    quotes: { 211: { ask: 8, bid: 7.98, lastTraded: 8, delayedByMinutes: 0 } },
     candles: { 211: { 1440: usBars.daily, 5: usBars.fiveMin } },
     now: () => usOpenMs,
   });
   const origin = await standIn.start();
   t.after(() => standIn.close());
 
-  const seedBuyInputs = (h: ReturnType<typeof openSaxoLiveHarness>, mode: 'providers' | 'claude-cli' = 'providers') => {
+  const seedBuyInputs = (
+    h: ReturnType<typeof openSaxoLiveHarness>,
+    opts: { mode?: 'providers' | 'claude-cli'; withJev?: boolean; generation?: string } = {},
+  ) => {
     const plan = nonSaxoCodexPlan('AAPL', 'Buy', 'us', usOpenMs);
     plan.trigger = 'scheduled';
-    plan.mode = mode;
-    h.plannerStore.savePlan(plan);
-    h.jevStore.recordChartScreen({ symbol: 'AAPL', question: chartQuestion(plan.stocks.AAPL), result: { entryMatch: 0.92, invalidated: 0.05, model: 'test-model', inputTokens: 10, outputTokens: 20, costMicros: 1 }, at: new Date(usOpenMs - 60_000) });
+    plan.mode = opts.mode ?? 'providers';
+    if (opts.generation && plan.marketProvenance) plan.marketProvenance.generation = opts.generation;
+    const seq = h.plannerStore.savePlan(plan);
+    if (opts.withJev !== false) {
+      h.jevStore.recordChartScreen({ symbol: 'AAPL', question: chartQuestion(plan.stocks.AAPL), result: { entryMatch: 0.92, invalidated: 0.05, model: 'test-model', inputTokens: 10, outputTokens: 20, costMicros: 1 }, at: new Date(usOpenMs - 60_000) });
+    }
+    return { seq, plan };
   };
 
   // A) Grok planner even with liveCodexPlanApproved = true is refused at the buy-source gate without leaking task keys.
@@ -757,16 +771,102 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   assert.ok(codexBlocked && !codexBlocked.summary.includes('AGT-'), 'Unapproved Codex plan blocked cleanly without internal key');
   assert.equal(hUnapproved.realStore.pending(new Date(usOpenMs)).length, 0);
 
-  // C) Codex planner WITH operator approval + non-Saxo feed provenance PASSES the buy-source gate and creates a Real approval request!
-  const hApproved = openSaxoLiveHarness({
+  // B2) Stored claude-cli plan under current Codex routes MUST STILL be refused (origin check, not only current routes).
+  const hStoredClaude = openSaxoLiveHarness({
     standInOrigin: origin, nowMs: () => usOpenMs, armRealOrders: true, plannerMode: 'codex', schedule: { mode: 'every-check' },
     stocks: [{ symbol: 'AAPL', market: 'US' }], liveCodexPlanApproved: () => true,
   });
+  t.after(() => hStoredClaude.close());
+  seedBuyInputs(hStoredClaude, { mode: 'claude-cli', withJev: false });
+  await hStoredClaude.service.tick();
+  assert.ok(hStoredClaude.loopStore.events(20).some(e => e.kind === 'blocked'), 'Saved claude-cli plan under Codex settings is blocked');
+  assert.equal(hStoredClaude.realStore.pending(new Date(usOpenMs)).length, 0);
+
+  // B3) Under Tiingo feedPolicy, unsealed plannerStore or stale/missing licensed-store generations fail closed.
+  const hStaleFeed = openSaxoLiveHarness({
+    standInOrigin: origin, nowMs: () => usOpenMs, armRealOrders: true, plannerMode: 'codex', schedule: { mode: 'every-check' },
+    stocks: [{ symbol: 'AAPL', market: 'US' }], liveCodexPlanApproved: () => true,
+    extraService: { feedPolicy: { source: 'tiingo', generation: 'gen-2026-12-07-v2' } },
+  });
+  t.after(() => hStaleFeed.close());
+  seedBuyInputs(hStaleFeed, { generation: 'gen-2026-12-07-v2', withJev: false });
+  await hStaleFeed.service.tick();
+  assert.equal(hStaleFeed.realStore.pending(new Date(usOpenMs)).length, 0, 'Tiingo policy fails closed without a restored licensed feed store');
+
+  // C) Codex planner WITH operator approval + non-Saxo feed provenance passes WITHOUT any Jev screen (deterministic code checks),
+  // reports accurate status/pause labels, and binds plan identity & seq so replacing or revoking the plan before dispatch sends nothing.
+  let codexCurrentlyApproved = true;
+  let revokeOnPrecheck = false;
+  let hApproved!: ReturnType<typeof openSaxoLiveHarness>;
+  const codexBars = makeBars(usOpenMs, 10, 9);
+  const codexStandIn = createSaxoStandIn({
+    accountKey: TEST_ACCOUNT,
+    clientKey: TEST_CLIENT,
+    accountSubType: 'UKISA',
+    currency: 'GBP',
+    cashBalance: 1_000,
+    quotes: { 211: { ask: 10, bid: 9.99, lastTraded: 10, delayedByMinutes: 0 } },
+    candles: { 211: { 1440: codexBars.daily, 5: codexBars.fiveMin } },
+    now: () => usOpenMs,
+    onRequest: req => {
+      if (req.path === '/trade/v1/infoprices/list' && req.query.AssetType === 'FxSpot') {
+        return { status: 200, body: { Data: [{ Uic: 31, AssetType: 'FxSpot', Quote: { Ask: 1.2702, Bid: 1.2698, Mid: 1.27, DelayedByMinutes: 0 }, PriceInfoDetails: { LastTraded: 1.27 } }] } };
+      }
+      if (req.path === '/trade/v2/orders/precheck' && revokeOnPrecheck) codexCurrentlyApproved = false;
+      return undefined;
+    },
+  });
+  const codexOrigin = await codexStandIn.start();
+  t.after(() => codexStandIn.close());
+  hApproved = openSaxoLiveHarness({
+    standInOrigin: codexOrigin, nowMs: () => usOpenMs, armRealOrders: true, plannerMode: 'codex', schedule: { mode: 'every-check' },
+    stocks: [{ symbol: 'AAPL', market: 'US' }], liveCodexPlanApproved: () => codexCurrentlyApproved,
+  });
   t.after(() => hApproved.close());
-  seedBuyInputs(hApproved);
+  seedBuyInputs(hApproved, { withJev: false });
   await hApproved.service.tick();
+  const approvedState = hApproved.service.getState();
+  assert.equal(approvedState.status.liveBuySource, 'signed-strategy+approved-codex-plan');
+  assert.match(approvedState.aiPausedFor ?? '', /approved Codex plans/i);
+  assert.ok(approvedState.plans.us !== null);
   assert.equal(hApproved.loopStore.events(20).filter(e => e.kind === 'blocked').length, 0, `Events: ${JSON.stringify(hApproved.loopStore.events(20))}`);
-  assert.equal(hApproved.realStore.pending(new Date(usOpenMs)).length, 1, 'Approved non-Saxo Codex plan passed gate and requested Real approval');
+  const firstPending = hApproved.realStore.pending(new Date(usOpenMs));
+  assert.equal(firstPending.length, 1, 'Approved Codex plan passed deterministic checks without Jev screen');
+  assert.match(firstPending[0].decision ?? '', /via codex-plan:1:/);
+
+  // C-replace: even after seq 1 is approved, replacing it with plan seq 2 before the write tick must supersede seq 1's approval rather than reusing it.
+  const firstToken = approvedState.real!.approvals.find(a => a.id === firstPending[0].id)?.token;
+  assert.ok(firstToken);
+  const decided1 = hApproved.realStore.decide(new Date(usOpenMs), firstPending[0].id, firstToken, true, 'test-replace');
+  assert.equal(decided1.ok, true);
+  assert.equal(hApproved.realStore.pending(new Date(usOpenMs)).find(a => a.id === firstPending[0].id)?.state, 'approved');
+  const replaced = nonSaxoCodexPlan('AAPL', 'Buy', 'us', usOpenMs + 1000);
+  replaced.trigger = 'scheduled';
+  hApproved.plannerStore.savePlan(replaced);
+  await hApproved.service.tick();
+  const pendingAfterReplace = hApproved.realStore.pending(new Date(usOpenMs));
+  assert.equal(pendingAfterReplace.length, 1, 'Superseded approved seq 1 plan with fresh seq 2 request instead of reusing');
+  assert.match(pendingAfterReplace[0].decision ?? '', /via codex-plan:2:/);
+  assert.equal(codexStandIn.state.requests.filter(r => r.method === 'POST' && r.path === '/trade/v2/orders').length, 0);
+
+  // C-dispatch: even after seq 2 approval is granted, revoking approval during precheck stops dispatch before POST /trade/v2/orders.
+  const secondToken = hApproved.service.getState().real!.approvals.find(a => a.id === pendingAfterReplace[0].id)?.token;
+  assert.ok(secondToken);
+  revokeOnPrecheck = true;
+  const approveRes = hApproved.service.decideApproval!(pendingAfterReplace[0].id, secondToken, true, 'test-revoke-dispatch');
+  assert.equal(approveRes.ok, true);
+  await hApproved.service.tick();
+  await hApproved.service.flush();
+  assert.equal(codexStandIn.state.requests.filter(r => r.method === 'POST' && r.path === '/trade/v2/orders').length, 0, 'Revoked Codex plan sends zero POST orders at dispatch');
+  assert.ok(
+    codexStandIn.state.requests.some(r => r.path === '/trade/v2/orders/precheck'),
+    'precheck ran cleanly before dispatch',
+  );
+  assert.ok(
+    hApproved.loopStore.events(20).some(e => e.kind === 'order' && /Order refused/.test(e.summary)) &&
+      hApproved.journal.recent(10).some(i => i.state === 'refused' && /changed or was revoked before the order write/i.test(JSON.stringify(i))),
+    `Exact dispatch revocation NotSentError fired after precheck, got journal: ${JSON.stringify(hApproved.journal.recent(5))}`,
+  );
 
   // D) Rejecting callback + liveSignedStrategiesActive + caller-supplied approvedStrategies + unapproved plan/screen MUST NOT fall back to legacy strategies or open an approval/order without valid signed files.
   let legacyStrategyReads = 0;
@@ -791,10 +891,19 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
   assert.equal(hLegacyAttempt.realStore.pending(new Date(usOpenMs)).length, 0, 'No Real approval requested without verified signed files or approved Codex plan');
   assert.equal(standIn.state.requests.filter(r => r.method === 'POST' && r.path === '/trade/v2/orders').length, 0);
 
-  // E) Due signed strategy exit still executes even when liveCodexPlanApproved callback is installed and returns false.
+  // Verify model fence + Claude refusal independently.
+  const snap = buildSnapshot(hApproved.marketStore, { symbol: 'VOD.L', market: 'UK' }, new Date(LONDON_OPEN));
+  assert.equal(isCodeOnlySnapshot(snap), true);
+  await assert.rejects(() => runSessionPlan({ market: 'uk', trigger: 'manual', snapshots: [snap], config: { ...basePlanner, mode: 'providers' } }), /Saxo/i);
+});
+
+test('Spec saxo-live signed exits: due signed maxHoldBars close requests and executes cleanly when liveCodexPlanApproved returns false', async t => {
+  const usOpenMs = Date.parse('2026-12-07T14:45:00.000Z');
+  const usBars = makeBars(usOpenMs, 8, 7);
+  const exitEntry = entryOf('breakout-saxo-exit@1', 'b', { atrPeriod: 3, lookback: 5, trendPeriod: 0, stopAtr: 1, targetAtr: 2, maxHoldBars: 1 });
   const exitFiles = scratch(t);
-  writeRegistry(exitFiles.registry, [legacyEntry]);
-  climb({ ladder: exitFiles.ladder }, [legacyEntry], legacyEntry.strategyId, 'pilot');
+  writeRegistry(exitFiles.registry, [exitEntry]);
+  climb({ ladder: exitFiles.ladder }, [exitEntry], exitEntry.strategyId, 'pilot');
   let exitNowMs = usOpenMs;
   const exitStandIn = createSaxoStandIn({
     accountKey: TEST_ACCOUNT,
@@ -802,7 +911,7 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     accountSubType: 'UKISA',
     currency: 'GBP',
     cashBalance: 1_000,
-    quotes: { 211: { ask: 8, bid: 7.95, lastTraded: 8, delayedByMinutes: 0 } },
+    quotes: { 211: { ask: 8, bid: 7.98, lastTraded: 8, delayedByMinutes: 0 } },
     candles: { 211: { 1440: usBars.daily, 5: usBars.fiveMin } },
     now: () => exitNowMs,
   });
@@ -826,22 +935,31 @@ test('Spec saxo-live VISION rules & buy-source gate: refuses Claude and non-Code
     { symbol: 'AAPL', instrument: 'saxo:211', units: 2, limitRate: 8, stopLossRate: 7, takeProfitRate: 10 },
   );
   assert.ok(openedIntent);
-  hExit.journal.recordAttribution(openedIntent.id, { strategyId: attributedStrategy(legacyEntry) });
+  hExit.journal.recordAttribution(openedIntent.id, { strategyId: attributedStrategy(exitEntry) });
   await hExit.journal.reconcile({
     portfolio: () => hExit.broker.portfolio(),
     lookupOpen: expected => hExit.broker.lookupOpen(expected),
     lookupClose: orderId => hExit.broker.lookupClose(orderId),
     closedPositions: since => hExit.broker.closedPositions(since),
   });
+  assert.equal(exitStandIn.state.positions.length, 1);
+
   exitNowMs = Date.parse('2026-12-08T15:00:00.000Z');
   await hExit.service.tick();
   const exitApprovals = hExit.realStore.pending(new Date(exitNowMs));
-  assert.ok(exitApprovals.some(a => a.kind === 'close' && a.symbol === 'AAPL'), 'Due signed strategy exit runs independently of liveCodexPlanApproved');
+  const closeApproval = exitApprovals.find(a => a.kind === 'close' && a.symbol === 'AAPL');
+  assert.ok(closeApproval, 'Due signed strategy exit requested close approval independently of liveCodexPlanApproved');
 
-  // Verify model fence + Claude refusal independently.
-  const snap = buildSnapshot(hApproved.marketStore, { symbol: 'VOD.L', market: 'UK' }, new Date(LONDON_OPEN));
-  assert.equal(isCodeOnlySnapshot(snap), true);
-  await assert.rejects(() => runSessionPlan({ market: 'uk', trigger: 'manual', snapshots: [snap], config: { ...basePlanner, mode: 'providers' } }), /Saxo/i);
+  const closeToken = hExit.service.getState().real!.approvals.find(a => a.id === closeApproval!.id)?.token;
+  assert.ok(closeToken);
+  const approveClose = hExit.service.decideApproval!(closeApproval!.id, closeToken, true, 'approve-signed-exit');
+  assert.equal(approveClose.ok, true);
+  await hExit.service.tick();
+  await hExit.service.flush();
+  assert.equal(exitStandIn.state.positions.length, 0, 'Approved due signed exit actually closed position on Saxo stand-in');
+  const closeIntent = hExit.journal.recent(10).find(i => i.kind === 'close');
+  assert.ok(closeIntent);
+  assert.equal(hExit.journal.attributionOf(closeIntent!.id)?.exitReason, 'time');
 });
 
 test('Spec saxo-live CLI & recorded fixtures: rejects live start-engine and bare saxo:live, runs --stand-in --once and --fixtures --broker saxo', async t => {
