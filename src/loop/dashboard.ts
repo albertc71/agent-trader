@@ -1,3 +1,5 @@
+import type { SaxoDisclaimerReview } from '../broker/adapters/saxo/disclaimer-review.ts';
+import { saxoDisclaimerPage } from './saxo-disclaimer-view.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
@@ -452,7 +454,7 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
 // Approving a Real buy also needs the request's own single-use token, which only the page that shows
 // the request holds, and an Origin header naming this dashboard: a request with no Origin, which
 // the other writes accept from tools such as curl, is refused for an approval.
-export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment; standIn?: string; broker?: 'etoro' | 'saxo' } = {}) {
+export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment; standIn?: string; broker?: 'etoro' | 'saxo'; saxoDisclaimers?: SaxoDisclaimerReview } = {}) {
   const csrfToken = randomBytes(24).toString('hex');
   const offCode = options.offCode ?? randomBytes(5).toString('hex');
   const digest = (text: string) => createHash('sha256').update(text).digest();
@@ -464,6 +466,7 @@ export function createDashboardServer(controller: DashboardController, options: 
     .replace('Send this real-money order once it passes every check again?', `Send this order to the ${options.standIn} once it passes every check again? No real money moves.`);
   const finalHtml = options.broker === 'saxo'
     ? page.replace('Quoted costs', "Saxo's quoted costs")
+      .replace('<body>', options.saxoDisclaimers ? '<body><p><a href="/disclaimers">Review Saxo disclaimers</a></p>' : '<body>')
     : page.replace('Quoted costs', "eToro's quoted costs");
   const htmlWithToken = finalHtml.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
   let boundPort: number | null = null;
@@ -492,6 +495,16 @@ export function createDashboardServer(controller: DashboardController, options: 
         res.end(htmlWithToken);
         return;
       }
+      if (options.saxoDisclaimers && req.method === 'GET' && url === '/disclaimers') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+          'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${csrfToken}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` });
+        res.end(saxoDisclaimerPage(csrfToken));
+        return;
+      }
+      if (options.saxoDisclaimers && req.method === 'GET' && url === '/api/saxo-disclaimers') {
+        sendJson(res, 200, options.saxoDisclaimers.list());
+        return;
+      }
       if (req.method === 'GET' && url === '/api/state') {
         sendJson(res, 200, controller.getState());
         return;
@@ -502,6 +515,23 @@ export function createDashboardServer(controller: DashboardController, options: 
           sendJson(res, 403, { error: 'Invalid CSRF token or origin' });
           return;
         }
+      }
+      if (options.saxoDisclaimers && req.method === 'POST' && url === '/api/saxo-disclaimers') {
+        if (boundPort === null || req.headers.origin !== `http://127.0.0.1:${boundPort}`) {
+          sendJson(res, 403, { error: 'Review the disclaimer on this dashboard page' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        try {
+          if (body.action === 'accept') await options.saxoDisclaimers.accept(body);
+          else if (body.action === 'dismiss') options.saxoDisclaimers.dismiss(body.id);
+          else { sendJson(res, 400, { error: 'Choose accept or dismiss' }); return; }
+        } catch (error) {
+          sendJson(res, 409, { error: error instanceof Error ? error.message : 'Saxo disclaimer response refused' });
+          return;
+        }
+        sendJson(res, 200, options.saxoDisclaimers.list());
+        return;
       }
       if (req.method === 'POST' && (url === '/api/kill-switch' || url === '/api/flatten')) {
         const body = await readJsonBody(req);

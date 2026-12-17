@@ -9,6 +9,7 @@ import type { IncomingHttpHeaders } from 'node:http';
 import { checkBeforeSend, noteRequestStart, retryAfterMs, systemClock } from '../../budget.ts';
 import type { Clock, RequestStart } from '../../budget.ts';
 import { BrokerStatusError, BrokerUnconfirmedError, NotSentError } from '../../errors.ts';
+import { isDisclaimerResponse, SAXO_DISCLAIMER_PATH } from './disclaimer-review.ts';
 import { buildSaxoUrl, matchRoute } from './routes.ts';
 import type { Method, Query } from './routes.ts';
 import { SAXO_GROUP_LIMIT_PER_MIN, SAXO_ORDER_LIMIT_PER_SEC, SAXO_SERVICE_GROUPS } from './venue.ts';
@@ -223,6 +224,7 @@ export interface SaxoTransportOptions {
   liveOrdersArmed?: boolean;
   // Local stand-in loopback origin (http://127.0.0.1:<port>) for offline testing.
   standInOrigin?: string;
+  operatorDisclaimerResponses?: boolean;
 }
 
 export function createSaxoTransport({
@@ -233,6 +235,7 @@ export function createSaxoTransport({
   environment = 'sim',
   liveOrdersArmed = false,
   standInOrigin,
+  operatorDisclaimerResponses = false,
 }: SaxoTransportOptions = {}): SaxoSend {
   const limiter = createSaxoRateLimiter(clock, SAXO_GROUP_LIMIT_PER_MIN, SAXO_ORDER_LIMIT_PER_SEC);
   const defaultRequester: RequestFn = standInOrigin && standInOrigin.startsWith('http://')
@@ -356,7 +359,10 @@ export function createSaxoTransport({
   }
 
   return async function send({ method, path, query, body, credentials, requestId = randomUUID(), beforeWrite, onDenial }: SaxoSendInput): Promise<unknown> {
-    const match = matchRoute({ method, path, query }, environment);
+    // Only the operator review transport can register legal responses, separate from order writes.
+    const review = operatorDisclaimerResponses && method === 'POST' &&
+      path === SAXO_DISCLAIMER_PATH && query === undefined && isDisclaimerResponse(body);
+    const match = review ? { group: 'dm' as const, orderWrite: false } : matchRoute({ method, path, query }, environment);
     if (!match) throw new NotSentError(`Saxo route not allowed: ${method} ${path}`);
     if (match.orderWrite) {
       if (environment === 'live' && !liveOrdersArmed) throw new NotSentError('Saxo LIVE order writes are not armed');

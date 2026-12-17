@@ -35,7 +35,7 @@ export class ForeignStoreOwnerError extends EnvironmentMismatchError {}
 
 // The engine a store belongs to, including isolated recorded-answer and Saxo runs.
 export type IbkrOwner = 'ibkr-recorded' | 'ibkr-real-recorded';
-export type SaxoOwner = 'saxo-sim' | 'saxo-live' | 'saxo-live-recorded';
+export type SaxoOwner = 'saxo-sim' | 'saxo-sim-recorded' | 'saxo-live' | 'saxo-live-recorded';
 // The venue engines that keep their stores apart from the eToro engines'.
 export type IsolatedOwner = IbkrOwner | SaxoOwner;
 export type StoreOwner = Environment | 'real-recorded' | IsolatedOwner;
@@ -47,6 +47,7 @@ const OWNER_LABELS: Record<string, string> = {
   'ibkr-recorded': 'recorded IBKR',
   'ibkr-real-recorded': 'recorded IBKR Real',
   'saxo-sim': 'Saxo Sim',
+  'saxo-sim-recorded': 'recorded Saxo Sim',
   'saxo-live': 'Saxo Live',
   'saxo-live-recorded': 'recorded Saxo Live',
 };
@@ -95,7 +96,7 @@ function stampStore(path: string, owner: StoreOwner): void {
       const stamped = stampOf(db);
       if (stamped === null) {
         if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
-        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded', 'ibkr-real-recorded', 'saxo-sim', 'saxo-live', 'saxo-live-recorded')))");
+        db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded', 'ibkr-real-recorded', 'saxo-sim', 'saxo-sim-recorded', 'saxo-live', 'saxo-live-recorded')))");
         db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
       } else if (stamped !== owner) {
         throw mismatch(path, stamped, owner);
@@ -128,7 +129,7 @@ export function storeOwner(path: string): string | null {
 export function assertLegacyStore(db: DatabaseSync, path: string): void {
   const owner = stampOf(db);
   if (isIbkrOwner(owner)) throw new ForeignStoreOwnerError(`${path} belongs to a recorded IBKR engine and cannot be opened by this command`);
-  if (owner === 'saxo-sim') throw new ForeignStoreOwnerError(`${path} belongs to a Saxo Sim engine and cannot be opened by this command`);
+  if (owner === 'saxo-sim' || owner === 'saxo-sim-recorded') throw new ForeignStoreOwnerError(`${path} belongs to a Saxo Sim engine and cannot be opened by this command`);
   if (owner === 'saxo-live') throw new ForeignStoreOwnerError(`${path} belongs to a Saxo Live engine and cannot be opened by this command`);
   if (owner === 'saxo-live-recorded') throw new ForeignStoreOwnerError(`${path} belongs to a recorded Saxo Live engine and cannot be opened by this command`);
   if (owner !== null && owner !== 'real' && owner !== 'real-recorded') throw new EnvironmentMismatchError(`${path} has an unreadable store owner`);
@@ -175,7 +176,7 @@ export function claimOpenStore(db: DatabaseSync, path: string, owner: StoreOwner
   if (stamped === owner) return;
   if (stamped !== null) throw mismatch(path, stamped, owner);
   if (tableCount(db) > 0) throw mismatch(path, 'demo', owner);
-  db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded', 'ibkr-real-recorded', 'saxo-sim', 'saxo-live', 'saxo-live-recorded')))");
+  db.exec("CREATE TABLE store_environment (id INTEGER PRIMARY KEY CHECK (id = 1), environment TEXT NOT NULL CHECK (environment IN ('real', 'real-recorded', 'ibkr-recorded', 'ibkr-real-recorded', 'saxo-sim', 'saxo-sim-recorded', 'saxo-live', 'saxo-live-recorded')))");
   db.prepare('INSERT INTO store_environment (id, environment) VALUES (1, ?)').run(owner);
 }
 

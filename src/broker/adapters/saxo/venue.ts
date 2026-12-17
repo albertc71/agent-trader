@@ -7,6 +7,11 @@ export const SAXO = 'saxo';
 export const SAXO_ENVIRONMENTS = ['sim', 'live'] as const;
 export type SaxoEnvironment = typeof SAXO_ENVIRONMENTS[number];
 
+export const SAXO_AUTH_ORIGIN: Readonly<Record<SaxoEnvironment, string>> = Object.freeze({
+  sim: 'https://sim.logonvalidation.net',
+  live: 'https://live.logonvalidation.net',
+});
+
 export const SAXO_ACCOUNT_MODES = ['isa', 'general'] as const;
 export type SaxoAccountMode = typeof SAXO_ACCOUNT_MODES[number];
 

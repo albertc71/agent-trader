@@ -5,8 +5,10 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
-import { app, BrowserWindow, ipcMain, nativeTheme, Notification, session, utilityProcess } from "electron";
+import { app, BrowserWindow, ipcMain, nativeTheme, Notification, session, shell, utilityProcess } from "electron";
 import { createRequests, type EngineProcess } from "./requests.ts";
+import { launchSaxoBrowser, openSaxoAuthorize, saxoHaltMarker, saxoHaltTarget, saxoMode } from "./saxo-requests.ts";
+import type { SaxoCard } from "./saxo-worker.ts";
 import { ibkrHaltMarker, ibkrHaltTarget } from "./ibkr-requests.ts";
 import { ENVIRONMENT_DEFAULTS, parseEnvironment } from "../../src/environment.ts";
 import { inEngineSession, londonDay, notifyRestart, restartNotice, watchdogFiles } from "../../src/watchdog/local.ts";
@@ -32,29 +34,49 @@ const { values } = parseArgs({
     fixtures: { type: "string" },
     "arm-real-orders": { type: "boolean" },
     ibkr: { type: "boolean" },
+    saxo: { type: "boolean" },
+    "saxo-recordings": { type: "string" },
+    "saxo-sim-account": { type: "string" },
+    "saxo-live-account": { type: "string" },
     "ibkr-recordings": { type: "string" },
   },
 });
 const ibkr = values.ibkr === true;
+const saxo = values.saxo === true;
 const hasPath = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 if ((values["ibkr-recordings"] !== undefined && (!ibkr || !hasPath(values["ibkr-recordings"]) || !hasPath(values.data))) ||
     (ibkr && ((values.data !== undefined && !hasPath(values.data)) || values.env !== undefined || values.fixtures !== undefined || values["arm-real-orders"]))) {
   console.error("Start IBKR with --ibkr --ibkr-recordings <folder> --data <scratch folder>, without eToro or Real arming flags.");
   process.exit(1);
 }
-const panelUrl = pathToFileURL(path.join(panelDir, ibkr ? "ibkr.html" : "panel.html")).href;
+const saxoReplay = saxo && values["saxo-recordings"] !== undefined;
+const saxoAccounts = ["saxo-sim-account", "saxo-live-account"] as const;
+if ((!saxo && ["saxo-recordings", ...saxoAccounts].some(name => Object.hasOwn(values, name))) || (saxo && (ibkr ||
+    (saxoReplay && (!hasPath(values["saxo-recordings"]) || !hasPath(values.data) || saxoAccounts.some(name => Object.hasOwn(values, name)))) ||
+    (Object.hasOwn(values, "data") && !hasPath(values.data)) || saxoAccounts.some(name => values[name] !== undefined && !hasPath(values[name])) ||
+    ["env", "fixtures", "risk-config", "planner-config", "llm-config", "schedule-config", "max-order-cents", "ibkr-recordings", "arm-real-orders"]
+      .some(name => Object.hasOwn(values, name))))) {
+  console.error("Start Saxo separately. For replay, use --saxo --saxo-recordings <folder> --data <scratch folder>.");
+  process.exit(1);
+}
+// The desktop replay has no hostname destinations. Resolve no Chromium background probes.
+if (saxoReplay) {
+  app.commandLine.appendSwitch("disable-background-networking");
+  app.commandLine.appendSwitch("no-proxy-server");
+}
+const panelUrl = pathToFileURL(path.join(panelDir, saxo ? "saxo.html" : ibkr ? "ibkr.html" : "panel.html")).href;
 const environment = parseEnvironment(values.env);
 const defaults = ENVIRONMENT_DEFAULTS[environment];
 // The Real and IBKR windows can run beside Demo without sharing its single-instance lock or profile.
 const demoProfile = app.getPath("userData");
-if (ibkr || environment === "real") app.setPath("userData", `${demoProfile}-${ibkr ? "ibkr" : "real"}`);
+if (saxo || ibkr || environment === "real") app.setPath("userData", `${demoProfile}-${saxo ? "saxo" : ibkr ? "ibkr" : "real"}`);
 
 // Run from the repository, dist sits in desktop inside it, and the app reads the repository's config and
 // data as npm start does. Installed, it has no repository: it keeps its own in its user data folder
 // (%APPDATA%\agent-trader), starting from the config files it was built with.
 const home = app.isPackaged ? app.getPath("userData") : path.resolve(import.meta.dirname, "..", "..");
 const CONFIG_FILES = ["risk.json", "risk-real.json", "planner.json", "llm.json", "schedule.json", "schedule-real.json",
-  ...(ibkr ? ["risk-ibkr-real.json"] : [])];
+  ...(ibkr ? ["risk-ibkr-real.json"] : []), ...(saxo ? ["risk-saxo-live.json", "schedule-saxo-live.json"] : [])];
 if (app.isPackaged) {
   fs.mkdirSync(path.join(home, "config"), { recursive: true });
   // A file already there is the person's own, edited by hand or by the Models or Schedule screen, and is kept.
@@ -97,12 +119,12 @@ function canonical(folder: string): string {
     return path.join(canonical(parent), path.basename(folder));
   }
 }
-const ibkrData = given("data", path.join(home, "data-ibkr-desktop-recorded"));
-if (ibkr) {
+const replayData = given("data", saxo ? home : path.join(home, "data-ibkr-desktop-recorded"));
+if (ibkr || saxoReplay) {
   try {
-    const target = canonical(ibkrData);
-    for (const root of new Set([home, from, demoProfile, `${demoProfile}-real`])) {
-      for (const store of ["data", "data-real", "data-ibkr", "data-ibkr-real"]) {
+    const target = canonical(replayData);
+    for (const root of new Set([home, from, demoProfile, `${demoProfile}-real`, `${demoProfile}-saxo`, `${demoProfile}-ibkr`])) {
+      for (const store of ["data", "data-real", "data-ibkr", "data-ibkr-real", "data-saxo-sim", "data-saxo-live"]) {
         const relative = path.relative(canonical(path.join(root, store)), target);
         if (!relative || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))) {
           throw new Error("Choose a scratch folder outside the default engine data folders.");
@@ -110,15 +132,19 @@ if (ibkr) {
       }
     }
   } catch (error) {
-    console.error(`IBKR replay data folder refused: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`Recorded engine data folder refused: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
   }
 }
-const ibkrArgs = ["--data", ibkrData, "--config", path.join(home, "config"),
-  ...(values["ibkr-recordings"] !== undefined ? ["--recordings", given("ibkr-recordings", "")] : [])];
+const recordings = saxo ? 'saxo-recordings' : 'ibkr-recordings';
+const replayArgs = ["--data", replayData, "--config", path.join(home, "config"),
+  ...(values[recordings] !== undefined ? ["--recordings", given(recordings, "")] : []),
+  ...saxoAccounts.flatMap(name => hasPath(values[name]) ? [`--${name}`, values[name]!] : [])];
 let window: BrowserWindow | null = null;
 
-const watchdogStore = watchdogFiles(ibkr ? ibkrData : engineArgs[3]);
+const replayControls = saxo && !saxoReplay ? path.join(replayData, "saxo-desktop-controls") : replayData;
+const watchdogStore = watchdogFiles(saxo || ibkr ? replayControls : engineArgs[3]);
+const dashboardRequests = new Map<number, (url: string) => boolean>();
 const watchdogLog = (line: string) => {
   try {
     watchdogStore.log(line);
@@ -127,12 +153,12 @@ const watchdogLog = (line: string) => {
   }
 };
 const requests = createRequests({
-  fork: (halt, awaitPanel) => utilityProcess.fork(path.join(import.meta.dirname, ibkr ? "ibkr-worker.mjs" : "engine-worker.mjs"),
-    ibkr ? ibkrArgs : [...engineArgs, ...(halt ? ["--halt-on-start"] : []), ...(awaitPanel ? ["--await-panel"] : [])],
-    { serviceName: ibkr ? "agent-trader IBKR engines" : "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
+  fork: (halt, awaitPanel) => utilityProcess.fork(path.join(import.meta.dirname, saxo ? "saxo-worker.mjs" : ibkr ? "ibkr-worker.mjs" : "engine-worker.mjs"),
+    saxo || ibkr ? replayArgs : [...engineArgs, ...(halt ? ["--halt-on-start"] : []), ...(awaitPanel ? ["--await-panel"] : [])],
+    { serviceName: saxo ? "agent-trader Saxo engines" : ibkr ? "agent-trader IBKR engines" : "agent-trader engine", cwd: home, stdio: "inherit" }) as EngineProcess,
   quit: () => app.quit(),
   haltOwedPath: watchdogStore.haltOwedPath,
-  acknowledgeHaltOnReady: !ibkr,
+  acknowledgeHaltOnReady: !ibkr && !saxo,
   watchdog: {
     monotonic: () => performance.now(),
     londonDay,
@@ -183,6 +209,38 @@ function isPanelFile(url: string): boolean {
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
+async function openSaxoDashboard(input: unknown) {
+  if (!saxoMode(input)) return { ok: false, message: "Choose a Saxo dashboard." };
+  const answer = await requests.request("saxo.state", {});
+  if (!answer.ok) return answer;
+  const card = (answer.value as Record<typeof input, SaxoCard>)[input];
+  const address = card.engine?.dashboardUrl;
+  if (!window || !address || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/disclaimers$/.test(address)) {
+    return { ok: false, message: "This Saxo dashboard is not available." };
+  }
+  const parent = window;
+  const origin = new URL(address).origin;
+  const allowedPaths = new Set(["/", "/disclaimers", "/api/saxo-disclaimers", "/api/state", "/api/kill-switch", "/api/flatten", "/api/approvals", "/api/tick"]);
+  const allowed = (url: string) => {
+    try { const target = new URL(url); return target.origin === origin && allowedPaths.has(target.pathname); }
+    catch { return false; }
+  };
+  const dashboard = new BrowserWindow({ parent, title: "Saxo local approval dashboard", width: 860, height: 720, autoHideMenuBar: true,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false } });
+  const contentsId = dashboard.webContents.id;
+  dashboardRequests.set(contentsId, allowed);
+  dashboard.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  dashboard.webContents.on("will-navigate", (event, url) => { if (!allowed(url)) event.preventDefault(); });
+  const close = () => { if (!dashboard.isDestroyed()) dashboard.destroy(); };
+  parent.once("close", close);
+  dashboard.once("closed", () => {
+    dashboardRequests.delete(contentsId);
+    parent.removeListener("close", close);
+  });
+  void dashboard.loadURL(address).catch(close);
+  return { ok: true, value: true };
+}
+
 function createWindow(): void {
   window = new BrowserWindow({
     width: 1180,
@@ -191,7 +249,7 @@ function createWindow(): void {
     minHeight: 560,
     // The panel's own window colour, so the window shows no other colour before the page paints.
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
-    title: ibkr ? "agent-trader · IBKR engines" : environment === "real" ? "agent-trader Real" : "agent-trader",
+    title: saxo ? "agent-trader · Saxo UK engines" : ibkr ? "agent-trader · IBKR engines" : environment === "real" ? "agent-trader Real" : "agent-trader",
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(import.meta.dirname, "preload.cjs"),
@@ -226,16 +284,62 @@ else {
     // The engine can load alongside the window, but trading must wait until the panel can send HALT.
     void requests.request("trader.prewarm", {});
     // The panel needs only its own files; nothing else loads, so the page stays offline.
-    session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
+    session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+      const dashboard = details.webContentsId === undefined ? undefined : dashboardRequests.get(details.webContentsId);
+      callback({ cancel: !(dashboard ? dashboard(details.url) : isPanelFile(details.url)) });
+    });
+    if (saxo) session.defaultSession.protocol.handle("http", async request => {
+      // Chromium probes IPv6 reachability even for a numeric loopback URL. Relay only our
+      // in-process dashboards via Node, with no redirects or name resolution.
+      if (![...dashboardRequests.values()].some(allow => allow(request.url)) || !["GET", "POST"].includes(request.method)) {
+        return new Response(null, { status: 403 });
+      }
+      const headers = new Headers();
+      for (const name of ["content-type", "x-csrf-token", "origin"]) {
+        const value = request.headers.get(name);
+        if (value !== null) headers.set(name, value);
+      }
+      if (request.method === "POST" && !headers.has("origin")) {
+        // Electron's protocol bridge may strip Origin; a same-origin referrer proves the same
+        // boundary. The dashboard still requires its independent CSRF token.
+        const referrer = request.headers.get("referer") ?? request.referrer;
+        const origin = new URL(request.url).origin;
+        if (typeof referrer === "string" && referrer.startsWith(`${origin}/`)) headers.set("origin", origin);
+      }
+      try {
+        return await fetch(request.url, { method: request.method, headers, redirect: "error",
+          body: request.method === "POST" ? await request.text() : undefined });
+      } catch { return new Response(null, { status: 502 }); }
+    });
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     ipcMain.handle("trader:request", (event, name: unknown, input: unknown) => {
       if (!isFromPanel(event)) return { ok: false, message: "Unknown sender" };
       if (ibkr && name !== "ibkr.state" && name !== "ibkr.action") return { ok: false, message: "Unknown IBKR request" };
-      const target = ibkr && name === "ibkr.action" ? ibkrHaltTarget(input) : null;
-      if (target) {
-        const marker = path.join(ibkrData, ibkrHaltMarker(target));
+      if (saxo && name === "saxo.sign-in") {
         try {
-          fs.mkdirSync(ibkrData, { recursive: true });
+          return openSaxoAuthorize(input, async (mode, endpoint) => {
+            if (saxoReplay) return requests.request("saxo.recorded-sign-in", { mode, endpoint });
+            const prepared = await requests.request("saxo.prepare-sign-in", { mode, endpoint });
+            if (!prepared.ok) return prepared;
+            try { await launchSaxoBrowser(mode, prepared.value, url => shell.openExternal(url)); }
+            catch (error) {
+              await requests.request("saxo.cancel-sign-in", { mode });
+              return { ok: false, message: error instanceof Error ? error.message : "Saxo browser sign-in refused." };
+            }
+            return requests.request("saxo.state", {});
+          });
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : "Saxo sign-in refused." };
+        }
+      }
+      if (saxo && name === "saxo.dashboard") return openSaxoDashboard(input);
+      if (saxo && name !== "saxo.state" && name !== "saxo.action") return { ok: false, message: "Unknown Saxo request" };
+      const ibkrTarget = ibkr && name === "ibkr.action" ? ibkrHaltTarget(input) : null;
+      const saxoTarget = saxo && name === "saxo.action" ? saxoHaltTarget(input) : null;
+      if (ibkrTarget || saxoTarget) {
+        const marker = path.join(replayControls, saxoTarget ? saxoHaltMarker(saxoTarget) : ibkrHaltMarker(ibkrTarget!));
+        try {
+          fs.mkdirSync(replayControls, { recursive: true });
           try { fs.writeFileSync(marker, "HALT is owed until this engine keeps it.\n", { flag: "wx" }); }
           catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;

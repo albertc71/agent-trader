@@ -1,3 +1,4 @@
+import type { SaxoDisclaimerReview } from './disclaimer-review.ts';
 // Saxo UK OpenAPI BrokerAdapter<number>: translates Saxo OpenAPI responses into adapter.ts
 // shapes, enforces ManualOrder: false, single 3-order IOC brackets, tick rounding,
 // PreTradeDisclaimers blocking (no auto-accept), DelayedByMinutes live buy rejection,
@@ -61,6 +62,7 @@ export interface SaxoBrokerOptions {
   clientKey?: string;
   now?: () => number;
   // Called when LIVE returns a delayed quote, which the session treats as a lost market-data entitlement.
+  observeDisclaimers?: SaxoDisclaimerReview['receive'];
   onDelayedQuote?: (uic: number, delayedByMinutes: number | null) => void;
 }
 
@@ -297,6 +299,7 @@ export function createSaxoBroker({
   clientKey: initialClientKey,
   now = Date.now,
   onDelayedQuote,
+  observeDisclaimers,
 }: SaxoBrokerOptions) {
   let cachedAccountKey: string | null = initialAccountKey ?? null;
   let cachedClientKey: string | null = initialClientKey ?? null;
@@ -469,7 +472,7 @@ export function createSaxoBroker({
       ? disc.tokens.join(', ')
       : disc.context ?? 'unspecified';
     try {
-      await send({
+      const answer = await send({
         ...saxoRoutes.disclaimers({
           ...(disc.tokens.length > 0 ? { disclaimerTokens: disc.tokens } : {}),
           ...(disc.context ? { context: disc.context } : {}),
@@ -478,6 +481,7 @@ export function createSaxoBroker({
         }),
         credentials: creds,
       });
+      observeDisclaimers?.(answer, disc.context, disc.tokens, creds);
     } catch (fetchError) {
       const why = fetchError instanceof Error ? fetchError.message : 'lookup failed';
       throw new NotSentError(`Blocked by Saxo PreTradeDisclaimers (${label}); disclaimer fetch failed: ${why}`);

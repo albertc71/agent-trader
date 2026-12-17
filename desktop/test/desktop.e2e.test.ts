@@ -30,6 +30,8 @@ import { privateDisplay } from "./private-display.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
 import { desktop, freePort, recordedPlanReview, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
 import { recordedIbkr, recordedIbkrPlan } from "./recorded-ibkr.ts";
+import { recordedSaxo } from "./recorded-saxo.ts";
+import type { SaxoCard } from "../src/saxo-worker.ts";
 import type { IbkrCard } from "../src/ibkr-worker.ts";
 
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
@@ -123,7 +125,7 @@ async function launch(t: import("node:test").TestContext, root: string, args: st
   if (diagnostic) child.stderr!.off("data", diagnostic.observe).resume();
   // The debugger can answer before the window has created or loaded its page.
   page = context.pages()[0] ?? (await context.waitForEvent("page"));
-  await page.waitForURL(args.includes("--ibkr") ? /ibkr\.html$/ : /panel\.html$/);
+  await page.waitForURL(args.includes("--saxo") ? /saxo\.html$/ : args.includes("--ibkr") ? /ibkr\.html$/ : /panel\.html$/);
   if (shotScale > 0) {
     // Width and height 0 keep the window's own size, so the narrow-window step still narrows the layout.
     const cdp = await page.context().newCDPSession(page);
@@ -1482,6 +1484,155 @@ test("the IBKR window keeps recorded engines, journals, controls and first-ten a
   const answers = approvals.getByRole("list", { name: "Recent approval answers" });
   await answers.getByText(/^T · close · (approved|used)$/).waitFor();
   await armed.quit();
+});
+
+// The Saxo desktop approval plan calls for a full offline trip through engine cards, journals,
+// simulated OAuth, both disclaimer surfaces and explicit first-ten order decisions.
+test("the Saxo window keeps recorded engines, warnings and operator decisions separate", { timeout: 240_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-desktop-saxo-"));
+  const replay = await recordedSaxo(root).catch(async error => { await fs.promises.rm(root, { recursive: true, force: true }); throw error; });
+  const held = await launch(t, root, replay.args);
+  const { page } = held;
+  const card = (label: string) => page.getByRole("region", { name: label, exact: true });
+  const sim = card("Saxo Sim"), live = card("Saxo Live");
+  await sim.getByText("Stopped", { exact: true }).waitFor();
+  await live.getByText("ISA · Cash only", { exact: true }).waitFor();
+  await shot(page, "saxo-engines");
+  await sim.getByRole("button", { name: "Start Sim" }).click();
+  await live.getByRole("button", { name: "Start held" }).click();
+  await sim.getByText("Sign in to Saxo UK", { exact: true }).waitFor();
+  await live.getByText("Sign in to Saxo UK", { exact: true }).waitFor();
+  await shot(page, "saxo-sign-in");
+  const requestError = (name: string, input: Record<string, unknown>) => page.evaluate(async ({ name, input }) => {
+    try { await window.traderRequest(name, input); return "accepted"; }
+    catch (error) { return (error as Error).message; }
+  }, { name, input });
+  assert.match(await requestError("saxo.sign-in", { mode: "sim", endpoint: "https://live.logonvalidation.net/authorize" }), /endpoint refused/);
+  const signIn = (surface: typeof sim) => surface.getByRole("button", { name: "Replay browser sign-in" }).click();
+  await signIn(sim);
+  await sim.getByText("Recorded session confirmed", { exact: true }).waitFor();
+  await signIn(live);
+  await live.getByText("Recorded session confirmed", { exact: true }).waitFor();
+  await live.getByText("Orders held", { exact: true }).waitFor();
+  await live.getByText(/^Scheduled /).waitFor();
+  await sim.getByText(/^Weekly reminder:/).waitFor();
+
+  for (const [surface, mode, symbol] of [[sim, "Saxo Sim", "AAPL"], [live, "Saxo Live", "VOD.L"]] as const) {
+    for (const tab of ["Orders", "Fills", "Not settled"] as const) {
+      await surface.getByRole("button", { name: tab, exact: true }).click();
+      const history = card(`${mode} · ${tab}`);
+      if (tab === "Not settled" && mode === "Saxo Sim") await history.getByText("No unsettled orders.").waitFor();
+      else await history.getByRole("cell", { name: tab === "Not settled" ? "KO" : symbol, exact: true }).waitFor();
+      assert.equal(await history.getByRole("cell", { name: mode === "Saxo Sim" ? "VOD.L" : "AAPL", exact: true }).count(), 0);
+      if (mode === "Saxo Live") await shot(page, `saxo-${tab.toLowerCase().replace(" ", "-")}`);
+    }
+  }
+  await sim.getByRole("button", { name: "HALT", exact: true }).click();
+  await sim.getByText("HALT on", { exact: true }).waitFor();
+  assert.equal(await sim.getByRole("button", { name: "Flatten" }).isDisabled(), true);
+  assert.equal(await live.getByText("HALT on", { exact: true }).count(), 0);
+  assert.match(await requestError("saxo.action", { mode: "sim", command: "flatten" }), /HALT/);
+  const watchdog = path.join(replay.data, "HALT");
+  fs.writeFileSync(watchdog, "Watchdog HALT\n");
+  await live.getByText("HALT on", { exact: true }).waitFor();
+  assert.match(await requestError("saxo.action", { mode: "sim", command: "resume", confirm: "RESUME" }), /HALT file/);
+  fs.rmSync(watchdog);
+  await sim.getByRole("button", { name: "Resume" }).click();
+  await page.getByRole("dialog").getByRole("textbox").fill("RESUME");
+  await page.getByRole("dialog").getByRole("button", { name: "Resume" }).click();
+  await sim.getByText("HALT on", { exact: true }).waitFor({ state: "hidden" });
+
+  async function completeReview(view: Page, title: string, evidence: string) {
+    await view.getByRole("button", { name: `Review ${title}`, exact: true }).click();
+    const dialog = view.getByRole("dialog");
+    const legal = dialog.getByRole("region", { name: "Saxo disclaimer text" });
+    await legal.getByText("End of disclaimer.", { exact: true }).waitFor();
+    const accept = dialog.getByRole("button", { name: "I Accept", exact: true });
+    assert.equal(await accept.isDisabled(), true);
+    await shot(view, evidence);
+    await legal.press("End");
+    await dialog.getByText(/Complete the required conditions/).waitFor();
+    assert.equal(await accept.isDisabled(), true);
+    await dialog.getByRole("checkbox").check();
+    await dialog.getByRole("textbox").fill("User disclaimer declined");
+    assert.equal(await accept.isDisabled(), true);
+    await dialog.getByRole("textbox").fill("User disclaimer accepted");
+    await accept.click();
+    await view.getByText("Saxo recorded your response. No order was sent again.").waitFor({ timeout: 5_000 }).catch(async error => {
+      const messages = await dialog.getByRole("alert").allTextContents();
+      throw new Error(`Saxo disclaimer acceptance did not complete: ${messages.join("; ")}`, { cause: error });
+    });
+  }
+  await completeReview(page, "Malaysian Ringgit declaration", "saxo-desktop-disclaimer");
+  const nextWindow = page.context().waitForEvent("page");
+  await sim.getByRole("button", { name: "Local approval dashboard" }).click();
+  const dashboard = await nextWindow;
+  await dashboard.getByRole("heading", { name: "Review Saxo disclaimers" }).waitFor();
+  await completeReview(dashboard, "Settlement notice", "saxo-dashboard-disclaimer");
+  await dashboard.getByRole("button", { name: "Review Trading restriction" }).click();
+  const blocked = dashboard.getByRole("dialog");
+  await blocked.getByText("The account is not eligible to trade this instrument.").waitFor();
+  assert.equal(await blocked.getByRole("button", { name: "I Accept" }).count(), 0);
+  await shot(dashboard, "saxo-disclaimer-blocking");
+  await blocked.getByRole("button", { name: "Dismiss" }).click();
+  await dashboard.getByText("Review dismissed. No response was sent to Saxo.").waitFor();
+  await dashboard.close();
+  await held.quit();
+
+  const armed = await launch(t, root, replay.args);
+  const armedCard = armed.page.getByRole("region", { name: "Saxo Live", exact: true });
+  await armedCard.getByRole("button", { name: "Arm recorded Live" }).click();
+  const arming = armed.page.getByRole("dialog");
+  await arming.getByRole("textbox").fill("ARM RECORDED LIVE");
+  await arming.getByRole("button", { name: "Arm and start" }).click();
+  await signIn(armedCard);
+  await armedCard.getByText("Recorded session confirmed", { exact: true }).waitFor();
+  await armedCard.getByRole("button", { name: "Flatten" }).click();
+  await armed.page.getByRole("dialog").getByRole("button", { name: "Flatten" }).click();
+  await armedCard.getByText("Flatten on", { exact: true }).waitFor();
+  const approvals = armed.page.getByRole("region", { name: "Saxo Live · First-ten approvals" });
+  const vod = approvals.getByRole("row").filter({ has: armed.page.getByRole("cell", { name: "VOD.L", exact: true }) });
+  const barc = approvals.getByRole("row").filter({ has: armed.page.getByRole("cell", { name: "BARC.L", exact: true }) });
+  await vod.getByRole("button", { name: "Decline" }).waitFor();
+  await barc.getByRole("button", { name: "Approve" }).waitFor();
+  await shot(armed.page, "saxo-approvals");
+  const pending = await armed.page.evaluate(async () => {
+    const state = await window.traderRequest("saxo.state") as { live: SaxoCard };
+    return state.live.engine!.real!.approvals.map(({ id, token }) => ({ id, token }));
+  });
+  assert.equal(pending.length, 2);
+  const refusedAnswer = (mode: string, id: number, token: string | null) => armed.page.evaluate(async input => {
+    try { await window.traderRequest("saxo.action", input); return false; } catch { return true; }
+  }, { mode, id, token, command: "approval", approve: true });
+  assert.equal(await refusedAnswer("sim", pending[0].id, pending[0].token), true);
+  assert.equal(await refusedAnswer("live", pending[1].id, pending[0].token), true);
+  await vod.getByRole("button", { name: "Decline" }).click();
+  await approvals.getByText("VOD.L · close · declined").waitFor();
+  await barc.getByRole("button", { name: "Approve" }).click();
+  await approvals.getByText(/^BARC\.L · close · (approved|used)$/).waitFor();
+  await armed.quit();
+
+  replay.warningReplay();
+  const warnings = await launch(t, root, replay.args);
+  const simWarn = warnings.page.getByRole("region", { name: "Saxo Sim", exact: true });
+  const liveWarn = warnings.page.getByRole("region", { name: "Saxo Live", exact: true });
+  await simWarn.getByRole("button", { name: "Start Sim" }).click();
+  await liveWarn.getByRole("button", { name: "Start held" }).click();
+  await signIn(simWarn);
+  await signIn(liveWarn);
+  await simWarn.getByText(/Session expired/).waitFor();
+  await liveWarn.getByText("Saxo app is read only (403)", { exact: true }).waitFor();
+  await shot(warnings.page, "saxo-expiry-and-read-only");
+  await warnings.quit();
+
+  replay.delayedReplay();
+  const delayed = await launch(t, root, replay.args);
+  const liveDelayed = delayed.page.getByRole("region", { name: "Saxo Live", exact: true });
+  await liveDelayed.getByRole("button", { name: "Start held" }).click();
+  await signIn(liveDelayed);
+  await liveDelayed.getByText("Delayed Saxo quotes", { exact: true }).waitFor();
+  await shot(delayed.page, "saxo-delayed-quotes");
+  await delayed.quit();
 });
 
 // Intent: the approved plan's installer packs the app with Packdeck's fuses, which docs/operator-reference.md describes:

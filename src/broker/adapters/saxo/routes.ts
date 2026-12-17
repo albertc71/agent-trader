@@ -1,3 +1,4 @@
+import { SAXO_DISCLAIMER_TOKEN } from './disclaimer-review.ts';
 // Saxo OpenAPI route allowlist. SIM is pinned to gateway.saxobank.com/sim/openapi/ and LIVE
 // to gateway.saxobank.com/openapi/; any request outside these rules is refused before the network.
 import { CANDLE_INTERVALS } from '../../adapter.ts';
@@ -54,7 +55,7 @@ const EXT_REF = /^[A-Za-z0-9:._-]{1,50}$/;
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 const MODE = /^(?:UpTo|From)$/;
 const TOKEN = /^[A-Za-z0-9._=-]{1,128}$/;
-const TOKEN_LIST = /^[A-Za-z0-9._=-]{1,128}(?:,[A-Za-z0-9._=-]{1,128}){0,49}$/;
+const TOKEN_LIST = /^[A-Za-z0-9_.+\/=-]{1,512}(?:,[A-Za-z0-9_.+\/=-]{1,512}){0,49}$/;
 const BOOL_STR = /^(?:true|false)$/;
 const STATUS_LIST = /^[A-Za-z0-9,]{1,64}$/;
 
@@ -173,14 +174,14 @@ const RULES: readonly Rule[] = Object.freeze<Rule[]>([
     },
   },
 
-  // dm group (disclaimers: GET only; POST /dm/v2/disclaimers is intentionally absent so unattended code never auto-accepts)
+  // The unattended route table cannot submit disclaimer responses.
   {
     method: 'GET',
     path: /^\/dm\/v2\/disclaimers$/,
     group: 'dm',
     query: {
       required: {},
-      optional: { DisclaimerTokens: TOKEN_LIST, Context: /^[A-Za-z0-9_.-]{1,64}$/, AssetType: ASSET_TYPE_STOCK, Uic: new RegExp(`^${ID}$`), AccountKey: SAFE_KEY, LanguageCode: /^[a-z]{2}(?:-[A-Z]{2})?$/ },
+      optional: { DisclaimerTokens: TOKEN_LIST, Context: SAXO_DISCLAIMER_TOKEN, AssetType: ASSET_TYPE_STOCK, Uic: new RegExp(`^${ID}$`), AccountKey: SAFE_KEY, LanguageCode: /^[a-z]{2}(?:-[A-Z]{2})?$/ },
     },
   },
 
@@ -319,7 +320,7 @@ export const saxoRoutes = Object.freeze({
   disclaimers: (opts: { disclaimerTokens?: readonly string[]; context?: string; uic?: number; accountKey?: string } = {}): SaxoRequest => {
     const query: Query = {};
     if (opts.disclaimerTokens && opts.disclaimerTokens.length > 0) {
-      if (opts.disclaimerTokens.length > 50 || opts.disclaimerTokens.some(t => typeof t !== 'string' || !TOKEN.test(t))) {
+      if (opts.disclaimerTokens.length > 50 || opts.disclaimerTokens.some(t => typeof t !== 'string' || !SAXO_DISCLAIMER_TOKEN.test(t))) {
         throw new TypeError('Invalid Saxo DisclaimerTokens');
       }
       query.DisclaimerTokens = opts.disclaimerTokens.join(',');
