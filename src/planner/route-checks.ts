@@ -1,7 +1,5 @@
 import type { LlmConfig, Route } from '../llm/config.ts';
-import type { PlannerConfig } from './config.ts';
-
-const PLANNER_ROLES = ['analyst', 'researcher', 'manager'] as const;
+import { PLANNER_ROLES, type PlannerConfig } from './config.ts';
 
 export function isClaudeRoute(route: Route | undefined): boolean {
   return !!route && (route.provider === 'claude-cli' || route.provider === 'anthropic-api' || route.family === 'anthropic');

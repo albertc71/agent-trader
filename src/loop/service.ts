@@ -860,6 +860,17 @@ export function createTradingService(options: TradingServiceOptions) {
 
   async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: EntryOf) {
     const now = nowDate();
+    if (isSaxoLive) {
+      const claudeRefusal = hasClaudePlannerRoute(plannerConfig, llmConfig);
+      if (claudeRefusal) {
+        loopStore.logEvent(now.toISOString(), 'planner', null, `Saxo Live refused planning: ${claudeRefusal}`);
+        return null;
+      }
+      if (planOnly && !isCodexPlanner(plannerConfig, llmConfig)) {
+        loopStore.logEvent(now.toISOString(), 'planner', null, 'Saxo Live refused planning: session plans require Codex CLI/OpenAI routes');
+        return null;
+      }
+    }
     if (planOnly) {
       const clock = plannerClock(market, stillDue);
       if (!clock || !livePlans || !runLivePlanner) return null;
@@ -1363,15 +1374,6 @@ export function createTradingService(options: TradingServiceOptions) {
     const generation = options.feedPolicy?.generation;
     const planId = plan.marketProvenance?.planId;
     if (!context || !screens || !generation || !planId || !(isFeedPlan(plan) || isRestoredFeedPlan(plan)) || !isLicensedJevScreener(jevScreener)) return;
-    if (isSaxoLive) {
-      const codexApproved = isCodexPlanner(plannerConfig, llmConfig) &&
-        plan.marketProvenance?.source === 'tiingo' &&
-        real!.liveCodexPlanApproved?.(plan) === true;
-      if (!codexApproved) {
-        loopStore.logEvent(now.toISOString(), 'blocked', null, 'Saxo Live refused buy: operator-approved Codex plan from a non-Saxo feed is not active');
-        return;
-      }
-    }
     const openExposure = new Set(journal.openExposure().map(item => intentInstrument(item.payload)).filter((key): key is InstrumentKey => key !== null));
     for (const stock of stocks.filter(item => item.market === 'US')) {
       if (feedActivePlan !== plan) return;
@@ -1898,26 +1900,6 @@ export function createTradingService(options: TradingServiceOptions) {
 
             if (!decision?.propose) continue;
 
-            if (isSaxoLive) {
-              const signedActive = decision.strategyId !== null && approved.problem === null &&
-                (signedOnly ? real!.liveSignedStrategiesActive !== false : real!.liveSignedStrategiesActive === true);
-              const codexActive = decision.strategyId === null && plan !== null &&
-                plan.marketProvenance?.source === 'tiingo' &&
-                isCodexPlanner(plannerConfig, llmConfig) &&
-                real!.liveCodexPlanApproved?.(plan) === true;
-              if (!signedActive && !codexActive) {
-                loopStore.logEvent(
-                  at,
-                  'blocked',
-                  stock.symbol,
-                  decision.strategyId !== null
-                    ? 'Saxo Live refused buy: operator-signed strategy live execution is not active'
-                    : 'Saxo Live refused buy: unreviewed AI plans cannot buy live without an operator-approved Codex plan',
-                );
-                continue;
-              }
-            }
-
             loopStore.logEvent(
               at,
               'proposal',
@@ -1980,7 +1962,7 @@ export function createTradingService(options: TradingServiceOptions) {
                   refusal: 'The approved strategy, its ladder stage or its cooldown changed before the order write',
                   attribution: {
                     strategyId: decision.strategyId ?? (plan ? `plan:${plan.mode}` : null),
-                    planSeq: reviewed?.planSeq ?? planSeq,
+                    planSeq: reviewed?.planSeq ?? (signedOnly ? null : planSeq),
                     ...(reviewed ? { planId: reviewed.source.planId } : {}),
                     // A signed buy's chart rule is the strategy's; the plan's condition played no part.
                     entryCondition: decision.strategyId === null ? decision.entryCondition : null,
@@ -2089,6 +2071,7 @@ export function createTradingService(options: TradingServiceOptions) {
     if (isSaxoLive) {
       const claudeRefusal = hasClaudePlannerRoute(plannerConfig, llmConfig);
       if (claudeRefusal) return claudeRefusal;
+      if (planOnly && !isCodexPlanner(plannerConfig, llmConfig)) return 'Saxo Live session plans require Codex CLI/OpenAI routes';
     }
     if (real && !real.ordersArmed) return 'Real order writes are not armed';
     const switchState = state?.killSwitch ?? riskEngine.killSwitch();

@@ -91,14 +91,12 @@ export interface RuntimeOptions {
     accountMode?: SaxoAccountMode;
     accountKey?: string;
     clientKey?: string;
-    entry?: typeof Entry;
+    entry?: EntryConstructor;
     standInOrigin?: string;
     oauthOrigin?: string;
     sessionGuard?: SaxoSessionGuard;
     sessionNotifier?: SaxoSessionNotifier;
     present?: (url: string) => void;
-    liveSignedStrategiesActive?: boolean;
-    liveCodexPlanApproved?: (plan: SessionPlan) => boolean;
   };
 }
 

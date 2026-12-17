@@ -78,12 +78,9 @@ export function evaluateBuyCandidate(params: {
   // screen of that rule; the plan must still rate the stock a buy, and the Jev screen, the news block
   // and every risk gate still apply.
   registryStrategyId?: string | null;
-  // Practice buys require a fresh Jev screen and news check; code-driven approved Codex plan buys omit Jev.
-  requireJevScreen?: boolean;
 }): BuyCandidateDecision {
   const { stock, plan, snapshot, chartScreen, news, account, stockInputs, riskConfig, now, maxOrderCents } = params;
   const registryStrategyId = params.registryStrategyId ?? null;
-  const requireJevScreen = params.requireJevScreen !== false;
   const today = londonDate(now);
 
   if (!plan || plan.date !== today || plan.market !== (stock.market === 'UK' ? 'uk' : 'us')) {
@@ -108,26 +105,24 @@ export function evaluateBuyCandidate(params: {
     return { propose: false, reason: `Chart condition ${planned.entryCondition} is not met` };
   }
 
-  if (requireJevScreen) {
-    if (!chartScreen) {
-      return { propose: false, reason: 'No fresh Jev chart screen' };
-    }
-    if (chartScreen.entryMatch < riskConfig.entryMatchMin) {
-      return { propose: false, reason: `Jev entry_match ${chartScreen.entryMatch.toFixed(2)} < ${riskConfig.entryMatchMin}` };
-    }
-    if (chartScreen.invalidated > riskConfig.invalidatedMax) {
-      return { propose: false, reason: `Jev invalidated ${chartScreen.invalidated.toFixed(2)} > ${riskConfig.invalidatedMax}` };
-    }
+  if (!chartScreen) {
+    return { propose: false, reason: 'No fresh Jev chart screen' };
+  }
+  if (chartScreen.entryMatch < riskConfig.entryMatchMin) {
+    return { propose: false, reason: `Jev entry_match ${chartScreen.entryMatch.toFixed(2)} < ${riskConfig.entryMatchMin}` };
+  }
+  if (chartScreen.invalidated > riskConfig.invalidatedMax) {
+    return { propose: false, reason: `Jev invalidated ${chartScreen.invalidated.toFixed(2)} > ${riskConfig.invalidatedMax}` };
+  }
 
-    const cutoffMs = now.getTime() - riskConfig.newsBlockMinutes * 60_000;
-    const blockedNews = news.some(item => {
-      const atMs = Date.parse(item.at);
-      return Number.isFinite(atMs) && atMs >= cutoffMs &&
-        (item.contradicts >= riskConfig.newsBlockScore || item.promotional >= riskConfig.newsBlockScore);
-    });
-    if (blockedNews) {
-      return { propose: false, reason: 'Blocked by recent contradicting or promotional news' };
-    }
+  const cutoffMs = now.getTime() - riskConfig.newsBlockMinutes * 60_000;
+  const blockedNews = news.some(item => {
+    const atMs = Date.parse(item.at);
+    return Number.isFinite(atMs) && atMs >= cutoffMs &&
+      (item.contradicts >= riskConfig.newsBlockScore || item.promotional >= riskConfig.newsBlockScore);
+  });
+  if (blockedNews) {
+    return { propose: false, reason: 'Blocked by recent contradicting or promotional news' };
   }
 
   if (!stockInputs.quote || !(stockInputs.quote.ask > 0)) {
