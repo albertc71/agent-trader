@@ -23,7 +23,7 @@ import { manualClock, scriptedRequest } from '../../test-request.ts';
 import { openJournal } from '../../../orders/journal.ts';
 import { ORDER_GAP_MS } from '../../../risk/brakes.ts';
 import { openMarketStore } from '../../../market/store.ts';
-import { buildSnapshot } from '../../../market/snapshot.ts';
+import { buildSnapshot, type Snapshot } from '../../../market/snapshot.ts';
 import { buildAnalystContext, runSessionPlan } from '../../../planner/agents.ts';
 import { loadPlannerConfig } from '../../../planner/config.ts';
 import { createJevScreener } from '../../../jev/client.ts';
@@ -281,9 +281,12 @@ test('Formal verification (bounded, 24 model route x Saxo data combinations): ze
   const dir = mkdtempSync(join(tmpdir(), 'saxo-model-fence-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = openMarketStore(join(dir, 'market.sqlite'), 'saxo-sim');
-  t.after(() => store.close());
-  store.putInstrument('AAPL', 211, 'Apple', '2026-12-15T14:00:00.000Z');
-  const saxoSnap = buildSnapshot(store, { symbol: 'AAPL', market: 'US', cik: 320193 }, new Date('2026-12-15T14:35:00.000Z'));
+  // node:test runs after hooks in registration order, and Windows cannot remove an open database.
+  let saxoSnap: Snapshot;
+  try {
+    store.putInstrument('AAPL', 211, 'Apple', '2026-12-15T14:00:00.000Z');
+    saxoSnap = buildSnapshot(store, { symbol: 'AAPL', market: 'US', cik: 320193 }, new Date('2026-12-15T14:35:00.000Z'));
+  } finally { store.close(); }
 
   let modelSends = 0;
   const routes = ['claude-api', 'claude-cli', 'providers', 'jev-news', 'jev-chart', 'llm-caller'] as const;
