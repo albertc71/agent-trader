@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { createRuntime } from "../../src/loop/runtime.ts";
-import { openLoopStore } from "../../src/loop/store.ts";
+import { openLoopStore, type LoopStore } from "../../src/loop/store.ts";
 import { nameOrders } from "../../src/loop/order-symbols.ts";
-import { openJournal } from "../../src/orders/journal.ts";
+import { openJournal, type Journal } from "../../src/orders/journal.ts";
 import { displayStatus, planTime } from "../src/panel/model.ts";
 import { activitySummary } from "../src/panel/words.ts";
 import { recordedRun } from "./recorded-run.ts";
@@ -19,13 +19,20 @@ async function recordedRuntime(t: TestContext) {
     plannerConfigPath: path.join(run.config, "planner.json"), riskConfigPath: path.join(run.config, "risk.json"),
     scheduleConfigPath: path.join(run.config, "schedule.json"), llmConfigPath: path.join(run.config, "llm.json"),
   });
+  // node:test runs after hooks in the order they were added, so a store a test opens in this folder is closed
+  // through closeBeforeRemoval rather than its own later hook: Windows refuses to delete a file still open.
+  const closers: (() => unknown)[] = [];
   t.after(async () => {
-    await runtime.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    // Newest first, and every step runs even when one before it throws, so one failed close does not stop the others.
+    const failures: unknown[] = [];
+    for (const close of [...closers.reverse(), () => runtime.close(), () => fs.rmSync(root, { recursive: true, force: true })]) {
+      try { await close(); } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw failures.length === 1 ? failures[0] : new AggregateError(failures, "Cleanup failed");
   });
   await runtime.service.tick();
   await runtime.service.flush();
-  return { ...runtime, data: run.data };
+  return { ...runtime, data: run.data, closeBeforeRemoval: (close: () => unknown) => { closers.push(close); } };
 }
 
 test("Activity rewords the recorded engine's messages and leaves other text alone", async (t) => {
@@ -95,15 +102,15 @@ test("the recorded account names orders and fills, including a close without an 
 });
 
 test("orders keep their symbols after restart beyond the last 40 orders and fills", async (t) => {
-  const { service, broker, data, close } = await recordedRuntime(t);
+  const { service, broker, data, close, closeBeforeRemoval } = await recordedRuntime(t);
   await service.reconcile();
   const buy = service.getState().orders.fills.find(fill => fill.kind === "open")!;
   assert.equal(buy.symbol, "AAPL");
   await close();
   const file = path.join(data, "orders.sqlite");
   let now = Math.max(Date.now(), Date.parse(buy.executedAt));
-  let journal = openJournal(file, () => new Date(now));
-  t.after(() => journal.close());
+  let journal: Journal | null = openJournal(file, () => new Date(now));
+  closeBeforeRemoval(() => journal?.close());
   const sale = await broker.lookupClose(13904638);
   assert.ok(sale.state === "filled" && sale.fill);
   const fill = sale.fill;
@@ -121,6 +128,8 @@ test("orders keep their symbols after restart beyond the last 40 orders and fill
   await journal.submitClose(broker, 87, broker.key(8001), "OUTSIDE");
   await journal.submitEdit(broker, 88, { stopLossRate: 390 }, "OTHER");
   journal.close();
+  // Cleared first, so a reopen that throws leaves cleanup no closed journal to close again.
+  journal = null;
   journal = openJournal(file);
   const recent = journal.recent(40);
   const fills = journal.fills(40);
@@ -137,10 +146,10 @@ test("orders keep their symbols after restart beyond the last 40 orders and fill
 });
 
 test("the Orders screen skips placeholder symbols in older fills and orders after restart", async (t) => {
-  const { broker, data } = await recordedRuntime(t);
+  const { broker, data, closeBeforeRemoval } = await recordedRuntime(t);
   const file = path.join(data, "mixed-symbols.sqlite");
-  let journal = openJournal(file);
-  t.after(() => journal.close());
+  let journal: Journal | null = openJournal(file);
+  closeBeforeRemoval(() => journal?.close());
   const instrument = broker.key(1002);
   const positionId = 3384520392;
   const order = await journal.submitOpen(broker, {
@@ -154,6 +163,7 @@ test("the Orders screen skips placeholder symbols in older fills and orders afte
   await journal.submitClose(broker, positionId, instrument, "UNKNOWN");
   await journal.submitEdit(broker, positionId, { stopLossRate: 390 }, "MSFT");
   journal.close();
+  journal = null;
   journal = openJournal(file);
   assert.equal(journal.savedSymbol(positionId, null), "MSFT");
 });
@@ -174,9 +184,9 @@ test("Overview distinguishes a failed refresh from a stopped engine and a closed
 test("the newest error survives a restart and more than a page of later events", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "trader-errors-"));
   const file = path.join(root, "loop.sqlite");
-  let loop = openLoopStore(file);
+  let loop: LoopStore | null = openLoopStore(file);
   t.after(() => {
-    loop.close();
+    loop?.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
   const at = "2026-12-07T14:45:00.000Z";
@@ -185,6 +195,7 @@ test("the newest error survives a restart and more than a page of later events",
   for (let i = 0; i < 40; i++) loop.logEvent(at, "decision", "AAPL", "No buy");
   assert.ok(loop.events(40).every(event => event.kind !== "error"));
   loop.close();
+  loop = null;
   loop = openLoopStore(file);
   assert.equal(loop.lastError()?.summary, "Chart unavailable");
   loop.logEvent(at, "error", "MSFT", "Check failed");
