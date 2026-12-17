@@ -207,7 +207,7 @@ function render(state) {
   pill.textContent = s.running ? 'running' : 'stopped';
   pill.className = 'pill ' + (s.running ? 'ok' : 'warn');
   document.getElementById('status-line').textContent =
-    (s.liveBuySource === 'signed-strategy' ? 'Buy source: signed strategies' : 'Planner: ' + s.plannerMode + ' | Jev: ' + (s.jevConfigured ? 'configured' : 'unconfigured')) +
+    (s.liveBuySource === 'signed-strategy' ? 'Buy source: signed strategies' : s.liveBuySource === 'approved-plan' ? 'Buy source: approved session plan' : 'Planner: ' + s.plannerMode + ' | Jev: ' + (s.jevConfigured ? 'configured' : 'unconfigured')) +
     ' | Last tick: ' + shortTime(s.lastTickAt) + ' | Last reconcile: ' + shortTime(s.lastReconcileAt) +
     (s.lastError ? ' | Error: ' + s.lastError : '');
 
@@ -238,7 +238,7 @@ function render(state) {
       : state.real.approvalsLeft > 0 ? '; each close waits for your approval below and for its market\\'s regular session' : '; each close waits for its market\\'s regular session')
     : 'resting orders cancelled, positions closed'));
   if (!fl.readable) haltLines.push('Flatten state cannot be read: buys blocked');
-  if (state.aiPausedFor && s.liveBuySource !== 'signed-strategy') haltLines.push('Planner and Jev paused: ' + state.aiPausedFor);
+  if (state.aiPausedFor && s.liveBuySource !== 'signed-strategy') haltLines.push((s.liveBuySource === 'approved-plan' ? 'Session planner paused: ' : 'Planner and Jev paused: ') + state.aiPausedFor);
   document.getElementById('halt-line').textContent = haltLines.join(' | ');
 
   const a = state.account;
@@ -334,6 +334,13 @@ function render(state) {
 
 let realEngine = false;
 
+function approvalBuyLabel(decision) {
+  const source = (decision || '').split(' via ')[1];
+  if (!source) return 'Buy on the plan alone';
+  if (/^plan:[0-9a-f]{64}$/.test(source)) return 'Buy on approved plan <span class="mono">' + esc(source.slice(5, 17)) + '</span>';
+  return 'Buy on signal <span class="mono">' + esc(source.replace(/#([0-9a-f]{12})[0-9a-f]*$/, '#$1')) + '</span>';
+}
+
 function renderReal(real) {
   const section = document.getElementById('real-section');
   realEngine = !!real;
@@ -348,7 +355,7 @@ function renderReal(real) {
   document.getElementById('approvals-container').innerHTML = real.approvals.length === 0
     ? '<p class="empty">No order is waiting for approval.</p>'
     : '<table><thead><tr><th>Order</th><th>Symbol</th><th>Value</th><th>Units</th><th>Limit</th><th>Expires</th><th></th></tr></thead><tbody>' +
-      real.approvals.map(a => '<tr><td>' + (a.kind === 'close' ? 'Close position ' + a.positionId : 'Buy' + (a.decision && a.decision.indexOf(' via ') >= 0 ? ' on signal <span class="mono">' + esc(a.decision.split(' via ')[1].replace(/#([0-9a-f]{12})[0-9a-f]*$/, '#$1')) + '</span>' : ' on the plan alone')) + '</td><td class="mono">' + esc(a.symbol) + '</td><td>' + usd(a.costCents) + '</td><td>' + (a.units ?? '--') + '</td><td>' + (a.limitRate ?? '--') +
+      real.approvals.map(a => '<tr><td>' + (a.kind === 'close' ? 'Close position ' + a.positionId : approvalBuyLabel(a.decision)) + '</td><td class="mono">' + esc(a.symbol) + '</td><td>' + usd(a.costCents) + '</td><td>' + (a.units ?? '--') + '</td><td>' + (a.limitRate ?? '--') +
         '</td><td class="mono">' + shortTime(a.expiresAt) + '</td><td>' + (a.state === 'approved' ? '<span class="pill ok">approved, sending after a fresh check</span>'
         : a.token ? '<button class="ok" data-approve="' + a.id + '" data-token="' + esc(a.token) + '">Approve</button> <button data-decline="' + a.id + '" data-token="' + esc(a.token) + '">Decline</button>'
         : '<span class="pill warn">asked before a restart; waits to expire</span>') + '</td></tr>').join('') + '</tbody></table>';

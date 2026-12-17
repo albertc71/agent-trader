@@ -27,10 +27,13 @@ import { createEtoroBroker } from '../broker/adapters/etoro/broker.ts';
 import { claimStore, claimStores, EnvironmentMismatchError } from '../environment.ts';
 import { createDashboardServer } from '../loop/dashboard.ts';
 import { acquireEngineLock, createRuntime, EngineLockedError, launchLockPort, recordedParts } from '../loop/runtime.ts';
+import { setFeedPolicy } from '../market/feed-policy.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import { openJournal } from '../orders/journal.ts';
 import { DEFAULT_REAL_CONFIG_PATH, loadRealRiskConfig, parseRealRiskConfig } from './config.ts';
 import { approvalSource, askedForDecision, boundApproval, judgeCosts, createRealGuard } from './guard.ts';
+import { livePlanGate } from './session-plan.ts';
+import type { SessionPlan } from '../planner/schema.ts';
 import { openRealStore } from './store.ts';
 import { createRiskEngine } from '../risk/engine.ts';
 import { openRiskStore } from '../risk/store.ts';
@@ -512,12 +515,34 @@ function recordedAaplSession(nowIso: string) {
   };
 }
 
-test('Spec approvals: a Real engine asks before its first buy, sends nothing until a person approves, then sends it once within the caps', async t => {
+function approvedRecordedPlan(draft: ReturnType<typeof recordedAaplSession>['plan']): SessionPlan {
+  return { ...draft, market: 'us', trigger: 'scheduled', generatedAt: '2026-12-07T14:05:00.000Z', mode: 'providers',
+    liveCodexDraft: '23aae214-13cf-406e-ba18-5ba99cb053a5' } as SessionPlan;
+}
+
+function approveFixturePlan(plans: ReturnType<typeof openPlannerStore>, real: ReturnType<typeof openRealStore>, draft: SessionPlan) {
+  plans.savePlan(draft);
+  const gate = livePlanGate(plans, real, () => new Date('2026-12-07T14:20:00.000Z'));
+  assert.equal(gate.approve('us', gate.review('us')!.review.id), true);
+}
+
+function seedRecordedApproval(dir: string, draft: ReturnType<typeof recordedAaplSession>['plan']) {
+  const paths = [join(dir, 'planner.sqlite'), join(dir, 'real.sqlite')] as const;
+  mkdirSync(dir, { recursive: true });
+  claimStores(paths, 'real-recorded');
+  const plans = openPlannerStore(paths[0]);
+  const real = openRealStore(paths[1]);
+  try { approveFixturePlan(plans, real, approvedRecordedPlan(draft)); }
+  finally { plans.close(); real.close(); }
+}
+
+// VISION.md keeps the approved Codex buy lane separate from the licensed-feed planner.
+test('Spec approvals: a Real engine asks before its first buy under a recorded Tiingo policy, then sends once within the caps', async t => {
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
   writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
-  // The recorded clock stands still at 14:45, after the US plan's 14:00-14:30 window: the first tick
-  // catches the plan up.
+  seedRecordedApproval(join(dir, 'data-real'), recordedAaplSession('2026-12-07T14:45:00.000Z').plan);
+  setFeedPolicy(join(dir, 'data-real'), 'tiingo');
   const plannerConfigPath = 'config/planner.json';
   // A person may choose to decide on every check; the approval of a buy a cron fire decided has its own check below.
   const scheduleConfigPath = everyCheckSchedule(dir);
@@ -525,11 +550,8 @@ test('Spec approvals: a Real engine asks before its first buy, sends nothing unt
     riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath, llmConfigPath: 'config/llm.json', scheduleConfigPath, armRealOrders: true });
   try {
     const { service } = runtime;
-    // The first tick starts the scheduled plan in the background; the buy is weighed once it is saved.
-    for (let tick = 0; tick < 5 && service.getState().real!.approvals.length === 0; tick++) {
-      await service.tick();
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
+    await service.tick();
+    assert.equal(service.getState().aiPausedFor, null);
     const waiting = service.getState().real!;
     assert.equal(waiting.approvalsLeft, 10);
     assert.equal(waiting.approvals.length, 1);
@@ -633,13 +655,10 @@ function recordedCronSession(nowIso: string, dir: string) {
 }
 
 async function cronApprovalWaiting(dir: string, nowIso: string, machineLockPort: number) {
+  seedRecordedApproval(join(dir, 'data-real'), recordedAaplSession(nowIso).plan);
   const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort, log: () => {}, ...recordedCronSession(nowIso, dir),
     riskConfigPath: DEFAULT_REAL_CONFIG_PATH, llmConfigPath: 'config/llm.json', armRealOrders: true });
-  const { service } = runtime;
-  for (let tick = 0; tick < 5 && service.getState().real!.approvals.length === 0; tick++) {
-    await service.tick();
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
+  await runtime.service.tick();
   return runtime;
 }
 const decisions = (state: any) => state.loopEvents.filter((event: any) => event.kind === 'decision' && event.symbol === 'AAPL');
@@ -784,6 +803,7 @@ test('Spec schedule approvals: a resumed buy whose approval runs out while the b
       stocks: [{ symbol: 'AAPL', market: 'US', cik: 320193 }, { symbol: 'MSFT', market: 'US', cik: 789019 }],
       schedule: TWICE_DAILY as never,
     });
+    approveFixturePlan(plannerStore, built.realStore, approvedRecordedPlan(fx.plan));
     // Nine orders eToro answered, buys it cancelled unfilled, which hold nothing.
     for (let i = 0; i < 9; i++) {
       const orderId = 13_980_000 + i;
@@ -791,11 +811,8 @@ test('Spec schedule approvals: a resumed buy whose approval runs out while the b
     }
     await built.journal.reconcile({ lookupOpen: async () => ({ state: 'cancelled', executed: false }), lookupClose: async () => ({ state: 'pending' }),
       portfolio: async () => ({ cashCents: 1_000_000, heldOrders: [], positions: [] }), closedPositions: async () => [] });
-    const service = built.build();
-    for (let tick = 0; tick < 6 && service.getState().real!.approvals.length < 2; tick++) {
-      await service.tick();
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
+    const service = built.build('approved-plan');
+    await service.tick();
     const asked = service.getState().real!;
     assert.deepEqual([asked.approvalsLeft, asked.approvals.map(item => [item.symbol, item.state])], [1, [['AAPL', 'waiting'], ['MSFT', 'waiting']]]);
     assert.equal(decisions(service.getState()).length, 1);
@@ -818,12 +835,10 @@ test('Spec schedule approvals: a resumed buy whose approval runs out while the b
 test('Spec recorded runs: recorded answers with no plan fail the planning run on this computer and never reach a model provider', async t => {
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
-  const { plan: _plan, ...session } = recordedAaplSession('2026-12-07T14:45:00.000Z');
+  const { plan: _plan, ...session } = recordedAaplSession('2026-12-07T14:20:00.000Z');
   writeFileSync(fixturesPath, JSON.stringify(session));
   const planner = JSON.parse(readFileSync('config/planner.json', 'utf8'));
   const plannerConfigPath = join(dir, 'planner.json');
-  // The live planner is set to its Jev-only mode, which plans on this computer: should the recorded
-  // run fall through to it again, this check fails on the plan it makes, and no model is reached.
   writeFileSync(plannerConfigPath, JSON.stringify({ ...planner, mode: 'jev-only', schedule: { ...planner.schedule, windowMinutes: 60 } }));
   const runtime = await createRuntime({ environment: 'real', dataDir: join(dir, 'data-real'), machineLockPort: await leasedLockPort(t), fixturesPath, log: () => {},
     riskConfigPath: DEFAULT_REAL_CONFIG_PATH, plannerConfigPath, llmConfigPath: 'config/llm.json', armRealOrders: true });
@@ -831,7 +846,7 @@ test('Spec recorded runs: recorded answers with no plan fail the planning run on
     await runtime.service.tick();
     await runtime.service.flush();
     const state = runtime.service.getState();
-    const failed = state.loopEvents.filter(event => event.kind === 'error' && /Planner failed for US/.test(event.summary));
+    const failed = state.loopEvents.filter(event => event.kind === 'error' && event.summary === 'Live session plan unavailable');
     assert.deepEqual(failed.map(event => event.detail), ['The recorded answers hold no plan']);
     assert.equal(state.plans.us, null);
   } finally {
@@ -890,7 +905,7 @@ async function started(child: ReturnType<typeof spawn>, stop: () => Promise<void
   };
 }
 
-test('Spec order writes: npm start on recorded Real answers holds every order and every planner and Jev call unless started with --arm-real-orders', async t => {
+test('Spec order writes: npm start on recorded Real answers holds order writes unless started with --arm-real-orders', async t => {
   const { dir } = scratch(t);
   const fixturesPath = join(dir, 'fixtures.json');
   writeFileSync(fixturesPath, JSON.stringify(recordedAaplSession('2026-12-07T14:45:00.000Z')));
@@ -921,15 +936,12 @@ test('Spec order writes: npm start on recorded Real answers holds every order an
     await held.stop();
   }
 
+  seedRecordedApproval(join(dir, 'armed'), recordedAaplSession('2026-12-07T14:45:00.000Z').plan);
   const armed = await startScript(t, [...args('armed'), '--arm-real-orders']);
   try {
     assert.match(armed.output(), /Real order writes are ARMED/);
-    let state = await armed.state();
-    for (let tick = 0; tick < 5 && state.real.approvals.length === 0; tick++) {
-      assert.equal((await armed.tick()).status, 200);
-      await new Promise(resolve => setTimeout(resolve, 50));
-      state = await armed.state();
-    }
+    assert.equal((await armed.tick()).status, 200);
+    const state = await armed.state();
     assert.equal(state.real.ordersArmed, true);
     assert.equal(state.aiPausedFor, null);
     assert.equal(state.plans.us?.marketView, 'Recorded Real approval test');

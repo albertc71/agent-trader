@@ -90,13 +90,13 @@ export function openRealService(dir: string, keep: <T extends { close(): void }>
   const riskStore = keep(openRiskStore(join(dir, 'risk.sqlite')));
   const realStore = keep(openRealStore(join(dir, 'real.sqlite')));
   const loopStore = keep(openLoopStore(join(dir, 'loop.sqlite')));
-  const build = () => createTradingService({
+  const build = (liveBuySource?: "approved-plan") => createTradingService({
     broker: realStub(state), journal, riskStore, loopStore,
     marketStore: keep(openMarketStore(join(dir, 'market.sqlite'))), jevStore: keep(openJevStore(join(dir, 'jev.sqlite'))), plannerStore: keep(openPlannerStore(join(dir, 'planner.sqlite'))),
     riskConfig: risk, plannerConfig: { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const },
     finnhub: null, edgar: null, jevScreener: null, stocks: [{ symbol: 'VOD.L', market: 'UK' }], haltFile: join(dir, 'HALT'),
     clock: { now: () => state.nowMs, sleep: async () => {} }, tickIntervalMs: 60_000, reconcileIntervalMs: 60_000, readGbpUsdRate: async () => 1.27,
-    real: { limits: real, store: realStore, ordersArmed: armed },
+    real: { limits: real, store: realStore, ordersArmed: armed, liveBuySource },
     ...extra,
   });
   return { journal, riskStore, realStore, loopStore, real, build };

@@ -17,6 +17,7 @@ test("each IBKR desktop action reaches only its named engine, with no Paper appr
     resume: () => { calls.push(`${name}:resume`); },
     flatten: () => { calls.push(`${name}:flatten`); },
     approval: () => { calls.push(`${name}:approval`); },
+    "plan-approval": () => { calls.push(`${name}:plan-approval`); },
   });
   const paper = handlers("paper"), live = handlers("live");
   const engines = { paper, live };
@@ -26,11 +27,13 @@ test("each IBKR desktop action reaches only its named engine, with no Paper appr
     { mode: "paper", command: "resume", reaches: "paper:resume" },
     { mode: "paper", command: "flatten", reaches: "paper:flatten" },
     { mode: "paper", command: "approval", reaches: null },
+    { mode: "paper", command: "plan-approval", reaches: null },
     { mode: "live", command: "start", reaches: "live:start" },
     { mode: "live", command: "halt", reaches: "live:halt" },
     { mode: "live", command: "resume", reaches: "live:resume" },
     { mode: "live", command: "flatten", reaches: "live:flatten" },
     { mode: "live", command: "approval", reaches: "live:approval" },
+    { mode: "live", command: "plan-approval", reaches: "live:plan-approval" },
     { mode: "etoro", command: "halt", reaches: null },
     { mode: "constructor", command: "approval", reaches: null },
     { mode: "live", command: "toString", reaches: null },

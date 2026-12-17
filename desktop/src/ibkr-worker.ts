@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -7,6 +8,11 @@ import { createIbkrPaperRuntime } from "../../src/broker/adapters/ibkr/paper-run
 import { isLiveAccountId, isPaperAccountId } from "../../src/broker/adapters/ibkr/paper-session.ts";
 import { createSessionSupervisor } from "../../src/broker/adapters/ibkr/session-supervisor.ts";
 import { nameOrders } from "../../src/loop/order-symbols.ts";
+import { loadLlmConfig } from "../../src/llm/config.ts";
+import { loadPlannerConfig } from "../../src/planner/config.ts";
+import { emptyUsage, parseSessionPlan } from "../../src/planner/schema.ts";
+import { londonDate } from "../../src/risk/store.ts";
+import { marketOfSymbol } from "../../src/watchlist.ts";
 import { loadScheduleConfig } from "../../src/schedule/config.ts";
 import type { DashboardState, TradingService } from "../../src/loop/service.ts";
 import { stuckReason } from "../../src/orders/journal.ts";
@@ -25,6 +31,7 @@ interface GatewayRecording {
   // null records a refused connection, not a Gateway password or sign-in action.
   managedAccounts: string | null;
   at?: string;
+  sessionPlans?: { symbols: string[]; draft?: { market: "uk" | "us"; output: unknown } };
   gateway: NonNullable<Parameters<typeof createGatewayStandIn>[0]>;
 }
 
@@ -35,6 +42,14 @@ function readRecording(directory: string, mode: IbkrMode): GatewayRecording {
       !value.gateway || typeof value.gateway !== "object" || Array.isArray(value.gateway) ||
       (value.at !== undefined && (typeof value.at !== "string" || !Number.isFinite(Date.parse(value.at))))) {
     throw new Error(`IBKR ${mode} recording is invalid.`);
+  }
+  const plans = value.sessionPlans;
+  if (plans !== undefined && (mode !== "live" || !plans || typeof plans !== "object" || !value.at ||
+      !Array.isArray(plans.symbols) || plans.symbols.length === 0 || plans.symbols.length > 25 ||
+      !plans.symbols.every(symbol => typeof symbol === "string" && /^[A-Z][A-Z0-9]{0,9}(?:\.L)?$/.test(symbol)) ||
+      new Set(plans.symbols).size !== plans.symbols.length ||
+      (plans.draft !== undefined && (!plans.draft || !["uk", "us"].includes(plans.draft.market) || plans.draft.output == null)))) {
+    throw new Error("IBKR Live session-plan recording is invalid.");
   }
   return value;
 }
@@ -48,6 +63,7 @@ type Running = {
   close(): Promise<void>;
   read(): NonNullable<IbkrCard["engine"]>;
   decideApproval?: TradingService["decideApproval"];
+  approveSessionPlan?: TradingService["approveSessionPlan"];
 };
 export type IbkrCard = {
   available: boolean;
@@ -60,6 +76,9 @@ export type IbkrCard = {
       unresolved: (DashboardState["orders"]["unresolved"][number] & { holdReason: string | null })[];
     };
     older: Pick<DashboardState["older"], "orders" | "fills">;
+    plans?: DashboardState["plans"];
+    aiPausedFor?: DashboardState["aiPausedFor"];
+    lastLoopError?: DashboardState["lastLoopError"];
     real: null | Pick<NonNullable<DashboardState["real"]>, "ordersArmed" | "approvalsLeft" | "approvals" | "recentApprovals">;
   };
 };
@@ -137,8 +156,21 @@ function engineCard(mode: IbkrMode) {
             orders: { ...orders, unresolved: holds(orders.unresolved) }, older: { orders: recent.length > 40, fills: fills.length > 40 }, real: null };
         } };
     } else {
+      const sessionPlans = recording.sessionPlans;
+      const recordedDraft = sessionPlans?.draft;
+      const stocks = sessionPlans?.symbols.map(symbol => ({ symbol, market: marketOfSymbol(symbol) }));
+      const runLivePlanner: NonNullable<Parameters<typeof createIbkrLiveLoop>[0]["runLivePlanner"]> | undefined = !sessionPlans ? undefined
+        : recordedDraft ? async ({ market, trigger, now }) => {
+          if (market !== recordedDraft.market) throw new Error("The recording has no draft for this market.");
+          const at = now();
+          return { ...parseSessionPlan(recordedDraft.output, { date: londonDate(at), market, trigger, generatedAt: at.toISOString(),
+            mode: "providers", symbols: sessionPlans.symbols.filter(symbol => marketOfSymbol(symbol).toLowerCase() === market), usage: emptyUsage() }), liveCodexDraft: randomUUID() };
+        } : async input => (await import("../../src/planner/live-codex.ts")).draftLiveCodexPlan(input);
       const live = await createIbkrLiveLoop({ ...common, clientId: 4, armRealOrders: armed, riskConfigPath: config("risk-ibkr-real.json"),
-        plannerConfigPath: config("planner.json"), schedule: loadScheduleConfig(config("schedule-real.json")) });
+        plannerConfigPath: config("planner.json"), stocks,
+        liveBuySource: sessionPlans ? "approved-plan" : "signed-strategy", runLivePlanner,
+        plannerConfig: recordedDraft ? { ...loadPlannerConfig(config("planner.json")), mode: "providers" } : undefined,
+        llmConfig: sessionPlans && !recordedDraft ? loadLlmConfig(config("llm.json")) : undefined, schedule: loadScheduleConfig(config("schedule-real.json")) });
       const { service } = live;
       let startError: string | null = null;
       handle = { haltFile, risk: service.riskEngine, setKillSwitch: service.setKillSwitch, setFlatten: service.setFlatten,
@@ -147,12 +179,14 @@ function engineCard(mode: IbkrMode) {
           await service.flush();
           if (!stopping && supervisor.status().state === "ready") await service.tick();
         }, close: live.close, decideApproval: live.ordersArmed ? service.decideApproval : undefined,
+        approveSessionPlan: sessionPlans ? service.approveSessionPlan : undefined,
         start() { void service.start().catch((error: unknown) => { startError = problem(error); }); },
         read() {
-          const { status, orders, older, killSwitch, flatten, real } = service.getState();
+          const { status, orders, older, killSwitch, flatten, real, plans, aiPausedFor, lastLoopError } = service.getState();
           return { status: { lastError: startError ?? status.lastError }, session: supervisor.status(), killSwitch, flatten,
             orders: { recentIntents: orders.recentIntents, fills: orders.fills, unresolved: holds(orders.unresolved) },
             older: { orders: older.orders, fills: older.fills },
+            ...(sessionPlans ? { plans, aiPausedFor, lastLoopError } : {}),
             real: real && { ordersArmed: real.ordersArmed, approvalsLeft: real.approvalsLeft, approvals: real.approvals, recentApprovals: real.recentApprovals } };
         } };
     }
@@ -213,6 +247,14 @@ function engineCard(mode: IbkrMode) {
       if (!service.decideApproval) throw new Error("This engine started with orders held.");
       const result = service.decideApproval(id, token, approve, "desktop");
       if (!result.ok) throw new Error(result.reason);
+    },
+    "plan-approval"(input: Record<string, unknown>) {
+      const { id, market } = input;
+      if ((market !== "uk" && market !== "us") || typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) {
+        throw new Error("The answer must identify one live session plan.");
+      }
+      const approve = active().approveSessionPlan;
+      if (!approve?.(market, id)) throw new Error("The plan changed or its approval window has closed.");
     },
     async close() {
       await booting?.catch(() => undefined);

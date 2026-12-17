@@ -34,6 +34,7 @@ type Panel = {
     halt: () => void
     resume: (confirm: string) => Promise<boolean>
     flatten: () => Promise<boolean>
+    approvePlan: (market: "uk" | "us", id: string) => Promise<boolean>
     tick: () => void
     restart: () => void
     apply: (next: TraderState) => void
@@ -115,6 +116,7 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
     ),
     resume: (confirm) => run("Resume", () => request("trader.resume", { confirm }), "Trading resumed."),
     flatten: () => run("Flatten", () => request("trader.flatten"), "Flatten is on: resting orders are cancelled and positions are closing."),
+    approvePlan: (market, id) => run("Approve session plan", () => request("trader.plan.approve", { market, id }), "Session plan approved. Order checks still apply."),
     tick: () => void run(terms["Run tick"], () => request("trader.tick"), terms["Tick finished."]),
     restart: () => void run("Restart engine", () => request("trader.restart"), "Engine restarted with the saved settings."),
     apply,

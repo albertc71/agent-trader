@@ -43,6 +43,7 @@ import type { Finnhub } from '../news/finnhub.ts';
 import { createJsonGetter } from '../news/http.ts';
 import { openJournal } from '../orders/journal.ts';
 import { loadPlannerConfig } from '../planner/config.ts';
+import { draftLiveCodexPlan } from '../planner/live-codex.ts';
 import { openPlannerStore } from '../planner/store.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import { loadRiskConfig } from '../risk/config.ts';
@@ -168,6 +169,7 @@ export async function createRuntime(options: RuntimeOptions) {
     let anthropicApiKey: string | null = null;
     let customClock: Clock | undefined;
     let customRunPlanner: any;
+    let customLivePlanner: typeof draftLiveCodexPlan | undefined;
     // The recorded planner saves its plan in the store opened below.
     let plannerStoreRef: PlannerStore | null = null;
     // The key store module loads only for a run that reads keys, so a recorded run starts where it
@@ -179,6 +181,7 @@ export async function createRuntime(options: RuntimeOptions) {
       ({ broker, finnhub, edgar, jevScreener } = recorded);
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
+      customLivePlanner = recorded.runLivePlanner;
     } else {
       Entry = await loadKeyStore();
       // A Real start is refused unless every Real key is stored and none equals a Demo key.
@@ -311,9 +314,10 @@ export async function createRuntime(options: RuntimeOptions) {
         feedScreens: feedScreens ?? undefined,
         clock: customClock,
         runPlanner: customRunPlanner,
+        runLivePlanner: environment === 'real' ? (fixturesPath ? customLivePlanner ?? null : draftLiveCodexPlan) : null,
         // A recorded run is armed only by the same --arm-real-orders a live run needs, so the write hold
         // can be shown on recorded answers exactly as a live start would keep it.
-        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders } : null,
+        real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders, liveBuySource: 'approved-plan' } : null,
         // A recorded run reads no key, so it reads no registry and no strategy trades in it.
         approvedStrategies: Entry ? () => readLiveStrategies(
           { registry: registryPath ?? join('registry', 'approved.json'), ladder: ladderPath ?? join('registry', 'ladder.json') },
@@ -444,5 +448,9 @@ export function recordedParts(fx: Record<string, any>, plannerStore: () => Plann
     plannerStore().savePlan(p);
     return p;
   };
-  return { broker, finnhub, edgar, jevScreener, clock, runPlanner };
+  const runLivePlanner: typeof draftLiveCodexPlan = async ({ market, trigger }) => {
+    if (fx.livePlan?.market !== market) throw new Error('The recorded answers hold no plan');
+    return { ...fx.livePlan, trigger };
+  };
+  return { broker, finnhub, edgar, jevScreener, clock, runPlanner, runLivePlanner };
 }

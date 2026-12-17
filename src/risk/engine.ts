@@ -110,7 +110,14 @@ export interface SignedBuy {
   targetDistance: number;
 }
 
-export type LiveBuySource = SignedBuy;
+export interface ApprovedPlanBuy {
+  kind: 'approved-plan';
+  planId: string;
+  symbol: string;
+  verify: () => boolean;
+}
+
+export type LiveBuySource = SignedBuy | ApprovedPlanBuy;
 
 export interface CheckInputs {
   account: AccountInputs;
@@ -269,11 +276,13 @@ const GATE_CHECKS: ((ctx: Context, sizeCents: number) => GateResult)[] = [
     if (!rating || !config.buyRatings.includes(rating)) return { block: `Plan rates ${proposal.symbol} ${rating ?? 'nothing'}` };
     return null;
   },
-  // 5 code must signal; a signed decision verifies its source, while a practice plan also needs
-  // Jev's chart agreement and no blocking news.
-  ({ inputs, config, now }) => {
+  // 5 code must signal; a live buy verifies its selected source, while a practice plan also needs Jev.
+  ({ inputs, config, now, proposal }) => {
     if (inputs.stock.chartCondition !== true) return { block: 'Chart condition is false' };
-    if (inputs.liveBuySource?.kind === 'signed-strategy') return inputs.liveBuySource.verify() === true ? null : { block: 'Signed strategy is not verified for this buy' };
+    const source = inputs.liveBuySource;
+    if (source?.kind === 'signed-strategy') return source.verify() === true ? null : { block: 'Signed strategy is not verified for this buy' };
+    if (source?.kind === 'approved-plan') return source.symbol === proposal.symbol && /^[a-f0-9]{64}$/.test(source.planId) && source.verify() === true
+      ? null : { block: 'Live plan approval or chart condition is not valid for this buy' };
     const match = inputs.stock.entryMatch;
     if (match !== null && match !== undefined && !score(match)) return { block: `Jev entry_match ${match} is not a score from 0 to 1` };
     if (typeof match !== 'number' || !(match >= config.entryMatchMin)) return { block: `Jev entry_match ${match ?? 'missing'} is under ${config.entryMatchMin}` };
@@ -721,7 +730,7 @@ export function createRiskEngine({ config, store, haltFile, additionalHaltFiles 
         }
       }
       gate = 8;
-      const order = shapeOrder(proposal, size, inputs.stock, inputs.liveBuySource);
+      const order = shapeOrder(proposal, size, inputs.stock, inputs.liveBuySource?.kind === 'signed-strategy' ? inputs.liveBuySource : undefined);
       if ('block' in order) return block(8, order.block, size);
       if (order.costCents > size) return block(8, 'Order would cost more than the size left', size);
       if (real) {
@@ -845,6 +854,13 @@ export function createRiskEngine({ config, store, haltFile, additionalHaltFiles 
     if (!verdict.approved) return { verdict, intent: null };
     const costCents = verdict.costCents;
     const oldestMarkMs = inputs.account.oldestMarkMs;
+    const source = inputs.liveBuySource;
+    if (source?.kind === 'approved-plan' && (!source.planId || source.planId !== extra.attribution?.planId)) {
+      const reason = 'Buy attribution does not match the approved live plan ID';
+      release(approval);
+      logBlock(now(), 8, reason, proposal.symbol, costCents);
+      return { verdict: { approved: false as const, gate: 8, gateName: GATES[7], reason, clamps: verdict.clamps }, intent: null };
+    }
     let check: SendCheck = null;
     if (beforeSend) {
       try { check = await beforeSend(verdict.order, costCents); } catch (error) { check = `Check before sending failed: ${error instanceof Error ? error.message : 'unknown'}`; }
@@ -862,7 +878,8 @@ export function createRiskEngine({ config, store, haltFile, additionalHaltFiles 
       if (inputs.liveBuySource) {
         let verified = false;
         try { verified = inputs.liveBuySource.verify() === true; } catch { /* unreadable evidence refuses the write */ }
-        if (!verified) throw new NotSentError('The signed strategy or its eligibility changed before the order write');
+        if (!verified) throw new NotSentError(inputs.liveBuySource.kind === 'signed-strategy'
+          ? 'The signed strategy or its eligibility changed before the order write' : 'Live plan approval or chart condition changed before the order write');
         checks(); inTime();
       }
       if (preSendCheck) {

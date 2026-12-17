@@ -28,8 +28,8 @@ import { AAPL_BUY, inputs, NOW } from "../../src/risk/test-inputs.ts";
 import { restartGateFiles } from "../src/restart-gate.ts";
 import { privateDisplay } from "./private-display.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
-import { desktop, freePort, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
-import { recordedIbkr } from "./recorded-ibkr.ts";
+import { desktop, freePort, recordedPlanReview, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
+import { recordedIbkr, recordedIbkrPlan } from "./recorded-ibkr.ts";
 import type { IbkrCard } from "../src/ibkr-worker.ts";
 
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
@@ -927,6 +927,26 @@ test("the Overview error opens the recorded failure in Activity", { timeout: 120
   assert.equal(await activity.locator('td [title="error"]').count(), 0);
 });
 
+// VISION.md requires review of the exact live session plan before the exchange opens.
+test("the Real Plans screen reviews and approves the exact draft before the opening bell", { timeout: 120_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-live-plan-review-"));
+  const { page } = await launch(t, root, recordedPlanReview(root, "2026-12-07T14:20:00.000Z"));
+  await screen(page, "Plans");
+  const plan = page.getByTestId("plan-us");
+  await plan.getByRole("cell", { name: "AAPL", exact: true }).waitFor();
+  await plan.getByText("Codex CLI", { exact: true }).waitFor();
+  await plan.getByRole("cell", { name: "Buy", exact: true }).waitFor();
+  await plan.getByRole("cell", { name: "Above the previous day’s high", exact: true }).waitFor();
+  const button = plan.getByRole("button", { name: "Approve US session plan" });
+  await button.waitFor();
+  assert.match(await plan.getByRole("status").innerText(), /09:30 New York/);
+  await shot(page, "live-plan-before-approval");
+  await button.click();
+  await plan.getByText("Approved for this session. Order checks still apply.", { exact: true }).waitFor();
+  assert.equal(await button.count(), 0);
+  await shot(page, "live-plan-approved");
+});
+
 // Intent: the captain's ask that the decision schedule is twice a day by default and the user's to change,
 // with the Demo keeping its own cadence. A Real window reads and saves the schedule file it is given,
 // named here as the app would never name it itself, and leaves the Demo's file alone.
@@ -1260,6 +1280,87 @@ test("closing the window during a restart stops the restarted engine before the 
   assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false, "the restarted engine let engine.lock go");
   const lock = acquireEngineLock(run.data);
   lock.release();
+});
+
+async function armRecordedLive(page: Page) {
+  const card = page.getByRole("region", { name: "IBKR Live", exact: true });
+  await card.getByRole("button", { name: "Arm recorded Live" }).click();
+  const confirm = page.getByRole("dialog");
+  await confirm.getByRole("textbox").fill("ARM RECORDED LIVE");
+  await confirm.getByRole("button", { name: "Arm and start" }).click();
+  await card.getByText("Recorded session confirmed", { exact: true }).waitFor();
+  return card;
+}
+
+// Explain why there is no plan when drafting is held or the replay draft is invalid.
+test("IBKR Live shows a held session planner and an invalid draft error", { timeout: 120_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-ibkr-plan-notice-"));
+  const recording = await recordedIbkrPlan(root, t, 25);
+  const plans = (page: Page) => page.getByRole("region", { name: "IBKR Live · Session plans" });
+  const held = await launch(t, root, recording.args);
+  await held.page.getByRole("region", { name: "IBKR Live", exact: true }).getByRole("button", { name: "Start held" }).click();
+  await plans(held.page).getByText("Session planner paused · Real order writes are not armed", { exact: true }).waitFor();
+  await shot(held.page, "ibkr-plan-held");
+  await held.quit();
+
+  const armed = await launch(t, root, recording.args);
+  await armRecordedLive(armed.page);
+  await plans(armed.page).getByText("Last engine error: Live session plan unavailable", { exact: true }).waitFor();
+  await plans(armed.page).getByText(/Plan positionSharePct for F must be from 0 to 5/).waitFor();
+  await shot(armed.page, "ibkr-plan-error");
+});
+
+// VISION.md: an IBKR Live order from a session plan must retain the ID approved in the desktop.
+test("IBKR Live approves the reviewed desktop draft before opening and journals that same plan on the buy", { timeout: 180_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-ibkr-plan-"));
+  const recording = await recordedIbkrPlan(root, t);
+  const before = await launch(t, root, recording.args);
+  await armRecordedLive(before.page);
+  const plan = before.page.getByTestId("plan-us");
+  await plan.getByRole("cell", { name: "F", exact: true }).waitFor();
+  await plan.getByRole("cell", { name: "Buy", exact: true }).waitFor();
+  await plan.getByText("Above the previous day’s high", { exact: true }).waitFor();
+  await plan.getByText(/Approval closes at 09:30 New York/).waitFor();
+  const id = await before.page.evaluate(async () => {
+    const state = await window.traderRequest("ibkr.state") as { live: IbkrCard };
+    return state.live.engine?.plans?.liveReview?.us?.id;
+  });
+  assert.match(id ?? "", /^[a-f0-9]{64}$/);
+  const refuse = async (page: Page, mode: "paper" | "live", wrongId: string) => page.evaluate(async input => {
+    try { await window.traderRequest("ibkr.action", input); return "accepted"; }
+    catch (error) { return (error as Error).message; }
+  }, { mode, command: "plan-approval", market: "us", id: wrongId });
+  assert.match(await refuse(before.page, "live", "f".repeat(64)), /plan changed|approval window/);
+  assert.match(await refuse(before.page, "paper", id!), /Paper does not take/);
+  await shot(before.page, "ibkr-plan-pending");
+  await plan.getByRole("button", { name: "Approve US session plan" }).click();
+  await plan.getByText("Approved for this session. Order checks still apply.", { exact: true }).waitFor();
+  await shot(before.page, "ibkr-plan-approved");
+  await before.quit();
+
+  // Move the replay clock to the scheduled intraday decision, keeping the same approval store.
+  recording.openMarket();
+  const after = await launch(t, root, recording.args);
+  const card = await armRecordedLive(after.page);
+  assert.match(await refuse(after.page, "live", id!), /approval window/);
+  const approvals = after.page.getByRole("region", { name: "IBKR Live · First-ten approvals" });
+  const buy = approvals.getByRole("row").filter({ has: after.page.getByRole("cell", { name: "F", exact: true }) });
+  await buy.getByText(`via plan:${id}`, { exact: false }).waitFor({ timeout: 50_000 });
+  await buy.getByRole("button", { name: "Approve", exact: true }).click();
+  await card.getByRole("button", { name: "Orders", exact: true }).click();
+  const orders = after.page.getByRole("region", { name: "IBKR Live · Orders" });
+  const accepted = orders.getByRole("row").filter({ has: after.page.getByRole("cell", { name: "F", exact: true }) })
+    .filter({ has: after.page.getByRole("cell", { name: "Accepted", exact: true }) });
+  await accepted.scrollIntoViewIfNeeded({ timeout: 50_000 });
+  await shot(after.page, "ibkr-plan-order");
+  await after.quit();
+  const journal = openJournal(recording.journal, undefined, { owner: "ibkr-real-recorded" });
+  try {
+    const entry = journal.recent(5).find(row => row.kind === "open");
+    assert.equal(entry?.state, "accepted");
+    assert.equal(journal.attributionOf(entry!.id)?.planId, id);
+    t.diagnostic(JSON.stringify({ recordedOrder: entry?.orderId, symbol: "F", shownDraft: id, journalDraft: journal.attributionOf(entry!.id)?.planId }));
+  } finally { journal.close(); }
 });
 
 // AGT-257: launch both IBKR engines, surface a Gateway lapse, and use only the selected engine’s journal and controls.

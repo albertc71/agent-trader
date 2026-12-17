@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { londonDate } from '../risk/store.ts';
 import type { Snapshot, TaggedItem } from '../market/snapshot.ts';
 import { RATINGS } from '../risk/config.ts';
+import { PLANNER_ROLES } from './config.ts';
 import type { LlmPlannerMode, PlannerConfig, PlannerMode } from './config.ts';
 import { loadLlmConfig, requireRoutes } from '../llm/config.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
@@ -32,9 +33,11 @@ import {
   extractJsonObject,
   MAX_POSITION_SHARE_PCT,
   parseSessionPlan,
+  sessionPlanJsonSchema,
 } from './schema.ts';
 import type { PlanTrigger, PlanUsage, SessionPlan } from './schema.ts';
 import type { PlannerStore } from './store.ts';
+export { sessionPlanJsonSchema } from './schema.ts';
 
 export interface AgentCall {
   role: 'analyst' | 'researcher' | 'manager';
@@ -66,39 +69,6 @@ const ROLE_REPORT_SCHEMA: Record<string, unknown> = {
   required: ['summary', 'keyPoints'],
   additionalProperties: false,
 };
-
-export function sessionPlanJsonSchema(symbols: string[]): Record<string, unknown> {
-  const stockEntrySchema = {
-    type: 'object',
-    properties: {
-      rating: { type: 'string', enum: [...RATINGS] },
-      conviction: { type: 'number' },
-      thesis: { type: 'string' },
-      entryCondition: { type: 'string', enum: [...ENTRY_CONDITIONS] },
-      invalidation: { type: 'string' },
-      positionSharePct: { type: 'number' },
-    },
-    required: ['rating', 'conviction', 'thesis', 'entryCondition', 'invalidation', 'positionSharePct'],
-    additionalProperties: false,
-  };
-  const stockProperties: Record<string, unknown> = {};
-  for (const symbol of symbols) stockProperties[symbol] = stockEntrySchema;
-  return {
-    type: 'object',
-    properties: {
-      marketView: { type: 'string' },
-      noTradeReasons: { type: 'array', items: { type: 'string' } },
-      stocks: {
-        type: 'object',
-        properties: stockProperties,
-        required: symbols,
-        additionalProperties: false,
-      },
-    },
-    required: ['marketView', 'noTradeReasons', 'stocks'],
-    additionalProperties: false,
-  };
-}
 
 // Analysts receive only code-computed numbers, buckets, and dated news/filings (without open-web
 // URLs or tools), so they reason solely over the provided market snapshot data.
@@ -284,8 +254,6 @@ export interface RunSessionPlanOptions {
   licensedFeed?: { binding: BoundDeployment; generation: string; datasets: readonly FeedDataset[]; snapshots: readonly ReturnType<typeof buildFeedSnapshot>[] };
   venue?: string;
 }
-
-const PLANNER_ROLES = ['analyst', 'researcher', 'manager'] as const;
 
 async function readyClaude(options: RunSessionPlanOptions): Promise<ClaudeProgram> {
   const program = options.claudeProgram === undefined ? installedClaude() : options.claudeProgram;

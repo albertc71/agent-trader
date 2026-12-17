@@ -77,6 +77,7 @@ interface RealDrive {
   setNow(iso: string): void;
 }
 interface Setup {
+  approvedPlan?: boolean;
   planEntry?: SessionPlan['stocks'][string]['entryCondition'];
   // Jev's entry_match for the entry text it was asked about.
   entryMatch?: (entry: string) => number;
@@ -132,6 +133,7 @@ async function sendBuy(journal: ReturnType<typeof openJournal>, setNow: (iso: st
 }
 
 async function run(approved: (() => LiveStrategies) | undefined, breakout: boolean, beforeWrite?: () => void, real?: (drive: RealDrive) => Promise<void>, schedule?: DecisionSchedule, setup: Setup = {}) {
+  let newsRequests = 0;
   const asked: { entry: string; signalSession: unknown }[] = [];
   let approvedNow = approved;
   const stores: { close(): void }[] = [];
@@ -166,6 +168,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     client: {
       async systemOne(request) {
         const news = 'ticker_forward' in request.questions;
+        if (news) newsRequests++;
         const answers = news
           ? { ticker_forward: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} }, ticker_reversed: { type: 'choice', choice: 'AAPL', confidence: 0.9, probabilities: {} },
             material: { type: 'noul', noul: 0.7 }, direction: { type: 'choice', choice: 'positive', confidence: 0.8, probabilities: {} }, contradicts: { type: 'noul', noul: 0.05 },
@@ -214,7 +217,8 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
   if (realStore) stores.push(realStore);
   const runPlanner = async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }): Promise<SessionPlan> => {
     const plan: SessionPlan = {
-      version: 'tradingagents-v0.7.1', date: '2026-12-07', market: opts.market, generatedAt: new Date(nowMs).toISOString(), trigger: opts.trigger, mode: 'jev-only',
+      version: 'tradingagents-v0.7.1', date: '2026-12-07', market: opts.market, generatedAt: new Date(nowMs).toISOString(), trigger: opts.trigger, mode: setup.approvedPlan ? 'providers' : 'jev-only',
+      ...(setup.approvedPlan ? { liveCodexDraft: '1bafcf00-2d83-4296-845f-01036de630a1' } : {}),
       marketView: 'US tech leadership', noTradeReasons: [],
       stocks: { AAPL: { symbol: 'AAPL', rating: 'Buy', conviction: 0.8, thesis: 'Leader', entryCondition: setup.planEntry ?? (real ? 'breakout_above_prior_high' : 'pullback_to_20_avg'), invalidation: 'Break below prior-day low', positionSharePct: real ? 10 : 4 } },
       ratings: { AAPL: 'Buy' }, usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
@@ -223,7 +227,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     return plan;
   };
   seedScheduledPlan(plannerStore, 'uk', '2026-12-07');
-  const realOptions: { limits: NonNullable<typeof realConfig>['real']; store: NonNullable<typeof realStore>; ordersArmed: boolean; etoroModelPermission?: boolean } | null = realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: true, ...(setup.permission === 'omitted' ? {} : { etoroModelPermission: setup.permission ?? true }) } : null;
+  const realOptions: { limits: NonNullable<typeof realConfig>['real']; store: NonNullable<typeof realStore>; ordersArmed: boolean; etoroModelPermission?: boolean; liveBuySource?: 'approved-plan' } | null = realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: true, liveBuySource: setup.approvedPlan ? 'approved-plan' : undefined, ...(setup.permission === 'omitted' ? {} : { etoroModelPermission: setup.permission ?? true }) } : null;
   const service = createTradingService({
     broker, journal, riskStore, riskConfig: realConfig ? realConfig.risk : loadRiskConfig(DEFAULT_CONFIG_PATH), marketStore, jevStore, plannerStore,
     plannerConfig: { ...loadPlannerConfig(DEFAULT_PLANNER_CONFIG_PATH), mode: 'jev-only' as const }, loopStore, finnhub: null, edgar, jevScreener: jev,
@@ -233,6 +237,14 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     ...(realOptions ? { real: realOptions } : {}),
   });
   try {
+    if (setup.approvedPlan) {
+      await runPlanner({ market: 'us', trigger: 'scheduled' });
+      const draft = service.getState().plans.liveReview?.us;
+      assert.ok(draft);
+      assert.equal(service.approveSessionPlan('us', draft.id), true);
+      const at = new Date(nowMs).toISOString();
+      marketStore.putNews({ source: 'finnhub', externalId: 'apple-2026-12-07', headline: 'Apple cuts production forecast', summary: 'Apple reduces its production forecast.', url: null, publisher: 'Recorded watchlist feed', publishedAt: at }, 'AAPL', at);
+    }
     if (!real) service.riskEngine.markEquity({ at: '2026-12-07T08:00:00.000Z', equityCents: real ? 500_000 : 513_000, cashCents: 500_000, heldOrders: [], positions: [] });
     await service.start();
     await service.flush();
@@ -268,7 +280,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     const bars = dailyBars(1001, breakout, real !== undefined).map(bar => ({ date: bar.fromDate.slice(0, 10), open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume }));
     const securities = [{ symbol: 'AAPL', market: 'us', firstDate: bars[0].date, lastDate: bars.at(-1)!.date, delisted: false, bars }];
     const days = (id: string) => parityDays(parityReplay({ ...entry, strategyId: id }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50);
-    return { asked, opens: opens.length, intent: intent ?? null, attribution: intent ? journal.attributionOf(intent.id) : null, events: loopStore.events(50), fills, ownDays: days(entry.strategyId), otherDays: days('other@9'), reusedIdDays: parityDays(parityReplay({ ...entry, journal: { seq: 1, sha256: 'e'.repeat(64) } }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50) };
+    return { asked, newsRequests, opens: opens.length, intent: intent ?? null, attribution: intent ? journal.attributionOf(intent.id) : null, events: loopStore.events(50), fills, ownDays: days(entry.strategyId), otherDays: days('other@9'), reusedIdDays: parityDays(parityReplay({ ...entry, journal: { seq: 1, sha256: 'e'.repeat(64) } }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50) };
   } finally {
     await service.stop();
     journal.close();
@@ -437,6 +449,17 @@ test('Registry trading: a replanned veto is asked about again, under the same tr
   const result = await run(signed(t, 'paper'), true, undefined, undefined, undefined, { entryMatch: () => (screens++ === 0 ? 0.1 : 0.9), replannedInvalidation: 'A close back under the breakout level' });
   assert.equal(result.asked.length, 2);
   assert.equal(result.opens, 1);
+});
+
+// VISION.md keeps broker values out of model requests even when a live chart qualifies for a buy.
+test('Registry trading, Real: approved plans send no Jev chart or news requests', async () => {
+  const result = await run(undefined, true, undefined, async d => {
+    await d.tick();
+    const [pending] = d.service.getState().real!.approvals;
+    assert.match(pending?.decision ?? '', / via plan:[a-f0-9]{64}$/);
+  }, undefined, { approvedPlan: true });
+  assert.deepEqual(result.asked, []);
+  assert.equal(result.newsRequests, 0);
 });
 
 // Intent (VISION.md): no eToro value reaches a model from a Real engine without eToro's written

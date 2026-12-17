@@ -311,8 +311,7 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
     const realLoop = openLoopStore(':memory:');
     const realJev = openJevStore(':memory:');
     const realJournal = openJournal(':memory:', () => serviceNow);
-    let spreadAvailable = false;
-    const realBroker: BrokerAdapter = { ...broker, capabilities: { ...broker.capabilities, account: 'real' }, async quoteCosts() { return { charges: spreadAvailable ? [{ kind: 'marketSpread', amount: 0.01, currency: 'USD' }] : [] }; } };
+    const realBroker: BrokerAdapter = { ...broker, capabilities: { ...broker.capabilities, account: 'real' } };
     serviceNow = now; rateTime = at; sentOrders = 0; writeAttempts = 0; advanceDuringWrite = false;
     const realService = createTradingService({ broker: realBroker, riskStore: realRisk, marketStore: brokerStore, journal: realJournal, jevStore: realJev, plannerStore: restartPlans, loopStore: realLoop,
       riskConfig: realConfig.risk, plannerConfig: config, finnhub: null, edgar: null, jevScreener: jev, stocks: [{ symbol: 'ACME', market: 'US', cik: 123456 }],
@@ -324,26 +323,14 @@ test('approved licensed-feed plan: generated feed reaches only stand-in cleared 
       const legacyApproval = realStore.request(now, 600_000, { kind: 'buy', symbol: 'ACME', instrument, costCents: 4000, units: 0.3, limitRate: 103.2, decision: 'every-check' });
       assert.ok(legacyApproval);
       assert.equal(realStore.decide(now, legacyApproval.approval.id, legacyApproval.token, true, 'dashboard').ok, true);
+      const before = requests.length;
       await realService.tick(); await realService.flush(); await realService.tick();
+      assert.equal(realService.getState().plans.us, null);
+      assert.equal(requests.length, before, 'a Real engine never sends a licensed planner or Jev request');
+      assert.equal(writeAttempts, 0);
       assert.equal(sentOrders, 0);
-      assert.equal(realStore.recent().find(item => item.id === legacyApproval.approval.id)?.state, 'changed');
-      const approval = realService.getState().real?.approvals[0];
-      assert.ok(approval?.token, JSON.stringify(realService.getState()));
-      assert.ok(approval.costCents <= realConfig.real.maxOrderCents);
-      assert.equal(realService.decideApproval(approval.id, approval.token, true).ok, true);
-      const resumedAt = '2026-12-07T14:42:00.000Z';
-      serviceNow = new Date(resumedAt); rateTime = resumedAt;
-      feed.putPrice({ symbol: 'ACME', source: 'tiingo', at: resumedAt, price: 103 }, resumedAt);
-      feed.markDatasetRead('ACME', 'five-minute-bars', resumedAt, true);
-      feed.putNews('ACME', [{ id: 'generated-1', source: 'tiingo', headline: 'Generated company announcement', description: 'Generated summary', publishedAt: at }], resumedAt);
-      await realService.tick(); await realService.flush(); await realService.tick();
-      assert.equal(sentOrders, 0);
-      assert.ok(realStore.costQuotes()[0], JSON.stringify(realService.getState()));
-      assert.match(realStore.costQuotes()[0].verdict, /no market spread/);
-      spreadAvailable = true;
-      await realService.tick();
-      assert.equal(sentOrders, 1, JSON.stringify(realService.getState()));
-      assert.equal(realStore.recent()[0]?.state, 'used');
+      assert.equal(realStore.recent().find(item => item.id === legacyApproval.approval.id)?.state, 'approved');
+      assert.deepEqual(realStore.costQuotes(), []);
     } finally {
       await realService.stop(); await realService.flush();
       realJournal.close(); realLoop.close(); realRisk.close(); realJev.close(); realScreens.close(); realStore.close();

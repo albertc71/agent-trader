@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS attributions (
   intent_id TEXT PRIMARY KEY REFERENCES intents(id),
   strategy_id TEXT,
   plan_seq INTEGER,
+  plan_id TEXT,
   entry_condition TEXT,
   conviction REAL,
   exit_reason TEXT,
@@ -178,6 +179,7 @@ export type ExitReason = 'flatten' | 'drawdown-halt' | 'news-early-exit' | 'sign
 export interface Attribution {
   strategyId?: string | null;
   planSeq?: number | null;
+  planId?: string | null;
   entryCondition?: string | null;
   conviction?: number | null;
   exitReason?: ExitReason | null;
@@ -292,6 +294,9 @@ export function openJournal(path: string, now: () => Date = () => new Date(), op
   // Payloads stay as they were saved; intentInstrument reads both spellings.
   db.exec('BEGIN IMMEDIATE');
   try {
+    if (!(db.prepare('PRAGMA table_info(attributions)').all() as { name: string }[]).some(column => column.name === 'plan_id')) {
+      db.exec('ALTER TABLE attributions ADD COLUMN plan_id TEXT');
+    }
     db.prepare(`UPDATE intents SET subject = 'instrument:${LEGACY_VENUE}:' || substr(subject, 12) WHERE ${LEGACY_OPEN_SUBJECT}`).run();
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -386,22 +391,23 @@ function journalOn(db: DatabaseSync, now: () => Date, options: JournalOptions) {
 
   // A later null keeps what an earlier call recorded, so the attribution of a buy and the exit
   // reason of its close can each be written by the step that knows it.
-  const upsertAttribution = db.prepare(`INSERT INTO attributions (intent_id, strategy_id, plan_seq, entry_condition, conviction, exit_reason,
-      git_head, risk_config_sha256, planner_config_sha256, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  const upsertAttribution = db.prepare(`INSERT INTO attributions (intent_id, strategy_id, plan_seq, plan_id, entry_condition, conviction, exit_reason,
+      git_head, risk_config_sha256, planner_config_sha256, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (intent_id) DO UPDATE SET strategy_id = COALESCE(excluded.strategy_id, strategy_id), plan_seq = COALESCE(excluded.plan_seq, plan_seq),
+      plan_id = COALESCE(plan_id, excluded.plan_id),
       entry_condition = COALESCE(excluded.entry_condition, entry_condition), conviction = COALESCE(excluded.conviction, conviction),
       exit_reason = COALESCE(excluded.exit_reason, exit_reason), git_head = COALESCE(excluded.git_head, git_head),
       risk_config_sha256 = COALESCE(excluded.risk_config_sha256, risk_config_sha256),
       planner_config_sha256 = COALESCE(excluded.planner_config_sha256, planner_config_sha256)`);
   function recordAttribution(intentId: string, a: Attribution) {
     if (!getRow.get(intentId)) throw new Error(`No intent ${intentId}`);
-    upsertAttribution.run(intentId, a.strategyId ?? null, a.planSeq ?? null, a.entryCondition ?? null, a.conviction ?? null, a.exitReason ?? null,
+    upsertAttribution.run(intentId, a.strategyId ?? null, a.planSeq ?? null, a.planId ?? null, a.entryCondition ?? null, a.conviction ?? null, a.exitReason ?? null,
       a.gitHead ?? null, a.riskConfigSha256 ?? null, a.plannerConfigSha256 ?? null, stamp());
   }
 
   function attributionOf(intentId: string): Attribution | null {
     const row = db.prepare('SELECT * FROM attributions WHERE intent_id = ?').get(intentId) as Record<string, any> | undefined;
-    return row ? { strategyId: row.strategy_id, planSeq: row.plan_seq, entryCondition: row.entry_condition, conviction: row.conviction,
+    return row ? { strategyId: row.strategy_id, planSeq: row.plan_seq, ...(row.plan_id === null ? {} : { planId: row.plan_id }), entryCondition: row.entry_condition, conviction: row.conviction,
       exitReason: row.exit_reason, gitHead: row.git_head, riskConfigSha256: row.risk_config_sha256, plannerConfigSha256: row.planner_config_sha256 } : null;
   }
 

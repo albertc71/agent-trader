@@ -1,5 +1,5 @@
 // Rule 3: a Real engine values, limits and closes only positions its own journaled orders opened,
-// whatever else the account holds; flatten, the drawdown halt and news exits each close only those.
+// whatever else the account holds. VISION.md also refuses exits from an unreviewed model verdict.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { etoroKey } from '../broker/adapters/etoro/venue.ts';
@@ -11,7 +11,7 @@ import { SEED, pick, between, scratch } from './test-formal.ts';
 const EXITS = ['flatten', 'drawdown', 'news'] as const;
 const pairKey = (item: { positionId: number; instrument: string | null }) => `${item.positionId}@${item.instrument}`;
 
-test(`Formal verification (property, seed ${SEED + 2}, 90 accounts of up to 8 holdings, 30 each closed by flatten, the drawdown halt and news exits, each close approved on the dashboard): a Real engine values and closes only positions it opened`, { timeout: 300_000 }, async t => {
+test(`Formal verification (property, seed ${SEED + 2}, 90 accounts of up to 8 holdings, 30 each exercising Flatten, drawdown and unreviewed news exits, each sent close approved on the dashboard): a Real engine values and closes only positions it opened`, { timeout: 300_000 }, async t => {
   const next = random(SEED + 2);
   const counts = { ownClosed: { flatten: 0, drawdown: 0, news: 0 }, foreignListed: 0, ownNumberOtherStock: 0, valued: 0 };
   for (let run = 0; run < 90; run++) {
@@ -67,6 +67,7 @@ test(`Formal verification (property, seed ${SEED + 2}, 90 accounts of up to 8 ho
           assert.deepEqual(service.decideApproval(request.id, request.token!, true, 'dashboard'), { ok: true });
         }
       }
+      if (exit === 'news') assert.equal(service.getState().real!.approvals.length, 0, `run ${run}: no pending model-driven close`);
       // With no own position listed there is nothing to fall.
       if (exit === 'drawdown') assert.equal(service.getState().account.drawdownHalted, listedOwn.length > 0, `run ${run}: the fall halted the book`);
     } finally {
@@ -75,11 +76,11 @@ test(`Formal verification (property, seed ${SEED + 2}, 90 accounts of up to 8 ho
     // Every close request named an own position with its own instrument.
     const ownPairs = new Set(owned.map(pairKey));
     for (const close of state.closes!) assert.ok(ownPairs.has(pairKey(close)), `run ${run} (${exit}): closed ${pairKey(close)}; own ${[...ownPairs]}, listed ${JSON.stringify(state.positions)}`);
-    // Each own position still listed was closed, so the rule does not hold by closing nothing.
-    assert.deepEqual([...new Set(state.closes!.map(pairKey))].sort(), listedOwn, `run ${run} (${exit}): closes`);
-    counts.ownClosed[exit] += listedOwn.length;
+    // Flatten and drawdown close the own book; queued, unreviewed model verdicts close nothing.
+    assert.deepEqual([...new Set(state.closes!.map(pairKey))].sort(), exit === 'news' ? [] : listedOwn, `run ${run} (${exit}): closes`);
+    counts.ownClosed[exit] += state.closes!.length;
   }
-  assert.ok(counts.ownClosed.flatten > 25 && counts.ownClosed.drawdown > 25 && counts.ownClosed.news > 25 && counts.foreignListed > 120 && counts.ownNumberOtherStock > 25,
+  assert.ok(counts.ownClosed.flatten > 25 && counts.ownClosed.drawdown > 25 && counts.ownClosed.news === 0 && counts.foreignListed > 120 && counts.ownNumberOtherStock > 25,
     JSON.stringify(counts));
 });
 

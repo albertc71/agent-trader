@@ -1,3 +1,5 @@
+import { claimStores } from "../../src/environment.ts";
+import type { SessionPlan } from "../../src/planner/schema.ts";
 import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
@@ -122,6 +124,25 @@ export function recordedRun(root: string) {
       "--fixtures", fixturesPath,
     ],
   };
+}
+
+export function recordedPlanReview(root: string, now: string) {
+  const run = recordedRun(root);
+  const fixture = JSON.parse(fs.readFileSync(run.fixturesPath, "utf8"));
+  fixture.now = now;
+  fs.writeFileSync(run.fixturesPath, JSON.stringify(fixture));
+  fs.mkdirSync(run.data);
+  const plannerFile = path.join(run.data, "planner.sqlite");
+  claimStores([plannerFile], "real-recorded");
+  const planner = openPlannerStore(plannerFile);
+  try {
+    planner.savePlan({ ...fixture.plan, generatedAt: "2026-12-07T14:05:00.000Z", trigger: "scheduled", market: "us",
+      mode: "providers", liveCodexDraft: "23aae214-13cf-406e-ba18-5ba99cb053a5" } satisfies SessionPlan);
+  } finally { planner.close(); }
+  const riskFile = path.join(run.config, "risk-real.json");
+  fs.copyFileSync(path.join(repo, "config", "risk-real.json"), riskFile);
+  return ["--env", "real", "--data", run.data, "--risk-config", riskFile, "--planner-config", path.join(run.config, "planner.json"),
+    "--schedule-config", path.join(run.config, "schedule.json"), "--fixtures", run.fixturesPath];
 }
 
 export function seedOlderHistory(run: ReturnType<typeof recordedRun>) {

@@ -11,13 +11,14 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import type { SessionPlan } from "../../../src/planner/schema.ts"
+import { PlanCard } from "./plan-card"
 import { PriceChart } from "./chart"
 import { HistoryTable } from "./history"
 import { displayStatus, engineStatus, fixed, microsUsd, planTime, request, signedUsd, time, usd, type Routes, type TraderState, type View } from "./model"
 import { usePanel, useDestination, type ErrorLink, type Target } from "./panel-state"
 import { Schedule } from "./schedule"
 import { Cap, DataTable, Metric, Mono, Section, Term } from "./parts"
-import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, planProgress, riskKinds, roleName, signedSignal, stockName, terms, triggers, venueName } from "./words"
+import { activitySummary, bpsTitle, directions, entries, events, exits, modeName, modes, orderKinds, orderStates, pauseReason, planProgress, riskKinds, roleName, signedSignal, stockName, terms, venueName } from "./words"
 
 function Screen({ id, active = true, children }: { id: View | "loading"; active?: boolean; children: React.ReactNode }) {
   return <div hidden={!active} id={active ? `screen-${id}` : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-[18px] *:shrink-0">{children}</div>
@@ -103,33 +104,6 @@ function Overview({ t, go, engineError, target }: ScreenProps) {
   )
 }
 
-function PlanCard({ label, plan, symbol }: { label: string; plan: SessionPlan | null; symbol?: string }) {
-  return (
-    <Section
-      title={label}
-      testId={`plan-${label.slice(0, 2).toLowerCase()}`}
-      description={plan ? plan.marketView : "No plan for today yet."}
-      action={plan ? <Badge variant="brand"><span title={plan.mode}>{modes[plan.mode]}</span> · <span title={plan.trigger}>{triggers[plan.trigger]}</span></Badge> : undefined}
-    >
-      <div hidden={!plan} className="flex flex-col gap-2">
-        <DataTable
-          label={`${label} stocks`}
-          columns={["Stock", "Rating", "Conviction", "Entry", "Share", "Thesis"]}
-          rows={plan ? Object.values(plan.stocks) : []}
-          marked={plan && symbol ? plan.stocks[symbol] : undefined}
-          stock={s => s.symbol}
-          kind={s => s.rating}
-          kindLabel="rating"
-          empty="The plan names no stocks."
-          cells={(s) => [<Mono>{s.symbol}</Mono>, s.rating, fixed(s.conviction), <span title={s.entryCondition}>{entries[s.entryCondition]}</span>, `${s.positionSharePct}%`, s.thesis]}
-        />
-        {plan?.noTradeReasons.length ? <p className="text-xs text-muted-foreground">No trade: {plan.noTradeReasons.join("; ")}</p> : null}
-        {plan && <p className="text-xs text-muted-foreground">Generated {time(plan.generatedAt, true)} · {plan.usage.calls} calls · {microsUsd(plan.usage.costMicros)}</p>}
-      </div>
-    </Section>
-  )
-}
-
 function StoredPlan({ target, back }: { target: Target; back: () => void }) {
   const [plan, setPlan] = React.useState<SessionPlan | null>()
   React.useEffect(() => {
@@ -152,12 +126,13 @@ function StoredPlan({ target, back }: { target: Target; back: () => void }) {
 }
 
 function Plans({ t, target, go }: ScreenProps) {
+  const { actions, ui } = usePanel()
   return (
     <>
       <div hidden={!!target} className="flex flex-col gap-3">
         <Cap>Plans for {t.plans.today}</Cap>
-        <PlanCard label="UK session" plan={t.plans.uk} />
-        <PlanCard label="US session" plan={t.plans.us} />
+        <PlanCard label="UK session" plan={t.plans.uk} review={t.plans.liveReview?.uk} approve={actions.approvePlan} busy={ui.busy !== null} />
+        <PlanCard label="US session" plan={t.plans.us} review={t.plans.liveReview?.us} approve={actions.approvePlan} busy={ui.busy !== null} />
       </div>
       {target && <StoredPlan key={`${t.engine.startedAt}:${target.visit}`} target={target} back={() => go("plans")} />}
     </>

@@ -162,6 +162,7 @@ export interface IbkrPaperLoopOptions {
   llmConfig?: LlmConfig;
   readLlmKey?: (route: Route) => string | null;
   runPlanner?: typeof runSessionPlan;
+  runLivePlanner?: TradingServiceOptions['runLivePlanner'];
   readGbpUsdRate?: () => Promise<number | null>;
   buyGates?: readonly (() => string | null)[];
   orderFlow?: OrderFlowMonitor;
@@ -284,6 +285,7 @@ export function createIbkrLoop(options: IbkrPaperLoopOptions, engine: IbkrLoopEn
       reconcileIntervalMs: options.reconcileIntervalMs,
       refreshMetadataIntervalMs: options.refreshMetadataIntervalMs,
       runPlanner: options.runPlanner,
+      runLivePlanner: options.runLivePlanner,
       maxOrderCents: options.maxOrderCents,
       schedule: options.schedule,
       readGbpUsdRate: options.readGbpUsdRate,

@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chartQuestion } from '../../../loop/service.ts';
+import type { SessionPlan } from '../../../planner/schema.ts';
 import { createPoller } from '../../../market/poller.ts';
 import { londonDate } from '../../../risk/store.ts';
 import { tradingHours } from '../../../market/calendar.ts';
@@ -193,6 +194,26 @@ export function seedModelBuy(stand: Stand, engine: Awaited<ReturnType<Stand['sta
     stocks: { [symbol]: planned },
     ratings: { [symbol]: 'Buy' }, usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 } });
   engine.jevStore.recordChartScreen({ symbol, result: { entryMatch: 0.9, invalidated: 0.05, model: 'stand-in', inputTokens: 0, outputTokens: 0, costMicros: 0 }, at, question: chartQuestion(planned) });
+}
+
+export function ibkrDraft(symbol: string, at: Date): SessionPlan {
+  return { version: 'tradingagents-v0.7.1', date: londonDate(at), market: 'us', trigger: 'scheduled', generatedAt: at.toISOString(),
+      mode: 'providers', liveCodexDraft: 'aac262c6-b2c1-400d-a972-afc8429c8cc1', marketView: 'Recorded US breakout', noTradeReasons: [],
+      stocks: { [symbol]: { symbol, rating: 'Buy', conviction: 1, thesis: 'Breakout', entryCondition: 'breakout_above_prior_high', invalidation: 'Below 11', positionSharePct: 25 } },
+      ratings: { [symbol]: 'Buy' }, usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 } };
+}
+
+export function seedLiveDraft(stand: Stand, engine: Awaited<ReturnType<Stand['start']>>, symbol = 'F', approve = true) {
+  const at = stand.clock.nowMs;
+  const day = londonDate(new Date(at));
+  stand.clock.nowMs = Date.parse(`${day}T14:15:00.000Z`);
+  try {
+    engine.plannerStore.savePlan(ibkrDraft(symbol, new Date(stand.clock.nowMs)));
+    const review = engine.service.getState().plans.liveReview?.us;
+    assert.ok(review);
+    if (approve) assert.equal(engine.service.approveSessionPlan('us', review.id), true);
+    return review.id;
+  } finally { stand.clock.nowMs = at; }
 }
 
 // Approves every request still waiting, as a person would on the dashboard.
