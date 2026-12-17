@@ -20,6 +20,9 @@ const SAXO_WIRE_KEYS = new Set([
   'TickSizeScheme',
   'ManualOrder',
   'RelatedOpenOrders',
+  'MarginCollateralNotAvailable',
+  'UseCashPositionsAsMarginCollateral',
+  'IsMarginTradingAllowed',
 ]);
 const SAXO_TEXT_MARKERS = [
   '"venue":"saxo"',
@@ -30,6 +33,8 @@ const SAXO_TEXT_MARKERS = [
   '"owner": "saxo-sim"',
   '"owner":"saxo-live"',
   '"owner": "saxo-live"',
+  '"owner":"saxo-live-recorded"',
+  '"owner": "saxo-live-recorded"',
   '"AccountKey"',
   '"ClientKey"',
   '"AccountSubType"',
@@ -53,7 +58,7 @@ export function containsSaxoData(value: unknown, seen = new Set<unknown>()): boo
   if (Array.isArray(value)) return value.some(item => containsSaxoData(item, seen));
 
   const record = value as Record<string, unknown>;
-  if (record.venue === 'saxo' || record.source === 'saxo' || record.owner === 'saxo-sim' || record.owner === 'saxo-live') return true;
+  if (record.venue === 'saxo' || record.source === 'saxo' || record.owner === 'saxo-sim' || record.owner === 'saxo-live' || record.owner === 'saxo-live-recorded') return true;
   for (const [k, v] of Object.entries(record)) {
     if (SAXO_WIRE_KEYS.has(k)) return true;
     if (containsSaxoData(v, seen)) return true;

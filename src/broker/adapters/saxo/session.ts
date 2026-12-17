@@ -49,6 +49,7 @@ export interface SaxoSessionOptions {
   // The configured account every confirmation must match.
   accountKey: string;
   accountSubType?: string;
+  accountCurrency?: string;
   clientKey?: string;
   // Unguarded transport for the two confirmation reads.
   send: SaxoSend;
@@ -110,14 +111,14 @@ const HOUR_MS = 3_600_000;
 const record = (value: unknown): Record<string, any> | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null;
 
 export function createSaxoSession(options: SaxoSessionOptions) {
-  const { environment, Entry, accountKey, accountSubType, clientKey, send: rawSend, reconcile } = options;
+  const { environment, Entry, accountKey, accountSubType, accountCurrency, clientKey, send: rawSend, reconcile } = options;
   const clock = options.clock ?? systemClock;
   const doFetch = options.fetch ?? fetch;
   const schedule = options.schedule ?? defaultSchedule;
   if (options.oauthOrigin !== undefined && !isLoopback(options.oauthOrigin)) throw new TypeError('The Saxo OAuth origin override must be a loopback address');
   const origin = options.oauthOrigin ?? SAXO_AUTH_ORIGIN[environment];
   const guard = options.guard ?? createFileSessionGuard(environment);
-  const identity = JSON.stringify([accountKey, accountSubType ?? null, clientKey ?? null]);
+  const identity = JSON.stringify([accountKey, accountSubType ?? null, accountCurrency ?? null, clientKey ?? null]);
 
   const appKey = () => readSaxoAppKey(Entry, environment);
 
@@ -692,10 +693,17 @@ export function createSaxoSession(options: SaxoSessionOptions) {
       const match = list.find(a => a.AccountKey === accountKey && a.Active !== false);
       const clientOk = signedInClient !== null && (clientKey === undefined || signedInClient === clientKey) &&
         (match?.ClientKey === undefined || match.ClientKey === signedInClient);
-      if (!clientOk || !match || (accountSubType !== undefined && match.AccountSubType !== accountSubType)) {
+      const currencyOk = accountCurrency === undefined ||
+        (typeof match?.Currency === 'string' && match.Currency.toUpperCase() === accountCurrency.toUpperCase());
+      const isaCashOnlyOk = accountSubType !== 'UKISA' || (
+        match?.UseCashPositionsAsMarginCollateral !== true &&
+        match?.IsMarginTradingAllowed !== true &&
+        !(typeof match?.AccountType === 'string' && /margin/i.test(match.AccountType))
+      );
+      if (!clientOk || !match || !currencyOk || !isaCashOnlyOk || (accountSubType !== undefined && match.AccountSubType !== accountSubType)) {
         if (replaced()) return overtaken;
         raisePause('account-mismatch');
-        return { ok: false, reason: 'the signed-in Saxo account does not match the configured AccountKey, AccountSubType and ClientKey' };
+        return { ok: false, reason: 'the signed-in Saxo account does not match the configured AccountKey, AccountSubType, Currency and cash-only limits' };
       }
     } catch {
       if (replaced()) return overtaken;

@@ -2,6 +2,7 @@
 // approvals of the first real orders, buys and closes alike, eToro's measured costs for each buy asked about, and when a
 // person last cleared the rejection streak. Nothing here leaves the data folder.
 import { DatabaseSync } from 'node:sqlite';
+import { initializeLegacyStore, type IsolatedOwner } from '../environment.ts';
 import { cacheStatements } from '../sqlite.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { InstrumentKey } from '../broker/adapter.ts';
@@ -89,11 +90,13 @@ const targetWhere = (target: ApprovalTarget): [string, (string | number)[]] => t
   ? ["kind = 'buy' AND instrument = ?", [target.instrument]]
   : ["kind = 'close' AND position_id = ?", [target.positionId]];
 
-export function openRealStore(path: string) {
+export function openRealStore(path: string, owner?: IsolatedOwner) {
   const db = new DatabaseSync(path);
   cacheStatements(db);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-  db.exec(SCHEMA);
+  db.exec('PRAGMA busy_timeout = 5000;');
+  if (owner !== undefined) initializeLegacyStore(db, path, SCHEMA, owner);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+  if (owner === undefined) db.exec(SCHEMA);
   // A store made before buys named their decision gains the column; its older requests name none,
   // so no decision can send on them.
   if (!(db.prepare('PRAGMA table_info(approvals)').all() as { name: string }[]).some(column => column.name === 'decision')) db.exec('ALTER TABLE approvals ADD COLUMN decision TEXT');

@@ -215,6 +215,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
   const realStore = realConfig ? openRealStore(join(dir, 'real.sqlite')) : null;
   stores.push(plannerStore, jevStore, loopStore, marketStore, riskStore);
   if (realStore) stores.push(realStore);
+  let savedPlanSeq: number | null = null;
   const runPlanner = async (opts: { market: 'uk' | 'us'; trigger: 'scheduled' | 'jev-escalation' | 'manual' }): Promise<SessionPlan> => {
     const plan: SessionPlan = {
       version: 'tradingagents-v0.7.1', date: '2026-12-07', market: opts.market, generatedAt: new Date(nowMs).toISOString(), trigger: opts.trigger, mode: setup.approvedPlan ? 'providers' : 'jev-only',
@@ -223,7 +224,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
       stocks: { AAPL: { symbol: 'AAPL', rating: 'Buy', conviction: 0.8, thesis: 'Leader', entryCondition: setup.planEntry ?? (real ? 'breakout_above_prior_high' : 'pullback_to_20_avg'), invalidation: 'Break below prior-day low', positionSharePct: real ? 10 : 4 } },
       ratings: { AAPL: 'Buy' }, usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, costMicros: 0, calls: 0 },
     };
-    plannerStore.savePlan(plan);
+    savedPlanSeq = plannerStore.savePlan(plan);
     return plan;
   };
   seedScheduledPlan(plannerStore, 'uk', '2026-12-07');
@@ -280,7 +281,7 @@ async function run(approved: (() => LiveStrategies) | undefined, breakout: boole
     const bars = dailyBars(1001, breakout, real !== undefined).map(bar => ({ date: bar.fromDate.slice(0, 10), open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume }));
     const securities = [{ symbol: 'AAPL', market: 'us', firstDate: bars[0].date, lastDate: bars.at(-1)!.date, delisted: false, bars }];
     const days = (id: string) => parityDays(parityReplay({ ...entry, strategyId: id }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50);
-    return { asked, newsRequests, opens: opens.length, intent: intent ?? null, attribution: intent ? journal.attributionOf(intent.id) : null, events: loopStore.events(50), fills, ownDays: days(entry.strategyId), otherDays: days('other@9'), reusedIdDays: parityDays(parityReplay({ ...entry, journal: { seq: 1, sha256: 'e'.repeat(64) } }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50) };
+    return { asked, newsRequests, opens: opens.length, planSeq: savedPlanSeq, intent: intent ?? null, attribution: intent ? journal.attributionOf(intent.id) : null, events: loopStore.events(50), fills, ownDays: days(entry.strategyId), otherDays: days('other@9'), reusedIdDays: parityDays(parityReplay({ ...entry, journal: { seq: 1, sha256: 'e'.repeat(64) } }, securities, fills, () => FREE), bars.map(bar => bar.date), '0000-00-00', 50) };
   } finally {
     await service.stop();
     journal.close();
@@ -300,7 +301,9 @@ function signed(t: { after(fn: () => void): void }, stage: 'paper' | 'pilot' | '
 test('Registry trading: a signed paper-stage strategy buys on its code signal, its order carries its id from the intent on, and its fill gives a matched parity day', async t => {
   const result = await run(signed(t, 'paper'), true);
   assert.equal(result.opens, 1);
+  assert.ok(typeof result.planSeq === 'number' && result.planSeq > 0);
   assert.equal(result.attribution?.strategyId, NAMED);
+  assert.equal(result.attribution?.planSeq, result.planSeq);
   assert.ok(result.events.some(e => e.kind === 'proposal' && e.summary.includes('(breakout-20@1#aaaaaaaaaaaa, conv=0.80)')));
   assert.deepEqual(result.fills.map(f => [f.kind, f.strategyId, f.price]), [['open', NAMED, 205.1]]);
   // The backtest enters at Monday's open of 205; the fill is 205.1, 4.88 basis points away.

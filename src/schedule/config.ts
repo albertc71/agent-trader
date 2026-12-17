@@ -15,6 +15,7 @@ import type { Cron, LocalMinute } from './cron.ts';
 
 export const DEFAULT_SCHEDULE_CONFIG_PATH = fileURLToPath(new URL('../../config/schedule.json', import.meta.url));
 export const DEFAULT_REAL_SCHEDULE_CONFIG_PATH = fileURLToPath(new URL('../../config/schedule-real.json', import.meta.url));
+export const DEFAULT_SAXO_LIVE_SCHEDULE_CONFIG_PATH = fileURLToPath(new URL('../../config/schedule-saxo-live.json', import.meta.url));
 
 // 'market' reads the cron in each stock's own exchange time: London time for London stocks, New York
 // time for US stocks. Any other value is an IANA time zone that applies to every stock.

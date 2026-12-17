@@ -7,11 +7,26 @@ export const SAXO = 'saxo';
 export const SAXO_ENVIRONMENTS = ['sim', 'live'] as const;
 export type SaxoEnvironment = typeof SAXO_ENVIRONMENTS[number];
 
+export const SAXO_ACCOUNT_MODES = ['isa', 'general'] as const;
+export type SaxoAccountMode = typeof SAXO_ACCOUNT_MODES[number];
+
 // Isolated store defaults for Saxo Sim: separate data folder, dashboard port, and store stamp.
 export const SAXO_SIM_DEFAULTS = Object.freeze({
   dataDir: 'data-saxo-sim',
   port: 3004,
   owner: 'saxo-sim' as const,
+});
+
+// Isolated defaults for Saxo UK Live: separate data folder, dashboard port, computer lock port, and store stamps.
+export const SAXO_LIVE_DEFAULTS = Object.freeze({
+  dataDir: 'data-saxo-live',
+  port: 3005,
+  lockPort: 47305,
+  owner: 'saxo-live' as const,
+  recordedOwner: 'saxo-live-recorded' as const,
+  riskConfig: 'config/risk-saxo-live.json',
+  scheduleConfig: 'config/schedule-saxo-live.json',
+  accountMode: 'isa' as SaxoAccountMode,
 });
 
 // Saxo's instrument ids are positive integer Uics, so saxo:211 names Stock Uic 211.
@@ -63,6 +78,17 @@ export const SAXO_COSTS: VenueCostModel = Object.freeze({
   }),
 });
 
+export const SAXO_GENERAL_COSTS: VenueCostModel = Object.freeze({
+  markets: Object.freeze({
+    us: Object.freeze({ commissionCentsPerOrder: null, spreadBps: null, statutoryBuyTaxBps: 0, fxSpreadBps: 0, overnightFinancingBpsPerDay: 0, weekendMultiplier: 1 }),
+    uk: Object.freeze({ commissionCentsPerOrder: null, spreadBps: null, statutoryBuyTaxBps: 50, fxSpreadBps: 60, overnightFinancingBpsPerDay: 0, weekendMultiplier: 1 }),
+  }),
+});
+
+export function saxoCostsFor(accountMode: SaxoAccountMode = 'isa'): VenueCostModel {
+  return accountMode === 'general' ? SAXO_GENERAL_COSTS : SAXO_COSTS;
+}
+
 export const SAXO_VENUE: Pick<BrokerAdapter<number>, 'venue' | 'capabilities' | 'costs' | 'key' | 'native'> = Object.freeze({
   venue: SAXO,
   capabilities: SAXO_CAPABILITIES,
@@ -71,6 +97,8 @@ export const SAXO_VENUE: Pick<BrokerAdapter<number>, 'venue' | 'capabilities' | 
   native: saxoUic,
 });
 
-export function saxoVenue(environment: SaxoEnvironment = 'sim'): typeof SAXO_VENUE {
-  return environment === 'live' ? Object.freeze({ ...SAXO_VENUE, capabilities: SAXO_LIVE_CAPABILITIES }) : SAXO_VENUE;
+export function saxoVenue(environment: SaxoEnvironment = 'sim', accountMode: SaxoAccountMode = 'isa'): typeof SAXO_VENUE {
+  return environment === 'live'
+    ? Object.freeze({ ...SAXO_VENUE, capabilities: SAXO_LIVE_CAPABILITIES, costs: saxoCostsFor(accountMode) })
+    : SAXO_VENUE;
 }

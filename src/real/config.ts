@@ -1,12 +1,14 @@
-// The Real engine's limits, kept in their own file (config/risk-real.json) beside the shared risk
-// settings. Each ceiling below is the most an edit of that file can set: an edit may tighten a
-// Real limit, never loosen it past the amounts agreed for real money.
+// Real engine limits, kept per live broker in config/risk-real.json (eToro Real) and
+// config/risk-saxo-live.json (Saxo Live) beside the shared risk settings. Each ceiling below is the
+// most an edit of either file can set: an edit may tighten a Real limit, never loosen it past the
+// amounts agreed for real money.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseRiskConfig } from '../risk/config.ts';
 import type { RiskConfig } from '../risk/config.ts';
 
 export const DEFAULT_REAL_CONFIG_PATH = fileURLToPath(new URL('../../config/risk-real.json', import.meta.url));
+export const DEFAULT_SAXO_LIVE_CONFIG_PATH = fileURLToPath(new URL('../../config/risk-saxo-live.json', import.meta.url));
 
 export interface RealLimits {
   // The most one buy may cost in US cents, London stamp duty included.

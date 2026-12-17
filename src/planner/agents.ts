@@ -253,7 +253,11 @@ export interface RunSessionPlanOptions {
   fetch?: FetchLike;
   licensedFeed?: { binding: BoundDeployment; generation: string; datasets: readonly FeedDataset[]; snapshots: readonly ReturnType<typeof buildFeedSnapshot>[] };
   venue?: string;
+  refuseClaudeRoutes?: boolean;
 }
+
+import { hasClaudePlannerRoute, isClaudeRoute, isCodexPlanner, isCodexRoute } from './route-checks.ts';
+export { hasClaudePlannerRoute, isClaudeRoute, isCodexPlanner, isCodexRoute } from './route-checks.ts';
 
 async function readyClaude(options: RunSessionPlanOptions): Promise<ClaudeProgram> {
   const program = options.claudeProgram === undefined ? installedClaude() : options.claudeProgram;
@@ -283,6 +287,10 @@ async function readyPlanClis(options: RunSessionPlanOptions, providers: PlanCli[
 async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'us'): Promise<AgentCaller> {
   const llm = options.llmConfig ?? loadLlmConfig();
   const routes = requireRoutes(llm, PLANNER_ROLES);
+  if (options.refuseClaudeRoutes) {
+    const refused = hasClaudePlannerRoute(options.config, llm);
+    if (refused) throw new ModelPolicyError(refused);
+  }
   if (options.licensedFeed && Object.values(routes).some(route => route.provider !== 'anthropic-api')) {
     throw new FeedClearanceError('Licensed feed data cannot use this model route');
   }
@@ -313,6 +321,9 @@ async function providersCaller(options: RunSessionPlanOptions, market: 'uk' | 'u
 
 async function modeCaller(options: RunSessionPlanOptions, mode: LlmPlannerMode, market: 'uk' | 'us'): Promise<AgentCaller> {
   const { config } = options;
+  if (options.refuseClaudeRoutes && (mode === 'claude-cli' || mode === 'claude-api')) {
+    throw new ModelPolicyError(`Claude planner mode (${mode}) is refused for live trading`);
+  }
   if (options.licensedFeed && (mode === 'claude-cli' || options.sendApi)) {
     throw new FeedClearanceError('Licensed feed data cannot use this model route');
   }
@@ -375,6 +386,10 @@ export async function runSessionPlan(options: RunSessionPlanOptions): Promise<Se
   const generatedAt = at.toISOString();
   const { config, market, trigger, jevSignals } = options;
   assertNoSaxoDataForModel({ snapshots: options.snapshots, jevSignals }, 'session planner');
+  if (options.refuseClaudeRoutes) {
+    const refused = hasClaudePlannerRoute(config, options.llmConfig);
+    if (refused) throw new ModelPolicyError(refused);
+  }
   let snapshots = options.snapshots;
   if (options.licensedFeed) {
     const required: readonly FeedDataset[] = ['five-minute-bars', 'daily-bars', 'latest-price', 'company-news'];

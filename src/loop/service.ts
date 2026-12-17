@@ -35,13 +35,15 @@ import { intentInstrument, RECONCILE_INTERVAL_MS, startReconciler } from '../ord
 import type { FillRow, Intent, Journal, Lookups } from '../orders/journal.ts';
 import { isFeedPlan } from '../planner/feed-plan-proof.ts';
 import type { runSessionPlan } from '../planner/agents.ts';
+import { hasClaudePlannerRoute, isCodexPlanner } from '../planner/route-checks.ts';
+import type { SaxoAccountMode } from '../broker/adapters/saxo/venue.ts';
 import type { LlmConfig, Route } from '../llm/config.ts';
 import type { PlannerConfig } from '../planner/config.ts';
 import type { PlannedStock, PlanTrigger, SessionPlan } from '../planner/schema.ts';
 import { admitEscalation, nextScheduledPlan, planEntry, planningTime, scheduledPlansDue } from '../planner/scheduler.ts';
 import type { PlannerStore } from '../planner/store.ts';
 import type { RiskConfig } from '../risk/config.ts';
-import { createRiskEngine, freshHeldMark } from '../risk/engine.ts';
+import { createRiskEngine, freshHeldMark, withTax } from '../risk/engine.ts';
 import type { AccountInputs, HeldPosition, LiveBuySource, SendCheck, SignedBuy, StockInputs } from '../risk/engine.ts';
 import { createSpendCap } from '../risk/spend.ts';
 import { londonDate } from '../risk/store.ts';
@@ -112,7 +114,15 @@ export interface TradingServiceOptions {
   // ordersArmed is whether this engine may write orders at all; unarmed, every buy and close is held.
   // etoroModelPermission is eToro's written permission to send its values to a model. Nothing records
   // one, so the eToro runtime never sets it and does not use a signed strategy with model screening.
-  real?: { limits: RealLimits; store: RealStore; ordersArmed: boolean; etoroModelPermission?: boolean; liveBuySource?: LiveBuySource['kind']; venue?: GuardVenue } | null;
+  real?: {
+    limits: RealLimits;
+    store: RealStore;
+    ordersArmed: boolean;
+    etoroModelPermission?: boolean;
+    liveBuySource?: LiveBuySource['kind'];
+    venue?: GuardVenue;
+    accountMode?: SaxoAccountMode;
+  } | null;
   // The approved strategies that may trade this engine's account, read from the signed registry and the
   // ladder at each check and again at the order write, so a demotion below the account's trading stage
   // stops one at once. Without it, as in a recorded run or under the licensed feed's buy path, no
@@ -146,6 +156,8 @@ export interface RealDashboard {
   costQuotes: CostRecord[];
   rejectionStreak: number;
   limits: RealLimits;
+  venue?: string;
+  accountMode?: SaxoAccountMode | null;
 }
 
 export interface DashboardPosition {
@@ -315,6 +327,8 @@ export function createTradingService(options: TradingServiceOptions) {
   const etoroReal = !!real && broker.venue === 'etoro';
 
   const saxoCodeOnly = broker.venue === 'saxo' || isCodeOnlyMarketStore(marketStore);
+  const isSaxoLive = broker.venue === 'saxo' && real !== null;
+  const saxoAccountMode: SaxoAccountMode = real?.accountMode ?? 'isa';
   const sourceKind = real?.liveBuySource ?? (real && (broker.venue === 'ibkr' || broker.venue === 'saxo') ? 'signed-strategy' : undefined);
   const signedOnly = sourceKind === 'signed-strategy';
   const planOnly = sourceKind === 'approved-plan';
@@ -331,12 +345,20 @@ export function createTradingService(options: TradingServiceOptions) {
   // A Real engine trades only on a venue that names Real money, and counts each market's buy tax.
   if (real && broker.capabilities.account !== 'real') throw new Error('Real limits need a broker on the Real account');
   if (!real && broker.capabilities.account === 'real') throw new Error('A broker on the Real account needs Real limits');
+  if (isSaxoLive) {
+    if (riskConfig.leverage !== 1) throw new Error('Saxo Live cash-only mode requires leverage 1');
+    if (broker.capabilities.supportsShort || broker.capabilities.supportsLeverage) {
+      throw new Error('Saxo Live cash-only mode refuses short selling and leverage');
+    }
+  }
   const taxOf = (market: string) => {
     const costs = Object.hasOwn(broker.costs.markets, market) ? broker.costs.markets[market] : null;
     if (!costs) throw new Error(`The ${broker.venue} cost model names no ${market} market`);
     return costs.statutoryBuyTaxBps;
   };
   const buyTaxBps = real ? { uk: taxOf('uk'), us: taxOf('us') } : { uk: 0, us: 0 };
+  let latestPortfolioSnapshot: Portfolio | null = null;
+  let latestGbpUsdRate: number | null = null;
 
   const riskEngine = createRiskEngine({
     store: licensedPlanning ? { ...riskStore, logEvent: (at, event) => riskStore.logEvent(at,
@@ -360,8 +382,55 @@ export function createTradingService(options: TradingServiceOptions) {
     beforeLossRead: real ? () => markAtWrite() : undefined,
   });
 
-  const realGuard = real ? createRealGuard({ limits: real.limits, buyTaxBps, store: real.store, journal, broker, now: nowDate, ordersArmed: real.ordersArmed, venue: real.venue }) : null;
-  const venueName = real?.venue?.name ?? 'eToro';
+  const venueName = real?.venue?.name ?? (broker.venue === 'saxo' ? 'Saxo' : 'eToro');
+  const realGuard = real ? createRealGuard({
+    limits: real.limits,
+    buyTaxBps,
+    store: real.store,
+    journal,
+    broker,
+    now: nowDate,
+    ordersArmed: real.ordersArmed,
+    venue: real.venue,
+    venueLabel: venueName,
+    requireEstimatedCashRequired: isSaxoLive,
+    judgeCostOptions: () => {
+      if (broker.venue !== 'saxo') return {};
+      const gbp = latestGbpUsdRate;
+      const fxFeeBps = saxoAccountMode === 'isa' ? { uk: 0, us: 60 } : { uk: 60, us: 0 };
+      const usdPerCurrency: Record<string, number> = gbp && gbp > 0
+        ? { USD: 1, GBP: gbp, GBX: Number((gbp / 100).toFixed(10)) }
+        : { USD: 1 };
+      return {
+        venue: 'saxo',
+        usdPerCurrency,
+        minCommissionBps: 8,
+        fxFeeBps,
+      };
+    },
+    availableCash: () => {
+      const p = latestPortfolioSnapshot;
+      if (!p) return null;
+      const shown = new Set(p.positions.map(item => item.positionId));
+      const filled = (intent: Intent) => intent.state === 'filled' || intent.state === 'partial-terminal';
+      const pendingTax = Math.max(buyTaxBps.uk, buyTaxBps.us);
+      const heldFor = (orderId: number | null) => p.heldOrders.reduce((sum, hold) => sum + (hold.orderId === orderId ? hold.cents : 0), 0);
+      let pendingCents = 0;
+      for (const intent of journal.openExposure()) {
+        if (filled(intent) && intent.positionId !== null && shown.has(intent.positionId)) continue;
+        const cost = riskStore.intentCost(intent.id);
+        if (cost === null) { pendingCents = Number.MAX_SAFE_INTEGER; break; }
+        pendingCents += Math.max(0, withTax(cost, pendingTax) - heldFor(intent.orderId));
+      }
+      return {
+        cashCents: p.cashCents,
+        pendingCents,
+        cashCurrency: p.cashCurrency ?? null,
+        cashAvailableNative: p.cashAvailableNative ?? null,
+        gbpUsd: latestGbpUsdRate,
+      };
+    },
+  }) : null;
   // Approval tokens live only in this process and on the dashboard page; the store keeps their hashes.
   const approvalTokens = new Map<number, string>();
   const spendCap = createSpendCap({
@@ -469,6 +538,8 @@ export function createTradingService(options: TradingServiceOptions) {
       let quotedMs = nowMs;
       if (options.readGbpUsdRate) {
         rate = await options.readGbpUsdRate();
+      } else if (broker.fxRate) {
+        rate = await broker.fxRate('GBPUSD');
       } else {
         const found = await broker.search('GBPUSD');
         const id = found[0]?.instrumentId;
@@ -613,6 +684,9 @@ export function createTradingService(options: TradingServiceOptions) {
       });
     }
 
+    if (portfolio.cashValuationMissing) {
+      valuationGaps.push('missing GBP/USD rate for cash');
+    }
     const valuationComplete = valuationGaps.length === 0;
     const heldOrdersCents = portfolio.heldOrders.reduce((sum, h) => sum + h.cents, 0);
     const equityCents = portfolio.cashCents + heldOrdersCents + positionsValueCents;
@@ -786,6 +860,17 @@ export function createTradingService(options: TradingServiceOptions) {
 
   async function runPlanForMarket(market: 'uk' | 'us', trigger: PlanTrigger, date?: string, stillDue?: EntryOf) {
     const now = nowDate();
+    if (isSaxoLive) {
+      const claudeRefusal = hasClaudePlannerRoute(plannerConfig, llmConfig);
+      if (claudeRefusal) {
+        loopStore.logEvent(now.toISOString(), 'planner', null, `Saxo Live refused planning: ${claudeRefusal}`);
+        return null;
+      }
+      if (planOnly && !isCodexPlanner(plannerConfig, llmConfig)) {
+        loopStore.logEvent(now.toISOString(), 'planner', null, 'Saxo Live refused planning: session plans require all three roles on codex-cli');
+        return null;
+      }
+    }
     if (planOnly) {
       const clock = plannerClock(market, stillDue);
       if (!clock || !livePlans || !runLivePlanner) return null;
@@ -1181,6 +1266,8 @@ export function createTradingService(options: TradingServiceOptions) {
       costQuotes: real.store.costQuotes(),
       rejectionStreak: realGuard!.streak(),
       limits: real.limits,
+      venue: broker.venue,
+      accountMode: isSaxoLive ? saxoAccountMode : null,
     };
   }
 
@@ -1242,7 +1329,7 @@ export function createTradingService(options: TradingServiceOptions) {
           if (aiPauseReason() || (!plan && (!position || (feedActivePlan && feedActivePlan.marketProvenance?.planId !== thesis?.planId) || !screens.positionThesis(generation, stock.symbol, position.positionId, londonDate(checked)))) || !currentArticle) continue;
           const held = account.positions.find(position => position.symbol === result.ticker);
           const action = evaluateNewsPolicy({ result, isHeld: !!held, escalationsToday: plannerStore.escalationsOn(londonDate(checked)), thresholds: riskConfig });
-          if (action.proposeEarlyExit && held && screens.claimNewsExit(article, held.symbol, held.positionId)) {
+          if (!isSaxoLive && action.proposeEarlyExit && held && screens.claimNewsExit(article, held.symbol, held.positionId)) {
             loopStore.addPendingEarlyExit(londonDate(checked), held.symbol, held.positionId, checked.toISOString());
             screens.completeNewsExit(article, held.symbol, held.positionId);
             const pendingTick = tickPromise;
@@ -1438,13 +1525,15 @@ export function createTradingService(options: TradingServiceOptions) {
 
         // 2. Refresh portfolio and mark equity only when every open position is valued in USD.
         const portfolio = ownBook(await broker.portfolio());
-        const needsGbpUsd = stocks.some(s => s.market === 'UK') || portfolio.positions.length > 0;
+        latestPortfolioSnapshot = portfolio;
+        const needsGbpUsd = stocks.some(s => s.market === 'UK') || portfolio.positions.length > 0 || portfolio.cashCurrency === 'GBP';
         // An unresolved instrument can turn out to be a London holding during this valuation.
         const mayHoldLondon = etoroReal && portfolio.positions.some(p => {
           const symbol = symbolForInstrumentId(broker.native(p.instrument));
           return symbol.startsWith('ID:') || symbol.toUpperCase().endsWith('.L');
         });
         const fx = needsGbpUsd ? await getGbpUsdRate(mayHoldLondon) : null;
+        latestGbpUsdRate = fx?.rate ?? null;
         // A Real book that cannot be valued keeps showing its last valued reading, never the whole
         // account's equity, which the reading below would otherwise leave on the dashboard.
         const lastValued = lastAccount;
@@ -1541,7 +1630,7 @@ export function createTradingService(options: TradingServiceOptions) {
         }
         const flattenState = riskEngine.flatten();
         if (flattenState.readable && flattenState.on) await flattenAll(account.positions);
-        else if (signedOnly && signedFiles && !riskStore.lossHalted() && account.positions.length > 0) {
+        else if (codeOnly && signedFiles && !riskStore.lossHalted() && account.positions.length > 0) {
           // Operational closes above never need a registry. A template exit uses the original trial,
           // even after ladder demotion, and leaves the resting bracket in place if it cannot be read.
           try {
@@ -1866,7 +1955,7 @@ export function createTradingService(options: TradingServiceOptions) {
                   refusal: 'The approved strategy, its ladder stage or its cooldown changed before the order write',
                   attribution: {
                     strategyId: decision.strategyId ?? (plan ? `plan:${plan.mode}` : null),
-                    planSeq: reviewed?.planSeq ?? planSeq,
+                    planSeq: reviewed?.planSeq ?? (signedOnly ? null : planSeq),
                     ...(reviewed ? { planId: reviewed.source.planId } : {}),
                     // A signed buy's chart rule is the strategy's; the plan's condition played no part.
                     entryCondition: decision.strategyId === null ? decision.entryCondition : null,
@@ -1972,6 +2061,11 @@ export function createTradingService(options: TradingServiceOptions) {
   function aiPauseReason(state?: Pick<DashboardState, 'killSwitch' | 'flatten'>): string | null {
     if (signedOnly) return 'Only signed strategies can trade this live engine';
     if (!planOnly && saxoCodeOnly && options.feedPolicy?.source !== 'tiingo') return 'Saxo market data is code-only; AI model calls are paused';
+    if (isSaxoLive) {
+      const claudeRefusal = hasClaudePlannerRoute(plannerConfig, llmConfig);
+      if (claudeRefusal) return claudeRefusal;
+      if (planOnly && !isCodexPlanner(plannerConfig, llmConfig)) return 'Saxo Live session plans require all three roles on codex-cli';
+    }
     if (real && !real.ordersArmed) return 'Real order writes are not armed';
     const switchState = state?.killSwitch ?? riskEngine.killSwitch();
     if (switchState.on) return `kill switch on (${switchState.reasons.join('; ')})`;

@@ -19,8 +19,9 @@ export interface CostVerdict {
 }
 
 const MARKET_SPREAD_KIND = 'marketSpread';
-const SPREAD_KINDS = [MARKET_SPREAD_KIND, 'markup'];
-const STAMP_DUTY_KIND = 'sdrt';
+const SPREAD_KINDS = [MARKET_SPREAD_KIND, 'markup', 'spread'];
+const SAXO_SPREAD_KINDS = ['spread', MARKET_SPREAD_KIND];
+const STAMP_DUTY_KINDS = ['sdrt', 'stampDuty'];
 
 // How one venue's orders are read: its name in every refusal, and whether an intent shows that the venue got
 // the order and answered it.
@@ -42,33 +43,104 @@ export interface GuardVenue {
   heldAtWrite?: () => readonly HeldMark[] | null;
 }
 
-// Turns eToro's quoted charges for a buy costing costCents into whole basis points of that cost,
-// rounded up, and judges them against the Real limits. Charges come as money, not percentages; a
-// charge in any currency but US dollars cannot be compared with a dollar cost, and a quote naming no
-// market spread leaves the spread unmeasured, so either refuses the buy. eToro quotes its markup
-// apart from the market spread; the spread judged is the two together. A London buy is charged at least
-// the stamp duty the law sets, whatever smaller duty the answer names.
-export function judgeCosts(quote: CostQuote, symbol: string, costCents: number, limits: Pick<RealLimits, 'maxSpreadPct' | 'maxTotalCostPct'>, buyTaxBps: { uk: number; us: number }, venue = 'eToro'): CostVerdict {
+export interface JudgeCostsOptions {
+  venue?: string;
+  venueLabel?: string;
+  // USD per 1 unit of each currency code (e.g. { USD: 1, GBP: 1.27, GBX: 0.0127 }).
+  usdPerCurrency?: Readonly<Record<string, number>>;
+  // Minimum expected commission and FX conversion bps on venues with known fee schedules (e.g. Saxo 8 bps commission, 60 bps FX).
+  minCommissionBps?: number;
+  fxFeeBps?: number | { uk: number; us: number };
+}
+
+function currencyRate(currency: string, rates: Readonly<Record<string, number>>): number | null {
+  const trimmed = currency.trim();
+  if (!trimmed) return null;
+  if (Object.hasOwn(rates, trimmed) && typeof rates[trimmed] === 'number' && Number.isFinite(rates[trimmed]) && rates[trimmed] > 0) {
+    return rates[trimmed];
+  }
+  const upper = trimmed.toUpperCase();
+  if (upper !== 'GBX' && trimmed !== 'GBX' && Object.hasOwn(rates, upper) && typeof rates[upper] === 'number' && Number.isFinite(rates[upper]) && rates[upper] > 0) {
+    return rates[upper];
+  }
+  return null;
+}
+
+// Turns quoted charges for a buy costing costCents into whole basis points of that cost (in USD),
+// rounded up, and judges them against the Real limits. Charges come as money, not percentages; any
+// unreadable charge, missing spread, or unsupported currency refuses the buy. On eToro, only USD
+// charges are accepted and marketSpread is required; on Saxo, commission is also required and GBP/GBX
+// charges convert via usdPerCurrency, with commission, FX (when converting) and London stamp duty floors.
+export function judgeCosts(
+  quote: CostQuote,
+  symbol: string,
+  costCents: number,
+  limits: Pick<RealLimits, 'maxSpreadPct' | 'maxTotalCostPct'>,
+  buyTaxBps: { uk: number; us: number },
+  optionsOrVenue: JudgeCostsOptions | string = {},
+): CostVerdict {
+  const options: JudgeCostsOptions = typeof optionsOrVenue === 'string' ? { venueLabel: optionsOrVenue } : optionsOrVenue;
+  const venue = options.venue ?? 'etoro';
+  const isSaxo = venue === 'saxo';
+  const label = options.venueLabel ?? (isSaxo ? 'Saxo' : 'eToro');
+  const rates = options.usdPerCurrency ?? { USD: 1 };
   const refuse = (reason: string, spreadBps: number | null = null, totalBps: number | null = null): CostVerdict => ({ ok: false, spreadBps, totalBps, reason });
   if (!Number.isSafeInteger(costCents) || costCents <= 0) return refuse('The buy has no readable cost');
-  if (!quote || !Array.isArray(quote.charges)) return refuse(`${venue} sent no readable costs`);
-  if (quote.charges.some(charge => charge.currency.toUpperCase() !== 'USD')) return refuse(`${venue} quoted a cost in a currency other than US dollars`);
+  if (!quote || !Array.isArray(quote.charges) || (isSaxo && quote.charges.length === 0)) return refuse(`${label} sent no readable costs`);
+  for (const charge of quote.charges) {
+    if (!charge || typeof charge.kind !== 'string' || !charge.kind.trim() || typeof charge.amount !== 'number' || !Number.isFinite(charge.amount) || charge.amount < 0 || typeof charge.currency !== 'string' || !charge.currency.trim()) {
+      return refuse(`${label} sent an unreadable cost charge`);
+    }
+    if (!isSaxo && charge.currency.trim().toUpperCase() !== 'USD') {
+      return refuse(`${label} quoted a cost in a currency other than US dollars`);
+    }
+    if (currencyRate(charge.currency, rates) === null) {
+      return refuse(`${label} quoted a cost in ${charge.currency} without a readable conversion rate`);
+    }
+  }
   const spreads = quote.charges.filter(charge => SPREAD_KINDS.includes(charge.kind));
-  if (!spreads.some(charge => charge.kind === MARKET_SPREAD_KIND)) return refuse(`${venue}'s quote names no market spread, so the spread is not measured`);
-  const cents = (amount: number) => Math.ceil(amount * 100 - 1e-9);
-  const spreadCents = spreads.reduce((sum, charge) => sum + cents(charge.amount), 0);
-  let totalCents = quote.charges.reduce((sum, charge) => sum + cents(charge.amount), 0);
+  if (isSaxo) {
+    if (!spreads.some(charge => SAXO_SPREAD_KINDS.includes(charge.kind))) {
+      return refuse("Saxo's quote names no bid-ask spread, so the spread is not measured");
+    }
+    if (!quote.charges.some(charge => charge.kind === 'commission')) {
+      return refuse('Saxo precheck names no commission');
+    }
+  } else if (!spreads.some(charge => charge.kind === MARKET_SPREAD_KIND)) {
+    return refuse(`${label}'s quote names no market spread, so the spread is not measured`);
+  }
+
+  const cents = (charge: { amount: number; currency: string }) => {
+    const rate = currencyRate(charge.currency, rates)!;
+    return Math.ceil(charge.amount * rate * 100 - 1e-9);
+  };
+  const spreadCents = spreads.reduce((sum, charge) => sum + cents(charge), 0);
+  let totalCents = quote.charges.reduce((sum, charge) => sum + cents(charge), 0);
+
+  if (isSaxo && (options.minCommissionBps ?? 0) > 0) {
+    const quotedComm = quote.charges.filter(charge => charge.kind === 'commission').reduce((sum, charge) => sum + cents(charge), 0);
+    const minComm = Math.max(1, Math.floor(costCents * options.minCommissionBps! / 10_000));
+    if (quotedComm < minComm) totalCents += minComm - quotedComm;
+  }
+  const fxBps = typeof options.fxFeeBps === 'number'
+    ? options.fxFeeBps
+    : options.fxFeeBps ? options.fxFeeBps[marketOf(symbol)] : 0;
+  if (isSaxo && fxBps > 0) {
+    const quotedFx = quote.charges.filter(charge => charge.kind === 'fx').reduce((sum, charge) => sum + cents(charge), 0);
+    const lawFx = withTax(costCents, fxBps) - costCents;
+    if (quotedFx < lawFx) totalCents += lawFx - quotedFx;
+  }
   const tax = buyTaxBps[marketOf(symbol)];
   if (tax > 0) {
-    const quotedDuty = quote.charges.filter(charge => charge.kind === STAMP_DUTY_KIND).reduce((sum, charge) => sum + cents(charge.amount), 0);
+    const quotedDuty = quote.charges.filter(charge => STAMP_DUTY_KINDS.includes(charge.kind)).reduce((sum, charge) => sum + cents(charge), 0);
     const lawDuty = withTax(costCents, tax) - costCents;
     if (quotedDuty < lawDuty) totalCents += lawDuty - quotedDuty;
   }
   const toBps = (part: number) => Math.ceil(part * 10_000 / costCents);
   const spreadBps = toBps(spreadCents);
   const totalBps = toBps(totalCents);
-  if (spreadBps > bps(limits.maxSpreadPct)) return refuse(`${venue}'s spread is ${(spreadBps / 100).toFixed(2)}% of the buy, over ${limits.maxSpreadPct}%`, spreadBps, totalBps);
-  if (totalBps > bps(limits.maxTotalCostPct)) return refuse(`${venue}'s costs are ${(totalBps / 100).toFixed(2)}% of the buy, over ${limits.maxTotalCostPct}%`, spreadBps, totalBps);
+  if (spreadBps > bps(limits.maxSpreadPct)) return refuse(`${label}'s spread is ${(spreadBps / 100).toFixed(2)}% of the buy, over ${limits.maxSpreadPct}%`, spreadBps, totalBps);
+  if (totalBps > bps(limits.maxTotalCostPct)) return refuse(`${label}'s costs are ${(totalBps / 100).toFixed(2)}% of the buy, over ${limits.maxTotalCostPct}%`, spreadBps, totalBps);
   return { ok: true, spreadBps, totalBps, reason: null };
 }
 
@@ -136,13 +208,37 @@ export interface RealGuardOptions {
   // Whether this engine was started armed to place orders; unarmed, every order is refused here.
   ordersArmed: boolean;
   venue?: GuardVenue;
+  venueLabel?: string;
+  judgeCostOptions?: () => JudgeCostsOptions;
+  requireEstimatedCashRequired?: boolean;
+  availableCash?: () => {
+    cashCents: number;
+    pendingCents: number;
+    cashCurrency: string | null;
+    cashAvailableNative: number | null;
+    gbpUsd: number | null;
+  } | null;
 }
 
 // The journal event number a person last turned the kill switch off at.
 export const STREAK_RESET_KEY = 'rejections.resetAfterEvent';
 const EPOCH = '1970-01-01T00:00:00.000Z';
 
-export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now, ordersArmed, venue = ETORO }: RealGuardOptions) {
+export function createRealGuard({
+  limits,
+  buyTaxBps,
+  store,
+  journal,
+  broker,
+  now,
+  ordersArmed,
+  venue = ETORO,
+  venueLabel,
+  judgeCostOptions,
+  requireEstimatedCashRequired = false,
+  availableCash,
+}: RealGuardOptions) {
+  const effectiveLabel = venueLabel ?? venue.name;
   // Orders the venue has answered so far, buys and closes, every one since the engine's first. Approvals
   // stay needed until ten are established, so an order whose sending is in doubt never stands in
   // for one a person approved.
@@ -183,7 +279,7 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
   function heldReason(): string | null {
     if (!ordersArmed) return 'Real order writes are not armed for this engine';
     const run = streak();
-    if (run >= limits.rejectionsToHalt) return `${run} orders rejected by ${venue.name} in a row; no order is sent until a person turns the kill switch off`;
+    if (run >= limits.rejectionsToHalt) return `${run} orders rejected by ${effectiveLabel} in a row; no order is sent until a person turns the kill switch off`;
     return null;
   }
 
@@ -212,14 +308,42 @@ export function createRealGuard({ limits, buyTaxBps, store, journal, broker, now
     try {
       quote = await broker.quoteCosts(order);
     } catch (error) {
-      const reason = `${venue.name}'s costs could not be read: ${error instanceof Error ? error.message : 'unknown'}`;
+      const reason = `${effectiveLabel}'s costs could not be read: ${error instanceof Error ? error.message : 'unknown'}`;
       store.recordCosts({ at: at.toISOString(), symbol: order.symbol, instrument: order.instrument, costCents, spreadBps: null, totalBps: null, verdict: reason, answer: null });
       return reason;
     }
-    const verdict = judgeCosts(quote, order.symbol, costCents, limits, buyTaxBps, venue.name);
+    const costOpts = { venueLabel: effectiveLabel, ...judgeCostOptions?.() };
+    const verdict = judgeCosts(quote, order.symbol, costCents, limits, buyTaxBps, costOpts);
+    let finalReason = verdict.ok ? null : verdict.reason;
+    if (verdict.ok && (requireEstimatedCashRequired || quote.estimatedCashRequired !== undefined)) {
+      const req = quote.estimatedCashRequired;
+      const reqCur = typeof quote.estimatedCashRequiredCurrency === 'string' ? quote.estimatedCashRequiredCurrency.trim().toUpperCase() : '';
+      const rates = costOpts.usdPerCurrency ?? { USD: 1 };
+      const reqRate = reqCur ? currencyRate(reqCur, rates) : null;
+      if (typeof req !== 'number' || !Number.isFinite(req) || req <= 0 || !reqCur || reqRate === null) {
+        finalReason = `${effectiveLabel} precheck omitted readable EstimatedCashRequired`;
+      } else {
+        const cashState = availableCash?.();
+        if (!cashState) {
+          finalReason = `${venueLabel} available cash could not be read to check EstimatedCashRequired`;
+        } else {
+          const reqUsdCents = Math.ceil(req * reqRate * 100 - 1e-9);
+          const availUsdCents = cashState.cashCents - cashState.pendingCents;
+          if (reqUsdCents > availUsdCents) {
+            finalReason = `${effectiveLabel} EstimatedCashRequired (US$${(reqUsdCents / 100).toFixed(2)}) exceeds available cash after pending commitments (US$${(Math.max(0, availUsdCents) / 100).toFixed(2)})`;
+          } else if (cashState.cashCurrency === reqCur && cashState.cashAvailableNative !== null) {
+            const pendingNative = cashState.pendingCents / (reqRate * 100);
+            const availNative = cashState.cashAvailableNative - pendingNative;
+            if (req > availNative + 1e-9) {
+              finalReason = `${effectiveLabel} EstimatedCashRequired (${req.toFixed(2)} ${reqCur}) exceeds CashAvailableForTrading after pending commitments (${Math.max(0, availNative).toFixed(2)} ${reqCur})`;
+            }
+          }
+        }
+      }
+    }
     store.recordCosts({ at: at.toISOString(), symbol: order.symbol, instrument: order.instrument, costCents, spreadBps: verdict.spreadBps, totalBps: verdict.totalBps,
-      verdict: verdict.reason ?? 'within limits', answer: quote });
-    if (!verdict.ok) return verdict.reason;
+      verdict: finalReason ?? 'within limits', answer: quote });
+    if (finalReason) return finalReason;
     const changed = sourceRefusal?.();
     if (changed) return changed;
     return takeApproval({ kind: 'buy', instrument: order.instrument }, approval => approvalMismatch(approval, { kind: 'buy', order, costCents }), 'buy', selected);
