@@ -31,10 +31,15 @@ function parseNotice(value: unknown): (DisclaimerNotice & { token: string }) | n
       typeof row.Title !== 'string' || typeof row.Body !== 'string') return null;
   const blocking = row.IsBlocking === true;
   const conditions: DisclaimerCondition[] = [];
-  let supported = Array.isArray(row.Conditions) && row.IsBlocking === false;
+  // The renderer also checks the inert DOM after copying. Refuse unsupported active markup
+  // here so a caller cannot bypass that check by asserting it read an empty notice.
+  const text = row.Body.replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]*>/g, '')
+    .replace(/&(?:nbsp|ensp|emsp|thinsp|zwnj|zwj|ZeroWidthSpace|#\d+|#x[0-9a-f]+);/gi, '').trim();
+  const forbidden = /<\s*(?:script|style|template|iframe|object|svg|math|noscript|textarea|xmp)\b/i.test(row.Body);
+  let supported = Boolean(text) && !forbidden && Array.isArray(row.Conditions) && row.IsBlocking === false;
   for (const value of Array.isArray(row.Conditions) ? row.Conditions : []) {
     const condition = object(value);
-    if (!condition || typeof condition.Label !== 'string') { supported = false; continue; }
+    if (!condition || typeof condition.Label !== 'string' || !condition.Label.trim()) { supported = false; continue; }
     if (condition.Type === 'Checkbox') conditions.push({ type: 'Checkbox', label: condition.Label });
     else if (condition.Type === 'UserInput' && typeof condition.InputText === 'string' && condition.InputText.trim() && condition.InputText.length <= 1024) {
       conditions.push({ type: 'UserInput', label: condition.Label, text: condition.InputText });
@@ -83,7 +88,8 @@ export function createSaxoDisclaimerReview(send: SaxoSend, now = Date.now) {
       return [...pending.values()].map(({ notice }) => notice);
     },
     dismiss(id: unknown) {
-      if (typeof id !== 'string' || !pending.delete(id)) throw new Error('This Saxo disclaimer review is no longer available.');
+      if (typeof id !== 'string') throw new Error('Choose a Saxo disclaimer review.');
+      pending.delete(id);
     },
     async accept(input: unknown) {
       prune();
@@ -101,6 +107,7 @@ export function createSaxoDisclaimerReview(send: SaxoSend, now = Date.now) {
       // Consume before awaiting transport. A timeout cannot tell us that Saxo did not register it.
       pending.delete(notice.id);
       await send({ method: 'POST', path: SAXO_DISCLAIMER_PATH, credentials,
+        beforeWrite() { if (now() >= entry.expiresAt) throw new Error('This Saxo disclaimer expired before dispatch.'); },
         body: { DisclaimerContext: context, DisclaimerToken: token, ResponseType: 'Accepted', ...(needsText ? { UserInput: answer.userInput } : {}) } });
     },
   };

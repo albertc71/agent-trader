@@ -60,3 +60,37 @@ test('Saxo review gates every combination of blocking, reading, explicit accepta
   assert.equal(posts().length, 1);
   assert.equal(stand.state.requests.filter(req => req.path === '/trade/v2/orders').length, 0);
 });
+
+// The approved legal review must still be valid after the transport waits for Saxo's limit.
+test('Queued Saxo acceptance expires without sending and can still be dismissed', async t => {
+  const stand = createSaxoStandIn({ onRequest: req => req.method === 'GET' && req.path === '/dm/v2/disclaimers'
+    ? { status: 200, body: { Data: [terms] }, headers: { 'x-ratelimit-session-remaining': '0', 'x-ratelimit-session-reset': '600' } }
+    : undefined });
+  const origin = await stand.start();
+  t.after(() => stand.close());
+  let at = Date.parse('2026-12-07T14:45:00Z');
+  const clock = { now: () => at, async sleep(ms: number) { at += ms; } };
+  const send = createSaxoTransport({ standInOrigin: origin, clock, operatorDisclaimerResponses: true });
+  const review = createSaxoDisclaimerReview(send, clock.now);
+  const answer = await send({ method: 'GET', path: '/dm/v2/disclaimers', query: { DisclaimerTokens: terms.DisclaimerToken }, credentials });
+  review.receive(answer, 'ctx-pre-211', [terms.DisclaimerToken], credentials);
+  const id = review.list()[0].id;
+  await assert.rejects(() => review.accept({ id, readToEnd: true, confirm: 'accept', checks: [true], userInput: 'User disclaimer accepted' }), /expired before dispatch/);
+  review.dismiss(id);
+  assert.equal(review.list().length, 0);
+  assert.deepEqual(stand.state.requests.map(req => req.method), ['GET']);
+});
+
+// Missing legal text or mandatory wording cannot support informed acceptance.
+test('Saxo notices with no readable terms or missing checkbox wording allow no acceptance', async () => {
+  for (const notice of [
+    { ...terms, Body: '   ' }, { ...terms, Body: '<p>&nbsp;</p>' }, { ...terms, Body: '<script>hidden</script>' },
+    { ...terms, Conditions: [{ Type: 'Checkbox', Label: ' ' }] },
+  ]) {
+    const review = createSaxoDisclaimerReview(async () => assert.fail('unreadable notice reached transport'));
+    review.receive({ Data: [notice] }, 'ctx-pre-211', [terms.DisclaimerToken], credentials);
+    const [item] = review.list();
+    assert.equal(item.acceptLabel, null);
+    await assert.rejects(() => review.accept({ id: item.id, readToEnd: true, confirm: 'accept', checks: [true] }), /cannot be accepted/);
+  }
+});

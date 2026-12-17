@@ -14,6 +14,7 @@ import { stuckReason } from '../../src/orders/journal.ts';
 import { storeSaxoAppKey } from '../../src/secrets.ts';
 import { watchdogFiles } from '../../src/watchdog/local.ts';
 import { beatEvery, type EngineMessage } from '../../src/watchdog/messages.ts';
+import { configuredSaxoStore, ensureSaxoDirectory } from '../../src/broker/adapters/saxo/desktop-account.ts';
 import { dispatchSaxo, SAXO_AUTHORIZE, SAXO_MODES, saxoHaltMarker, saxoMode, type SaxoMode } from './saxo-requests.ts';
 
 const { values } = parseArgs({ options: { data: { type: 'string' }, config: { type: 'string' }, recordings: { type: 'string' },
@@ -21,6 +22,7 @@ const { values } = parseArgs({ options: { data: { type: 'string' }, config: { ty
 const recorded = values.recordings !== undefined;
 const data = values.data!;
 const controls = recorded ? data : path.join(data, 'saxo-desktop-controls');
+ensureSaxoDirectory(controls);
 const config = (file: string) => path.join(values.config!, file);
 const problem = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -60,6 +62,7 @@ export type SaxoCard = {
     real: null | Pick<NonNullable<DashboardState['real']>, 'ordersArmed' | 'approvalsLeft' | 'approvals' | 'recentApprovals' | 'accountMode'>;
     disclaimers: ReturnType<NonNullable<Runtime['saxoDisclaimers']>['list']>;
     dashboardUrl: string;
+    feedPermitted: boolean;
   };
 };
 
@@ -68,7 +71,7 @@ function engineCard(mode: SaxoMode) {
   const file = recorded ? path.join(values.recordings!, `${mode}.json`) : null;
   const configuredAccount = values[`saxo-${mode}-account`];
   const available = file ? existsSync(file) : Boolean(configuredAccount);
-  const folder = path.join(data, mode === 'live' ? SAXO_LIVE_DEFAULTS.dataDir : SAXO_SIM_DEFAULTS.dataDir);
+  const replayFolder = path.join(data, mode === 'live' ? SAXO_LIVE_DEFAULTS.dataDir : SAXO_SIM_DEFAULTS.dataDir);
   const marker = path.join(controls, saxoHaltMarker(mode));
   const { haltPath, haltOwedPath } = watchdogFiles(controls);
   const halts = [haltPath, haltOwedPath, marker];
@@ -90,13 +93,16 @@ function engineCard(mode: SaxoMode) {
 
   async function boot(armed: boolean) {
     const replay = file ? recording(file) : null;
-    // Replay must not write through a link to an operator's actual Saxo store or journal.
+    const store = replay ? null : configuredSaxoStore(data, mode, configuredAccount!);
+    const folder = store?.folder ?? replayFolder;
+    const feedPermitted = () => !store || store.permitted();
+    // An account or replay must not write through links to another engine's journals.
     const location = lstatSync(folder, { throwIfNoEntry: false });
-    if (location && !location.isDirectory()) throw new Error('The Saxo replay folder must not be a link.');
-    for (const name of ['risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite', 'real.sqlite']) {
+    if (location && !location.isDirectory()) throw new Error('The Saxo store folder must not be a link.');
+    for (const name of ['engine.lock', 'engine.lock.pid', 'risk.sqlite', 'market.sqlite', 'orders.sqlite', 'jev.sqlite', 'planner.sqlite', 'loop.sqlite', 'real.sqlite']) {
       for (const suffix of ['', '-wal', '-shm', '-journal']) {
         const store = lstatSync(path.join(folder, name + suffix), { throwIfNoEntry: false });
-        if (store && (!store.isFile() || store.nlink !== 1)) throw new Error('Saxo replay stores must be regular files without links.');
+        if (store && (!store.isFile() || store.nlink !== 1)) throw new Error('Saxo stores must be regular files without links.');
       }
     }
     const nowAt = Date.parse(replay?.at ?? ''), started = performance.now();
@@ -140,7 +146,7 @@ function engineCard(mode: SaxoMode) {
         scheduleConfigPath: config(mode === 'live' ? 'schedule-saxo-live.json' : 'schedule.json'),
         plannerConfigPath: config('planner.json'), llmConfigPath: config('llm.json'), additionalHaltFiles: halts,
         saxo: { recordedReview: Boolean(replay), desktopSession: !replay, entry: replay ? Entry : undefined,
-          accountKey, clientKey, standInOrigin: await broker?.start(), oauthOrigin,
+          accountKey, clientKey, marketDataPermitted: store?.permitted, standInOrigin: await broker?.start(), oauthOrigin,
           sessionGuard: replay ? createFileSessionGuard(mode, folder) : undefined, clock: replay ? clock : undefined,
           present(url) {
             if (!replay) { presentInBrowser?.(url); return; }
@@ -157,14 +163,27 @@ function engineCard(mode: SaxoMode) {
         service.setKillSwitch(true, 'desktop');
         rmSync(marker, { force: true });
       }
+      let startError: string | null = null;
+      function startEligible() {
+        if (!stopping && feedPermitted() && saxoSession!.status() === 'active') {
+          void service.start().catch((error: unknown) => { startError = problem(error); });
+        }
+      }
       saxoSession!.start();
       dashboard = createDashboardServer(service, { broker: 'saxo', environment: runtime.environment,
-        standIn: replay ? 'Recorded Saxo' : undefined, saxoDisclaimers: saxoDisclaimers! });
+        standIn: replay ? 'Recorded Saxo' : undefined, saxoDisclaimers: saxoDisclaimers!,
+        saxoDesktop: { engine: mode, recorded, mayPoll: () => feedPermitted() && saxoSession!.status() === 'active' } });
       const address = await dashboard.listen(0);
-      let startError: string | null = null;
+      startEligible();
       return {
         runtime, close, dashboardUrl: `${address.url}/disclaimers`,
         status: () => startError,
+        feedPermitted,
+        confirmFeed() {
+          if (!store) throw new Error('A recorded Saxo engine does not need account feed permission.');
+          store.confirmFeed();
+          startEligible();
+        },
         async signIn(signal: AbortSignal, present?: (url: string) => void) {
           presentInBrowser = present;
           try { await saxoSession!.signIn(signal); }
@@ -179,7 +198,7 @@ function engineCard(mode: SaxoMode) {
               if (!(error instanceof Error && error.message.startsWith('Blocked by Saxo PreTradeDisclaimers'))) throw error;
             }
           }
-          if (!stopping) void service.start().catch((error: unknown) => { startError = problem(error); });
+          startEligible();
         },
       };
     } catch (error) {
@@ -211,16 +230,20 @@ function engineCard(mode: SaxoMode) {
         older: { orders: older.orders, fills: older.fills },
         real: real && { ordersArmed: real.ordersArmed, approvalsLeft: real.approvalsLeft, approvals: real.approvals,
           recentApprovals: real.recentApprovals, accountMode: real.accountMode },
-        disclaimers: saxoDisclaimers!.list(), dashboardUrl: running.dashboardUrl,
+        disclaimers: saxoDisclaimers!.list(), feedPermitted: running.feedPermitted(), dashboardUrl: running.dashboardUrl,
       } };
     },
     async start(input: Record<string, unknown>) {
-      if (stopping || running || booting || !available) throw new Error('This Saxo recording cannot be started.');
+      if (stopping || running || booting || !available) throw new Error('This Saxo engine cannot be started.');
       if (input.confirm !== undefined && (mode !== 'live' || !recorded || input.confirm !== 'ARM RECORDED LIVE')) {
         throw new Error('Type ARM RECORDED LIVE to arm this replay.');
       }
       booting = boot(input.confirm === 'ARM RECORDED LIVE').then(handle => { running = handle; });
       try { await booting; } finally { booting = null; }
+    },
+    'confirm-feed'(input: Record<string, unknown>) {
+      if (input.confirm !== 'PERMIT FEED') throw new Error('Type PERMIT FEED to confirm this account’s feed rights.');
+      active().confirmFeed();
     },
     async signIn() {
       if (!recorded) throw new Error('This Saxo engine does not replay sign-in.');
@@ -243,7 +266,9 @@ function engineCard(mode: SaxoMode) {
       service.setFlatten(false, 'desktop');
     },
     async flatten() {
-      const { service, saxoSession } = active().runtime;
+      const handle = active();
+      const { service, saxoSession } = handle.runtime;
+      if (!handle.feedPermitted()) throw new Error('Confirm this Saxo account’s feed permission before Flatten.');
       if (flattening || service.riskEngine.killSwitch().on) throw new Error('Flatten is unavailable while HALT is on or Flatten is running.');
       service.setFlatten(true, 'desktop');
       if (saxoSession?.status() !== 'active') return;
@@ -259,7 +284,7 @@ function engineCard(mode: SaxoMode) {
       if (typeof id !== 'number' || !Number.isSafeInteger(id) || typeof token !== 'string' || typeof approve !== 'boolean') {
         throw new Error('The answer must identify one approval request.');
       }
-      if (!service.getState().real?.ordersArmed) throw new Error('Saxo Live started with orders held.');
+      if (!active().feedPermitted() || !service.getState().real?.ordersArmed) throw new Error('Saxo Live started with orders held.');
       const result = service.decideApproval(id, token, approve, 'desktop');
       if (!result.ok) throw new Error(result.reason);
     },

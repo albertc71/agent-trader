@@ -15,7 +15,7 @@ export function saxoHaltTarget(input: unknown): SaxoMode | null {
   return command === 'halt' && saxoMode(mode) ? mode : null;
 }
 
-export const SAXO_COMMANDS = ['start', 'halt', 'resume', 'flatten', 'approval', 'accept-disclaimer', 'dismiss-disclaimer'] as const;
+export const SAXO_COMMANDS = ['start', 'confirm-feed', 'halt', 'resume', 'flatten', 'approval', 'accept-disclaimer', 'dismiss-disclaimer'] as const;
 type Command = typeof SAXO_COMMANDS[number];
 export type SaxoHandlers = Record<Command, (payload: Record<string, unknown>) => unknown>;
 

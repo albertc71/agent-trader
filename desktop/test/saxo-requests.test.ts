@@ -1,12 +1,16 @@
 import test from 'node:test';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { assertSaxoRunBinding, configuredSaxoStore } from '../../src/broker/adapters/saxo/desktop-account.ts';
 import assert from 'node:assert/strict';
 import { dispatchSaxo, launchSaxoBrowser, openSaxoAuthorize, type SaxoHandlers } from '../src/saxo-requests.ts';
 
 // The approved desktop part routes actions only to their named Saxo engine.
 test('Saxo desktop actions stay on their named engine and only Live accepts first-ten answers', () => {
-  const actions = ['start', 'halt', 'resume', 'flatten', 'approval', 'accept-disclaimer', 'dismiss-disclaimer'];
+  const actions = ['start', 'confirm-feed', 'halt', 'resume', 'flatten', 'approval', 'accept-disclaimer', 'dismiss-disclaimer'];
   const bind = (mode: string): SaxoHandlers => ({
-    start: () => `${mode}:start`, halt: () => `${mode}:halt`, resume: () => `${mode}:resume`, flatten: () => `${mode}:flatten`,
+    'confirm-feed': () => `${mode}:confirm-feed`, start: () => `${mode}:start`, halt: () => `${mode}:halt`, resume: () => `${mode}:resume`, flatten: () => `${mode}:flatten`,
     approval: () => `${mode}:approval`, 'accept-disclaimer': () => `${mode}:accept-disclaimer`, 'dismiss-disclaimer': () => `${mode}:dismiss-disclaimer`,
   });
   const handlers = { sim: bind('sim'), live: bind('live') };
@@ -68,4 +72,26 @@ test('Saxo external launch forwards only a pinned, complete PKCE authorization U
       else { assert.throws(launch, /refused/); assert.deepEqual(opened, []); }
     }
   }
+});
+
+// VISION: each account keeps its own journal and must separately confirm feed use.
+test('Configured Saxo accounts cannot borrow another run’s history or feed consent', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'saxo-bound-account-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const legacy = path.join(root, 'data-saxo-live');
+  mkdirSync(legacy);
+  writeFileSync(path.join(legacy, 'orders.sqlite'), 'previous CLI stand-in');
+  const stores = ['live', 'sim'].flatMap(mode => ['saxo-live-acct-1', 'saxo-live-acct-2'].map(key =>
+    configuredSaxoStore(root, mode as 'live' | 'sim', key)));
+  assert.equal(new Set([legacy, ...stores.map(store => store.folder)]).size, 5);
+  assert.ok(stores.every(store => !store.permitted()));
+  stores[0].confirmFeed();
+  assert.throws(() => assertSaxoRunBinding(stores[0].folder), /configured Saxo desktop account/);
+  assert.throws(() => assertSaxoRunBinding(stores[0].folder, { mode: 'live', accountKey: 'saxo-live-acct-2' }), /original configured-account binding/);
+  const restarted = configuredSaxoStore(root, 'live', 'saxo-live-acct-1');
+  assert.equal(restarted.folder, stores[0].folder);
+  assert.equal(restarted.permitted(), true);
+  assert.ok(stores.slice(1).every(store => !store.permitted()));
+  unlinkSync(path.join(restarted.folder, 'account-owner'));
+  assert.throws(() => configuredSaxoStore(root, 'live', 'saxo-live-acct-1'), /original configured-account binding/);
 });

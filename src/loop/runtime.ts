@@ -13,6 +13,7 @@ import { loadKeyStore, type EntryConstructor } from '../keystore.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
+import { assertSaxoRunBinding } from '../broker/adapters/saxo/desktop-account.ts';
 import { createSaxoDisclaimerReview, type SaxoDisclaimerReview } from '../broker/adapters/saxo/disclaimer-review.ts';
 import { createSaxoBroker } from '../broker/adapters/saxo/broker.ts';
 import { createSaxoSession, type SaxoSession } from '../broker/adapters/saxo/session.ts';
@@ -94,6 +95,7 @@ export interface RuntimeOptions {
     recordedReview?: boolean;
     // A held desktop account session runs no model or licensed feed calls.
     desktopSession?: boolean;
+    marketDataPermitted?: () => boolean;
     accountKey?: string;
     clientKey?: string;
     entry?: EntryConstructor;
@@ -148,10 +150,12 @@ export async function createRuntime(options: RuntimeOptions) {
   const { dataDir, riskConfigPath, plannerConfigPath, llmConfigPath, scheduleConfigPath, registryPath, ladderPath, maxOrderCents = null, fixturesPath, log = console.log,
     environment = 'demo', broker: brokerKind = 'etoro', saxo, armRealOrders = false } = options;
   if (brokerKind !== 'etoro' && brokerKind !== 'saxo') throw new Error(`Unknown broker ${String(brokerKind)}`);
+  if (saxo?.desktopSession && (brokerKind !== 'saxo' || !saxo.accountKey || !saxo.marketDataPermitted)) throw new Error('Configured Saxo desktop requires an account feed-permission check');
   if (saxo?.recordedReview && (brokerKind !== 'saxo' || !saxo.standInOrigin || !saxo.oauthOrigin || !saxo.entry || fixturesPath !== undefined)) {
     throw new Error('Recorded Saxo review requires loopback broker and OAuth stand-ins with an isolated key store.');
   }
   if (brokerKind === 'saxo' && environment !== 'real' && !saxo?.recordedReview && !saxo?.desktopSession) throw new Error('Saxo runtime requires --env real');
+  assertSaxoRunBinding(dataDir, saxo?.desktopSession ? { mode: environment === 'real' ? 'live' : 'sim', accountKey: saxo.accountKey! } : undefined);
   const machineLockPort = options.machineLockPort ?? (brokerKind === 'saxo' ? SAXO_LIVE_LOCK_PORT : REAL_LOCK_PORT);
   // The loop applies only a positive whole cap, so any other value would quietly lift it; it is refused instead.
   if (maxOrderCents !== null && (!Number.isSafeInteger(maxOrderCents) || maxOrderCents <= 0)) {
@@ -239,6 +243,7 @@ export async function createRuntime(options: RuntimeOptions) {
         liveOrdersArmed: armRealOrders,
         standInOrigin: saxo?.standInOrigin,
         operatorDisclaimerResponses: saxo?.recordedReview || saxo?.desktopSession,
+        marketDataPermitted: saxo?.marketDataPermitted,
       });
       const notifier = saxo?.sessionNotifier ?? createFileNotifier({
         file: env => join(resolve(dataDir), `saxo-${env}-alert.json`),

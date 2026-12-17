@@ -225,6 +225,7 @@ export interface SaxoTransportOptions {
   // Local stand-in loopback origin (http://127.0.0.1:<port>) for offline testing.
   standInOrigin?: string;
   operatorDisclaimerResponses?: boolean;
+  marketDataPermitted?: () => boolean;
 }
 
 export function createSaxoTransport({
@@ -235,7 +236,7 @@ export function createSaxoTransport({
   environment = 'sim',
   liveOrdersArmed = false,
   standInOrigin,
-  operatorDisclaimerResponses = false,
+  operatorDisclaimerResponses = false, marketDataPermitted,
 }: SaxoTransportOptions = {}): SaxoSend {
   const limiter = createSaxoRateLimiter(clock, SAXO_GROUP_LIMIT_PER_MIN, SAXO_ORDER_LIMIT_PER_SEC);
   const defaultRequester: RequestFn = standInOrigin && standInOrigin.startsWith('http://')
@@ -388,6 +389,10 @@ export function createSaxoTransport({
     for (let attempt = 0; ; attempt++) {
       await limiter.acquire(match.group, match.orderWrite);
       checkBeforeSend();
+      // Session confirmation can reconcile old orders and look up FX independently of the poller.
+      if (marketDataPermitted && (match.group === 'ref' || match.group === 'chart' || path.startsWith('/trade/v1/infoprices')) && !marketDataPermitted()) {
+        throw new NotSentError('Saxo market data requires the configured account’s feed permission');
+      }
       beforeWrite?.();
       const at = clock.now();
       noteRequestStart(at);

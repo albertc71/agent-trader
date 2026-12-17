@@ -16,6 +16,9 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { build } from "esbuild";
+import { createSaxoOAuthStandIn } from "../../src/broker/adapters/saxo/oauth-stand-in.ts";
+import { createSaxoStandIn } from "../../src/broker/adapters/saxo/stand-in.ts";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
@@ -1568,7 +1571,13 @@ test("the Saxo window keeps recorded engines, warnings and operator decisions se
   await sim.getByRole("button", { name: "Local approval dashboard" }).click();
   const dashboard = await nextWindow;
   await dashboard.getByRole("heading", { name: "Review Saxo disclaimers" }).waitFor();
+  await dashboard.getByText("Saxo Sim · Recorded replay", { exact: true }).waitFor();
+  await sim.getByRole("button", { name: "Review Settlement notice" }).click();
+  await page.getByRole("dialog").getByText("Saxo Sim · Recorded replay", { exact: true }).waitFor();
   await completeReview(dashboard, "Settlement notice", "saxo-dashboard-disclaimer");
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.equal(await sim.getByRole("button", { name: "HALT", exact: true }).isEnabled(), true);
   await dashboard.getByRole("button", { name: "Review Trading restriction" }).click();
   const blocked = dashboard.getByRole("dialog");
   await blocked.getByText("The account is not eligible to trade this instrument.").waitFor();
@@ -1686,4 +1695,145 @@ test("the installed app keeps its own config and data folder in its user data fo
   assert.ok(error.includes(`${path.join(data, "engine.lock")} is held by process ${process.pid}`), error);
   for (const file of ["risk.json", "llm.json"]) assert.equal(fs.readFileSync(path.join(config, file), "utf8"), fs.readFileSync(path.join(repo, "config", file), "utf8"), file);
   assert.equal(fs.readFileSync(path.join(config, "planner.json"), "utf8"), edited);
+});
+
+// The approved browser handoff uses the configured worker, not the separate replay IPC branch.
+test("configured Saxo starts after scoped feed consent and restores the confirmed session", { skip: Boolean(packaged), timeout: 120_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-configured-saxo-"));
+  const first = path.join(root, "first"), second = path.join(root, "second");
+  const data = path.join(root, "data"), captured = path.join(root, "authorize"), refuse = path.join(root, "refuse");
+  const vault = path.join(root, "test-vault.json");
+  for (const folder of [first, second, data]) fs.mkdirSync(folder);
+  const accountKey = "saxo-live-acct-1", appKey = "stand-in-live-app-key";
+  const simAccount = "saxo-sim-acct-1", simAppKey = "stand-in-sim-app-key";
+  fs.writeFileSync(vault, JSON.stringify({ "saxo-live-app-key": appKey, "saxo-sim-app-key": simAppKey }));
+  fs.writeFileSync(refuse, "refuse first launch");
+  const { app, home } = scratchApp(root);
+  fs.cpSync(path.join(repo, "config"), path.join(home, "config"), { recursive: true });
+  const apps: App[] = [];
+  const oauth = createSaxoOAuthStandIn({ appKey, tokenPrefix: "offline-live" });
+  const broker = createSaxoStandIn({ accountKey, accountSubType: "UKISA", currency: "GBP" });
+  const simOauth = createSaxoOAuthStandIn({ appKey: simAppKey, tokenPrefix: "offline-sim" });
+  const simBroker = createSaxoStandIn({ accountKey: simAccount });
+  t.after(async () => {
+    try { for (const launched of apps) await launched.quit(); }
+    finally {
+      await Promise.all([oauth.close(), broker.close(), simOauth.close(), simBroker.close()]);
+      fs.rmSync(root, { force: true, recursive: true, maxRetries: 10, retryDelay: 200 });
+    }
+  });
+  const oauthUrl = await oauth.start(), brokerUrl = await broker.start();
+  const simOauthUrl = await simOauth.start(), simBrokerUrl = await simBroker.start();
+  const replace = (source: string, from: string, to: string) => {
+    assert.equal(source.split(from).length, 2, `Replace one disposable I/O boundary: ${from}`);
+    return source.replace(from, to);
+  };
+  // Compile separate copies: replace only the browser sink, native vault and external wire destinations.
+  // Neither a packaged binary nor the production main/worker takes a test flag to change these boundaries.
+  await build({ bundle: true, platform: "node", target: "node22", format: "esm", logLevel: "warning",
+    external: ["electron", "@napi-rs/keyring"], entryPoints: ["main", "saxo-worker"].map(name => path.join(desktop, `src/${name}.ts`)),
+    outdir: path.join(app, "dist"), outExtension: { ".js": ".mjs" },
+    banner: { js: "import { createRequire as testCreateRequire } from 'node:module'; const require = testCreateRequire(import.meta.url);" },
+    plugins: [{ name: "disposable-saxo-boundaries", setup(builder) {
+      builder.onLoad({ filter: /[/\\](main|saxo-worker|session)\.ts$/ }, ({ path: file }) => {
+        const original = fs.readFileSync(file, "utf8");
+        let contents = original;
+        if (file === path.join(desktop, "src", "main.ts")) {
+          contents = replace(contents, "url => shell.openExternal(url)", `async url => {
+            fs.writeFileSync(${JSON.stringify(captured)}, url);
+            if (fs.existsSync(${JSON.stringify(refuse)})) throw new Error('Browser sink refused launch');
+          }`);
+        } else if (file === path.join(desktop, "src", "saxo-worker.ts")) {
+          contents = replace(contents, "entry: replay ? Entry : undefined", `entry: class {
+            constructor(_service, account) { this.account = account; }
+            read() { return JSON.parse(readFileSync(${JSON.stringify(vault)}, 'utf8')); }
+            getPassword() { return this.read()[this.account] ?? null; }
+            setPassword(value) { writeTestVault(${JSON.stringify(vault)}, JSON.stringify({ ...this.read(), [this.account]: value })); }
+          }`);
+          contents = replace(contents, "standInOrigin: await broker?.start()", `standInOrigin: mode === "live" ? ${JSON.stringify(brokerUrl)} : ${JSON.stringify(simBrokerUrl)}`);
+          contents = replace(contents, "sessionGuard: replay ? createFileSessionGuard(mode, folder) : undefined", "sessionGuard: createFileSessionGuard(mode, folder)");
+          contents = "import { writeFileSync as writeTestVault } from 'node:fs';\n" + contents;
+        } else if (file === path.join(repo, "src", "broker", "adapters", "saxo", "session.ts")) {
+          contents = replace(contents, "new URL('/token', origin)", `new URL('/token', environment === "live" ? ${JSON.stringify(oauthUrl)} : ${JSON.stringify(simOauthUrl)})`);
+        }
+        if (contents !== original) return { contents, loader: "ts", resolveDir: path.dirname(file) };
+      });
+    } }],
+  });
+  const args = ["--saxo", "--saxo-live-account", accountKey, "--saxo-sim-account", simAccount, "--data", data];
+  const launched = await launch(t, first, args, app);
+  apps.push(launched);
+  const { page, quit } = launched;
+  const live = page.getByRole("region", { name: "Saxo Live", exact: true });
+  await live.getByRole("button", { name: "Start held" }).click();
+  await live.getByText("Sign in to Saxo UK", { exact: true }).waitFor();
+  assert.ok(fs.statSync(path.join(data, "saxo-desktop-controls")).isDirectory());
+  const open = live.getByRole("button", { name: "Open browser to sign in" });
+  await open.click();
+  await page.getByText(/Browser sink refused launch/).waitFor();
+  const firstUrl = new URL(fs.readFileSync(captured, "utf8"));
+  assert.equal(`${firstUrl.origin}${firstUrl.pathname}`, "https://live.logonvalidation.net/authorize");
+  assert.equal(firstUrl.searchParams.get("code_challenge_method"), "S256");
+  await until("the cancelled callback listener to close", Date.now() + 10_000, async () => {
+    try { await fetch(firstUrl.searchParams.get("redirect_uri")!); return false; }
+    catch { return true; }
+  });
+  fs.rmSync(refuse);
+  await open.click();
+  await until("the second pinned browser handoff", Date.now() + 10_000, () => fs.readFileSync(captured, "utf8") !== firstUrl.href);
+  const secondUrl = new URL(fs.readFileSync(captured, "utf8"));
+  assert.equal(`${secondUrl.origin}${secondUrl.pathname}`, "https://live.logonvalidation.net/authorize");
+  const authorization = await fetch(new URL(secondUrl.pathname + secondUrl.search, oauthUrl));
+  assert.equal(authorization.ok, true);
+  await live.getByText("Session confirmed", { exact: true }).waitFor();
+  await live.getByText("Market-data permission required").waitFor();
+  const dashboardUrl = await page.evaluate(async () => {
+    const cards = await window.traderRequest("saxo.state") as { live: SaxoCard };
+    return cards.live.engine!.dashboardUrl;
+  });
+  const dashboard = new URL("/", dashboardUrl);
+  const html = await (await fetch(dashboard)).text();
+  const csrf = /const CSRF_TOKEN = "([0-9a-f]+)"/.exec(html)![1];
+  const call = (route: string, body?: object) => fetch(new URL(route, dashboard), { method: "POST",
+    headers: { "x-csrf-token": csrf, "content-type": "application/json" }, body: body && JSON.stringify(body) });
+  assert.equal((await call("/api/tick")).status, 409);
+  assert.equal((await call("/api/flatten", { on: true })).status, 409);
+  assert.match(await (await call("/api/kill-switch", { on: false })).text(), /typed Resume/);
+  const marketReads = () => broker.state.requests.filter(request => /^\/(ref|chart|trade\/v1)\//.test(request.path)).length;
+  assert.equal(marketReads(), 0);
+  await live.getByRole("button", { name: "Confirm feed permission" }).click();
+  await shot(page, "saxo-configured-feed-confirmation");
+  await page.getByRole("dialog").getByRole("textbox").fill("PERMIT FEED");
+  await page.getByRole("button", { name: "Confirm permission", exact: true }).click();
+  await live.getByText("Market-data permission required").waitFor({ state: "hidden" });
+  await until("permitted Live polling", Date.now() + 10_000, () => marketReads() > 0);
+  const sim = page.getByRole("region", { name: "Saxo Sim", exact: true });
+  await sim.getByRole("button", { name: "Start Sim" }).click();
+  await sim.getByRole("button", { name: "Open browser to sign in" }).click();
+  await until("the pinned Sim browser handoff", Date.now() + 10_000, () => fs.readFileSync(captured, "utf8") !== secondUrl.href);
+  const simUrl = new URL(fs.readFileSync(captured, "utf8"));
+  assert.equal(`${simUrl.origin}${simUrl.pathname}`, "https://sim.logonvalidation.net/authorize");
+  assert.equal((await fetch(new URL(simUrl.pathname + simUrl.search, simOauthUrl))).ok, true);
+  await sim.getByText("Session confirmed", { exact: true }).waitFor();
+  await sim.getByText("Market-data permission required").waitFor();
+  const simReads = () => simBroker.state.requests.filter(request => /^\/(ref|chart|trade\/v1)\//.test(request.path)).length;
+  assert.equal(simReads(), 0, "Live permission did not unblock Sim polling");
+  await quit();
+  const beforeRestart = marketReads();
+  const restarted = await launch(t, second, args, app);
+  apps.push(restarted);
+  const restartedCard = restarted.page.getByRole("region", { name: "Saxo Live", exact: true });
+  await restartedCard.getByRole("button", { name: "Start held" }).click();
+  await restartedCard.getByText("Session confirmed", { exact: true }).waitFor();
+  await until("automatic restored-session polling", Date.now() + 10_000, () => marketReads() > beforeRestart);
+  assert.equal(oauth.requests.length, 1, "restoring an eligible session did not perform another token exchange");
+  const restoredSim = restarted.page.getByRole("region", { name: "Saxo Sim", exact: true });
+  await restoredSim.getByRole("button", { name: "Start Sim" }).click();
+  await restoredSim.getByText("Session confirmed", { exact: true }).waitFor();
+  await restoredSim.getByText("Market-data permission required").waitFor();
+  assert.equal(simReads(), 0);
+  assert.equal(simOauth.requests.length, 1);
+  assert.equal(fs.readFileSync(captured, "utf8"), simUrl.href, "the restored sessions did not open the browser");
+  assert.ok(!broker.state.requests.some(request => request.path === "/trade/v2/orders" && request.method === "POST"));
+  await restarted.quit();
 });

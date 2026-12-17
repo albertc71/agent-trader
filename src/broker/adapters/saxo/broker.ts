@@ -61,8 +61,8 @@ export interface SaxoBrokerOptions {
   accountKey?: string;
   clientKey?: string;
   now?: () => number;
-  // Called when LIVE returns a delayed quote, which the session treats as a lost market-data entitlement.
   observeDisclaimers?: SaxoDisclaimerReview['receive'];
+  // Called when LIVE returns a delayed quote, which the session treats as a lost market-data entitlement.
   onDelayedQuote?: (uic: number, delayedByMinutes: number | null) => void;
 }
 

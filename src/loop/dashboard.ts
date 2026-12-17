@@ -454,7 +454,8 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
 // Approving a Real buy also needs the request's own single-use token, which only the page that shows
 // the request holds, and an Origin header naming this dashboard: a request with no Origin, which
 // the other writes accept from tools such as curl, is refused for an approval.
-export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment; standIn?: string; broker?: 'etoro' | 'saxo'; saxoDisclaimers?: SaxoDisclaimerReview } = {}) {
+export function createDashboardServer(controller: DashboardController, options: { offCode?: string; environment?: Environment; standIn?: string; broker?: 'etoro' | 'saxo'; saxoDisclaimers?: SaxoDisclaimerReview;
+  saxoDesktop?: { engine: 'sim' | 'live'; recorded: boolean; mayPoll(): boolean } } = {}) {
   const csrfToken = randomBytes(24).toString('hex');
   const offCode = options.offCode ?? randomBytes(5).toString('hex');
   const digest = (text: string) => createHash('sha256').update(text).digest();
@@ -468,7 +469,11 @@ export function createDashboardServer(controller: DashboardController, options: 
     ? page.replace('Quoted costs', "Saxo's quoted costs")
       .replace('<body>', options.saxoDisclaimers ? '<body><p><a href="/disclaimers">Review Saxo disclaimers</a></p>' : '<body>')
     : page.replace('Quoted costs', "eToro's quoted costs");
-  const htmlWithToken = finalHtml.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
+  const desktopHtml = options.saxoDesktop ? finalHtml.replace(
+    "const offCode = window.prompt('Enter the off code printed in the console when agent-trader started');",
+    "const offCode = null; window.alert('Use typed Resume on the owning Saxo desktop card.');",
+  ) : finalHtml;
+  const htmlWithToken = desktopHtml.replace('<script>', `<script>\nconst CSRF_TOKEN = ${JSON.stringify(csrfToken)};`);
   let boundPort: number | null = null;
 
   function isAllowedHost(hostHeader: string | undefined): boolean {
@@ -498,7 +503,7 @@ export function createDashboardServer(controller: DashboardController, options: 
       if (options.saxoDisclaimers && req.method === 'GET' && url === '/disclaimers') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
           'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${csrfToken}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` });
-        res.end(saxoDisclaimerPage(csrfToken));
+        res.end(saxoDisclaimerPage(csrfToken, options.saxoDesktop?.engine ?? (options.environment === 'real' ? 'live' : 'sim'), options.saxoDesktop?.recorded ?? false));
         return;
       }
       if (options.saxoDisclaimers && req.method === 'GET' && url === '/api/saxo-disclaimers') {
@@ -540,6 +545,14 @@ export function createDashboardServer(controller: DashboardController, options: 
           return;
         }
         const name = url === '/api/flatten' ? 'flatten' : 'kill switch';
+        if (options.saxoDesktop && !body.on) {
+          sendJson(res, 403, { error: 'Use typed Resume on the owning Saxo desktop card.' });
+          return;
+        }
+        if (options.saxoDesktop && url === '/api/flatten' && !options.saxoDesktop.mayPoll()) {
+          sendJson(res, 409, { error: 'Confirm Saxo sign-in and feed permission on the owning desktop card.' });
+          return;
+        }
         if (!body.on && !offCodeMatches(body.offCode)) {
           controller.noteDashboardRefusal?.(`${name.replace(' ', '-')}-off`, body.offCode === undefined ? 'no off code given' : 'wrong off code');
           sendJson(res, 403, { error: `Turning ${name} off needs the off code printed in the console when agent-trader started` });
@@ -552,6 +565,10 @@ export function createDashboardServer(controller: DashboardController, options: 
         return;
       }
       if (req.method === 'POST' && url === '/api/approvals') {
+        if (options.saxoDesktop && !options.saxoDesktop.mayPoll()) {
+          sendJson(res, 409, { error: 'Confirm Saxo sign-in and feed permission on the owning desktop card.' });
+          return;
+        }
         // Only this dashboard's own page, on its own port, answers approvals: no other origin, and no
         // request without one, even where the other routes let a bare 127.0.0.1 through.
         if (boundPort === null || req.headers.origin !== `http://127.0.0.1:${boundPort}`) {
@@ -576,6 +593,10 @@ export function createDashboardServer(controller: DashboardController, options: 
         return;
       }
       if (req.method === 'POST' && url === '/api/tick') {
+        if (options.saxoDesktop && !options.saxoDesktop.mayPoll()) {
+          sendJson(res, 409, { error: 'Confirm Saxo sign-in and feed permission on the owning desktop card.' });
+          return;
+        }
         await controller.tick();
         sendJson(res, 200, controller.getState());
         return;

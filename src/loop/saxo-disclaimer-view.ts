@@ -4,7 +4,7 @@ export type DisclaimerDecision = (action: 'accept' | 'dismiss', input: Record<st
 
 // Shared by Electron and the local dashboard. The template is inert; only approved elements and
 // text are copied out, never scripts, active links, styling, attributes or embedded resources.
-export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice, decide: DisclaimerDecision) {
+export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice, engine: string, decide: DisclaimerDecision, closed?: () => void) {
   const doc = root.ownerDocument;
   const dialog = doc.createElement('dialog');
   dialog.className = 'saxo-disclaimer';
@@ -12,6 +12,8 @@ export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice
   title.textContent = notice.title;
   title.id = `saxo-disclaimer-${notice.id}`;
   dialog.setAttribute('aria-labelledby', title.id);
+  const identity = doc.createElement('p');
+  identity.textContent = engine;
   const body = doc.createElement('div');
   body.className = 'saxo-disclaimer-text';
   body.tabIndex = 0;
@@ -41,7 +43,8 @@ export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice
   const form = doc.createElement('form');
   const checks: HTMLInputElement[] = [];
   let text: { input: HTMLInputElement; expected: string } | null = null;
-  const writable = notice.acceptLabel !== null && !notice.blocking;
+  const writable = notice.acceptLabel !== null && !notice.blocking && Boolean(body.textContent?.trim()) &&
+    notice.conditions.every(condition => Boolean(condition.label.trim()));
   for (const condition of writable ? notice.conditions : []) {
     const label = doc.createElement('label');
     const input = doc.createElement('input');
@@ -71,7 +74,7 @@ export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice
   accept.textContent = notice.acceptLabel;
   if (writable) { accept.disabled = true; buttons.append(accept); }
   form.append(buttons);
-  dialog.append(title, body, hint, error, form);
+  dialog.append(title, identity, body, hint, error, form);
   root.replaceChildren(dialog);
 
   let rendered = false;
@@ -84,17 +87,21 @@ export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice
       const message = readToEnd ? 'Complete the required conditions, then choose whether to accept.' : 'Scroll to the bottom before accepting.';
       if (hint.textContent !== message) hint.textContent = message;
     } else hint.textContent = notice.blocking ? 'Saxo blocked this order. This notice cannot be accepted.' : 'This notice is read only. No response can be sent.';
-    close.disabled = busy;
   }
   async function answer(action: 'accept' | 'dismiss') {
     update();
-    if (busy || action === 'accept' && (!writable || accept.disabled)) return;
+    if (action === 'dismiss') {
+      dialog.close();
+      if (!busy) await decide('dismiss', { id: notice.id }).catch(() => undefined);
+      return;
+    }
+    if (busy || !writable || accept.disabled) return;
     busy = true;
     error.textContent = '';
     update();
     try {
-      await decide(action, action === 'accept' ? { id: notice.id, confirm: 'accept', readToEnd,
-        checks: checks.map(check => check.checked), ...(text ? { userInput: text.input.value } : {}) } : { id: notice.id });
+      await decide('accept', { id: notice.id, confirm: 'accept', readToEnd,
+        checks: checks.map(check => check.checked), ...(text ? { userInput: text.input.value } : {}) });
       dialog.close();
     } catch (failure) {
       error.textContent = failure instanceof Error ? failure.message : String(failure);
@@ -103,6 +110,7 @@ export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice
   form.addEventListener('submit', event => event.preventDefault());
   form.addEventListener('input', update);
   body.addEventListener('scroll', update);
+  dialog.addEventListener('close', () => closed?.());
   dialog.addEventListener('cancel', event => { event.preventDefault(); void answer('dismiss'); });
   close.addEventListener('click', () => { void answer('dismiss'); });
   accept.addEventListener('click', () => { void answer('accept'); });
@@ -111,7 +119,8 @@ export function renderSaxoDisclaimer(root: HTMLElement, notice: DisclaimerNotice
   requestAnimationFrame(() => { if (dialog.isConnected) { rendered = true; update(); } });
 }
 
-export function saxoDisclaimerPage(token: string): string {
+export function saxoDisclaimerPage(token: string, engine: 'sim' | 'live', recorded: boolean): string {
+  const identity = `Saxo ${engine === 'sim' ? 'Sim' : 'Live'}${recorded ? ' · Recorded replay' : ''}`;
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Review Saxo disclaimers</title>
 <style>
@@ -123,6 +132,7 @@ button,input{font:inherit} button{padding:0.35rem 0.65rem} h1,h2{line-height:1.2
 .saxo-disclaimer-buttons{display:flex;justify-content:flex-end;gap:0.5rem} [role=alert]{color:#bc3526}
 </style>
 <body><main><a href="/">Return to the engine dashboard</a><h1>Review Saxo disclaimers</h1>
+<p>${identity}</p>
 <p>Accepting a disclaimer does not retry the order. Saxo may ask you to review it again on a new order.</p>
 <p id="receipt" role="status"></p><ul id="notices"></ul><div id="review"></div></main>
 <script nonce="${token}">
@@ -151,7 +161,7 @@ async function refresh() {
         const entry = document.createElement('li');
         const button = document.createElement('button');
         button.textContent = 'Review ' + item.title;
-        button.addEventListener('click', () => renderSaxoDisclaimer(review, item, async (action, input) => {
+        button.addEventListener('click', () => renderSaxoDisclaimer(review, item, ${JSON.stringify(identity)}, async (action, input) => {
           const result = await fetch('/api/saxo-disclaimers', { method: 'POST',
             headers: { 'content-type': 'application/json', 'x-csrf-token': ${JSON.stringify(token)} },
             body: JSON.stringify({ ...input, action }) });

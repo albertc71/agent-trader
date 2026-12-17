@@ -14,17 +14,19 @@ import { asTime, JOURNALS, JournalRows, Table, type Journal } from "./engine-jou
 
 const LABEL = { sim: "Saxo Sim", live: "Saxo Live" } as const;
 type Snapshot = Record<SaxoMode, SaxoCard>;
-type Confirm = { mode: SaxoMode; command: "resume" | "flatten" | "start" };
+type Confirm = { mode: SaxoMode; command: "resume" | "flatten" | "start" | "confirm-feed" };
 const receipt = (error: unknown) => error instanceof Error ? error.message : String(error);
 const money = (cents: number) => new Intl.NumberFormat("en-GB", { style: "currency", currency: "USD", currencyDisplay: "code" }).format(cents / 100);
 
-function DisclaimerModal({ notice, decide }: { notice: DisclaimerNotice; decide: React.RefObject<DisclaimerDecision> }) {
+function DisclaimerModal({ notice, engine, decide, closed }: { notice: DisclaimerNotice; engine: string; decide: React.RefObject<DisclaimerDecision>; closed(): void }) {
   const root = React.useRef<HTMLDivElement>(null);
+  const onClosed = React.useRef(closed);
+  onClosed.current = closed;
   React.useEffect(() => {
     const target = root.current!;
-    renderSaxoDisclaimer(target, notice, (action, input) => decide.current(action, input));
+    renderSaxoDisclaimer(target, notice, engine, (action, input) => decide.current(action, input), () => onClosed.current());
     return () => { target.replaceChildren(); };
-  }, [notice, decide]);
+  }, [notice, engine, decide]);
   return <div ref={root} />;
 }
 
@@ -109,7 +111,7 @@ function SaxoPanel() {
   }
 
   const openConfirm = (target: Confirm) => { setFailure(null); setWord(""); setConfirm(target); };
-  const requiredWord = confirm?.command === "resume" ? "RESUME" : confirm?.command === "start" ? "ARM RECORDED LIVE" : null;
+  const requiredWord = confirm?.command === "resume" ? "RESUME" : confirm?.command === "start" ? "ARM RECORDED LIVE" : confirm?.command === "confirm-feed" ? "PERMIT FEED" : null;
   const selected = selection && snapshot?.[selection.mode].engine;
   const real = snapshot?.live.engine?.real;
   const [review, setReview] = React.useState<{ mode: SaxoMode; notice: DisclaimerNotice } | null>(null);
@@ -119,7 +121,6 @@ function SaxoPanel() {
     if (!review) return;
     await run(review.mode, `${action}-disclaimer`, input, true);
     setReviewReceipt(action === "accept" ? "Saxo recorded your response. No order was sent again." : "Review dismissed. No response was sent to Saxo.");
-    setReview(null);
   };
 
   return <main className="mx-auto flex max-w-6xl flex-col gap-5 p-6 text-sm">
@@ -149,6 +150,9 @@ function SaxoPanel() {
               {engine?.flatten.on && <Badge variant="secondary">Flatten on</Badge>}
             </div>
             {engine && <SaxoSessionDetails engine={engine} recorded={card.recorded} busy={disabled} signIn={() => { void run(mode, "sign-in"); }} />}
+            {engine && !card.recorded && !engine.feedPermitted && <Alert variant="warning"><AlertTitle>Market-data permission required</AlertTitle>
+              <AlertDescription>Automated quotes and bars are held for this account.<Button size="sm" className="mt-2 self-start"
+                disabled={disabled} onClick={() => openConfirm({ mode, command: "confirm-feed" })}>Confirm feed permission</Button></AlertDescription></Alert>}
             {engine && engine.disclaimers.length > 0 && <Alert variant="warning"><AlertTitle>Saxo pre-trade disclaimers</AlertTitle>
               <AlertDescription><ul className="space-y-2">{engine.disclaimers.map(notice => <li key={notice.id}>
                 <Button variant="outline" size="sm" disabled={disabled} onClick={() => { setReviewReceipt(""); setReview({ mode, notice }); }}>Review {notice.title}</Button>
@@ -162,7 +166,7 @@ function SaxoPanel() {
               </> : <>
                 <Button variant="destructive" disabled={engine.killSwitch.on} onClick={() => { void run(mode, "halt"); }}>HALT</Button>
                 <Button variant="outline" disabled={disabled || (!engine.killSwitch.on && !engine.flatten.on)} onClick={() => openConfirm({ mode, command: "resume" })}>Resume</Button>
-                <Button variant="outline" disabled={disabled || engine.killSwitch.on || engine.flatten.on} onClick={() => openConfirm({ mode, command: "flatten" })}>Flatten</Button>
+                <Button variant="outline" disabled={disabled || !engine.feedPermitted || engine.killSwitch.on || engine.flatten.on} onClick={() => openConfirm({ mode, command: "flatten" })}>Flatten</Button>
               </>}
             </div>
             {engine && <Button variant="outline" size="sm" className="self-start" onClick={() => {
@@ -177,7 +181,9 @@ function SaxoPanel() {
       })}
     </div>
     {reviewReceipt && <p role="status">{reviewReceipt}</p>}
-    {review && <DisclaimerModal key={review.notice.id} notice={review.notice} decide={decide} />}
+    {review && <DisclaimerModal key={review.notice.id} notice={review.notice} decide={decide}
+      engine={`${LABEL[review.mode]}${snapshot?.[review.mode].recorded ? " · Recorded replay" : ""}`}
+      closed={() => setReview(current => current?.notice.id === review.notice.id ? null : current)} />}
     {real && <section aria-labelledby="approval-heading" className="space-y-3">
       <h2 id="approval-heading" className="text-base font-semibold">Saxo Live · First-ten approvals</h2>
       <p className="text-muted-foreground">{real.approvalsLeft} of the first 10 {snapshot?.live.recorded ? "recorded " : ""}orders still require approval.</p>
@@ -203,9 +209,12 @@ function SaxoPanel() {
     {confirm && <Dialog open onOpenChange={open => { if (!open) setConfirm(null); }}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{confirm.command === "resume" ? "Resume" : confirm.command === "flatten" ? "Flatten" : "Arm recorded"} {LABEL[confirm.mode]}?</DialogTitle>
+          <DialogTitle>{confirm.command === "resume" ? "Resume" : confirm.command === "flatten" ? "Flatten" : confirm.command === "confirm-feed" ? "Confirm feed permission for" : "Arm recorded"} {LABEL[confirm.mode]}?</DialogTitle>
           <DialogDescription>{confirm.command === "resume" ? "This turns off this engine’s HALT switch and Flatten mode. A HALT file still keeps orders stopped."
-            : confirm.command === "flatten" ? "Flatten blocks buys until you resume. Only positions opened by this engine can close, and Live closes may need approval."
+            : confirm.command === "flatten" ? confirm.mode === "sim"
+              ? "Flatten cancels the app’s resting orders and closes every open position on the Sim account. It blocks buys until you resume."
+              : "Flatten blocks buys until you resume. Only positions opened by this engine can close, and Live closes may need approval."
+            : confirm.command === "confirm-feed" ? "Confirm only if Saxo permits automated use for this account and you have any written permission the supplier or exchange requires. This is not permission to trade or share data with a model."
             : "This enables simulated order writes for the recorded Live engine only. Nothing is sent to Saxo."}</DialogDescription>
         </DialogHeader>
         <form className="space-y-3" onSubmit={async event => {
@@ -219,7 +228,7 @@ function SaxoPanel() {
           <DialogFooter><Button type="button" variant="outline" onClick={() => setConfirm(null)}>Cancel</Button>
             <Button type="submit" variant={confirm.command === "flatten" ? "destructive" : "default"}
               disabled={busy[confirm.mode] !== 0 || (requiredWord !== null && word !== requiredWord)}>
-              {confirm.command === "resume" ? "Resume" : confirm.command === "flatten" ? "Flatten" : "Arm and start"}
+              {confirm.command === "resume" ? "Resume" : confirm.command === "flatten" ? "Flatten" : confirm.command === "confirm-feed" ? "Confirm permission" : "Arm and start"}
             </Button></DialogFooter>
         </form>
       </DialogContent>

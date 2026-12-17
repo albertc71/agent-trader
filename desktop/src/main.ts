@@ -1,11 +1,12 @@
-// The desktop app's main process, built as Packdeck's: one sandboxed window that loads only its own
-// panel files, one request channel answered only for that panel, and the engine in a utility process.
+// The sandboxed panel alone can call the engine utility process. Saxo can also open a separate,
+// sandboxed dashboard with no engine IPC and requests pinned to that engine’s loopback origin.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
 import { app, BrowserWindow, ipcMain, nativeTheme, Notification, session, shell, utilityProcess } from "electron";
+import { ensureSaxoDirectory } from "../../src/broker/adapters/saxo/desktop-account.ts";
 import { createRequests, type EngineProcess } from "./requests.ts";
 import { launchSaxoBrowser, openSaxoAuthorize, saxoHaltMarker, saxoHaltTarget, saxoMode } from "./saxo-requests.ts";
 import type { SaxoCard } from "./saxo-worker.ts";
@@ -143,6 +144,7 @@ const replayArgs = ["--data", replayData, "--config", path.join(home, "config"),
 let window: BrowserWindow | null = null;
 
 const replayControls = saxo && !saxoReplay ? path.join(replayData, "saxo-desktop-controls") : replayData;
+if (saxo) ensureSaxoDirectory(replayControls);
 const watchdogStore = watchdogFiles(saxo || ibkr ? replayControls : engineArgs[3]);
 const dashboardRequests = new Map<number, (url: string) => boolean>();
 const watchdogLog = (line: string) => {
