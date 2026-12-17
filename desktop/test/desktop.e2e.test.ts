@@ -29,7 +29,7 @@ import { restartGateFiles } from "../src/restart-gate.ts";
 import { privateDisplay } from "./private-display.ts";
 import { startupDiagnostic } from "./startup-diagnostic.ts";
 import { desktop, freePort, recordedPlanReview, recordedRun, repo, scratchApp, seedOlderHistory } from "./recorded-run.ts";
-import { recordedIbkr } from "./recorded-ibkr.ts";
+import { recordedIbkr, recordedIbkrPlan } from "./recorded-ibkr.ts";
 import type { IbkrCard } from "../src/ibkr-worker.ts";
 
 const shots = process.env.AGENT_TRADER_DESKTOP_SHOTS;
@@ -1280,6 +1280,65 @@ test("closing the window during a restart stops the restarted engine before the 
   assert.equal(fs.existsSync(path.join(run.data, "engine.lock.pid")), false, "the restarted engine let engine.lock go");
   const lock = acquireEngineLock(run.data);
   lock.release();
+});
+
+// VISION.md: an IBKR Live order from a session plan must retain the ID approved in the desktop.
+test("IBKR Live approves the reviewed desktop draft before opening and journals that same plan on the buy", { timeout: 180_000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-trader-ibkr-plan-"));
+  const recording = await recordedIbkrPlan(root, t);
+  const arm = async (page: Page) => {
+    const card = page.getByRole("region", { name: "IBKR Live", exact: true });
+    await card.getByRole("button", { name: "Arm recorded Live" }).click();
+    const confirm = page.getByRole("dialog");
+    await confirm.getByRole("textbox").fill("ARM RECORDED LIVE");
+    await confirm.getByRole("button", { name: "Arm and start" }).click();
+    await card.getByText("Recorded session confirmed", { exact: true }).waitFor();
+    return card;
+  };
+  const before = await launch(t, root, recording.args);
+  await arm(before.page);
+  const plan = before.page.getByTestId("plan-us");
+  await plan.getByRole("cell", { name: "F", exact: true }).waitFor();
+  await plan.getByRole("cell", { name: "Buy", exact: true }).waitFor();
+  await plan.getByText("Above the previous day’s high", { exact: true }).waitFor();
+  await plan.getByText(/Approval closes at 09:30 New York/).waitFor();
+  const id = await before.page.evaluate(async () => {
+    const state = await window.traderRequest("ibkr.state") as { live: IbkrCard };
+    return state.live.engine?.plans?.liveReview?.us?.id;
+  });
+  assert.match(id ?? "", /^[a-f0-9]{64}$/);
+  const refuse = async (mode: "paper" | "live", wrongId: string) => before.page.evaluate(async input => {
+    try { await window.traderRequest("ibkr.action", input); return "accepted"; }
+    catch (error) { return (error as Error).message; }
+  }, { mode, command: "plan-approval", market: "us", id: wrongId });
+  assert.match(await refuse("live", "f".repeat(64)), /plan changed|approval window/);
+  assert.match(await refuse("paper", id!), /Paper does not take/);
+  await shot(before.page, "ibkr-plan-pending");
+  await plan.getByRole("button", { name: "Approve US session plan" }).click();
+  await plan.getByText("Approved for this session. Order checks still apply.", { exact: true }).waitFor();
+  await shot(before.page, "ibkr-plan-approved");
+  await before.quit();
+
+  // Move the replay clock to the scheduled intraday decision, keeping the same approval store.
+  recording.openMarket();
+  const after = await launch(t, root, recording.args);
+  const card = await arm(after.page);
+  const approvals = after.page.getByRole("region", { name: "IBKR Live · First-ten approvals" });
+  const buy = approvals.getByRole("row").filter({ has: after.page.getByRole("cell", { name: "F", exact: true }) });
+  await buy.getByText(`via plan:${id}`, { exact: false }).waitFor({ timeout: 50_000 });
+  await buy.getByRole("button", { name: "Approve", exact: true }).click();
+  await card.getByRole("button", { name: "Orders", exact: true }).click();
+  const orders = after.page.getByRole("region", { name: "IBKR Live · Orders" });
+  await orders.getByRole("row").filter({ hasText: "F" }).getByText("Accepted", { exact: true }).waitFor({ timeout: 50_000 });
+  await shot(after.page, "ibkr-plan-order");
+  await after.quit();
+  const journal = openJournal(recording.journal, undefined, { owner: "ibkr-real-recorded" });
+  try {
+    const entry = journal.recent(5).find(row => row.kind === "open");
+    assert.equal(entry?.state, "accepted");
+    assert.equal(journal.attributionOf(entry!.id)?.planId, id);
+    t.diagnostic(JSON.stringify({ recordedOrder: entry?.orderId, symbol: "F", shownDraft: id, journalDraft: journal.attributionOf(entry!.id)?.planId }));
+  } finally { journal.close(); }
 });
 
 // AGT-257: launch both IBKR engines, surface a Gateway lapse, and use only the selected engine’s journal and controls.

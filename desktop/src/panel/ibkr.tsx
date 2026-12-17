@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { IBKR_MODES, type IbkrMode } from "../ibkr-requests";
 import type { IbkrCard } from "../ibkr-worker";
+import { PlanCard } from "./plan-card";
 import { orderKinds, orderStates } from "./words";
 
 const LABEL = { paper: "IBKR Paper", live: "IBKR Live" } as const;
@@ -106,6 +107,7 @@ function IbkrPanel() {
   const requiredWord = confirm?.command === "resume" ? "RESUME" : confirm?.command === "start" ? "ARM RECORDED LIVE" : null;
   const selected = selection && snapshot?.[selection.mode].engine;
   const real = snapshot?.live.engine?.real;
+  const plans = snapshot?.live.engine?.plans;
 
   return <main className="mx-auto flex max-w-6xl flex-col gap-5 p-6 text-sm">
     <header className="flex flex-wrap items-start justify-between gap-3">
@@ -154,6 +156,12 @@ function IbkrPanel() {
         </Card>;
       })}
     </div>
+    {plans && <section aria-labelledby="ibkr-plans-heading" className="space-y-3">
+      <h2 id="ibkr-plans-heading" className="text-base font-semibold">IBKR Live · Session plans</h2>
+      {(["uk", "us"] as const).map(market => <PlanCard key={market} label={`${market.toUpperCase()} session`}
+        plan={plans[market]} review={plans.liveReview?.[market]} busy={busy.live !== 0 || Boolean(readFailure)}
+        approve={(market, id) => { void run("live", "plan-approval", { market, id }); }} />)}
+    </section>}
     {real && <section aria-labelledby="approval-heading" className="space-y-3">
       <h2 id="approval-heading" className="text-base font-semibold">IBKR Live · First-ten approvals</h2>
       <p className="text-muted-foreground">{real.approvalsLeft} of the first 10 recorded orders still require approval.</p>
