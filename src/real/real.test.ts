@@ -599,8 +599,11 @@ test('Spec schedule: launched with no schedule file named, a Real engine decides
     }
   }
   const started = await startScript(t, ['--env', 'real', '--port', '0', '--data', join(dir, 'data-script'), '--fixtures', fixturesPath, '--real-lock-port', String(machineLockPort)]);
-  assert.deepEqual((await started.state()).schedule.config, TWICE_DAILY);
-  await started.stop();
+  try {
+    assert.deepEqual((await started.state()).schedule.config, TWICE_DAILY);
+  } finally {
+    await started.stop();
+  }
 });
 
 test('Spec schedule: a schedule saved for the Real engine applies when it starts again, and the Demo file and engine stay as they were', async t => {
