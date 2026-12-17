@@ -1,6 +1,6 @@
 # Offline platform checks
 
-**Linux x64 only.** Windows Server 2025, Windows 11 and macOS 26/27 are blocked, not passed. They lack a verified disposable, unprivileged graphical session with private loopback. The workflow reports those gaps without scheduling their app jobs. The local launcher refuses them before installing or starting anything.
+**Linux x64, and Windows 11 x64 in a disposable guest.** `npm run platform` runs on Linux x64. `npm run platform:windows` drives a Windows 11 x64 virtual machine from a Linux x64 host (see [Windows 11 guest](#windows-11-guest)). Windows Server 2025 and macOS 26/27 are blocked, not passed, and so is Windows 11 on hosted runners. They lack a verified disposable, unprivileged graphical session with private loopback. The workflow reports those gaps without scheduling their app jobs. The local launcher refuses them before installing or starting anything.
 
 A green source run means a recorded engine and an actual window worked in the reported session. It does not mean an installer works, that a download is trusted or that an account can trade. Do not use a broker, key, saved data folder, agent subscription, real order or personal desktop to close a gap.
 
@@ -21,9 +21,35 @@ The worker reinstalls both locks offline (including desktop postinstall), runs `
 
 ### Packages
 
-Use Windows `npm --prefix desktop run dist` only inside an approved isolated Windows environment. The existing target is per-user NSIS with publishing off. When Windows isolation is available, record the setup hash, compare the installed executable with the unpacked build, load the unpacked native keyring binding without constructing an entry, and run the same window tests against the installed executable. The two package rows must execute: security fuses and guarded initial configuration with retained edits. The default data lock must already be held in scratch storage before the config test launches. The expected refusal is not a trading startup.
+Use Windows `npm --prefix desktop run dist` only inside an approved isolated Windows environment, such as the Windows 11 guest below. The existing target is per-user NSIS with publishing off. The guest's full scope records the setup hash, installs it silently into a scratch folder, compares the installed executable with the unpacked build, loads the unpacked native keyring binding without constructing an entry, and runs the same window tests against the installed executable. The two package rows must execute: security fuses and guarded initial configuration with retained edits. The default data lock must already be held in scratch storage before the config test launches. The expected refusal is not a trading startup.
 
 For a later installed build, supply the absolute installed `AGENT_TRADER_DESKTOP_EXE` and independent lowercase `PLATFORM_SHA` for that executable, not the setup file. Use a dedicated installation directory containing only the app. Keep the installer hash separately. Never put a live profile in that directory. Recheck both hashes before reuse and repeat affected checks after any rebuild. An unpacked build is not an installation. No Linux or Mac package is built here.
+
+### Windows 11 guest
+
+`npm run platform:windows` runs the same worker inside a Windows 11 x64 virtual machine, as a standard user in that user's own unlocked desktop session. A Linux x64 host drives it through QEMU's monitor and guest agent sockets. The guest needs:
+
+- QEMU/KVM with a virtual TPM 2.0 and Secure Boot, managed by a launcher script that answers `status`, `start --headless`, `stop --force` and `revert NAME`, and keeps `run/qmp.sock` and `run/qga.sock` in its own folder. `start` must leave the network cable unplugged, and `start --headless` must open no window (QEMU's `-display none`).
+- A snapshot taken before the guest was ever online (default name `clean`).
+- A standard, non-administrator account that signs in automatically (default `tester`).
+- Node 24 x64 in `C:\Program Files\nodejs`, Git for Windows in `C:\Program Files\Git`, and the virtio-win QEMU guest agent running as a service.
+- No shared folders, clipboard agent, audio, USB pass-through or remote display.
+
+Prepare the caches once per lockfile change, on the host, with network access: `npm run platform:windows -- prepare`. It checks that every locked package comes from the public npm registry with an integrity hash, copies only the two pairs of manifests and lockfiles into a temporary area and runs `npm ci --ignore-scripts --os=win32 --cpu=x64` for each with a clean npm configuration and no tokens, so the npm cache holds the Windows x64 tarballs. It downloads the Electron Windows x64 archive and checks it against the checksums in the locked `electron` package. It downloads the 7-Zip and NSIS archives that electron-builder fetches for a Windows NSIS build and checks each against the SHA-256 that electron-builder pins. `PLATFORM_CACHE`, `PLATFORM_ELECTRON` and `PLATFORM_BUILDER` name the npm, Electron and electron-builder cache roots (defaults `~/.npm`, `~/.cache/electron`, `~/.cache/electron-builder`).
+
+Then run `PLATFORM_VM=/absolute/path/to/launcher npm run platform:windows -- [full|source|cli]` from a clean checkout. `PLATFORM_VM_SNAPSHOT` and `PLATFORM_GUEST_USER` change the snapshot and account. The guest takes about 9 GB of the host's memory, and the payload (about 1 GB) is staged under `TMPDIR`. A round:
+
+1. Takes an exclusive lock on `.platform.lock` beside the launcher with `flock`, and refuses with `vm-busy` if another round holds it or the VM is running (`lock-failed` if the lock cannot be taken at all). Anything else that uses the same VM should take the same lock.
+2. Reverts the snapshot and starts the VM headless and offline. It checks the VM's devices through the monitor and blocks the round at `isolation` on any device that could share something of the host's, or on any display other than none, so a round never opens a window on the host's desktop.
+3. As the guest agent's own account, before anything of the tested commit is inside, checks the edition (Windows 11, 64-bit), that the account is enabled and not an administrator, that its desktop is running and unlocked, that no network adapter or IP interface other than loopback is connected (otherwise the round blocks at `isolation`), and the Node, npm and Git installs.
+4. Copies a payload with the committed tree, the lock-addressed tarballs, the Electron archive and, for `full`, the builder archives, and checks each staged file's SHA-256 inside the guest.
+5. Turns on the guest's security auditing and starts `scripts/platform/windows-bootstrap.mjs` through a scheduled task as the standard user, in that user's session, at medium integrity. The bootstrap unpacks the payload as that user and starts the worker with a fixed environment: Node, Git and Windows only on `Path`, empty Git configuration, an offline npm cache and the staged Electron and builder caches.
+6. Inside, the worker checks the user's own view before npm runs: medium integrity, interactive console logon, no administrator group, only loopback addresses, the host's listener out of reach, private loopback working.
+7. Reads the worker's single JSON status and the guest's security log, then always stops the VM and reverts the snapshot, so nothing staged or written in the guest survives the round.
+
+The guest's security log stands in for strace. The launcher reads process creation and exit with command lines, filtering platform listen, bind and connection events, and Credential Manager reads, for every process descended from the task's first process. It fails the run on an agent program or credential tool (including `cmdkey` and `vaultcmd`, as an image or a `.cmd` shim), on any Credential Manager read, even a failed one, on an outbound connection to anything but the probe or a loopback port the run bound itself (never 53, 4001, 4002, 7496 or 7497), and on a process of the run still alive after it ends. A missing start or probe connection, an unreadable entry or a log that wrapped means `audit-unavailable`. Two paths stay outside that tree: a process a Windows service starts on the run's behalf (COM, WMI or another scheduled task), and name lookups, which the DNS Client service makes. The unplugged cable keeps both off any network. The keyring stub's attempt flag works as on Linux.
+
+On Windows the root suite may skip only its six Windows-skipped tests (two file-link and file-size tests, the dangling HALT link and three POSIX signal tests of `npm start`) and the two Linux keyring tests (as `Linux only`), the desktop request suite only its two POSIX folder-permission tests and two Linux display tests, and each window suite only the saved-update restart test. On every platform the installed app may also skip the held index batch test, which needs the source build. The `full` scope builds the per-user NSIS installer offline and checks the installed app as described in Packages. The result names the tested commit and tree, the guest's edition and build, CPU, Node, npm and Electron, the counts and skips, the installer and installed executable hashes, and whether the guest was reverted.
 
 ### Hosted scope
 
@@ -40,7 +66,7 @@ Use `open`, `blocked: reason`, `failed: reason` or `passed: evidence`. A skipped
 | Ubuntu 26.04 LTS x64 | open | open | no package | open | open |
 | Debian 13 x64 | open | open | no package | open | open |
 | Fedora 45 x64 | open | open | no package | open | open |
-| Windows 11 26H2 x64 | blocked | blocked | NSIS blocked | open | open |
+| Windows 11 26H2 x64 (guest, `platform:windows`) | open | open | open (NSIS) | open | open |
 | macOS 26 arm64 | blocked | blocked | no package | open | open |
 | macOS 27 arm64 | blocked | blocked | no package | open | open |
 

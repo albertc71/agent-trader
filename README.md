@@ -109,7 +109,7 @@ npm run orders -- list          # unresolved orders
 
 ## Offline platform checks
 
-See [platform checks](docs/platform-checks.md) before running `npm run platform`. It is a disposable recorded test, not a normal broker launch. A missing isolation boundary or desktop window blocks coverage.
+See [platform checks](docs/platform-checks.md) before running `npm run platform`, or `npm run platform:windows` for a Windows 11 test machine. It is a disposable recorded test, not a normal broker launch. A missing isolation boundary or desktop window blocks coverage.
 
 ## Files
 

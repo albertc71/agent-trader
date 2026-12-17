@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
-import { boundary, workers } from './isolation.mjs';
+import { boundary, windowsBoundary, workers } from './isolation.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { digest, failedSuite, results } from './results.mjs';
@@ -50,7 +50,7 @@ async function installed(exe, sha) {
 }
 
 async function main() {
-  await boundary();
+  await (windows ? windowsBoundary() : boundary());
   status.boundary = 'outside denied, private loopback available';
   status.npm = await run('npm', ['--version']);
   assert(/^\d+\.\d+\.\d+$/.test(status.npm));
@@ -59,11 +59,12 @@ async function main() {
   await run('desktopInstall', ['--prefix', 'desktop', 'ci']);
   // Redirect calls at the native binding's JS boundary in the two disposable installs. Even a
   // swallowed vault error leaves an attempt signal outside the calling process.
+  const attempt = JSON.stringify(process.env.PLATFORM_ATTEMPT ?? '/scratch/credential-attempt');
   for (const prefix of ['', 'desktop']) {
     const entry = path.join(prefix, 'node_modules/@napi-rs/keyring/index.js');
     fs.appendFileSync(entry, `
       function denied() {
-        require('node:fs').writeFileSync('/scratch/credential-attempt', 'denied');
+        require('node:fs').writeFileSync(${attempt}, 'denied');
         throw new Error('offline credential access refused');
       }
       module.exports = { ...module.exports, Entry: denied, AsyncEntry: denied, findCredentials: denied, findCredentialsAsync: denied };
@@ -113,7 +114,8 @@ try {
   // Never open the worker's mutable Git directory with the host's permissions.
   assert.equal(execFileSync('git', ['status', '--porcelain'], { encoding: 'utf8' }), '');
   for (const store of ['data', 'data-real']) assert(!fs.existsSync(store));
-  assert(workers().every(id => before.includes(id)));
+  // The Windows launcher finds leftover processes in the guest's own process audit instead.
+  if (!windows) assert(workers().every(id => before.includes(id)));
   status.cleanup = true;
   status.stage = 'complete';
 } catch (error) {

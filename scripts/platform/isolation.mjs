@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -20,6 +21,29 @@ export function workers() {
   });
 }
 
+async function privateLoopback() {
+  const local = net.createServer().listen(0, '127.0.0.1');
+  await once(local, 'listening');
+  const socket = net.connect(local.address().port, '127.0.0.1');
+  try { await once(socket, 'connect'); }
+  finally { socket.destroy(); local.close(); }
+}
+
+// The Windows launcher checks the VM, the account and the network from outside before this runs. This is
+// the user's own view of the same boundary: medium integrity, signed in at the console, no administrator
+// group, no address but loopback and the host's listener out of reach.
+export async function windowsBoundary() {
+  assert.equal(process.platform, 'win32');
+  const groups = execFileSync('whoami', ['/groups', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
+  const sids = new Set([...groups.matchAll(/"(S-1-[\d-]+)"/g)].map(match => match[1]));
+  // Medium mandatory level, INTERACTIVE and CONSOLE LOGON; BUILTIN\Administrators absent, not even deny-only.
+  for (const sid of ['S-1-16-8192', 'S-1-5-4', 'S-1-2-1']) assert(sids.has(sid));
+  assert(!sids.has('S-1-5-32-544') && !sids.has('S-1-16-12288') && !sids.has('S-1-16-16384'));
+  assert(Object.values(os.networkInterfaces()).flat().every(address => address.internal));
+  await requireDenied(Number(process.env.PLATFORM_PROBE));
+  await privateLoopback();
+}
+
 export async function boundary() {
   assert.equal(process.platform, 'linux');
   assert(process.getuid() !== 0 && process.cwd() === '/work');
@@ -34,9 +58,5 @@ export async function boundary() {
   const display = process.env.DISPLAY?.match(/^:(\d+)$/);
   assert(display && fs.statSync(`/tmp/.X11-unix/X${display[1]}`, { throwIfNoEntry: false })?.isSocket());
   await requireDenied(Number(process.env.PLATFORM_PROBE));
-  const local = net.createServer().listen(0, '127.0.0.1');
-  await once(local, 'listening');
-  const socket = net.connect(local.address().port, '127.0.0.1');
-  try { await once(socket, 'connect'); }
-  finally { socket.destroy(); local.close(); }
+  await privateLoopback();
 }
