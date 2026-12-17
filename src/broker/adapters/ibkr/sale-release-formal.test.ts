@@ -1,26 +1,31 @@
 // Bounded check of when a lot's sale reservation is freed, run on the real paper broker, as the trading loop wraps it,
 // over a stand-in Gateway. The rules come from the ask that when IBKR cancels or rejects a lot's sale with nothing
 // filled, the reservation is released so a later close can sell the lot, while a sale that is still working or filled
-// keeps the lot reserved; and from VISION.md: a close is never assumed to have gone through, or not, until the broker
-// confirms it.
+// keeps the lot reserved; from the ask that once a person resolves a close IBKR ended part-filled, the engine can sell
+// the unsold rest, sized from the units left; and from VISION.md: a close is never assumed to have gone through, or
+// not, until the broker confirms it.
 //
 // Rules, each checked in every case:
 // 1. The lookup of a lot's sale frees the lot's reservation exactly when IBKR shows that sale ended, cancelled or
-//    rejected, with nothing filled and no execution of it reported; a sale that works, filled any part or cannot be
-//    read, and a lookup whose connection dropped, even after its last read, leave the lot reserved, and no second
-//    sale goes out.
-// 2. Once freed, the next close sends one sale of every share the lot holds.
+//    rejected, with nothing filled and no execution of it reported, or cancelled after it filled part of the lot, with
+//    shares left in it and every execution of it reported with its fee; a sale that works, sold every share of the lot
+//    (filled, or cancelled after filling them all), ended with a fill that cannot be valued yet or cannot be read, and a
+//    lookup whose connection dropped, even after its last read, leave the lot reserved, and no second sale goes out.
+// 2. Once freed, the next close sends one sale of the shares the lot has left, every share when the ended sale sold
+//    none.
 // 3. A later lookup of the ended sale never frees the reservation that next close holds: a further close is refused.
 //
 // Bound: one held lot of 4 shares whose first close cancelled its stop and target and sent a sale, with that sale as
 // IBKR then shows it, in every combination of: how IBKR lists it (not at all, as an open order, or only as a
 // completed order), its status (each of the eight IBKR order statuses), how much it filled (0, 1 or all 4 shares),
 // the executions IBKR reports for it (none, one with its fee, one whose fee is not reported yet), whether a second
-// row claims its order number under another permanent id, and whether the connection drops during the lookup (not
-// at all, as its last Gateway read answers, or after that read, as the lookup reads its own trusted executions). Not
-// reached: a real Gateway's timing and its own handling of cancels and rejects, lots of more than one buy, a sale
-// that ends while a second lookup of it is running, and a part-filled sale's unsold rest, which stays reserved and
-// is left to a person.
+// row claims its order number under another permanent id, whether IBKR answers the contract read the lookup values a
+// fill with, and whether the connection drops during the lookup (not at all, as its last Gateway read answers, or
+// after that read, as the lookup reads its own trusted executions).
+// IBKR's position in the stock always matches what the lot holds; part-sold-resale-formal.test.ts checks the close
+// against a position that does not. Not reached: a real Gateway's timing and its own handling of cancels and rejects,
+// lots of more than one buy, a sale that ends while a second lookup of it is running, and the journal, which holds a
+// part-filled close for a person to resolve before any later close of the position (part-sold-resale.test.ts).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -47,24 +52,32 @@ const STATUSES: IbOrderStatusName[] = ['PendingSubmit', 'PreSubmitted', 'Submitt
 type Listed = 'not listed' | 'open order' | 'completed order';
 type Executions = 'none' | 'with fee' | 'fee not reported';
 type Drop = 'no' | 'as the last read answers' | 'after the last read';
-interface Case { listed: Listed; status: IbOrderStatusName; filled: 0 | 1 | 4; executions: Executions; conflict: boolean; drop: Drop }
+interface Case { listed: Listed; status: IbOrderStatusName; filled: 0 | 1 | 4; executions: Executions; conflict: boolean; contract: boolean; drop: Drop }
 const DROPS: Drop[] = ['no', 'as the last read answers', 'after the last read'];
 
 // IBKR documents Cancelled, ApiCancelled and Inactive as an order that ended unexecuted or rejected; nothing else
-// ended a sale with nothing sold.
+// ended a sale with nothing sold. Only a cancel ends a sale that sold part of the lot: a rejected one sells nothing.
 const ENDED_UNSOLD: IbOrderStatusName[] = ['Cancelled', 'ApiCancelled', 'Inactive'];
-const frees = (c: Case) => c.listed !== 'not listed' && !c.conflict && c.drop === 'no' && ENDED_UNSOLD.includes(c.status) && c.filled === 0 && c.executions === 'none';
+const CANCELLED: IbOrderStatusName[] = ['Cancelled', 'ApiCancelled'];
+// A sale that sold shares is freed only while the lot has shares left and once its fill can be valued, which needs
+// the contract read.
+const frees = (c: Case) => c.listed !== 'not listed' && !c.conflict && c.drop === 'no' && (
+  (ENDED_UNSOLD.includes(c.status) && c.filled === 0 && c.executions === 'none')
+  || (CANCELLED.includes(c.status) && c.filled > 0 && c.filled < OPEN.units && c.executions === 'with fee' && c.contract));
 
 function* cases(): Generator<Case> {
   for (const drop of DROPS) {
-    yield { listed: 'not listed', status: 'Submitted', filled: 0, executions: 'none', conflict: false, drop };
+    yield { listed: 'not listed', status: 'Submitted', filled: 0, executions: 'none', conflict: false, contract: true, drop };
     for (const listed of ['open order', 'completed order'] as Listed[]) for (const status of STATUSES) for (const filled of [0, 1, 4] as const)
-      for (const executions of ['none', 'with fee', 'fee not reported'] as Executions[]) for (const conflict of [false, true]) yield { listed, status, filled, executions, conflict, drop };
+      for (const executions of ['none', 'with fee', 'fee not reported'] as Executions[]) for (const conflict of [false, true]) for (const contract of [true, false])
+        yield { listed, status, filled, executions, conflict, contract, drop };
   }
 }
 
 async function run(path: string, c: Case) {
-  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY });
+  // IBKR's position in the stock, kept equal to what the lot holds once a sale's executions are reported.
+  const positions = [{ account: ACCOUNT, conId: 265598, pos: 4, avgCost: 238.85 }];
+  const standIn = createGatewayStandIn({ contracts: [AAPL], summary: SUMMARY, positions });
   const session = createPaperSession(ACCOUNT);
   standIn.gateway.onManagedAccounts(accounts => session.onManagedAccounts(accounts));
   standIn.gateway.onDisconnect(() => session.onDisconnect());
@@ -103,7 +116,10 @@ async function run(path: string, c: Case) {
       const shares = Math.max(c.filled, 1);
       const fill: IbExecution = { execId: '0000e0d5.65a12400.01.01', orderId: first.orderId, permId: SALE_PERM, clientId: 3, conId: 265598, account: ACCOUNT, side: 'SLD', shares, price: 236, at: '2026-12-09T16:00:01Z', commission: c.executions === 'with fee' ? 1 : null, commissionCurrency: c.executions === 'with fee' ? 'USD' : null };
       standIn.state.executions.push(fill);
+      positions[0].pos = 4 - shares;
     }
+    const contract = standIn.gateway.contract;
+    if (!c.contract) standIn.gateway.contract = async () => null;
     if (c.drop !== 'no') {
       const executions = standIn.gateway.executions;
       let reads = 0;
@@ -120,6 +136,7 @@ async function run(path: string, c: Case) {
     } else {
       await broker.lookupClose(first.orderId).catch(() => undefined);
     }
+    standIn.gateway.contract = contract;
     const afterLookup = reservation();
     const second = await broker.close(100, OPEN.instrument, 'close again').then(answer => answer, () => null);
     const afterSecond = sales();
@@ -134,22 +151,23 @@ async function run(path: string, c: Case) {
   }
 }
 
-test('a lookup frees a lot\'s sale reservation only for a sale IBKR ended unfilled, the next close sells the whole lot once, and the ended sale never frees it again', async t => {
+test('a lookup frees a lot\'s sale reservation only for a sale IBKR ended unfilled or cancelled after a valued part fill, the next close sells what is left once, and the ended sale never frees it again', async t => {
   const root = mkdtempSync(join(tmpdir(), 'ibkr-sale-release-formal-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   let count = 0;
   let freed = 0;
   for (const c of cases()) {
     count += 1;
-    const name = `${c.listed}, ${c.status}, ${c.filled} filled, executions ${c.executions}${c.conflict ? ', a conflicting row' : ''}${c.drop === 'no' ? '' : `, link drops ${c.drop}`}`;
+    const name = `${c.listed}, ${c.status}, ${c.filled} filled, executions ${c.executions}${c.conflict ? ', a conflicting row' : ''}${c.contract ? '' : ', contract unreadable'}${c.drop === 'no' ? '' : `, link drops ${c.drop}`}`;
     const result = await run(join(root, `${count}.sqlite`), c);
     if (frees(c)) {
       freed += 1;
       // Rule 1.
       assert.equal(result.afterLookup, undefined, `${name}: the lookup left the lot reserved`);
       // Rule 2.
+      const left = 4 - c.filled;
       assert.ok(result.second, `${name}: the next close was refused`);
-      assert.deepEqual(result.afterSecond.slice(1), [{ orderId: result.second.orderId, units: 4 }], `${name}: the next close did not send one sale of the lot's 4 shares`);
+      assert.deepEqual(result.afterSecond.slice(1), [{ orderId: result.second.orderId, units: left }], `${name}: the next close did not send one sale of the lot's ${left} shares left`);
       // Rule 3.
       assert.equal(result.third, null, `${name}: a further close went through while the next close's sale stood`);
       assert.deepEqual(result.afterThird, result.afterSecond, `${name}: a further sale went out`);
@@ -161,6 +179,8 @@ test('a lookup frees a lot\'s sale reservation only for a sale IBKR ended unfill
       assert.deepEqual(result.afterSecond, [{ orderId: result.firstSale, units: 4 }], `${name}: a second sale went out`);
     }
   }
-  assert.equal(count, DROPS.length * (1 + 2 * STATUSES.length * 3 * 3 * 2));
-  assert.equal(freed, 2 * ENDED_UNSOLD.length);
+  assert.equal(count, DROPS.length * (1 + 2 * STATUSES.length * 3 * 3 * 2 * 2));
+  // Listed two ways: each ending with nothing sold, whether or not the contract reads, and a cancel after selling 1 of
+  // the 4 shares with the contract read.
+  assert.equal(freed, 2 * (ENDED_UNSOLD.length * 2 + CANCELLED.length));
 });

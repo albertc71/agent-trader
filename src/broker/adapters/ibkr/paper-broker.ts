@@ -347,7 +347,6 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
   // A sale of more shares than IBKR says the account holds would open a short, so the live engine reads the
   // holding before it cancels the lot's protection and again before the sale.
   async function assertHeld(r: Request, lots: ReturnType<typeof projectRecordedLots>, conId: number) {
-    if (!real) return;
     let reason: string | null;
     try {
       const own = lots.filter(lot => lot.contractId === conId).reduce((sum, lot) => sum + lot.remaining, 0);
@@ -383,11 +382,13 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
       const firstLot = first.lots.find(item => item.lotId === opened.lotId);
       if (!firstLot || firstLot.contractId !== conId) throw new NotSentError('The journal owns no such lot');
       if (firstLot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
-      await assertHeld(r, first.lots, conId);
+      if (real) await assertHeld(r, first.lots, conId);
       const contract = await contractOf(r, instrument);
       // The first reservation is the lot's one durable owner, so a second close, or a restart, cannot sell it
       // twice. Whoever holds it releases it on every path that ends before the sale can have been sent; once it may
-      // have been sent, only its own lookup frees the lot, when IBKR shows that sale ended with nothing filled.
+      // have been sent, only its own lookup frees the lot, when IBKR shows that sale ended with nothing filled, or, on
+      // the paper engine only, cancelled after it sold part and every fill of it is trusted and valued. The live engine
+      // keeps a part-sold lot reserved, so its rest stays with a person.
       try { r.ledger.reserveSale(opened.lotId); } catch (error) { throw new NotSentError(error instanceof Error ? error.message : 'A sale of this lot is already open'); }
       let orderId: number;
       let sale: OwnIntent;
@@ -398,18 +399,25 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         const guards = protective(opened.lotId);
         // Exactly this lot's saved stop and target: a ledger that lost one must not let an empty set pass.
         if (guards.length !== 2 || guards.filter(item => item.role === 'stop').length !== 1 || guards.filter(item => item.role === 'target').length !== 1) throw new Error('IBKR protective orders of this lot are not both saved');
+        // On the paper engine, a sale of this lot sent before can only be here once its own lookup freed the lot, which
+        // it does only for a sale IBKR ended, after this lot's protective orders were cancelled. It stays one of the
+        // lot's orders: it has to still be reported ended before the sale, its fills are checked like the others', and
+        // the new sale names it, so the sale is sized from the units it left. The live engine frees a lot only after a
+        // sale that filled nothing, so its close leaves an earlier sale out, as it always has.
+        const earlier = real ? [] : ledger.intents().filter(item => item.lotId === opened.lotId && item.role === 'sale');
+        const members = [opened, ...guards, ...earlier];
         // Each child and the parent are corroborated before anything is cancelled, and the parent has to have ended.
         const parentNow = statusOf(ledger, statuses, opened);
         if (!parentNow || !TERMINAL.includes(parentNow.status)) throw new Error('IBKR has not confirmed that the buy ended');
         const live = guards.flatMap(guard => { const status = statusOf(ledger, statuses, guard); if (!status) throw new Error('IBKR protective order is not corroborated'); return TERMINAL.includes(status.status) ? [] : [{ guard, status }]; });
         endedBefore = guards.filter(guard => !live.some(item => item.guard === guard)).map(legOf);
-        // What Gateway reports as filled has to be in the trusted executions, for the parent and each child, before
-        // the first cancel and again before the sale: a fill already reported must not be hidden by a cancel.
+        // What Gateway reports as filled has to be in the trusted executions, for each order of the lot, before the
+        // first cancel and again before the sale: a fill already reported must not be hidden by a cancel.
         const verifyFills = async (rows: IbOrderStatus[]) => {
           const reported = await r.g.executions();
           bindOwnOrders(r.ledger, rows, reported);
           reconcileOwn(session.account, reported, r.ledger);
-          for (const item of [opened, ...guards]) {
+          for (const item of members) {
             const status = statusOf(ledger, rows, item);
             if (status && unitsOf(trustedFor(ledger.trustedExecutions(), item)) !== status.filled) throw new Error('IBKR reported a fill that is not in the trusted executions yet');
           }
@@ -439,24 +447,40 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
           cancelled.push(legOf(guard));
         }
         statuses = await allStatuses(r);
-        const ended = [opened, ...guards].map(item => ({ item, status: statusOf(ledger, statuses, item) }));
+        const ended = members.map(item => ({ item, status: statusOf(ledger, statuses, item) }));
         for (const { status } of ended) {
-          if (!status || !TERMINAL.includes(status.status)) throw new Error('IBKR has not confirmed that the protective orders ended');
+          if (!status || !TERMINAL.includes(status.status)) throw new Error('IBKR has not confirmed that the protective orders and any earlier sale ended');
         }
+        // An earlier sale that sold part of the lot left its rest to a person, who may have sold that rest by hand before
+        // releasing the close. Only IBKR's position in the stock can show that, so it is read before the last check of
+        // fills, which keeps nothing awaited between that check and the sizing.
+        const partSold = earlier.some(item => (statusOf(ledger, statuses, item)?.filled ?? 0) > 0);
+        const position = partSold ? (await r.g.positions()).filter(row => row.account === session.account && row.conId === conId) : null;
         await verifyFills(statuses);
         const after = await lotsNow(r, statuses);
         const lot = after.lots.find(item => item.lotId === opened.lotId);
         // A stop or target that filled what was left while the close ran sold the lot: it has nothing left to protect.
         if (lot && lot.remaining < 1) { cancelled.length = 0; r.ledger.clearUnprotected(opened.lotId); }
         if (!lot || lot.remaining < 1) throw new NotSentError('The lot has nothing left to sell');
-        await assertHeld(r, after.lots, conId);
-        // Every own lot of the stock must still be held at the dispatch itself, after any paced wait.
-        const holding = real ? { account: session.account, conId, units: after.lots.filter(item => item.contractId === conId).reduce((sum, item) => sum + item.remaining, 0) } : undefined;
+        if (real) await assertHeld(r, after.lots, conId);
+        // Every lot this engine holds in the stock counts, since the account's one position holds them all.
+        const ours = after.lots.filter(item => item.contractId === conId).reduce((sum, item) => sum + Math.max(item.remaining, 0), 0);
+        if (position !== null) {
+          // IBKR keeps one net position per account and stock, so a second row is a repeated or updated report of it:
+          // added up, the rows could count shares sold meanwhile, and which one is current is not known.
+          if (position.length > 1) throw new NotSentError('IBKR lists more than one position row for this stock in the account, so the shares it holds are not known');
+          const held = position.length === 1 ? position[0].pos : 0;
+          if (!Number.isFinite(held) || held < ours) throw new NotSentError(`IBKR shows ${held} shares of this stock in the account, fewer than the ${ours} this engine's lots hold, so the unsold rest may have been sold by hand`);
+        }
+        // Every own lot of the stock must still be held at the dispatch itself, after any paced wait and any hand sale
+        // since the position was read.
+        const holding = real ? { account: session.account, conId, units: after.lots.filter(item => item.contractId === conId).reduce((sum, item) => sum + item.remaining, 0) }
+          : partSold ? { account: session.account, conId, units: ours } : undefined;
         sale = { clientId, orderId, role: 'sale', lotId: opened.lotId, account: session.account, contractId: conId, side: 'SLD', units: lot.remaining };
         r.ledger.markSale(opened.lotId, sale);
-        // The dispatch is held to what this sizing rested on: the orders as corroborated just now (the buy and
-        // both protective orders ended, each with the fill count checked) and the lot's validated executions, trusted ones included.
-        const members = [opened, ...guards];
+        // The dispatch is held to what this sizing rested on: the orders as corroborated just now (the buy, both
+        // protective orders and any earlier sale ended, each with the fill count checked) and the lot's validated
+        // executions, trusted ones included.
         expectation = { holding, lot: {
           units: lot.remaining,
           orders: ended.map(({ item, status }) => ({ clientId: item.clientId, orderId: item.orderId, permId: status!.permId, filled: status!.filled, conId, account: session.account, action: item.side === 'BOT' ? 'BUY' as const : 'SELL' as const })),
@@ -492,26 +516,38 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
     const statuses = await allStatuses(r);
     const status = statusOf(ledger, statuses, intent);
     if (!status) return { state: 'unknown' };
+    // A sale that sold anything is valued in its contract's currency. That is read first, so the executions read
+    // below is the last Gateway answer a release rests on and nothing is awaited between it and the release.
+    const contract = status.filled > 0 && ['Cancelled', 'ApiCancelled', 'Filled'].includes(status.status) ? await r.g.contract(intent.contractId) : null;
     // The sale joins the lot only once Gateway has given it a permanent id; what it filled is then read from
     // the trusted executions of one reconciled read, never from the first answer.
     const now = await lotsNow(r, statuses);
     const own = trustedFor(now.trusted, intent);
     const executed = unitsOf(own);
     if (executed !== status.filled) return { state: 'unknown' };
-    // A sale IBKR ended with nothing filled frees its lot for a later close. The release comes before the answer: the
-    // journal settles the close from this answer and never looks it up again, so a release that fails fails the lookup,
-    // which the next round repeats. A sale that works, filled any part or cannot be read keeps the lot reserved.
-    const endedUnfilled = (answer: CloseState): CloseState => { r.ledger.releaseEndedSale(intent.lotId, intent); return answer; };
+    // A sale IBKR ended frees its lot for a later close, which sizes a new sale from the units left. The release comes
+    // before the answer: the journal settles the close from this answer and never looks it up again, so a release that
+    // fails fails the lookup, which the next round repeats. A sale that works, filled the lot, ended with a fill that
+    // cannot be valued yet, or cannot be read keeps the lot reserved, as does, on the live engine, one that filled any
+    // part.
+    const ended = (answer: CloseState): CloseState => { r.ledger.releaseEndedSale(intent.lotId, intent); return answer; };
     switch (status.status) {
       case 'PendingSubmit': case 'PreSubmitted': case 'PendingCancel': case 'Submitted': return { state: executed > 0 ? 'partial' : 'pending' };
-      case 'Inactive': return executed > 0 ? { state: 'unknown' } : endedUnfilled({ state: 'rejected', executed: false });
+      case 'Inactive': return executed > 0 ? { state: 'unknown' } : ended({ state: 'rejected', executed: false });
       case 'Cancelled': case 'ApiCancelled': {
-        if (executed === 0) return endedUnfilled({ state: 'cancelled', executed: false });
+        if (executed === 0) return ended({ state: 'cancelled', executed: false });
         // The shared journal never looks at a terminal-partial close again, so its one chance to record what the
         // sale filled is this answer; a fill that cannot be valued yet (a fee still to come) stays unknown and is asked again.
-        const contract = await r.g.contract(intent.contractId);
+        // The journal keeps the close unresolved until a person resolves it, which holds the position against any
+        // other close meanwhile. On the paper engine, a lot the sale left shares in is freed now, because no later
+        // lookup of this sale will free it; a lot it sold out stays reserved, since a later close would have nothing to
+        // sell. The live engine leaves the whole rest to a person.
         const fill = contract ? fillOf(own, contract) : undefined;
-        return fill ? { state: 'terminal-partial', fill } : { state: 'unknown' };
+        if (!fill) return { state: 'unknown' };
+        if (real) return { state: 'terminal-partial', fill };
+        const lot = now.lots.find(item => item.lotId === intent.lotId);
+        if (!lot) return { state: 'unknown' };
+        return lot.remaining > 0 ? ended({ state: 'terminal-partial', fill }) : { state: 'terminal-partial', fill };
       }
       case 'Filled': {
         const opening = ledger.intents().find(item => item.lotId === intent.lotId && item.role === 'open');
@@ -519,7 +555,6 @@ export function createPaperIbkrBroker(options: PaperBrokerOptions): PaperBroker 
         // What is left of the lot comes from the reconciled ledger; a lot that cannot be read leaves it unknown.
         const lot = now.lots.find(item => item.lotId === intent.lotId);
         if (!lot) return { state: 'unknown' };
-        const contract = await r.g.contract(intent.contractId);
         const fill = contract ? fillOf(own, contract) : undefined;
         // Neither the journal's history nor a later lookup of a settled close repairs a missing fill, so a fill that
         // cannot be read keeps the close unresolved and asked again.
