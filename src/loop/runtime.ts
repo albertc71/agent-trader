@@ -9,7 +9,7 @@ import { openRealStore } from '../real/store.ts';
 import { parseCostQuote } from '../broker/adapters/etoro/broker.ts';
 import { acquireEngineLock, acquireMachineLock } from './engine-lock.ts';
 import type { EngineLock } from './engine-lock.ts';
-import { Entry } from '../keyring.ts';
+import { loadKeyStore, type EntryConstructor } from '../keystore.ts';
 import { createEtoroBroker, parseCloseLookup, parseOpenLookup, parseTradeHistory } from '../broker/adapters/etoro/broker.ts';
 import { etoroInstrumentId, etoroKey, etoroVenue } from '../broker/adapters/etoro/venue.ts';
 import { createTransport } from '../broker/adapters/etoro/transport.ts';
@@ -170,6 +170,9 @@ export async function createRuntime(options: RuntimeOptions) {
     let customRunPlanner: any;
     // The recorded planner saves its plan in the store opened below.
     let plannerStoreRef: PlannerStore | null = null;
+    // The key store module loads only for a run that reads keys, so a recorded run starts where it
+    // cannot load (see loadKeyStore).
+    let Entry: EntryConstructor | null = null;
 
     if (fixturesPath) {
       const recorded = recordedParts(JSON.parse(readFileSync(fixturesPath, 'utf8')) as Record<string, any>, () => plannerStoreRef!, environment);
@@ -177,6 +180,7 @@ export async function createRuntime(options: RuntimeOptions) {
       customClock = recorded.clock;
       customRunPlanner = recorded.runPlanner;
     } else {
+      Entry = await loadKeyStore();
       // A Real start is refused unless every Real key is stored and none equals a Demo key.
       if (environment === 'real') checkRealKeys(Entry);
       const vault = createVault(Entry, environment);
@@ -229,7 +233,7 @@ export async function createRuntime(options: RuntimeOptions) {
     let feedScreens: ReturnType<typeof openRegisteredFeedScreenStore> | null = null;
     let feedPlanning: Parameters<typeof createTradingService>[0]['feedPlanning'];
     let feedScheduler: ReturnType<typeof createFeedScheduler> | undefined;
-    if (!fixturesPath && feedPolicy.source === 'tiingo' && !policyUnreadable) {
+    if (Entry && feedPolicy.source === 'tiingo' && !policyUnreadable) {
       try {
         const registry = openFeedCopyRegistry(dataDir);
         const disabled = registry.isDisabled();
@@ -295,7 +299,7 @@ export async function createRuntime(options: RuntimeOptions) {
         jevScreener,
         anthropicApiKey,
         llmConfig,
-        readLlmKey: fixturesPath ? undefined : credentialKeyReader(Entry),
+        readLlmKey: Entry ? credentialKeyReader(Entry) : undefined,
         haltFile: join(dataDir, 'HALT'),
         maxOrderCents,
         schedule,
@@ -311,9 +315,9 @@ export async function createRuntime(options: RuntimeOptions) {
         // can be shown on recorded answers exactly as a live start would keep it.
         real: realConfig && realStore ? { limits: realConfig.real, store: realStore, ordersArmed: armRealOrders } : null,
         // A recorded run reads no key, so it reads no registry and no strategy trades in it.
-        approvedStrategies: fixturesPath ? undefined : () => readLiveStrategies(
+        approvedStrategies: Entry ? () => readLiveStrategies(
           { registry: registryPath ?? join('registry', 'approved.json'), ladder: ladderPath ?? join('registry', 'ladder.json') },
-          () => credentialKeys(Entry).publicKeyPem(), environment),
+          () => credentialKeys(Entry).publicKeyPem(), environment) : undefined,
       });
     } catch (error) {
       closeStores();
