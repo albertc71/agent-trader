@@ -338,11 +338,18 @@ else {
       if (saxo && name !== "saxo.state" && name !== "saxo.action") return { ok: false, message: "Unknown Saxo request" };
       const ibkrTarget = ibkr && name === "ibkr.action" ? ibkrHaltTarget(input) : null;
       const saxoTarget = saxo && name === "saxo.action" ? saxoHaltTarget(input) : null;
-      if (ibkrTarget || saxoTarget) {
-        const account = saxoTarget && values[`saxo-${saxoTarget}-account`];
-        if (saxoTarget && !saxoReplay && !account) return { ok: false, message: "No account configured for this Saxo engine." };
-        const marker = path.join(replayControls, saxoTarget
-          ? saxoHaltMarker(saxoTarget, saxoReplay ? null : saxoAccountBinding(saxoTarget, account!)) : ibkrHaltMarker(ibkrTarget!));
+      let owedHalt: string | undefined;
+      if (saxoTarget) {
+        let owner: string | null = null;
+        if (!saxoReplay) {
+          const account = values[`saxo-${saxoTarget}-account`];
+          if (!hasPath(account)) return { ok: false, message: "No account configured for this Saxo engine." };
+          owner = saxoAccountBinding(saxoTarget, account);
+        }
+        owedHalt = saxoHaltMarker(saxoTarget, owner);
+      } else if (ibkrTarget) owedHalt = ibkrHaltMarker(ibkrTarget);
+      if (owedHalt) {
+        const marker = path.join(replayControls, owedHalt);
         try {
           fs.mkdirSync(replayControls, { recursive: true });
           try { fs.writeFileSync(marker, "HALT is owed until this engine keeps it.\n", { flag: "wx" }); }
