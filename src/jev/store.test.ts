@@ -45,14 +45,16 @@ test('Chart screens: each of the eight subsets of three questions, written in on
 test('Chart screens: a file written before signed rules keeps its rows as plan screens and takes new ones', t => {
   const file = path(t);
   const old = new DatabaseSync(file);
-  old.exec(`CREATE TABLE chart_screens (id INTEGER PRIMARY KEY AUTOINCREMENT, screened_at TEXT NOT NULL, london_date TEXT NOT NULL, symbol TEXT NOT NULL,
-    entry_match REAL NOT NULL, invalidated REAL NOT NULL, input_tokens INTEGER, cost_micros INTEGER NOT NULL);
-    INSERT INTO chart_screens (screened_at, london_date, symbol, entry_match, invalidated, input_tokens, cost_micros) VALUES ('${at.toISOString()}', '2026-12-07', 'AAPL', 0.9, 0.05, 80, 4);`);
-  old.close();
+  try {
+    old.exec(`CREATE TABLE chart_screens (id INTEGER PRIMARY KEY AUTOINCREMENT, screened_at TEXT NOT NULL, london_date TEXT NOT NULL, symbol TEXT NOT NULL,
+      entry_match REAL NOT NULL, invalidated REAL NOT NULL, input_tokens INTEGER, cost_micros INTEGER NOT NULL);
+      INSERT INTO chart_screens (screened_at, london_date, symbol, entry_match, invalidated, input_tokens, cost_micros) VALUES ('${at.toISOString()}', '2026-12-07', 'AAPL', 0.9, 0.05, 80, 4);`);
+  } finally { old.close(); }
   const store = openJevStore(file);
-  t.after(() => store.close());
-  assert.equal(store.latestChartScreen('AAPL', at)?.entryMatch, 0.9);
-  assert.equal(store.latestChartScreen('AAPL', at, undefined, 'breakout-20@1#aaa'), null);
-  store.recordChartScreen({ symbol: 'AAPL', result: result(0.2), at, question: 'breakout-20@1#aaa' });
-  assert.equal(store.latestChartScreen('AAPL', at, undefined, 'breakout-20@1#aaa')?.entryMatch, 0.2);
+  try {
+    assert.equal(store.latestChartScreen('AAPL', at)?.entryMatch, 0.9);
+    assert.equal(store.latestChartScreen('AAPL', at, undefined, 'breakout-20@1#aaa'), null);
+    store.recordChartScreen({ symbol: 'AAPL', result: result(0.2), at, question: 'breakout-20@1#aaa' });
+    assert.equal(store.latestChartScreen('AAPL', at, undefined, 'breakout-20@1#aaa')?.entryMatch, 0.2);
+  } finally { store.close(); }
 });
